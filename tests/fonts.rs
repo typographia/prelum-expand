@@ -131,8 +131,9 @@ fn rule_success_font_dimen_rejects_zero() {
     let it = run("\\fontdimen0\\nullfont=1pt");
     assert_eq!(it.diagnostics().len(), 1);
     assert_eq!(font(&it, 0).params.len(), 7);
-    // The value was still scanned, so nothing but the endline space is left.
-    assert_eq!(it.tokens().len(), 1);
+    // The value was still scanned, and scan_dimen takes the space that ends
+    // it, so nothing at all is left over.
+    assert_eq!(it.tokens().len(), 0);
 }
 
 #[test]

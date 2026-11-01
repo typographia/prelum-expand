@@ -51,7 +51,7 @@ fn rule_success_the_inserts_an_integer() {
 #[test]
 fn rule_failure_the_inserts_an_integer_1() {
     // A dimension is not an integer: \the takes the other path.
-    let it = run("\\dimen0=1.5pt\\the\\dimen0");
+    let it = run("\\dimen0=1.5pt \\the\\dimen0");
     assert_eq!(inserted(&it), "1.5pt");
 }
 
@@ -59,14 +59,14 @@ fn rule_failure_the_inserts_an_integer_1() {
 fn rule_success_the_inserts_a_dimension() {
     // print_scaled prints at least one digit after the point and rounds the
     // fifth, so one scaled point is 0.00002pt.
-    assert_eq!(inserted(&run("\\dimen0=1.5pt\\the\\dimen0")), "1.5pt");
-    assert_eq!(inserted(&run("\\dimen0=-1pt\\the\\dimen0")), "-1.0pt");
+    assert_eq!(inserted(&run("\\dimen0=1.5pt \\the\\dimen0")), "1.5pt");
+    assert_eq!(inserted(&run("\\dimen0=-1pt \\the\\dimen0")), "-1.0pt");
     assert_eq!(
-        inserted(&run("\\dimen0=0.00001pt\\the\\dimen0")),
+        inserted(&run("\\dimen0=0.00001pt \\the\\dimen0")),
         "0.00002pt"
     );
     // 1in is 7227/100 pt, which is not a finite decimal: 72.26999pt.
-    assert_eq!(inserted(&run("\\dimen0=1in\\the\\dimen0")), "72.26999pt");
+    assert_eq!(inserted(&run("\\dimen0=1in \\the\\dimen0")), "72.26999pt");
 }
 
 #[test]
@@ -116,8 +116,8 @@ fn rule_failure_number_prints_an_integer_1() {
 
 #[test]
 fn rule_success_number_reads_a_dimension_as_scaled_points() {
-    assert_eq!(inserted(&run("\\dimen0=1.5pt\\number\\dimen0")), "98304");
-    assert_eq!(inserted(&run("\\dimen0=1pt\\number\\dimen0")), "65536");
+    assert_eq!(inserted(&run("\\dimen0=1.5pt \\number\\dimen0")), "98304");
+    assert_eq!(inserted(&run("\\dimen0=1pt \\number\\dimen0")), "65536");
 }
 
 #[test]

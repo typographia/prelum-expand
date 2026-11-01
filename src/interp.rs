@@ -35,19 +35,9 @@ enum FontInt {
     Skew,
 }
 
-/// Which branch of a conditional we are in.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Cond {
-    /// Executing.
-    True,
-    /// Skipping the rest of this branch.
-    Skipping,
-}
-
 /// The engine, as far as it exists.
 pub struct Interpreter {
     ex: Expander,
-    cond: Vec<Cond>,
     tokens: Vec<Token>,
     diags: Vec<Diagnostic>,
     /// What `\\message` and `\\show` have written, in order.  TeX writes to a
@@ -66,7 +56,6 @@ impl Interpreter {
         ex.eqtb_mut().set(nullfont, Meaning::Font(0), true);
         Self {
             ex,
-            cond: Vec::new(),
             tokens: Vec::new(),
             diags: Vec::new(),
             transcript: String::new(),
@@ -120,7 +109,7 @@ impl Interpreter {
     /// Conditionals opened and not yet closed.
     #[must_use]
     pub fn conditional_depth(&self) -> usize {
-        self.cond.len()
+        self.ex.conditional_depth()
     }
 
     /// Run until the input ends or an unimplemented control sequence appears.
@@ -242,16 +231,6 @@ impl Interpreter {
                 Some(u) => self.apply(u),
                 None => self.diag(DiagnosticKind::UnbalancedConditional),
             },
-            Primitive::Ifx => self.do_ifx(),
-            Primitive::Ifnum => self.do_ifnum(),
-            Primitive::Iftrue => self.cond.push(Cond::True),
-            Primitive::Iffalse => self.condition(false),
-            Primitive::Else => self.do_else(),
-            Primitive::Fi => {
-                if self.cond.pop().is_none() {
-                    self.diag(DiagnosticKind::UnbalancedConditional);
-                }
-            }
             Primitive::Message => self.do_message(),
             Primitive::Show => self.do_show(),
             Primitive::Showthe => self.do_showthe(),
@@ -262,7 +241,17 @@ impl Interpreter {
             Primitive::Immediate => {}
             // The expandable primitives are consumed by `next_expanded`, and a
             // \let alias of one is expandable too, so these cannot arrive.
-            Primitive::Expandafter | Primitive::Csname | Primitive::The | Primitive::Number => {}
+            Primitive::Expandafter
+            | Primitive::Csname
+            | Primitive::The
+            | Primitive::Number
+            | Primitive::Ifx
+            | Primitive::Ifnum
+            | Primitive::Ifdim
+            | Primitive::Iftrue
+            | Primitive::Iffalse
+            | Primitive::Else
+            | Primitive::Fi => {}
         }
         true
     }
@@ -327,120 +316,6 @@ impl Interpreter {
             if token != Token::Char(b'=', Catcode::Other) {
                 self.ex.push_back((token, span));
             }
-        }
-    }
-
-    // ------------------------------------------------------------
-    // Conditionals
-    // ------------------------------------------------------------
-
-    fn do_ifx(&mut self) {
-        let a = self.ex.next_nonspace().map(|t| t.0);
-        let b = self.ex.next_nonspace().map(|t| t.0);
-        let equal = match (a, b) {
-            (Some(a), Some(b)) => self.same_meaning(a, b),
-            _ => false,
-        };
-        self.condition(equal);
-    }
-
-    fn do_ifnum(&mut self) {
-        let a = self.ex.scan_int();
-        let rel = self.ex.next_nonspace().map(|t| t.0);
-        let b = self.ex.scan_int();
-        let equal = match rel {
-            Some(Token::Char(op, _)) => match op {
-                b'<' => a < b,
-                b'>' => a > b,
-                b'=' => a == b,
-                _ => false,
-            },
-            _ => false,
-        };
-        self.condition(equal);
-    }
-
-    fn condition(&mut self, taken: bool) {
-        self.cond
-            .push(if taken { Cond::True } else { Cond::Skipping });
-        if !taken {
-            self.skip_branch();
-        }
-    }
-
-    /// Skip to the `\\else` of the conditional on top of the stack (execute
-    /// the other branch) or to its `\\fi` (close it).
-    fn skip_branch(&mut self) {
-        let mut depth = 1;
-        while let Some((token, _)) = self.ex.next_spanned() {
-            if let Token::Cs(cs) = token {
-                if self.is(cs, Primitive::Fi) {
-                    depth -= 1;
-                    if depth == 0 {
-                        self.cond.pop();
-                        return;
-                    }
-                } else if self.is(cs, Primitive::Else) && depth == 1 {
-                    if let Some(top) = self.cond.last_mut() {
-                        *top = Cond::True;
-                    }
-                    return;
-                } else if self.is_if(cs) {
-                    depth += 1;
-                }
-            }
-        }
-        self.diag(DiagnosticKind::UnbalancedConditional);
-    }
-
-    fn do_else(&mut self) {
-        match self.cond.last() {
-            // The branch that just ended was executed, so the other one is
-            // skipped; skip_to_fi closes the conditional.
-            Some(Cond::True) => self.skip_to_fi(),
-            // Not reachable: a skipping conditional is consumed by
-            // skip_branch, which stops at its else or its fi.
-            Some(Cond::Skipping) => self.diag(DiagnosticKind::UnbalancedConditional),
-            None => self.diag(DiagnosticKind::UnbalancedConditional),
-        }
-    }
-
-    fn skip_to_fi(&mut self) {
-        let mut depth = 1;
-        while let Some((token, _)) = self.ex.next_spanned() {
-            if let Token::Cs(cs) = token {
-                if self.is(cs, Primitive::Fi) {
-                    depth -= 1;
-                    if depth == 0 {
-                        self.cond.pop();
-                        return;
-                    }
-                } else if self.is_if(cs) {
-                    depth += 1;
-                }
-            }
-        }
-        self.diag(DiagnosticKind::UnbalancedConditional);
-    }
-
-    fn is(&self, cs: Cs, p: Primitive) -> bool {
-        self.ex.eqtb().get(cs) == Meaning::Primitive(p)
-    }
-
-    fn is_if(&self, cs: Cs) -> bool {
-        matches!(
-            self.ex.eqtb().get(cs),
-            Meaning::Primitive(
-                Primitive::Ifx | Primitive::Ifnum | Primitive::Iftrue | Primitive::Iffalse
-            )
-        )
-    }
-
-    fn same_meaning(&self, a: Token, b: Token) -> bool {
-        match (a, b) {
-            (Token::Char(c1, k1), Token::Char(c2, k2)) => c1 == c2 && k1 == k2,
-            (Token::Cs(x), Token::Cs(y)) => self.ex.eqtb().get(x) == self.ex.eqtb().get(y),
-            _ => false,
         }
     }
 

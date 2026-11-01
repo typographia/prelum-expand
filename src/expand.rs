@@ -56,6 +56,18 @@ enum Unit {
     Ratio(i64, i64),
 }
 
+/// Which branch of a conditional we are in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Cond {
+    /// Executing.
+    True,
+    /// Skipping the rest of this branch.
+    Skipping,
+    /// Pushed, but the condition is still being scanned.  A delimiter that
+    /// arrives now is put back with a `\relax` in front (`insert_relax`).
+    Pending,
+}
+
 /// Tokens in, expanded tokens out.
 pub struct Expander {
     lexer: Lexer,
@@ -68,6 +80,9 @@ pub struct Expander {
     /// A pending `\\outer`.
     outer: bool,
     endcsname: Cs,
+    /// The control sequence `\relax`, which `insert_relax` puts before a
+    /// conditional delimiter that a scanner met too early.
+    relax: Cs,
     /// Whether the last `scan_int` ended by dropping a space (`tex.web:8770`).
     /// `scan_dimen` needs it: a space ends a number, so no point may follow.
     int_ended_on_space: bool,
@@ -78,6 +93,8 @@ pub struct Expander {
     /// limit — it runs until memory is exhausted — but a self-reproducing macro
     /// must not hang the process.
     budget: u32,
+    /// The conditionals that are open, innermost last.
+    cond: Vec<Cond>,
 }
 
 /// How many expansions one token may cost before we give up.
@@ -108,9 +125,11 @@ impl Expander {
             long: false,
             outer: false,
             endcsname,
+            relax,
             int_ended_on_space: false,
             radix: 10,
             budget: EXPANSION_BUDGET,
+            cond: Vec::new(),
         }
     }
 
@@ -174,6 +193,19 @@ impl Expander {
                 Meaning::Primitive(Primitive::Csname) => self.csname(),
                 Meaning::Primitive(Primitive::The) => self.ins_the_toks(),
                 Meaning::Primitive(Primitive::Number) => self.number(),
+                // Conditionals are expandable: `expand` has a case for
+                // `if_test` and for `fi_or_else` (tex.web:7690), which is
+                // why a conditional inside a scanned value is *executed*
+                // rather than returned.
+                Meaning::Primitive(
+                    p @ (Primitive::Ifx
+                    | Primitive::Ifnum
+                    | Primitive::Ifdim
+                    | Primitive::Iftrue
+                    | Primitive::Iffalse
+                    | Primitive::Else
+                    | Primitive::Fi),
+                ) => self.conditional(p, token, self.lexer.span()),
                 _ => return Some(token),
             }
             if self.budget == 0 {
@@ -595,11 +627,7 @@ impl Expander {
         };
         // A space after a character constant is ignored, so that \`B behaves
         // like a numeric constant (\`@<Scan an optional space@>\`, tex.web:8746).
-        if let Some((token, span)) = self.next_expanded_spanned() {
-            if token != Token::Char(b' ', Catcode::Space) {
-                self.push_back((token, span));
-            }
-        }
+        self.skip_optional_space();
         Some(i32::from(code))
     }
 
@@ -744,6 +772,9 @@ impl Expander {
                 cur_val * UNITY + f
             }
         };
+        // @<Scan an optional space@> after the units (tex.web:8864): the
+        // space that ends `1pt` is not a token of the text.
+        self.skip_optional_space();
         if v > i64::from(MAX_DIMEN) {
             self.diag(DiagnosticKind::DimensionTooLarge);
             return apply_sign(MAX_DIMEN, negative);
@@ -774,10 +805,10 @@ impl Expander {
 
     /// The unit after a dimension (`tex.web:9013`).
     /// `@<Scan an optional space@>` (`tex.web:8746`): one space token after a
-    /// number is not part of it.  This is a plain `get_token`, not an
-    /// expansion, because a space is what ends a number.
+    /// number is not part of it.  TeX reads it with `get_x_token`, so a macro
+    /// that expands to a space ends the number too.
     fn skip_optional_space(&mut self) {
-        if let Some((token, span)) = self.next_spanned() {
+        if let Some((token, span)) = self.next_expanded_spanned() {
             if token != Token::Char(b' ', Catcode::Space) {
                 self.push_back((token, span));
             }
@@ -917,6 +948,197 @@ impl Expander {
         match self.lexer.interner().name(cs) {
             [c] => Some(*c),
             _ => None,
+        }
+    }
+
+    // ------------------------------------------------------------
+    // Conditionals
+    // ------------------------------------------------------------
+
+    /// Conditionals open and not yet closed.
+    #[must_use]
+    pub fn conditional_depth(&self) -> usize {
+        self.cond.len()
+    }
+
+    fn conditional(&mut self, p: Primitive, token: Token, span: SourceSpan) {
+        match p {
+            // The condition is pushed *before* its operands are scanned, as
+            // TeX does (@<Push the condition stack@>, tex.web:9725), so a
+            // delimiter that a scanner meets mid-condition is recognised as
+            // this conditional's own.
+            Primitive::Ifx => {
+                self.cond.push(Cond::Pending);
+                self.do_ifx();
+            }
+            Primitive::Ifnum => {
+                self.cond.push(Cond::Pending);
+                self.do_ifnum();
+            }
+            Primitive::Ifdim => {
+                self.cond.push(Cond::Pending);
+                self.do_ifdim();
+            }
+            Primitive::Iftrue => self.cond.push(Cond::True),
+            Primitive::Iffalse => {
+                self.cond.push(Cond::Skipping);
+                self.skip_branch();
+            }
+            Primitive::Else => self.do_else(token, span),
+            Primitive::Fi => self.do_fi(token, span),
+            _ => unreachable!("not a conditional"),
+        }
+    }
+
+    fn do_ifx(&mut self) {
+        let a = self.next_nonspace().map(|t| t.0);
+        let b = self.next_nonspace().map(|t| t.0);
+        let equal = match (a, b) {
+            (Some(a), Some(b)) => self.same_meaning(a, b),
+            _ => false,
+        };
+        self.condition(equal);
+    }
+
+    fn do_ifnum(&mut self) {
+        let a = self.scan_int();
+        let rel = self.next_nonspace().map(|t| t.0);
+        let b = self.scan_int();
+        let equal = match rel {
+            Some(Token::Char(op, _)) => match op {
+                b'<' => a < b,
+                b'>' => a > b,
+                b'=' => a == b,
+                _ => false,
+            },
+            _ => false,
+        };
+        self.condition(equal);
+    }
+
+    fn do_ifdim(&mut self) {
+        let a = self.scan_dimen();
+        let rel = self.next_nonspace().map(|t| t.0);
+        let b = self.scan_dimen();
+        let equal = match rel {
+            Some(Token::Char(op, _)) => match op {
+                b'<' => a < b,
+                b'>' => a > b,
+                b'=' => a == b,
+                _ => false,
+            },
+            _ => false,
+        };
+        self.condition(equal);
+    }
+
+    fn condition(&mut self, taken: bool) {
+        *self.cond.last_mut().expect("pushed by conditional") =
+            if taken { Cond::True } else { Cond::Skipping };
+        if !taken {
+            self.skip_branch();
+        }
+    }
+
+    /// Skip to the `else` of the conditional on top of the stack (execute
+    /// the other branch) or to its `fi` (close it).
+    fn skip_branch(&mut self) {
+        let mut depth = 1;
+        while let Some((token, _)) = self.next_spanned() {
+            if let Token::Cs(cs) = token {
+                if self.is(cs, Primitive::Fi) {
+                    depth -= 1;
+                    if depth == 0 {
+                        self.cond.pop();
+                        return;
+                    }
+                } else if self.is(cs, Primitive::Else) && depth == 1 {
+                    if let Some(top) = self.cond.last_mut() {
+                        *top = Cond::True;
+                    }
+                    return;
+                } else if self.is_if(cs) {
+                    depth += 1;
+                }
+            }
+        }
+        self.diag(DiagnosticKind::UnbalancedConditional);
+    }
+
+    fn do_else(&mut self, token: Token, span: SourceSpan) {
+        match self.cond.last() {
+            // The condition is still being scanned: this `\else` is that
+            // conditional's own, met too early by a scanner.
+            Some(Cond::Pending) => self.insert_relax(token, span),
+            // The branch that just ended was executed, so the other one is
+            // skipped; skip_to_fi closes the conditional.
+            Some(Cond::True) => self.skip_to_fi(),
+            // Not reachable: a skipping conditional is consumed by
+            // skip_branch, which stops at its else or its fi.
+            Some(Cond::Skipping) => self.diag(DiagnosticKind::UnbalancedConditional),
+            None => self.diag(DiagnosticKind::UnbalancedConditional),
+        }
+    }
+
+    fn do_fi(&mut self, token: Token, span: SourceSpan) {
+        match self.cond.last() {
+            Some(Cond::Pending) => self.insert_relax(token, span),
+            Some(_) => {
+                self.cond.pop();
+            }
+            None => self.diag(DiagnosticKind::UnbalancedConditional),
+        }
+    }
+
+    /// `insert_relax` (tex.web:9898): a conditional delimiter met while its
+    /// condition is still being scanned.  TeX puts a `\relax` in front of the
+    /// delimiter and lets the scanner end there; the delimiter is read again
+    /// once the branch is known.  Without this, `\ifnum 1>2\else x\fi` would
+    /// lose its `\else` to the scan of `2`.
+    fn insert_relax(&mut self, token: Token, span: SourceSpan) {
+        self.push_back_all(vec![(Token::Cs(self.relax), span), (token, span)]);
+    }
+
+    fn skip_to_fi(&mut self) {
+        let mut depth = 1;
+        while let Some((token, _)) = self.next_spanned() {
+            if let Token::Cs(cs) = token {
+                if self.is(cs, Primitive::Fi) {
+                    depth -= 1;
+                    if depth == 0 {
+                        self.cond.pop();
+                        return;
+                    }
+                } else if self.is_if(cs) {
+                    depth += 1;
+                }
+            }
+        }
+        self.diag(DiagnosticKind::UnbalancedConditional);
+    }
+
+    fn is(&self, cs: Cs, p: Primitive) -> bool {
+        self.eqtb.get(cs) == Meaning::Primitive(p)
+    }
+
+    fn is_if(&self, cs: Cs) -> bool {
+        matches!(
+            self.eqtb.get(cs),
+            Meaning::Primitive(
+                Primitive::Ifx
+                    | Primitive::Ifnum
+                    | Primitive::Ifdim
+                    | Primitive::Iftrue
+                    | Primitive::Iffalse
+            )
+        )
+    }
+
+    fn same_meaning(&self, a: Token, b: Token) -> bool {
+        match (a, b) {
+            (Token::Char(c1, k1), Token::Char(c2, k2)) => c1 == c2 && k1 == k2,
+            (Token::Cs(x), Token::Cs(y)) => self.eqtb.get(x) == self.eqtb.get(y),
+            _ => false,
         }
     }
 

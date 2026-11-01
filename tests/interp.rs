@@ -459,3 +459,37 @@ fn trip_dol_body_holds_an_active_dollar() {
         other => panic!("\\dol should be a macro, got {other:?}"),
     }
 }
+
+#[test]
+fn rule_success_ifdim_compares_dimensions() {
+    // Both sides are scanned as dimensions, so 1pt and 1.0pt are equal.
+    let it = run("\\ifdim 1pt=1.0pt yes\\else no\\fi");
+    assert_eq!(text(&it).trim_end(), "yes");
+    let it = run("\\ifdim 1.5pt<2pt yes\\else no\\fi");
+    assert_eq!(text(&it).trim_end(), "yes");
+}
+
+#[test]
+fn rule_failure_ifdim_compares_dimensions_1() {
+    // A dimension register on either side is read at its value in scaled
+    // points.
+    let it = run("\\dimen0=2pt \\ifdim\\dimen0>1pt a\\else b\\fi");
+    assert_eq!(text(&it).trim_end(), "a");
+    let it = run("\\dimen0=2pt \\ifdim\\dimen0=1pt a\\else b\\fi");
+    assert_eq!(text(&it).trim_end(), "b");
+}
+
+#[test]
+fn rule_success_a_conditional_is_executed_while_scanning() {
+    // \message expands its argument, and expansion executes conditionals: the
+    // false branch never reaches the transcript.
+    let it = run("\\message{\\ifnum 1>2\\else x\\fi}");
+    assert_eq!(it.transcript(), "x");
+}
+
+#[test]
+fn rule_failure_a_conditional_is_executed_while_scanning_1() {
+    // The true branch is taken, and what follows the \else is skipped.
+    let it = run("\\message{\\ifnum 1<2 y\\else z\\fi}");
+    assert_eq!(it.transcript(), "y");
+}

@@ -92,6 +92,7 @@ pub enum Primitive {
     // Conditionals.
     Ifx,
     Ifnum,
+    Ifdim,
     Iftrue,
     Iffalse,
     Else,
@@ -143,6 +144,7 @@ impl Primitive {
         Self::Par,
         Self::Ifx,
         Self::Ifnum,
+        Self::Ifdim,
         Self::Iftrue,
         Self::Iffalse,
         Self::Else,
@@ -195,6 +197,7 @@ impl Primitive {
             Self::Par => b"par",
             Self::Ifx => b"ifx",
             Self::Ifnum => b"ifnum",
+            Self::Ifdim => b"ifdim",
             Self::Iftrue => b"iftrue",
             Self::Iffalse => b"iffalse",
             Self::Else => b"else",
