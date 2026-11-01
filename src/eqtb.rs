@@ -105,6 +105,9 @@ pub enum Primitive {
     Divide,
     Fontdimen,
     Font,
+    Textfont,
+    Scriptfont,
+    Scriptscriptfont,
     Lccode,
     Uccode,
     Sfcode,
@@ -184,6 +187,9 @@ impl Primitive {
         Self::Divide,
         Self::Fontdimen,
         Self::Font,
+        Self::Textfont,
+        Self::Scriptfont,
+        Self::Scriptscriptfont,
         Self::Lccode,
         Self::Uccode,
         Self::Sfcode,
@@ -257,6 +263,9 @@ impl Primitive {
             Self::Divide => b"divide",
             Self::Fontdimen => b"fontdimen",
             Self::Font => b"font",
+            Self::Textfont => b"textfont",
+            Self::Scriptfont => b"scriptfont",
+            Self::Scriptscriptfont => b"scriptscriptfont",
             Self::Lccode => b"lccode",
             Self::Uccode => b"uccode",
             Self::Sfcode => b"sfcode",
@@ -284,6 +293,17 @@ impl Primitive {
             Self::Message => b"message",
             Self::Show => b"show",
             Self::Showthe => b"showthe",
+        }
+    }
+
+    /// The math size a `\textfont`-style primitive names, if it is one.
+    #[must_use]
+    pub const fn math_size(self) -> Option<MathSize> {
+        match self {
+            Self::Textfont => Some(MathSize::Text),
+            Self::Scriptfont => Some(MathSize::Script),
+            Self::Scriptscriptfont => Some(MathSize::ScriptScript),
+            _ => None,
         }
     }
 }
@@ -868,6 +888,33 @@ impl ToksPar {
 /// How many token parameters exist (`every_cr_loc-local_base+1`, `tex.web:4727`).
 pub const TOKS_PARS: usize = 9;
 
+/// How many math families each of the three tables holds (`tex.web:4745`).
+pub const MATH_FAMILIES: usize = 16;
+
+/// The three math sizes.  Each is a table of sixteen families; a family is
+/// looked up at the size the formula is being set in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MathSize {
+    Text,
+    Script,
+    ScriptScript,
+}
+
+impl MathSize {
+    /// The three sizes, in `text_size`, `script_size`,
+    /// `script_script_size` order.
+    pub const ALL: [Self; 3] = [Self::Text, Self::Script, Self::ScriptScript];
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Text => 0,
+            Self::Script => 1,
+            Self::ScriptScript => 2,
+        }
+    }
+}
+
 /// One entry on the save stack.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Save {
@@ -884,6 +931,7 @@ enum Save {
     DimenPar(DimenPar, i32),
     GluePar(GluePar, Glue),
     ToksPar(ToksPar, Vec<Spanned>),
+    MathFont(MathSize, u8, i32),
 }
 
 /// How many registers of each kind exist (`tex.web:4091`).
@@ -896,6 +944,10 @@ pub const REGISTERS: usize = 256;
 /// `\fontdimen` reads and writes, and an identity that `\ifx` can compare.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Font {
+    /// The identifier `\font` defined, which is what `\the\textfont2`
+    /// inserts (`font_id_text`, `tex.web:5507`).  `None` is the null font,
+    /// whose identifier is `\nullfont`.
+    pub id: Option<Cs>,
     pub name: Box<[u8]>,
     /// The `\fontdimen` values, in scaled points.  A font starts with seven;
     /// `\fontdimen` may add more to the last font loaded (`tex.web:11286`).
@@ -916,6 +968,7 @@ impl Font {
     #[must_use]
     pub fn null() -> Self {
         Self {
+            id: None,
             name: Box::from(&b"nullfont"[..]),
             params: vec![0; 7],
             hyphen_char: i32::from(b'-'),
@@ -955,6 +1008,8 @@ pub struct Eqtb {
     skips: Vec<Glue>,
     mu_skips: Vec<Glue>,
     fonts: Vec<Font>,
+    /// The three math font tables (`math_font_base`, `tex.web:4745`).
+    math_fonts: [[i32; MATH_FAMILIES]; 3],
 }
 
 /// The initial code tables (`tex.web:4838`): every character maps to itself,
@@ -1020,6 +1075,8 @@ impl Eqtb {
             mu_skips: vec![Glue::default(); REGISTERS],
             // Font 0 is the null font, which exists before any \font runs.
             fonts: vec![Font::null()],
+            // Every math slot starts as the null font (tex.web:4833).
+            math_fonts: [[0; MATH_FAMILIES]; 3],
         }
     }
 
@@ -1289,6 +1346,9 @@ impl Eqtb {
                 Save::DimenPar(p, old) => self.dimen_pars[p.index()] = old,
                 Save::GluePar(p, old) => self.glue_pars[p.index()] = old,
                 Save::ToksPar(p, old) => self.toks_pars[p.index()] = old,
+                Save::MathFont(size, family, old) => {
+                    self.math_fonts[size.index()][usize::from(family)] = old;
+                }
             }
         }
         Some(undos)
@@ -1331,6 +1391,22 @@ impl Eqtb {
         let id = u16::try_from(self.fonts.len()).expect("font table overflow");
         self.fonts.push(font);
         id
+    }
+
+    /// The font in one slot of the math font tables.  Font 0 is the null
+    /// font, so an untouched slot reads as the null font.
+    #[must_use]
+    pub fn math_font(&self, size: MathSize, family: u8) -> u16 {
+        self.math_fonts[size.index()][usize::from(family)] as u16
+    }
+
+    /// Assign a math font slot.  Like every eqtb entry, a group restores it.
+    pub fn set_math_font(&mut self, size: MathSize, family: u8, font: u16, global: bool) {
+        let old = self.math_fonts[size.index()][usize::from(family)];
+        if !global {
+            self.save.push(Save::MathFont(size, family, old));
+        }
+        self.math_fonts[size.index()][usize::from(family)] = i32::from(font);
     }
 
     /// The macro arena, in definition order.

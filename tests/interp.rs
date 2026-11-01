@@ -7,7 +7,7 @@
 //! TeX's character-constant prefix is written \u{60} in the sources below;
 //! Rust reads that as the character itself.
 
-use prelum_expand::{DiagnosticKind, FontSource, Interpreter, Meaning, Stop};
+use prelum_expand::{DiagnosticKind, FontSource, Interpreter, MathSize, Meaning, Stop};
 use prelum_input::{BytesSource, Catcode, CatcodeTable, Token};
 
 fn run(src: &str) -> Interpreter {
@@ -608,7 +608,7 @@ fn trip_path() -> Option<std::path::PathBuf> {
 }
 
 #[test]
-fn trip_reaches_the_textfont_wall() {
+fn trip_reaches_the_nonstopmode_wall() {
     let Some(path) = trip_path() else {
         eprintln!("skipping: refs/ is not checked out");
         return;
@@ -625,12 +625,12 @@ fn trip_reaches_the_textfont_wall() {
     ));
     let stop = it.run();
 
-    // Line 22 loads trip.tfm, so the first unimplemented primitive is the
-    // math font assignment on line 25.
+    // Lines 22-25 load the fonts and fill the math table, so the first
+    // unimplemented primitive is \nonstopmode at the start of line 26.
     let Stop::Unsupported(cs) = stop else {
         panic!("trip.tex ran to the end, which cannot be right yet");
     };
-    assert_eq!(it.expander().lexer().interner().name(cs), b"textfont");
+    assert_eq!(it.expander().lexer().interner().name(cs), b"nonstopmode");
 
     let lexer = it.expander().lexer();
     let cat = |c: u8| lexer.catcodes().get(c);
@@ -680,6 +680,11 @@ fn trip_reaches_the_textfont_wall() {
     assert_eq!(trip_font.size, 655_360, "10pt design size");
     assert_eq!(small_font.size, 327_680, "scaled 500");
     assert_eq!(small_font.params[21], 458_752, "7pt axis height");
+
+    // Line 25 puts it in all three sizes of family 2.
+    for size in MathSize::ALL {
+        assert_eq!(it.expander().eqtb().math_font(size, 2), smalltrip);
+    }
 
     assert_eq!(it.diagnostics().len(), 0, "no errors before the wall");
 }

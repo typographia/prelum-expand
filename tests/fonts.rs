@@ -20,6 +20,7 @@ fn font(it: &Interpreter, id: u16) -> &Font {
 /// longer the last one.
 fn second_font() -> Font {
     Font {
+        id: None,
         name: Box::from(&b"other"[..]),
         params: vec![0; 7],
         hyphen_char: 0,

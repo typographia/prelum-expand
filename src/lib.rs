@@ -13,7 +13,8 @@
 //! `spec/parameters.allium`, `spec/muglue.allium`,
 //! `spec/tokspar.allium`, `spec/string.allium`, `spec/case.allium`,
 //! `spec/noexpand.allium`, `spec/aftergroup.allium`,
-//! `spec/afterassignment.allium` and `spec/active.allium`.
+//! `spec/afterassignment.allium`, `spec/active.allium` and
+//! `spec/mathfonts.allium`.
 
 pub mod diag;
 pub mod eqtb;
@@ -22,6 +23,6 @@ pub mod interp;
 pub mod print;
 
 pub use diag::{Diagnostic, DiagnosticKind};
-pub use eqtb::{Code, Eqtb, Font, Macro, MacroId, Meaning, Primitive, Undo};
+pub use eqtb::{Code, Eqtb, Font, Macro, MacroId, MathSize, Meaning, Primitive, Undo};
 pub use expand::{DefKind, Expander, Value};
 pub use interp::{FontSource, Interpreter, Stop};

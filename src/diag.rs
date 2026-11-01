@@ -90,6 +90,9 @@ pub enum DiagnosticKind {
     NumberTooBig,
     /// \mathchardef outside 0..=0x7FFF: TeX uses 0 instead.
     BadMathChar(i32),
+    /// A number outside the range a restricted scanner allows: "Bad number
+    /// (16)".  TeX uses 0 instead.
+    BadNumber(i32),
     /// `\lccode`, `\uccode`, `\sfcode`, `\mathcode` or `\delcode` outside
     /// its table's range; TeX uses 0 instead.
     InvalidCode {
@@ -161,6 +164,7 @@ impl std::fmt::Display for DiagnosticKind {
             }
             Self::NumberTooBig => write!(f, "Number too big"),
             Self::BadMathChar(n) => write!(f, "Bad mathchar ({n})"),
+            Self::BadNumber(n) => write!(f, "Bad number ({n})"),
             Self::InvalidCode {
                 value,
                 max,

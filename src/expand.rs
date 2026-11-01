@@ -12,7 +12,7 @@
 use crate::diag::{Diagnostic, DiagnosticKind};
 use crate::eqtb::{
     Code, DimenPar, Eqtb, Glue, GluePar, IntPar, Macro, MacroId, Meaning, Primitive, ToksPar, Undo,
-    REGISTERS,
+    MATH_FAMILIES, REGISTERS,
 };
 use crate::print::{print_glue, print_int, print_mu_glue, print_roman_int, print_scaled};
 use prelum_input::{Catcode, CatcodeTable, Cs, Lexer, Source, SourceSpan, Spanned, Token};
@@ -1182,17 +1182,48 @@ impl Expander {
         n as u16
     }
 
+    /// `scan_four_bit_int` (`tex.web:8643`): a math family number.
+    /// Out of range is reported and becomes zero, as in TeX.
+    pub fn scan_math_family(&mut self) -> u8 {
+        let n = self.scan_int();
+        if !(0..MATH_FAMILIES as i32).contains(&n) {
+            self.diag(DiagnosticKind::BadNumber(n));
+            return 0;
+        }
+        n as u8
+    }
+
+    /// The identifier of a font: the one `\font` defined, or `\nullfont`
+    /// for the null font (`font_id_text`, `tex.web:5507`).
+    fn font_identifier(&mut self, f: u16) -> Cs {
+        match self.eqtb.font(f).id {
+            Some(cs) => cs,
+            None => self.lexer.interner_mut().intern_multi(b"nullfont"),
+        }
+    }
+
     /// `scan_font_ident` (`tex.web:11210`): a control sequence whose meaning
     /// is a font.  Anything else is reported, put back, and becomes the null
     /// font.
+    ///
+    /// A math font is a font identifier too: `def_family` scans a family and
+    /// reads the table, so `\fontdimen2\textfont2` names the font in that
+    /// slot.
     pub fn scan_font_ident(&mut self) -> u16 {
         let Some((token, span)) = self.next_expanded_nonspace() else {
             self.diag(DiagnosticKind::MissingFontIdentifier);
             return 0;
         };
         if let Token::Cs(cs) = token {
-            if let Meaning::Font(f) = self.eqtb.get(cs) {
-                return f;
+            match self.eqtb.get(cs) {
+                Meaning::Font(f) => return f,
+                Meaning::Primitive(p) => {
+                    if let Some(size) = p.math_size() {
+                        let family = self.scan_math_family();
+                        return self.eqtb.math_font(size, family);
+                    }
+                }
+                _ => {}
             }
         }
         self.push_back((token, span));
@@ -1653,6 +1684,19 @@ impl Expander {
                     return Some(Value::Int(0));
                 }
                 Value::Tokens(self.eqtb.toks(i).to_vec())
+            }
+            // A math font slot is a font identifier when read at the token
+            // level; below that it is not a number, like any other font.
+            Meaning::Primitive(p) if p.math_size().is_some() => {
+                if level != Level::Tok {
+                    self.push_back((token, span));
+                    self.diag_at(DiagnosticKind::MissingNumber, span);
+                    return Some(Value::Int(0));
+                }
+                let size = p.math_size().expect("the guard checked");
+                let family = self.scan_math_family();
+                let f = self.eqtb.math_font(size, family);
+                Value::Ident(self.font_identifier(f))
             }
             Meaning::Primitive(Primitive::Toks) if level != Level::Tok => {
                 self.push_back((token, span));

@@ -16,7 +16,7 @@
 
 use crate::diag::{Diagnostic, DiagnosticKind};
 use crate::eqtb::{
-    Code, DimenPar, Eqtb, Font, Glue, GluePar, IntPar, Meaning, Primitive, ToksPar, Undo,
+    Code, DimenPar, Eqtb, Font, Glue, GluePar, IntPar, MathSize, Meaning, Primitive, ToksPar, Undo,
 };
 use crate::expand::{
     add_glue, div_glue, mul_glue, mult_and_add, trap_zero_glue, x_over_n, DefKind, Expander, Value,
@@ -352,6 +352,9 @@ impl Interpreter {
                     | Primitive::Divide
                     | Primitive::Fontdimen
                     | Primitive::Font
+                    | Primitive::Textfont
+                    | Primitive::Scriptfont
+                    | Primitive::Scriptscriptfont
                     | Primitive::Lccode
                     | Primitive::Uccode
                     | Primitive::Sfcode
@@ -454,6 +457,9 @@ impl Interpreter {
             Primitive::Divide => self.do_register_command(RegOp::Divide),
             Primitive::Fontdimen => self.do_fontdimen(),
             Primitive::Font => self.do_font(),
+            Primitive::Textfont => self.do_math_font(MathSize::Text),
+            Primitive::Scriptfont => self.do_math_font(MathSize::Script),
+            Primitive::Scriptscriptfont => self.do_math_font(MathSize::ScriptScript),
             Primitive::Lccode => self.do_code(Code::Lower),
             Primitive::Uccode => self.do_code(Code::Upper),
             Primitive::Sfcode => self.do_code(Code::SpaceFactor),
@@ -1037,6 +1043,7 @@ impl Interpreter {
         };
         let metrics = if at == design { tfm } else { tfm.at(at) };
         let font = Font {
+            id: Some(target),
             name: name.into_boxed_slice(),
             params: metrics.params(),
             hyphen_char: self.ex.eqtb().int_par(IntPar::DefaultHyphenchar),
@@ -1059,6 +1066,20 @@ impl Interpreter {
         if let Some((f, i)) = slot {
             self.ex.eqtb_mut().font_mut(f).params[i] = d;
         }
+    }
+
+    /// \textfont, \scriptfont and \scriptscriptfont (\def_family\,
+    /// tex.web:23069): a math family holds a font identifier.
+    ///
+    /// The family is a four-bit number, so an out-of-range one is reported and
+    /// becomes zero.  The font operand is a font identifier; when it is not,
+    /// the null font is assigned rather than leaving the slot alone.
+    fn do_math_font(&mut self, size: MathSize) {
+        let global = self.ex.take_global();
+        let family = self.ex.scan_math_family();
+        self.maybe_equals();
+        let f = self.ex.scan_font_ident();
+        self.ex.eqtb_mut().set_math_font(size, family, f, global);
     }
 
     /// \hyphenchar and \skewchar (\assign_font_int\, tex.web:23326): a
