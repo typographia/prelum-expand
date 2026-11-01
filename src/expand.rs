@@ -17,13 +17,15 @@ use crate::eqtb::{
 use crate::print::{print_glue, print_int, print_mu_glue, print_scaled};
 use prelum_input::{Catcode, CatcodeTable, Cs, Lexer, Source, SourceSpan, Spanned, Token};
 
-/// Which of the three definition commands was read.
+/// Which of the four definition commands was read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DefKind {
     /// `\def`: local, body stored unexpanded.
     Def,
     /// `\gdef`: global, body stored unexpanded.
     Gdef,
+    /// `\edef`: local, body expanded as it is scanned.
+    Edef,
     /// `\xdef`: global, body expanded as it is scanned.
     Xdef,
 }
@@ -225,6 +227,7 @@ impl Expander {
                 Meaning::Primitive(Primitive::Csname) => self.csname(),
                 Meaning::Primitive(Primitive::The) => self.ins_the_toks(),
                 Meaning::Primitive(Primitive::Number) => self.number(),
+                Meaning::Primitive(Primitive::String) => self.string(),
                 // Conditionals are expandable: `expand` has a case for
                 // `if_test` and for `fi_or_else` (tex.web:7690), which is
                 // why a conditional inside a scanned value is *executed*
@@ -356,10 +359,13 @@ impl Expander {
 
     /// `\csname ... \endcsname` (`tex.web:7856`): the name is hashed, and an
     /// undefined name is defined as `\relax`.
+    ///
+    /// The characters are read with `get_x_token`, so a macro inside the
+    /// braces is expanded: `\csname\string\a\endcsname` is the name `\a`.
     fn csname(&mut self) {
         let mut name = Vec::new();
         loop {
-            let Some((token, span)) = self.next_spanned() else {
+            let Some((token, span)) = self.next_expanded_spanned() else {
                 self.diags.push(Diagnostic {
                     kind: DiagnosticKind::MissingEndCsname,
                     span: SourceSpan::SYNTHETIC,
@@ -1553,12 +1559,54 @@ impl Expander {
         self.push_string(&print_int(v), span);
     }
 
-    /// Push a string as tokens, the way `str_toks` does (`tex.web:9150`):
-    /// every character is catcode 12 except a space, which stays a space.
+    /// `\string` (`tex.web:9273`): one token, read unexpanded, as the
+    /// characters that print it.  `conv_toks` scans with `get_token`, not
+    /// `get_x_token`, and `str_toks` turns the printed string back into
+    /// tokens: a space stays a space, everything else is catcode 12.
+    fn string(&mut self) {
+        let Some(token) = self.next_token() else {
+            // `get_token` at end of input has no character to print.
+            return;
+        };
+        let span = self.lexer.span();
+        match token {
+            Token::Cs(cs) => {
+                // `sprint_cs`: the escape and the name.  The escape is always
+                // a backslash; `\escapechar` is not consulted yet (S5).  The
+                // name is copied byte for byte, so a name that is not UTF-8
+                // survives.
+                let name = self.lexer.interner().name(cs);
+                let mut bytes = Vec::with_capacity(name.len() + 1);
+                bytes.push(b'\\');
+                bytes.extend_from_slice(name);
+                self.push_bytes(&bytes, span);
+            }
+            Token::Char(c, _) => {
+                let cat = if c == b' ' {
+                    Catcode::Space
+                } else {
+                    Catcode::Other
+                };
+                self.push_back((Token::Char(c, cat), span));
+            }
+            // A parameter token only appears inside a body, where the call
+            // has already substituted it; `print_char(cur_chr)` would print
+            // the parameter number.
+            Token::Param(n) => self.push_back((Token::Char(n, Catcode::Other), span)),
+        }
+    }
+
+    /// Push a string as tokens; `push_bytes` does the work.
     fn push_string(&mut self, s: &str, span: SourceSpan) {
-        let tokens = s
-            .bytes()
-            .map(|b| {
+        self.push_bytes(s.as_bytes(), span);
+    }
+
+    /// Push bytes as tokens, the way `str_toks` does (`tex.web:9150`): every
+    /// byte is catcode 12 except a space, which stays a space.
+    fn push_bytes(&mut self, bytes: &[u8], span: SourceSpan) {
+        let tokens = bytes
+            .iter()
+            .map(|&b| {
                 let cat = if b == b' ' {
                     Catcode::Space
                 } else {
@@ -1629,9 +1677,9 @@ impl Expander {
     pub fn define(&mut self, kind: DefKind) {
         let global = match kind {
             DefKind::Gdef | DefKind::Xdef => true,
-            DefKind::Def => std::mem::take(&mut self.global),
+            DefKind::Def | DefKind::Edef => std::mem::take(&mut self.global),
         };
-        let expand = kind == DefKind::Xdef;
+        let expand = matches!(kind, DefKind::Edef | DefKind::Xdef);
         let long = std::mem::take(&mut self.long);
         let outer = std::mem::take(&mut self.outer);
 

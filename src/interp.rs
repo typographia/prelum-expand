@@ -353,6 +353,7 @@ impl Interpreter {
             Primitive::Endlinechar => self.do_endlinechar(),
             Primitive::Def => self.ex.define(DefKind::Def),
             Primitive::Gdef => self.ex.define(DefKind::Gdef),
+            Primitive::Edef => self.ex.define(DefKind::Edef),
             Primitive::Xdef => self.ex.define(DefKind::Xdef),
             Primitive::Let => self.ex.let_(),
             Primitive::Global => self.ex.set_global(true),
@@ -377,6 +378,7 @@ impl Interpreter {
             | Primitive::Csname
             | Primitive::The
             | Primitive::Number
+            | Primitive::String
             | Primitive::Ifx
             | Primitive::Ifnum
             | Primitive::Ifdim

@@ -39,6 +39,10 @@ fn run(src: &str) -> Run {
                     ex.define(DefKind::Xdef);
                     continue;
                 }
+                b"edef" => {
+                    ex.define(DefKind::Edef);
+                    continue;
+                }
                 b"let" => {
                     ex.let_();
                     continue;
@@ -295,6 +299,22 @@ fn rule_failure_double_hash_is_literal_hash_1() {
 }
 
 // ----------------------------------------------------------------
+// rule-success.EdefExpandsItsBody / rule-failure.EdefExpandsItsBody.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_edef_expands_its_body() {
+    // \edef stores the expansion, so redefining \a afterwards changes nothing.
+    assert_eq!(run("\\def\\a{x}\\edef\\b{\\a}\\def\\a{y}\\b").out, ["x"]);
+}
+
+#[test]
+fn rule_failure_edef_expands_its_body_1() {
+    // \def stores the call, so the later definition of \a is what \b sees.
+    assert_eq!(run("\\def\\a{x}\\def\\b{\\a}\\def\\a{y}\\b").out, ["y"]);
+}
+
+// ----------------------------------------------------------------
 // rule-success.DefinitionIsLocalToItsGroup
 // rule-failure.DefinitionIsLocalToItsGroup.1
 // ----------------------------------------------------------------
@@ -412,6 +432,18 @@ fn rule_failure_csname_hashes_the_name_1() {
     // is the same control sequence as `\bb`.  (One letter would not be: see
     // the success case.)
     assert_eq!(run("\\def\\bb{y}\\csname bb\\endcsname").out, ["y"]);
+}
+
+#[test]
+fn rule_success_csname_expands_its_characters() {
+    // The macro inside the braces contributes its expansion to the name.
+    assert_eq!(run("\\def\\g{x}\\csname a\\g\\endcsname").out, ["\\ax"]);
+}
+
+#[test]
+fn rule_failure_csname_expands_its_characters_1() {
+    // The same letter written literally is a letter, not the macro.
+    assert_eq!(run("\\def\\g{x}\\csname ag\\endcsname").out, ["\\ag"]);
 }
 
 // ----------------------------------------------------------------
