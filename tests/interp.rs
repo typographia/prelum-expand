@@ -7,7 +7,7 @@
 //! TeX's character-constant prefix is written \u{60} in the sources below;
 //! Rust reads that as the character itself.
 
-use prelum_expand::{Interpreter, Meaning, Stop};
+use prelum_expand::{DiagnosticKind, Interpreter, Meaning, Stop};
 use prelum_input::{BytesSource, Catcode, CatcodeTable, Token};
 
 fn run(src: &str) -> Interpreter {
@@ -231,6 +231,40 @@ fn rule_failure_missing_number_is_zero_1() {
 }
 
 // ----------------------------------------------------------------
+// \inputlineno
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_input_line_number_is_the_current_line() {
+    let it = run("\\message{[\\the\\inputlineno]}\n\\message{[\\the\\inputlineno]}");
+    assert_eq!(it.transcript(), "[1] [2]");
+}
+
+#[test]
+fn rule_failure_input_line_number_is_the_current_line_1() {
+    // A token list has no line of its own, so a macro body reports the line
+    // that called it.
+    let it = run("\\def\\x{\\the\\inputlineno}\n\n\\message{[\\x]}");
+    assert_eq!(it.transcript(), "[3]");
+}
+
+#[test]
+fn rule_success_input_line_number_is_read_only() {
+    let it = run("\\inputlineno=5");
+    assert!(it
+        .diagnostics()
+        .iter()
+        .any(|d| matches!(d.kind, DiagnosticKind::CantUseInVerticalMode { .. })));
+}
+
+#[test]
+fn rule_failure_input_line_number_is_read_only_1() {
+    // The rejected assignment leaves the counter alone.
+    let it = run("\\inputlineno=5\\message{[\\the\\inputlineno]}");
+    assert_eq!(it.transcript(), "[1]");
+}
+
+// ----------------------------------------------------------------
 // conditionals
 // ----------------------------------------------------------------
 
@@ -376,6 +410,19 @@ fn xdef_expands_its_body() {
 // ----------------------------------------------------------------
 // trip.tex
 // ----------------------------------------------------------------
+
+/// trip.tex line 60, without the page builder: an empty \output inserts
+/// nothing, \weird builds its name, and \inputlineno is the line of the
+/// \message.
+#[test]
+fn trip_line_60_message_lands() {
+    let it = run(concat!(
+        "\\def\\gobble#1{}\n",
+        "\\def\\weird#1{\\csname\\expandafter\\gobble\\string#1 \\string\\csname\\endcsname}\n",
+        "\\message{\\the\\output\\weird\\one on line \\the\\inputlineno}",
+    ));
+    assert_eq!(it.transcript(), "\\one \\csname on line 3");
+}
 
 /// Where the engine currently gives up on trip.tex.
 fn trip_path() -> Option<std::path::PathBuf> {

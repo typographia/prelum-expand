@@ -369,6 +369,12 @@ impl Interpreter {
             Primitive::Showthe => self.do_showthe(),
             // A paragraph break with no paragraph builder: nothing observable.
             Primitive::Par => {}
+            // A `last_item` used as a command is not an assignment.
+            Primitive::Inputlineno => {
+                self.diag(DiagnosticKind::CantUseInVerticalMode {
+                    name: "inputlineno",
+                });
+            }
             // \immediate modifies \write and \special; there is nothing to do
             // until those exist.
             Primitive::Immediate => {}

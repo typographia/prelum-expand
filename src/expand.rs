@@ -1496,6 +1496,9 @@ impl Expander {
             Primitive::Sfcode => self.code_value(Code::SpaceFactor),
             Primitive::Mathcode => self.code_value(Code::Math),
             Primitive::Delcode => self.code_value(Code::Delimiter),
+            // `last_item` (`tex.web:8431`): `\inputlineno` is the line the
+            // innermost file has read, so it is 1 on the first line.
+            Primitive::Inputlineno => Value::Int(self.lexer.line() as i32),
             // `@<Fetch a font integer@>` (`tex.web:8575`).
             Primitive::Hyphenchar => {
                 let f = self.scan_font_ident();

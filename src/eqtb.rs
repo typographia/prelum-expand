@@ -107,6 +107,10 @@ pub enum Primitive {
     Hyphenchar,
     Skewchar,
     Immediate,
+    // An internal quantity that is not a parameter: `last_item` in
+    // scan_something_internal (tex.web:8431).  It is read by \the and
+    // \number, and cannot be assigned.
+    Inputlineno,
     // A paragraph break.  The tokenizer owns the control sequence; the meaning
     // exists so that \show and \ifx see it.
     Par,
@@ -168,6 +172,7 @@ impl Primitive {
         Self::Hyphenchar,
         Self::Skewchar,
         Self::Immediate,
+        Self::Inputlineno,
         Self::Par,
         Self::Ifx,
         Self::Ifnum,
@@ -227,6 +232,7 @@ impl Primitive {
             Self::Hyphenchar => b"hyphenchar",
             Self::Skewchar => b"skewchar",
             Self::Immediate => b"immediate",
+            Self::Inputlineno => b"inputlineno",
             Self::Par => b"par",
             Self::Ifx => b"ifx",
             Self::Ifnum => b"ifnum",

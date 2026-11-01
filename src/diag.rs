@@ -72,6 +72,11 @@ pub enum DiagnosticKind {
     /// `\the` (or `\showthe`) was followed by something that is not an
     /// internal quantity.
     CantUseAfterThe,
+    /// "You can't use `\inputlineno' in vertical mode": a `last_item` used
+    /// as a command, which cannot be assigned.  Every command is in vertical
+    /// mode here, because there is no paragraph builder yet, and this is the
+    /// message TeX gives at top level.
+    CantUseInVerticalMode { name: &'static str },
     /// A number larger than TeX can hold: it is replaced by 2147483647.
     NumberTooBig,
     /// \mathchardef outside 0..=0x7FFF: TeX uses 0 instead.
@@ -128,6 +133,9 @@ impl std::fmt::Display for DiagnosticKind {
             }
             Self::MissingFontIdentifier => write!(f, "Missing font identifier"),
             Self::CantUseAfterThe => write!(f, "You can't use that after \\the"),
+            Self::CantUseInVerticalMode { name } => {
+                write!(f, "You can't use `\\{name}' in vertical mode")
+            }
             Self::NumberTooBig => write!(f, "Number too big"),
             Self::BadMathChar(n) => write!(f, "Bad mathchar ({n})"),
             Self::InvalidCode {
