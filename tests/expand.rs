@@ -329,7 +329,7 @@ fn rule_success_global_definition_survives_the_group() {
 
 #[test]
 fn rule_failure_global_definition_survives_the_group_1() {
-    // The same definition without `\\global` does not survive.
+    // The same definition without `\global` does not survive.
     assert_eq!(run("\\begingroup\\def\\a{x}\\endgroup\\a").out, ["\\a"]);
 }
 
@@ -364,7 +364,7 @@ fn rule_success_let_copies_the_meaning() {
 
 #[test]
 fn rule_failure_let_copies_the_meaning_1() {
-    // `\\let` of an undefined control sequence leaves the target undefined.
+    // `\let` of an undefined control sequence leaves the target undefined.
     assert_eq!(run("\\let\\b=\\a\\b").out, ["\\b"]);
 }
 
@@ -383,8 +383,8 @@ fn rule_success_let_of_undefined_stays_undefined() {
 
 #[test]
 fn rule_failure_let_of_undefined_stays_undefined_1() {
-    // `\\relax` is defined, so `\\let` of it gives a defined meaning.  The
-    // token is still \\b — copying a meaning does not rename it.
+    // `\relax` is defined, so `\let` of it gives a defined meaning.  The
+    // token is still \b — copying a meaning does not rename it.
     let mut r = run("\\let\\b=\\relax\\b");
     assert_eq!(r.out, ["\\b"]);
     let cs_b = r.ex.lexer_mut().interner_mut().intern_single(b'b');
@@ -397,9 +397,9 @@ fn rule_failure_let_of_undefined_stays_undefined_1() {
 
 #[test]
 fn rule_success_csname_hashes_the_name() {
-    // `\\def a{x}` defines the *single-character* control sequence \\a;
-    // `\\csname a\\endcsname` is the hashed name, which is a different
-    // control sequence, so it is undefined and becomes \\relax.
+    // `\def a{x}` defines the *single-character* control sequence \a;
+    // `\csname a\endcsname` is the hashed name, which is a different
+    // control sequence, so it is undefined and becomes \relax.
     let r = run("\\def a{x}\\csname a\\endcsname");
     assert_eq!(r.out, ["\\a"]);
     // The single-character one does expand.
@@ -408,8 +408,8 @@ fn rule_success_csname_hashes_the_name() {
 
 #[test]
 fn rule_failure_csname_hashes_the_name_1() {
-    // A name of two letters is hashed either way, so `\\csname bb\\endcsname`
-    // is the same control sequence as `\\bb`.  (One letter would not be: see
+    // A name of two letters is hashed either way, so `\csname bb\endcsname`
+    // is the same control sequence as `\bb`.  (One letter would not be: see
     // the success case.)
     assert_eq!(run("\\def\\bb{y}\\csname bb\\endcsname").out, ["y"]);
 }
@@ -441,7 +441,7 @@ fn rule_failure_csname_defines_relax_when_undefined_1() {
 
 #[test]
 fn rule_success_expandafter_expands_the_next_token_first() {
-    // \\expandafter\\a\\b expands \\b once, so \\a gets the *first* token of
+    // \expandafter\a\b expands \b once, so \a gets the *first* token of
     // the expansion and the rest follows it.
     assert_eq!(
         run("\\def\\a#1{[#1]}\\def\\b{xy}\\expandafter\\a\\b").out,
@@ -451,7 +451,7 @@ fn rule_success_expandafter_expands_the_next_token_first() {
 
 #[test]
 fn rule_failure_expandafter_expands_the_next_token_first_1() {
-    // Without it, \\a takes \\b itself, so the whole expansion lands inside
+    // Without it, \a takes \b itself, so the whole expansion lands inside
     // the brackets.
     assert_eq!(
         run("\\def\\a#1{[#1]}\\def\\b{xy}\\a\\b").out,
@@ -494,7 +494,7 @@ fn rule_success_long_macro_accepts_par() {
 
 #[test]
 fn rule_failure_long_macro_accepts_par_1() {
-    // \\long is about \\par, not about running out of input.
+    // \long is about \par, not about running out of input.
     let r = run("\\long\\def\\a#1{<#1>}\\a");
     assert!(r.diags.contains(&DiagnosticKind::MissingBrace));
 }

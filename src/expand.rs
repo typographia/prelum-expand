@@ -17,11 +17,11 @@ use prelum_input::{Catcode, CatcodeTable, Cs, Lexer, Source, SourceSpan, Spanned
 /// Which of the three definition commands was read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DefKind {
-    /// `\\def`: local, body stored unexpanded.
+    /// `\def`: local, body stored unexpanded.
     Def,
-    /// `\\gdef`: global, body stored unexpanded.
+    /// `\gdef`: global, body stored unexpanded.
     Gdef,
-    /// `\\xdef`: global, body expanded as it is scanned.
+    /// `\xdef`: global, body expanded as it is scanned.
     Xdef,
 }
 
@@ -29,13 +29,13 @@ pub enum DefKind {
 /// pair of `tex.web:8296`.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Value {
-    /// An integer: a count, `\\catcode`, `\\badness`, ...
+    /// An integer: a count, `\catcode`, `\badness`, ...
     Int(i32),
     /// A dimension, in scaled points.
     Dimen(i32),
-    /// A font identifier.  Only `\\the` may produce one.
+    /// A font identifier.  Only `\the` may produce one.
     Ident(Cs),
-    /// A token list, from a token register.  Only `\\the` may produce one.
+    /// A token list, from a token register.  Only `\the` may produce one.
     Tokens(Vec<Spanned>),
     /// A glue specification, from a glue register.
     Glue(Glue),
@@ -79,11 +79,11 @@ pub struct Expander {
     lexer: Lexer,
     eqtb: Eqtb,
     diags: Vec<Diagnostic>,
-    /// A pending `\\global`.
+    /// A pending `\global`.
     global: bool,
-    /// A pending `\\long`.
+    /// A pending `\long`.
     long: bool,
-    /// A pending `\\outer`.
+    /// A pending `\outer`.
     outer: bool,
     endcsname: Cs,
     /// The control sequence `\relax`, which `insert_relax` puts before a
@@ -112,13 +112,13 @@ impl Expander {
         let mut lexer = Lexer::new(catcodes);
         let mut eqtb = Eqtb::new();
         // Every primitive is a meaning in the eqtb, as in TeX
-        // (`primitive`, `tex.web:12480`), so `\\let` copies behaviour rather
+        // (`primitive`, `tex.web:12480`), so `\let` copies behaviour rather
         // than a name.
         for &primitive in Primitive::ALL {
             let cs = lexer.interner_mut().intern_multi(primitive.name());
             eqtb.set(cs, Meaning::Primitive(primitive), true);
         }
-        // `\\relax` is always defined, and it is what `\\csname` gives an
+        // `\relax` is always defined, and it is what `\csname` gives an
         // undefined name (`tex.web:7866`).
         let relax = lexer.interner_mut().intern_multi(b"relax");
         eqtb.set(relax, Meaning::Relax, true);
@@ -174,7 +174,7 @@ impl Expander {
         std::mem::take(&mut self.diags)
     }
 
-    /// The control sequence `\\endcsname`, for comparing.
+    /// The control sequence `\endcsname`, for comparing.
     #[must_use]
     pub fn endcsname_cs(&self) -> Cs {
         self.endcsname
@@ -185,7 +185,7 @@ impl Expander {
         self.lexer.next_token()
     }
 
-    /// The next token after expansion: macro calls are performed, `\\csname` is
+    /// The next token after expansion: macro calls are performed, `\csname` is
     /// resolved, and the first token that cannot expand is returned.
     pub fn next_expanded(&mut self) -> Option<Token> {
         loop {
@@ -280,7 +280,7 @@ impl Expander {
         self.eqtb.end_group()
     }
 
-    /// Consume a pending `\\global`.
+    /// Consume a pending `\global`.
     pub fn take_global(&mut self) -> bool {
         std::mem::take(&mut self.global)
     }
@@ -308,7 +308,7 @@ impl Expander {
         self.lexer.push_tokens(out);
     }
 
-    /// `\\expandafter A B`: expand `B` once, then read `A`, then `B`'s
+    /// `\expandafter A B`: expand `B` once, then read `A`, then `B`'s
     /// expansion (`tex.web:7796`).
     fn expandafter(&mut self) {
         let Some(a) = self.next_spanned() else {
@@ -328,8 +328,8 @@ impl Expander {
         self.push_back(a);
     }
 
-    /// `\\csname ... \\endcsname` (`tex.web:7856`): the name is hashed, and an
-    /// undefined name is defined as `\\relax`.
+    /// `\csname ... \endcsname` (`tex.web:7856`): the name is hashed, and an
+    /// undefined name is defined as `\relax`.
     fn csname(&mut self) {
         let mut name = Vec::new();
         loop {
@@ -547,8 +547,8 @@ impl Expander {
 
     /// The next token after expansion, spaces skipped: the
     /// `@<Get the next non-blank non-call token@>` of `tex.web:8220`, which is
-    /// what every scanner starts with.  It expands, so `\\count\\n\\endcsname`
-    /// and `\\count\\the\\other` both work.
+    /// what every scanner starts with.  It expands, so `\count\n\endcsname`
+    /// and `\count\the\other` both work.
     pub fn next_expanded_nonspace(&mut self) -> Option<Spanned> {
         loop {
             let token = self.next_expanded()?;
@@ -567,7 +567,7 @@ impl Expander {
 
     /// `scan_int` (`tex.web:8707`).  An error yields zero: TeX reports the
     /// error and continues with 0 (`tex.web:8803`), which is what makes
-    /// `\\countdef\\countz` with no number mean `\\count0`.
+    /// `\countdef\countz` with no number mean `\count0`.
     pub fn scan_int(&mut self) -> i32 {
         self.scan_int_opt().unwrap_or(0)
     }
@@ -587,7 +587,7 @@ impl Expander {
             span = next.1;
         }
         let value = match token {
-            // A character constant: `\\a` and `\\^^@` are the characters they
+            // A character constant: `\a` and `\^^@` are the characters they
             // name (`@<Scan an alphabetic character code@>`, `tex.web:8732`).
             Token::Char(b'`', _) => self.scan_char_constant()?,
             // A radix prefix (`@<Scan a numeric constant@>`, `tex.web:8760`).
@@ -613,8 +613,8 @@ impl Expander {
     /// `@<Scan an alphabetic character code@>` (`tex.web:8732`): the character
     /// after a backtick, which may be a one-character control sequence.
     ///
-    /// The token is read without expansion, as TeX reads it: `\\catcode`\\a`
-    /// asks about the character a, not about whatever `\\a` might expand to.
+    /// The token is read without expansion, as TeX reads it: `\catcode`\a`
+    /// asks about the character a, not about whatever `\a` might expand to.
     fn scan_char_constant(&mut self) -> Option<i32> {
         let (token, _) = self.next_spanned()?;
         let code = match token {
@@ -666,7 +666,7 @@ impl Expander {
                 _ => {
                     // The terminator is read once and then either backed up or,
                     // if it is a space, dropped (`tex.web:8770`).  Dropping
-                    // matters: in `\\catcode`z=13 z` the space ends the number, so
+                    // matters: in `\catcode`z=13 z` the space ends the number, so
                     // the following z is digested *after* the assignment and is
                     // therefore active.  Backing the space up would leave the
                     // tokenizer in mid_line and the z would keep its old
@@ -996,7 +996,7 @@ impl Expander {
     }
 
     /// `find_font_dimen` (`tex.web:11254`): the font and the parameter slot a
-    /// `\\fontdimen` operand names.
+    /// `\fontdimen` operand names.
     ///
     /// `None` is TeX's dummy slot: the parameter is out of range and has been
     /// reported.  Only the last font loaded may be given more parameters;
@@ -1040,7 +1040,7 @@ impl Expander {
     }
 
     /// The character code of a single-character control sequence: what
-    /// `\\catcode`\\@` and `\\catcode`\\^^@` ask for.
+    /// `\catcode`\@` and `\catcode`\^^@` ask for.
     fn single_char(&self, cs: Cs) -> Option<u8> {
         match self.lexer.interner().name(cs) {
             [c] => Some(*c),
@@ -1333,7 +1333,7 @@ impl Expander {
                 Value::Int(self.eqtb.int_par(IntPar::DefaultHyphenchar))
             }
             Primitive::Defaultskewchar => Value::Int(self.eqtb.int_par(IntPar::DefaultSkewchar)),
-            // `\\endlinechar` lives in the tokenizer, which is where it is
+            // `\endlinechar` lives in the tokenizer, which is where it is
             // observed; -1 is TeX's "no endline character".
             Primitive::Endlinechar => Value::Int(self.lexer.endlinechar().map_or(-1, i32::from)),
             Primitive::Fontdimen => {
@@ -1382,10 +1382,10 @@ impl Expander {
     }
 
     // ------------------------------------------------------------
-    // `\\the` and `\\number`
+    // `\the` and `\number`
     // ------------------------------------------------------------
 
-    /// `the_toks` (`tex.web:9179`): what follows `\\the`, as a value.
+    /// `the_toks` (`tex.web:9179`): what follows `\the`, as a value.
     pub fn the_toks(&mut self) -> Option<Value> {
         let Some((token, span)) = self.next_expanded_nonspace() else {
             self.diag(DiagnosticKind::MissingNumber);
@@ -1393,14 +1393,14 @@ impl Expander {
         };
         let value = self.internal_of(token, span, Level::Tok);
         if value.is_none() {
-            // "You can't use ... after \\the" (`tex.web:8597`).  The token is
+            // "You can't use ... after \the" (`tex.web:8597`).  The token is
             // consumed, not put back.
             self.diag_at(DiagnosticKind::CantUseAfterThe, span);
         }
         value
     }
 
-    /// `ins_the_toks` (`tex.web:9213`): `\\the` inserts the printed form of
+    /// `ins_the_toks` (`tex.web:9213`): `\the` inserts the printed form of
     /// an internal quantity into the input.
     fn ins_the_toks(&mut self) {
         let span = self.lexer.span();
@@ -1422,7 +1422,7 @@ impl Expander {
         }
     }
 
-    /// `\\number` (`tex.web:9225`): the decimal form of an integer.
+    /// `\number` (`tex.web:9225`): the decimal form of an integer.
     fn number(&mut self) {
         let v = self.scan_int();
         let span = self.lexer.span();
@@ -1451,7 +1451,7 @@ impl Expander {
     // ------------------------------------------------------------
 
     /// `scan_toks` (`tex.web:12196`) with `macro_def=false`: one group of
-    /// tokens with the braces stripped.  `\\message` expands its argument,
+    /// tokens with the braces stripped.  `\message` expands its argument,
     /// which is what the `expand` flag asks for.
     pub fn scan_tokens(&mut self, expand: bool) -> Vec<Spanned> {
         let Some(first) = self.next_nonspace() else {
@@ -1461,7 +1461,7 @@ impl Expander {
         if !matches!(first.0, Token::Char(_, Catcode::BeginGroup)) {
             // `scan_toks` wants a brace; TeX reports one missing, inserts it,
             // and scans on to the matching `}`.  Scanning on swallows the rest
-            // of the input after a stray `\\toks0=x`, so this takes the one
+            // of the input after a stray `\toks0=x`, so this takes the one
             // token and reports instead — the same diagnosis, one token
             // instead of a whole file.
             self.diag_at(DiagnosticKind::MissingLeftBrace, first.1);
@@ -1501,7 +1501,7 @@ impl Expander {
     // Assignments
     // ------------------------------------------------------------
 
-    /// `\\def`, `\\gdef`, `\\xdef`: the primitive has already been read.
+    /// `\def`, `\gdef`, `\xdef`: the primitive has already been read.
     pub fn define(&mut self, kind: DefKind) {
         let global = match kind {
             DefKind::Gdef | DefKind::Xdef => true,
@@ -1553,7 +1553,7 @@ impl Expander {
         self.eqtb.set(cs, Meaning::Macro(id), global);
     }
 
-    /// Scan a macro body.  `expand` is true for `\\xdef`, whose body is
+    /// Scan a macro body.  `expand` is true for `\xdef`, whose body is
     /// expanded as it is stored.
     fn scan_body(&mut self, expand: bool) -> Vec<Spanned> {
         let mut body = Vec::new();
@@ -1599,7 +1599,7 @@ impl Expander {
         body
     }
 
-    /// `\\let` (`tex.web:12435`).
+    /// `\let` (`tex.web:12435`).
     pub fn let_(&mut self) {
         let global = std::mem::take(&mut self.global);
         let Some((name, span)) = self.next_nonspace() else {
@@ -1628,7 +1628,7 @@ impl Expander {
         self.eqtb.set(target, meaning, global);
     }
 
-    /// The control sequence a `\\def` or `\\let` names.
+    /// The control sequence a `\def` or `\let` names.
     fn control_sequence_of(&mut self, token: Token) -> Option<Cs> {
         match token {
             Token::Cs(cs) => Some(cs),

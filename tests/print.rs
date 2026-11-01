@@ -146,7 +146,7 @@ fn rule_failure_message_expands_its_argument_1() {
 #[test]
 fn rule_success_message_prints_commands_by_name() {
     // print_cs adds the space after a name of more than one character, so the
-    // space in the source after \\relax is not what separates the two words.
+    // space in the source after \relax is not what separates the two words.
     let it = run("\\message{a\\relax b}");
     assert_eq!(it.transcript(), "a\\relax b");
 }

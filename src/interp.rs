@@ -2,13 +2,13 @@
 //!
 //! `main_control` (`tex.web:20034`): read an expanded token, and if it is a
 //! primitive, execute it.  This is the top of L1 and it will grow upwards — the
-//! mode stack, the paragraph builder and `\\shipout` all attach here — but what
+//! mode stack, the paragraph builder and `\shipout` all attach here — but what
 //! it does now is what trip.tex needs before it needs boxes: assignments,
 //! definitions, conditionals, registers, fonts, and printing.
 //!
 //! Dispatch is by *meaning*, not by name: every primitive is a value in the
-//! eqtb, so `\\let\\x=\\count` gives `\\x` the behaviour of `\\count`, and
-//! `\\ifx\\count\\dimen` is false because the two meanings differ.
+//! eqtb, so `\let\x=\count` gives `\x` the behaviour of `\count`, and
+//! `\ifx\count\dimen` is false because the two meanings differ.
 //!
 //! A primitive that is not implemented **stops the run** rather than being
 //! skipped.  Skipping would mean guessing its arity, and a wrong guess corrupts
@@ -40,7 +40,7 @@ pub struct Interpreter {
     ex: Expander,
     tokens: Vec<Token>,
     diags: Vec<Diagnostic>,
-    /// What `\\message` and `\\show` have written, in order.  TeX writes to a
+    /// What `\message` and `\show` have written, in order.  TeX writes to a
     /// terminal and a transcript file; one string is both, because the order is
     /// the only thing a test can check.
     transcript: String,
@@ -91,7 +91,7 @@ impl Interpreter {
         std::mem::take(&mut self.diags)
     }
 
-    /// Everything `\\message` and `\\show` have written.
+    /// Everything `\message` and `\show` have written.
     #[must_use]
     pub fn transcript(&self) -> &str {
         &self.transcript

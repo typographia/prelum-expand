@@ -2,8 +2,8 @@
 //!
 //! TeX keeps one dense array of meanings indexed by a control-sequence id, plus
 //! a *save stack*: every local assignment pushes the old value, and leaving a
-//! group pops back to the group's boundary.  That is the whole of `\\begingroup`
-//! and `\\endgroup`, and it is why groups cost nothing when nothing is assigned.
+//! group pops back to the group's boundary.  That is the whole of `\begingroup`
+//! and `\endgroup`, and it is why groups cost nothing when nothing is assigned.
 //!
 //! Spec §7.3: slots are dense and numeric, never a name-keyed map, because the
 //! hot path must not hash.
@@ -13,9 +13,9 @@ use prelum_input::{Catcode, Cs, Spanned, Token};
 /// What a control sequence means.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Meaning {
-    /// Not defined.  `\\csname` turns this into `Relax`; `\\let` copies it.
+    /// Not defined.  `\csname` turns this into `Relax`; `\let` copies it.
     Undefined,
-    /// `\\relax`: a control sequence that does nothing.
+    /// `\relax`: a control sequence that does nothing.
     Relax,
     /// A user macro.
     Macro(MacroId),
@@ -46,9 +46,9 @@ pub enum Meaning {
 /// A primitive.
 ///
 /// TeX enters every primitive into the eqtb when it starts (`primitive`,
-/// `tex.web:12480`), so `\\let`, `\\ifx` and `\\show` all see one meaning per
-/// name.  This enum is that meaning: `\\let\\x=\\count` copies a value, not a
-/// name, and `\\ifx\\count\\dimen` is false because the two values differ.
+/// `tex.web:12480`), so `\let`, `\ifx` and `\show` all see one meaning per
+/// name.  This enum is that meaning: `\let\x=\count` copies a value, not a
+/// name, and `\ifx\count\dimen` is false because the two values differ.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Primitive {
     // Expansion: acted on by `Expander::next_expanded`.
@@ -233,15 +233,15 @@ impl MacroId {
 /// `param_text` is the text between the name and the opening brace, with
 /// `Token::Param(n)` standing for `#n` — so `\def\a#1,#2.{..}` is
 /// `[Param(1), Char(','), Param(2), Char('.')]`.  Keeping the delimiters in one
-/// list rather than splitting them into a separate structure means `\\show`
+/// list rather than splitting them into a separate structure means `\show`
 /// can print a definition back exactly as it was written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Macro {
     pub param_text: Vec<Token>,
     pub body: Vec<Spanned>,
-    /// `\\long`: the arguments may contain `\\par`.
+    /// `\long`: the arguments may contain `\par`.
     pub long: bool,
-    /// `\\outer`: the macro may not appear in an argument (not enforced yet).
+    /// `\outer`: the macro may not appear in an argument (not enforced yet).
     pub outer: bool,
 }
 
@@ -272,16 +272,16 @@ pub enum Undo {
 /// (`tex.web:23044`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Code {
-    /// `\\lccode`: the lower-case mapping, 0..=255.
+    /// `\lccode`: the lower-case mapping, 0..=255.
     Lower,
-    /// `\\uccode`: the upper-case mapping, 0..=255.
+    /// `\uccode`: the upper-case mapping, 0..=255.
     Upper,
-    /// `\\sfcode`: the space factor, 0..=32767.
+    /// `\sfcode`: the space factor, 0..=32767.
     SpaceFactor,
-    /// `\\mathcode`: class, family and character, 0..=32768.  32768
+    /// `\mathcode`: class, family and character, 0..=32768.  32768
     /// (`"8000`) marks the character as active.
     Math,
-    /// `\\delcode`: small family, family and character, or -1 for none.
+    /// `\delcode`: small family, family and character, or -1 for none.
     Delimiter,
 }
 
@@ -317,7 +317,7 @@ impl Code {
         }
     }
 
-    /// Whether a negative value is legal.  Only `\\delcode` has one, and -1
+    /// Whether a negative value is legal.  Only `\delcode` has one, and -1
     /// means "no delimiter".
     #[must_use]
     pub const fn allows_negative(self) -> bool {
@@ -344,11 +344,11 @@ pub const CODES: usize = 5;
 /// register has a fixed, named slot (`tex.web:5029`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IntPar {
-    /// `\\badness`: the badness of the last paragraph line.
+    /// `\badness`: the badness of the last paragraph line.
     Badness,
-    /// `\\defaulthyphenchar`: the `\\hyphenchar` a new font gets.
+    /// `\defaulthyphenchar`: the `\hyphenchar` a new font gets.
     DefaultHyphenchar,
-    /// `\\defaultskewchar`: the `\\skewchar` a new font gets.
+    /// `\defaultskewchar`: the `\skewchar` a new font gets.
     DefaultSkewchar,
 }
 
@@ -512,7 +512,7 @@ impl Eqtb {
     }
 
     /// Assign a meaning.  A local assignment saves the old value, which is what
-    /// `\\endgroup` restores.
+    /// `\endgroup` restores.
     pub fn set(&mut self, cs: Cs, meaning: Meaning, global: bool) {
         let slot = cs.index() as usize;
         if slot >= self.meanings.len() {
@@ -524,7 +524,7 @@ impl Eqtb {
         self.meanings[slot] = meaning;
     }
 
-    /// Record a `\\catcode` assignment.  The caller writes the table; this only
+    /// Record a `\catcode` assignment.  The caller writes the table; this only
     /// remembers the old value so that `end_group` can put it back.
     pub fn assign_catcode(&mut self, ch: u8, old: Catcode, global: bool) {
         if !global {
@@ -532,7 +532,7 @@ impl Eqtb {
         }
     }
 
-    /// Record an `\\endlinechar` assignment.
+    /// Record an `\endlinechar` assignment.
     pub fn assign_endlinechar(&mut self, old: Option<u8>, global: bool) {
         if !global {
             self.save.push(Save::Endlinechar(old));

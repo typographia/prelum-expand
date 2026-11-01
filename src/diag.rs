@@ -41,10 +41,10 @@ pub enum DiagnosticKind {
     ExpansionLimit,
     /// A number was required and the next token was not one.
     MissingNumber,
-    /// `\\else` or `\\fi` with no conditional open, or a conditional that
+    /// `\else` or `\fi` with no conditional open, or a conditional that
     /// ran to the end of the input.
     UnbalancedConditional,
-    /// `\\catcode` outside 0..=15.
+    /// `\catcode` outside 0..=15.
     InvalidCatcode(i32),
     /// A register number outside 0..=255.
     BadRegisterCode(i32),
@@ -56,7 +56,7 @@ pub enum DiagnosticKind {
     IllegalUnit,
     /// A `fil` with more than three `l`s: TeX clamps it to `filll`.
     IllegalUnitFilll,
-    /// `\\fontdimen` at zero or beyond a font's parameter count.
+    /// `\fontdimen` at zero or beyond a font's parameter count.
     FontDimenOutOfRange { name: String, params: usize },
     /// A font identifier was required and the next token was not one.
     MissingFontIdentifier,
@@ -72,7 +72,7 @@ pub enum DiagnosticKind {
     InvalidCode {
         value: i32,
         max: i32,
-        /// Whether the value must be non-negative.  All but \\delcode must be.
+        /// Whether the value must be non-negative.  All but \delcode must be.
         nonnegative: bool,
     },
 }

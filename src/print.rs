@@ -2,7 +2,7 @@
 //!
 //! `print_scaled` (`tex.web:2211`), `print_cs` (`tex.web:5598`), `sprint_cs`
 //! (`tex.web:5623`), `show_token_list` (`tex.web:6261`) and the parts of
-//! `print_cmd_chr` (`tex.web:6355`) that `\\show` needs.
+//! `print_cmd_chr` (`tex.web:6355`) that `\show` needs.
 //!
 //! Everything here returns a `String` rather than writing to a file: the only
 //! consumer is the transcript, and a `String` is what a test can compare.
@@ -54,8 +54,8 @@ pub fn print_scaled(s: i32) -> String {
 
 /// `print_hex` (`tex.web:2273`): hexadecimal, upper case, no leading zeros.
 ///
-/// This is how `\\show` prints a `\\chardef` and a `\\mathchardef`, so
-/// `\\chardef\\a=65` shows as `\\char"41`.
+/// This is how `\show` prints a `\chardef` and a `\mathchardef`, so
+/// `\chardef\a=65` shows as `\char"41`.
 #[must_use]
 pub fn print_hex(v: u32) -> String {
     format!("{v:X}")
@@ -105,8 +105,8 @@ pub fn sprint_cs(lexer: &Lexer, cs: Cs) -> String {
 
 /// `print_cs` (`tex.web:5598`): the name, followed by a space when it is a
 /// name of two or more characters, or a one-character name whose character is
-/// a letter.  The space is what makes `\\message{\\count0}` print `\\count 0`
-/// rather than `\\count0`.
+/// a letter.  The space is what makes `\message{\count0}` print `\count 0`
+/// rather than `\count0`.
 #[must_use]
 pub fn print_cs(lexer: &Lexer, cs: Cs) -> String {
     let name = lexer.interner().name(cs);
@@ -152,7 +152,7 @@ pub fn show_tokens(lexer: &Lexer, tokens: &[Spanned]) -> String {
 }
 
 /// The meaning of a control sequence, the way `print_meaning` and
-/// `print_cmd_chr` print it after the `=` of `\\show`.
+/// `print_cmd_chr` print it after the `=` of `\show`.
 ///
 /// A macro prints its parameter text, then `->` (the `end_match` token,
 /// `tex.web:6290`), then its body — all on the line after `macro:`.
@@ -203,7 +203,7 @@ pub fn meaning(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
 
 /// A token, the way `print_cmd_chr` prints it (`tex.web:6355`).
 ///
-/// This is what `\\show` prints for a token that is not a control sequence,
+/// This is what `\show` prints for a token that is not a control sequence,
 /// where there is no `name=` part: `> the letter a.`
 #[must_use]
 pub fn describe_token(lexer: &Lexer, token: Token) -> String {
