@@ -19,6 +19,35 @@ pub fn print_int(v: i32) -> String {
     v.to_string()
 }
 
+/// `print_roman_int` (`tex.web:12961`): lowercase roman numerals, taking the
+/// largest subtractive form that fits at each step.  The loop is `while n>0`,
+/// so zero and every negative number print nothing.
+#[must_use]
+pub fn print_roman_int(mut n: i32) -> String {
+    const STEPS: [(i32, &str); 13] = [
+        (1000, "m"),
+        (900, "cm"),
+        (500, "d"),
+        (400, "cd"),
+        (100, "c"),
+        (90, "xc"),
+        (50, "l"),
+        (40, "xl"),
+        (10, "x"),
+        (9, "ix"),
+        (5, "v"),
+        (4, "iv"),
+        (1, "i"),
+    ];
+    let mut out = String::new();
+    for (value, symbol) in STEPS {
+        while n >= value {
+            out.push_str(symbol);
+            n -= value;
+        }
+    }
+    out
+}
 /// `print_scaled` (`tex.web:2211`): a dimension in points, to five decimal
 /// places, rounded — so 1.5pt prints as `1.5pt` (the unit is the caller's) and
 /// one scaled point prints as `0.00002`.

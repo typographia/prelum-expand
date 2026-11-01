@@ -127,7 +127,50 @@ fn rule_failure_number_reads_a_dimension_as_scaled_points_1() {
 }
 
 // ----------------------------------------------------------------
+// \romannumeral
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_roman_numeral_prints_lowercase() {
+    assert_eq!(inserted(&run("\\romannumeral1")), "i");
+    assert_eq!(inserted(&run("\\romannumeral1990")), "mcmxc");
+}
+
+#[test]
+fn rule_failure_roman_numeral_prints_lowercase_1() {
+    // The symbol is lowercase whatever the case of the command.
+    assert_eq!(inserted(&run("\\romannumeral4")), "iv");
+}
+
+#[test]
+fn rule_success_roman_numeral_is_subtractive() {
+    assert_eq!(inserted(&run("\\romannumeral9")), "ix");
+    assert_eq!(inserted(&run("\\romannumeral40")), "xl");
+    assert_eq!(inserted(&run("\\romannumeral900")), "cm");
+}
+
+#[test]
+fn rule_failure_roman_numeral_is_subtractive_1() {
+    // Without a smaller symbol before a larger one the form is additive.
+    assert_eq!(inserted(&run("\\romannumeral8")), "viii");
+    assert_eq!(inserted(&run("\\romannumeral3000")), "mmm");
+}
+
+#[test]
+fn rule_success_roman_numeral_below_one_prints_nothing() {
+    assert_eq!(inserted(&run("\\romannumeral0")), "");
+    assert_eq!(inserted(&run("\\romannumeral-5")), "");
+}
+
+#[test]
+fn rule_failure_roman_numeral_below_one_prints_nothing_1() {
+    // One is the smallest value that prints.
+    assert_eq!(inserted(&run("\\romannumeral1")), "i");
+}
+
+// ----------------------------------------------------------------
 // \message
+
 // ----------------------------------------------------------------
 
 #[test]

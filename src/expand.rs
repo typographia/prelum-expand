@@ -14,7 +14,7 @@ use crate::eqtb::{
     Code, DimenPar, Eqtb, Glue, GluePar, IntPar, Macro, MacroId, Meaning, Primitive, ToksPar, Undo,
     REGISTERS,
 };
-use crate::print::{print_glue, print_int, print_mu_glue, print_scaled};
+use crate::print::{print_glue, print_int, print_mu_glue, print_roman_int, print_scaled};
 use prelum_input::{Catcode, CatcodeTable, Cs, Lexer, Source, SourceSpan, Spanned, Token};
 
 /// Which of the four definition commands was read.
@@ -228,6 +228,7 @@ impl Expander {
                 Meaning::Primitive(Primitive::The) => self.ins_the_toks(),
                 Meaning::Primitive(Primitive::Number) => self.number(),
                 Meaning::Primitive(Primitive::String) => self.string(),
+                Meaning::Primitive(Primitive::Romannumeral) => self.romannumeral(),
                 // Conditionals are expandable: `expand` has a case for
                 // `if_test` and for `fi_or_else` (tex.web:7690), which is
                 // why a conditional inside a scanned value is *executed*
@@ -1597,6 +1598,14 @@ impl Expander {
             // the parameter number.
             Token::Param(n) => self.push_back((Token::Char(n, Catcode::Other), span)),
         }
+    }
+
+    /// `\romannumeral` (`tex.web:9260`): an integer as lowercase roman
+    /// numerals, inserted as characters.
+    fn romannumeral(&mut self) {
+        let v = self.scan_int();
+        let span = self.lexer.span();
+        self.push_string(&print_roman_int(v), span);
     }
 
     /// Push a string as tokens; `push_bytes` does the work.

@@ -70,6 +70,7 @@ pub enum Primitive {
     The,
     Number,
     String,
+    Romannumeral,
     // Assignments and definitions.
     Catcode,
     Endlinechar,
@@ -136,6 +137,7 @@ impl Primitive {
         Self::The,
         Self::Number,
         Self::String,
+        Self::Romannumeral,
         Self::Catcode,
         Self::Endlinechar,
         Self::Def,
@@ -196,6 +198,7 @@ impl Primitive {
             Self::The => b"the",
             Self::Number => b"number",
             Self::String => b"string",
+            Self::Romannumeral => b"romannumeral",
             Self::Catcode => b"catcode",
             Self::Endlinechar => b"endlinechar",
             Self::Def => b"def",
