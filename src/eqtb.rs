@@ -108,6 +108,9 @@ pub enum Primitive {
     Hyphenchar,
     Skewchar,
     Immediate,
+    // Case shifting: a token list rewritten in place and put back.
+    Uppercase,
+    Lowercase,
     // An internal quantity that is not a parameter: `last_item` in
     // scan_something_internal (tex.web:8431).  It is read by \the and
     // \number, and cannot be assigned.
@@ -174,6 +177,8 @@ impl Primitive {
         Self::Hyphenchar,
         Self::Skewchar,
         Self::Immediate,
+        Self::Uppercase,
+        Self::Lowercase,
         Self::Inputlineno,
         Self::Par,
         Self::Ifx,
@@ -235,6 +240,8 @@ impl Primitive {
             Self::Hyphenchar => b"hyphenchar",
             Self::Skewchar => b"skewchar",
             Self::Immediate => b"immediate",
+            Self::Uppercase => b"uppercase",
+            Self::Lowercase => b"lowercase",
             Self::Inputlineno => b"inputlineno",
             Self::Par => b"par",
             Self::Ifx => b"ifx",

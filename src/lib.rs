@@ -11,7 +11,7 @@
 //! `spec/codes.allium`, `spec/chardef.allium`, `spec/toks.allium`,
 //! `spec/glue.allium`, `spec/arithmetic.allium`,
 //! `spec/parameters.allium`, `spec/muglue.allium`,
-//! `spec/tokspar.allium` and `spec/string.allium`.
+//! `spec/tokspar.allium`, `spec/string.allium` and `spec/case.allium`.
 
 pub mod diag;
 pub mod eqtb;

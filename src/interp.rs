@@ -367,6 +367,8 @@ impl Interpreter {
             Primitive::Message => self.do_message(),
             Primitive::Show => self.do_show(),
             Primitive::Showthe => self.do_showthe(),
+            Primitive::Uppercase => self.ex.shift_case(true),
+            Primitive::Lowercase => self.ex.shift_case(false),
             // A paragraph break with no paragraph builder: nothing observable.
             Primitive::Par => {}
             // A `last_item` used as a command is not an assignment.

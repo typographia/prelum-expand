@@ -1634,6 +1634,34 @@ impl Expander {
     // Token lists
     // ------------------------------------------------------------
 
+    /// `\uppercase` and `\lowercase` (`shift_case`, tex.web:23609): a braced
+    /// list, scanned unexpanded, in which each character is replaced by its
+    /// `\uccode` or `\lccode` mapping when that is not zero.  The catcode is
+    /// kept — only the character code changes — and a control sequence is not
+    /// a character, so its name is never touched.  The list is then put back,
+    /// and the main loop reads and expands it as usual.
+    pub fn shift_case(&mut self, upper: bool) {
+        let kind = if upper { Code::Upper } else { Code::Lower };
+        let tokens = self.scan_tokens(false);
+        let mut out = Vec::with_capacity(tokens.len());
+        for (token, span) in tokens {
+            let token = match token {
+                Token::Char(c, cat) => {
+                    let mapped = self.eqtb.code(kind, c);
+                    if mapped == 0 {
+                        token
+                    } else {
+                        Token::Char(u8::try_from(mapped).unwrap_or(c), cat)
+                    }
+                }
+                // A control sequence, and a parameter token inside a body,
+                // are above `cs_token_flag + single_base` and are left alone.
+                other => other,
+            };
+            out.push((token, span));
+        }
+        self.push_back_all(out);
+    }
     /// `scan_toks` (`tex.web:12196`) with `macro_def=false`: one group of
     /// tokens with the braces stripped.  `\message` expands its argument,
     /// which is what the `expand` flag asks for.
