@@ -82,6 +82,17 @@ enum Cond {
     /// Pushed, but the condition is still being scanned.  A delimiter that
     /// arrives now is put back with a `\relax` in front (`insert_relax`).
     Pending,
+    /// `\ifcase` with a case selected: an `\or` ends the branch and skips to
+    /// the `\fi`, the way `\else` does for the other conditionals.
+    Case,
+}
+
+/// Which delimiter `pass_text` stopped at.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Delim {
+    Or,
+    Else,
+    Fi,
 }
 
 /// Tokens in, expanded tokens out.
@@ -261,8 +272,11 @@ impl Expander {
                     p @ (Primitive::Ifx
                     | Primitive::Ifnum
                     | Primitive::Ifdim
+                    | Primitive::Ifodd
+                    | Primitive::Ifcase
                     | Primitive::Iftrue
                     | Primitive::Iffalse
+                    | Primitive::Or
                     | Primitive::Else
                     | Primitive::Fi),
                 ) => self.conditional(p, token, self.lexer.span()),
@@ -1216,6 +1230,14 @@ impl Expander {
                 self.cond.push(Cond::Pending);
                 self.do_ifdim();
             }
+            // The parity of the low bit, so -1 is odd as well as 1.
+            Primitive::Ifodd => {
+                self.cond.push(Cond::Pending);
+                let v = self.scan_int();
+                self.condition(v & 1 == 1);
+            }
+            Primitive::Ifcase => self.do_ifcase(),
+            Primitive::Or => self.do_or(token, span),
             Primitive::Iftrue => self.cond.push(Cond::True),
             Primitive::Iffalse => {
                 self.cond.push(Cond::Skipping);
@@ -1269,6 +1291,67 @@ impl Expander {
         self.condition(equal);
     }
 
+    /// `\ifcase` (`tex.web:9875`): skip whole cases until the selected one.
+    /// A negative or too-large value selects the `\else` branch, and a
+    /// `\fi` before the case is reached ends the conditional.
+    fn do_ifcase(&mut self) {
+        self.cond.push(Cond::Pending);
+        let mut remaining = self.scan_int();
+        while remaining != 0 {
+            match self.pass_text() {
+                Some(Delim::Or) => remaining -= 1,
+                // The `\else` starts the default branch, which executes.
+                Some(Delim::Else) => {
+                    *self.cond.last_mut().expect("pushed above") = Cond::Case;
+                    return;
+                }
+                Some(Delim::Fi) => {
+                    self.cond.pop();
+                    return;
+                }
+                None => {
+                    self.diag(DiagnosticKind::UnbalancedConditional);
+                    return;
+                }
+            }
+        }
+        *self.cond.last_mut().expect("pushed above") = Cond::Case;
+    }
+
+    /// `\or` (`tex.web:9901`): only meaningful in an `\ifcase` branch, where
+    /// it ends the case that is executing.
+    fn do_or(&mut self, token: Token, span: SourceSpan) {
+        match self.cond.last() {
+            Some(Cond::Pending) => self.insert_relax(token, span),
+            Some(Cond::Case) => self.skip_to_fi(),
+            Some(Cond::True | Cond::Skipping) | None => {
+                self.diag(DiagnosticKind::UnbalancedConditional);
+            }
+        }
+    }
+
+    /// `pass_text` (`tex.web:9659`): skip tokens until `\or`, `\else` or
+    /// `\fi` at this conditional's own level.  A nested conditional is
+    /// skipped whole, `\fi` included.
+    fn pass_text(&mut self) -> Option<Delim> {
+        let mut depth = 0;
+        while let Some((token, _)) = self.next_spanned() {
+            let Token::Cs(cs) = token else { continue };
+            if self.is(cs, Primitive::Fi) {
+                if depth == 0 {
+                    return Some(Delim::Fi);
+                }
+                depth -= 1;
+            } else if depth == 0 && self.is(cs, Primitive::Or) {
+                return Some(Delim::Or);
+            } else if depth == 0 && self.is(cs, Primitive::Else) {
+                return Some(Delim::Else);
+            } else if self.is_if(cs) {
+                depth += 1;
+            }
+        }
+        None
+    }
     fn condition(&mut self, taken: bool) {
         *self.cond.last_mut().expect("pushed by conditional") =
             if taken { Cond::True } else { Cond::Skipping };
@@ -1308,8 +1391,9 @@ impl Expander {
             // conditional's own, met too early by a scanner.
             Some(Cond::Pending) => self.insert_relax(token, span),
             // The branch that just ended was executed, so the other one is
-            // skipped; skip_to_fi closes the conditional.
-            Some(Cond::True) => self.skip_to_fi(),
+            // skipped; skip_to_fi closes the conditional.  An `\ifcase`
+            // behaves the same way: its `\else` is the default branch.
+            Some(Cond::True | Cond::Case) => self.skip_to_fi(),
             // Not reachable: a skipping conditional is consumed by
             // skip_branch, which stops at its else or its fi.
             Some(Cond::Skipping) => self.diag(DiagnosticKind::UnbalancedConditional),
@@ -1365,6 +1449,8 @@ impl Expander {
                 Primitive::Ifx
                     | Primitive::Ifnum
                     | Primitive::Ifdim
+                    | Primitive::Ifodd
+                    | Primitive::Ifcase
                     | Primitive::Iftrue
                     | Primitive::Iffalse
             )

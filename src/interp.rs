@@ -400,6 +400,9 @@ impl Interpreter {
             | Primitive::Ifx
             | Primitive::Ifnum
             | Primitive::Ifdim
+            | Primitive::Ifodd
+            | Primitive::Ifcase
+            | Primitive::Or
             | Primitive::Iftrue
             | Primitive::Iffalse
             | Primitive::Else

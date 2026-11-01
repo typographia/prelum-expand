@@ -264,6 +264,95 @@ fn rule_failure_input_line_number_is_read_only_1() {
     assert_eq!(it.transcript(), "[1]");
 }
 
+#[test]
+fn rule_success_ifodd_tests_the_low_bit() {
+    assert_eq!(text(&run("\\ifodd1 y\\else n\\fi")).trim_end(), "y");
+    assert_eq!(text(&run("\\ifodd2 y\\else n\\fi")).trim_end(), "n");
+    // The low bit of -1 is 1, so a negative odd number is odd.
+    assert_eq!(text(&run("\\ifodd-1 y\\else n\\fi")).trim_end(), "y");
+}
+
+#[test]
+fn rule_failure_ifodd_tests_the_low_bit_1() {
+    assert_eq!(text(&run("\\ifodd0 y\\else n\\fi")).trim_end(), "n");
+}
+
+#[test]
+fn rule_success_ifodd_scans_an_integer() {
+    let it = run("\\count0=3 \\ifodd\\count0 y\\else n\\fi");
+    assert_eq!(text(&it).trim_end(), "y");
+}
+
+#[test]
+fn rule_failure_ifodd_scans_an_integer_1() {
+    // The count is read, not its name: 4 is even.
+    let it = run("\\count0=4 \\ifodd\\count0 y\\else n\\fi");
+    assert_eq!(text(&it).trim_end(), "n");
+}
+
+#[test]
+fn rule_success_ifcase_selects_the_case() {
+    let it = run("\\message{[\\ifcase0 a\\or b\\else c\\fi][\\ifcase1 a\\or b\\else c\\fi][\\ifcase2 a\\or b\\else c\\fi]}");
+    assert_eq!(it.transcript(), "[a][b][c]");
+}
+
+#[test]
+fn rule_failure_ifcase_selects_the_case_1() {
+    // Case zero is the text before the first \or.
+    let it = run("\\ifcase0 a\\or b\\fi");
+    assert_eq!(text(&it).trim_end(), "a");
+}
+
+#[test]
+fn rule_success_ifcase_uses_the_else_for_an_out_of_range_value() {
+    let it = run("\\message{[\\ifcase2 a\\or b\\else c\\fi][\\ifcase-1 a\\or b\\else c\\fi]}");
+    assert_eq!(it.transcript(), "[c][c]");
+}
+
+#[test]
+fn rule_failure_ifcase_uses_the_else_for_an_out_of_range_value_1() {
+    // A value that has a case does not reach the else.
+    let it = run("\\ifcase1 a\\or b\\else c\\fi");
+    assert_eq!(text(&it).trim_end(), "b");
+}
+
+#[test]
+fn rule_success_ifcase_with_no_matching_case_and_no_else_runs_nothing() {
+    let it = run("\\message{[\\ifcase1 a\\fi]}");
+    assert_eq!(it.transcript(), "[]");
+}
+
+#[test]
+fn rule_failure_ifcase_with_no_matching_case_and_no_else_runs_nothing_1() {
+    let it = run("\\ifcase0 a\\fi");
+    assert_eq!(text(&it).trim_end(), "a");
+}
+
+#[test]
+fn rule_success_ifcase_skips_nested_conditionals() {
+    let it = run("\\ifcase1 \\ifcase0 x\\or y\\fi\\or b\\fi");
+    assert_eq!(text(&it).trim_end(), "b");
+}
+
+#[test]
+fn rule_failure_ifcase_skips_nested_conditionals_1() {
+    // The nested conditional is not skipped when its own case is selected.
+    let it = run("\\ifcase0 \\ifcase1 x\\or y\\fi\\or b\\fi");
+    assert_eq!(text(&it).trim_end(), "y");
+}
+
+#[test]
+fn rule_success_ifcase_scans_an_integer() {
+    let it = run("\\count0=2 \\ifcase\\count0 a\\or b\\or c\\fi");
+    assert_eq!(text(&it).trim_end(), "c");
+}
+
+#[test]
+fn rule_failure_ifcase_scans_an_integer_1() {
+    let it = run("\\count0=1 \\ifcase\\count0 a\\or b\\or c\\fi");
+    assert_eq!(text(&it).trim_end(), "b");
+}
+
 // ----------------------------------------------------------------
 // conditionals
 // ----------------------------------------------------------------
