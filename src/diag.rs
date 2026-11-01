@@ -56,6 +56,12 @@ pub enum DiagnosticKind {
     IllegalUnit,
     /// A `fil` with more than three `l`s: TeX clamps it to `filll`.
     IllegalUnitFilll,
+    /// A register command whose register is not a register: "You can't use
+    /// `\relax' after \advance".
+    CantUseAfter { what: String, command: &'static str },
+    /// "Arithmetic overflow": a multiply or a divide whose result does not
+    /// fit in 32 bits, or a division by zero.  The register keeps its value.
+    ArithmeticOverflow,
     /// `\fontdimen` at zero or beyond a font's parameter count.
     FontDimenOutOfRange { name: String, params: usize },
     /// A font identifier was required and the next token was not one.
@@ -106,6 +112,10 @@ impl std::fmt::Display for DiagnosticKind {
             Self::BadCharacterCode(n) => write!(f, "Bad character code ({n})"),
             Self::DimensionTooLarge => write!(f, "Dimension too large"),
             Self::IllegalUnit => write!(f, "Illegal unit of measure (pt inserted)"),
+            Self::CantUseAfter { what, command } => {
+                write!(f, "You can't use `{what}' after \\{command}")
+            }
+            Self::ArithmeticOverflow => write!(f, "Arithmetic overflow"),
             Self::IllegalUnitFilll => {
                 write!(f, "Illegal unit of measure (replaced by filll)")
             }

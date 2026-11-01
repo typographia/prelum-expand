@@ -936,7 +936,7 @@ impl Expander {
 
     /// scan_keyword (`tex.web:10903`): match a keyword made of letters,
     /// case-insensitively, and put it back if it does not match.
-    fn scan_keyword(&mut self, kw: &[u8]) -> bool {
+    pub fn scan_keyword(&mut self, kw: &[u8]) -> bool {
         let mut read: Vec<(u8, SourceSpan)> = Vec::with_capacity(kw.len());
         for _ in 0..kw.len() {
             let Some((t, sp)) = self.next_spanned() else {
@@ -1691,6 +1691,114 @@ fn apply_sign(v: i32, negative: bool) -> i32 {
     } else {
         v
     }
+}
+
+// ------------------------------------------------------------
+// Arithmetic on registers
+// ------------------------------------------------------------
+
+/// `mult_and_add` (`tex.web:2260`): `n*x + y`, or `None` for the
+/// `arith_error` that TeX reports as "Arithmetic overflow".  Both callers
+/// pass `infinity` as the bound, so the answer has to fit in an `i32`.
+#[must_use]
+pub fn mult_and_add(n: i32, x: i32, y: i32) -> Option<i32> {
+    let (n, x) = if n < 0 {
+        (n.wrapping_neg(), x.wrapping_neg())
+    } else {
+        (n, x)
+    };
+    if n == 0 {
+        return Some(y);
+    }
+    let max = INFINITY;
+    if x <= (max - y) / n && x.wrapping_neg() <= (max + y) / n {
+        Some(n * x + y)
+    } else {
+        None
+    }
+}
+
+/// `x_over_n` (`tex.web:2276`): `x/n` truncating toward zero, and
+/// `None` for a division by zero.  TeX negates `x` when `n` is
+/// negative and divides the positive magnitudes, which is why -7 divided by 2
+/// is -3 and not -4.
+#[must_use]
+pub fn x_over_n(x: i32, n: i32) -> Option<i32> {
+    if n == 0 {
+        return None;
+    }
+    let (x, n) = if n < 0 {
+        (x.wrapping_neg(), n.wrapping_neg())
+    } else {
+        (x, n)
+    };
+    Some(if x >= 0 {
+        x / n
+    } else {
+        (x.wrapping_neg() / n).wrapping_neg()
+    })
+}
+
+/// `@<Compute the sum of two glue specs@>` (`tex.web:23140`).  The first
+/// argument is the scanned value and the second the register, because TeX
+/// clears the order of a zero component on the scanned one before comparing.
+#[must_use]
+pub fn add_glue(scanned: Glue, register: Glue) -> Glue {
+    let mut q = scanned;
+    q.width = q.width.wrapping_add(register.width);
+    if q.stretch == 0 {
+        q.stretch_order = 0;
+    }
+    if q.stretch_order == register.stretch_order {
+        q.stretch = q.stretch.wrapping_add(register.stretch);
+    } else if q.stretch_order < register.stretch_order && register.stretch != 0 {
+        q.stretch = register.stretch;
+        q.stretch_order = register.stretch_order;
+    }
+    if q.shrink == 0 {
+        q.shrink_order = 0;
+    }
+    if q.shrink_order == register.shrink_order {
+        q.shrink = q.shrink.wrapping_add(register.shrink);
+    } else if q.shrink_order < register.shrink_order && register.shrink != 0 {
+        q.shrink = register.shrink;
+        q.shrink_order = register.shrink_order;
+    }
+    q
+}
+
+/// `trap_zero_glue` (`tex.web:23099`): an all-zero specification becomes
+/// `zero_glue`, whose orders are normal, so it prints as "0.0pt".
+#[must_use]
+pub fn trap_zero_glue(g: Glue) -> Glue {
+    if g.width == 0 && g.stretch == 0 && g.shrink == 0 {
+        Glue::default()
+    } else {
+        g
+    }
+}
+
+/// `\multiply` on a glue register: every component is scaled and the orders
+/// are left alone (`tex.web:23166`).
+#[must_use]
+pub fn mul_glue(g: Glue, n: i32) -> Option<Glue> {
+    Some(Glue {
+        width: mult_and_add(n, g.width, 0)?,
+        stretch: mult_and_add(n, g.stretch, 0)?,
+        shrink: mult_and_add(n, g.shrink, 0)?,
+        ..g
+    })
+}
+
+/// `\divide` on a glue register.
+#[must_use]
+pub fn div_glue(g: Glue, n: i32) -> Option<Glue> {
+    Some(Glue {
+        width: x_over_n(g.width, n)?,
+        stretch: x_over_n(g.stretch, n)?,
+        shrink: x_over_n(g.shrink, n)?,
+        ..g
+    })
 }
 
 // PORT STATUS: confidence=medium todos=0 spec=spec/expand.allium

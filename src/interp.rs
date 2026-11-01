@@ -16,9 +16,49 @@
 
 use crate::diag::{Diagnostic, DiagnosticKind};
 use crate::eqtb::{Code, IntPar, Meaning, Primitive, Undo};
-use crate::expand::{DefKind, Expander, Value};
+use crate::expand::{
+    add_glue, div_glue, mul_glue, mult_and_add, trap_zero_glue, x_over_n, DefKind, Expander, Value,
+};
 use crate::print;
 use prelum_input::{Catcode, CatcodeTable, Cs, Source, SourceSpan, Token};
+
+/// Which register command is running.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RegOp {
+    Advance,
+    Multiply,
+    Divide,
+}
+
+impl RegOp {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Advance => "advance",
+            Self::Multiply => "multiply",
+            Self::Divide => "divide",
+        }
+    }
+}
+
+/// What kind of register a register command changes.  The kind decides the
+/// scanner for the operand, so it is read from the register itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RegKind {
+    Int,
+    Dimen,
+    Glue,
+}
+
+/// One scalar register and its operand: `\advance` adds, `\multiply`
+/// scales and `\divide` truncates (`tex.web:23160`).  `None` is
+/// `arith_error`, which TeX reports as "Arithmetic overflow".
+fn apply_arithmetic(op: RegOp, old: i32, v: i32) -> Option<i32> {
+    match op {
+        RegOp::Advance => Some(old.wrapping_add(v)),
+        RegOp::Multiply => mult_and_add(v, old, 0),
+        RegOp::Divide => x_over_n(old, v),
+    }
+}
 
 /// Why the loop stopped.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -195,6 +235,9 @@ impl Interpreter {
             Primitive::Toksdef => self.do_toksdef(),
             Primitive::Skip => self.do_skip(),
             Primitive::Skipdef => self.do_skipdef(),
+            Primitive::Advance => self.do_register_command(RegOp::Advance),
+            Primitive::Multiply => self.do_register_command(RegOp::Multiply),
+            Primitive::Divide => self.do_register_command(RegOp::Divide),
             Primitive::Fontdimen => self.do_fontdimen(),
             Primitive::Lccode => self.do_code(Code::Lower),
             Primitive::Uccode => self.do_code(Code::Upper),
@@ -425,6 +468,99 @@ impl Interpreter {
         let g = self.ex.scan_glue();
         let global = self.ex.take_global();
         self.ex.eqtb_mut().set_skip(i, g, global);
+    }
+
+    /// The three register commands, which share one scanner
+    /// (`do_register_command`, `tex.web:23076`).
+    fn do_register_command(&mut self, op: RegOp) {
+        let Some((kind, i)) = self.register_reference(op) else {
+            return;
+        };
+        // "by" is optional: `\advance\count0 5` is `\advance\count0 by 5`.
+        self.ex.scan_keyword(b"by");
+        let global = self.ex.take_global();
+        match kind {
+            RegKind::Int => {
+                let v = self.ex.scan_int();
+                let old = self.ex.eqtb().count(i);
+                match apply_arithmetic(op, old, v) {
+                    Some(n) => self.ex.eqtb_mut().set_count(i, n, global),
+                    None => self.diag(DiagnosticKind::ArithmeticOverflow),
+                }
+            }
+            RegKind::Dimen => {
+                // \advance takes a dimension; \multiply and \divide take an
+                // integer, whatever the register holds (`tex.web:23160`).
+                let v = match op {
+                    RegOp::Advance => self.ex.scan_dimen(),
+                    RegOp::Multiply | RegOp::Divide => self.ex.scan_int(),
+                };
+                let old = self.ex.eqtb().dimen(i);
+                match apply_arithmetic(op, old, v) {
+                    Some(n) => self.ex.eqtb_mut().set_dimen(i, n, global),
+                    None => self.diag(DiagnosticKind::ArithmeticOverflow),
+                }
+            }
+            RegKind::Glue => {
+                let old = self.ex.eqtb().skip(i);
+                let new = match op {
+                    RegOp::Advance => Some(trap_zero_glue(add_glue(self.ex.scan_glue(), old))),
+                    RegOp::Multiply => {
+                        let n = self.ex.scan_int();
+                        mul_glue(old, n)
+                    }
+                    RegOp::Divide => {
+                        let n = self.ex.scan_int();
+                        div_glue(old, n)
+                    }
+                };
+                match new {
+                    Some(g) => self.ex.eqtb_mut().set_skip(i, g, global),
+                    None => self.diag(DiagnosticKind::ArithmeticOverflow),
+                }
+            }
+        }
+    }
+
+    /// The register a register command changes: a control sequence whose
+    /// meaning is a register, or one of the three primitives followed by a
+    /// register number.  Anything else is "You can't use ... after
+    /// `\advance`" (`tex.web:23114`) and nothing changes.
+    fn register_reference(&mut self, op: RegOp) -> Option<(RegKind, u16)> {
+        let (token, span) = self.ex.next_expanded_nonspace()?;
+        let (kind, i) = if let Token::Cs(cs) = token {
+            match self.ex.eqtb().get(cs) {
+                Meaning::Count(i) => (RegKind::Int, i),
+                Meaning::Dimen(i) => (RegKind::Dimen, i),
+                Meaning::Skip(i) => (RegKind::Glue, i),
+                Meaning::Primitive(Primitive::Count) => (RegKind::Int, self.ex.scan_register()),
+                Meaning::Primitive(Primitive::Dimen) => (RegKind::Dimen, self.ex.scan_register()),
+                Meaning::Primitive(Primitive::Skip) => (RegKind::Glue, self.ex.scan_register()),
+                _ => {
+                    self.cant_use_after(token, span, op);
+                    return None;
+                }
+            }
+        } else {
+            self.cant_use_after(token, span, op);
+            return None;
+        };
+        Some((kind, i))
+    }
+
+    fn cant_use_after(&mut self, token: Token, span: SourceSpan, op: RegOp) {
+        // A control word prints with a space after it, which the quote
+        // would otherwise pick up.
+        let what = print::describe_token(self.ex.lexer(), token)
+            .trim_end()
+            .to_string();
+        self.diag_at(
+            DiagnosticKind::CantUseAfter {
+                what,
+                command: op.name(),
+            },
+            span,
+        );
     }
 
     /// `\skipdef\cs<n>`: give `\cs` the meaning of `\skip<n>`.
