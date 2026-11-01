@@ -609,7 +609,7 @@ fn trip_path() -> Option<std::path::PathBuf> {
 }
 
 #[test]
-fn trip_reaches_the_hyphenation_wall() {
+fn trip_reaches_the_alignment_wall() {
     let Some(path) = trip_path() else {
         eprintln!("skipping: refs/ is not checked out");
         return;
@@ -626,12 +626,12 @@ fn trip_reaches_the_hyphenation_wall() {
     ));
     let stop = it.run();
 
-    // Lines 22-71 run, so the first unimplemented primitive is \hyphenation
-    // on line 72: from there on trip.tex needs the hyphenation tables.
+    // Lines 22-75 run, so the first unimplemented primitive is \valign on
+    // line 76: from there on trip.tex needs alignment.
     let Stop::Unsupported(cs) = stop else {
         panic!("trip.tex ran to the end, which cannot be right yet");
     };
-    assert_eq!(it.expander().lexer().interner().name(cs), b"hyphenation");
+    assert_eq!(it.expander().lexer().interner().name(cs), b"valign");
 
     let lexer = it.expander().lexer();
     let cat = |c: u8| lexer.catcodes().get(c);
@@ -734,9 +734,12 @@ fn trip_reaches_the_hyphenation_wall() {
     }
 
     // Every diagnostic before the wall is one trip.tex asks for: two
-    // out-of-range codes on line 26 and the zero a bare \countdef inserts on
-    // line 29.  Nothing else reports, so the run agrees with TeX through
-    // line 71.
+    // out-of-range codes on line 26, the zero a bare \countdef inserts on
+    // line 29, and on lines 72-75 the three that the pattern scanner is meant
+    // to produce.  Line 74's \the\skip8 expands to 0.01015pt, whose "1"s
+    // are letters because line 72 gave them an \lccode; line 75's \? is a
+    // character command, which \patterns refuses, and 0B2B0 is the same
+    // pattern as bb1 because \lccode`B is b.
     let kinds: Vec<String> = it
         .diagnostics()
         .iter()
@@ -749,6 +752,9 @@ fn trip_reaches_the_hyphenation_wall() {
             "Bad mathchar (32768)",
             "Missing number, treated as zero",
             "Bad register code (256)",
+            "Bad \\patterns",
+            "Nonletter",
+            "Duplicate pattern",
         ]
     );
 }

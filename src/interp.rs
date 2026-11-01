@@ -24,6 +24,7 @@ use crate::expand::{
 };
 use crate::print;
 use prelum_box::{Dimensions, Glue as BoxGlue, HList, Node, Order, Target, VList, NULL_DIMEN};
+use prelum_hyphen::{Hyphenation, MAX_PATTERN};
 use prelum_input::{Catcode, CatcodeTable, Cs, Source, SourceSpan, Spanned, Token};
 
 /// Where `\font` finds a metric file.
@@ -312,6 +313,9 @@ pub struct Interpreter {
     levels: Vec<Level>,
     /// The open groups, in step with the eqtb's save stack.
     groups: Vec<Group>,
+    /// The hyphenation tables.  TeX keeps them in globals rather than the
+    /// eqtb, because `\patterns` is an INITEX command (tex.web:18837).
+    hyphen: Hyphenation,
     /// Where `\font` reads metric files.
     font_source: Option<Box<dyn FontSource>>,
 }
@@ -336,6 +340,7 @@ impl Interpreter {
                 list: Vec::new(),
             }],
             groups: Vec::new(),
+            hyphen: Hyphenation::new(),
         }
     }
 
@@ -379,6 +384,12 @@ impl Interpreter {
     #[must_use]
     pub fn box_depth(&self) -> usize {
         self.levels.len() - 1
+    }
+
+    /// The hyphenation tables `\patterns` and `\hyphenation` fill.
+    #[must_use]
+    pub fn hyphenation(&self) -> &Hyphenation {
+        &self.hyphen
     }
 
     #[must_use]
@@ -719,6 +730,9 @@ impl Interpreter {
             Primitive::Vskip => self.append_skip(true),
             Primitive::Kern => self.append_kern(),
             Primitive::Penalty => self.append_penalty(),
+            Primitive::Patterns => self.do_patterns(),
+            Primitive::Hyphenation => self.do_hyphenation(),
+            Primitive::Char => self.do_char(),
             // A paragraph break with no paragraph builder: nothing observable.
             Primitive::Par => {}
             // A `last_item` used as a command is not an assignment.
@@ -911,17 +925,25 @@ impl Interpreter {
     }
 
     /// `scan_left_brace` (tex.web:8194): expand until a begin-group token.
+    ///
+    /// When the next token is not one, TeX backs it up and inserts a virtual
+    /// brace, so the caller carries on and that token becomes the first token
+    /// of the group.  The return value says whether there is a group to fill.
     fn scan_left_brace(&mut self) -> bool {
-        match self.ex.next_expanded_nonspace() {
-            Some((Token::Char(_, Catcode::BeginGroup), _)) => true,
-            Some((token, span)) => {
-                self.ex.push_back((token, span));
-                self.diag(DiagnosticKind::MissingLeftBrace);
-                false
-            }
-            None => {
-                self.diag(DiagnosticKind::MissingLeftBrace);
-                false
+        loop {
+            match self.ex.next_expanded_nonspace() {
+                Some((Token::Char(_, Catcode::BeginGroup), _)) => return true,
+                // TeX allows `\relax` before the brace (tex.web:8190).
+                Some((Token::Cs(cs), _)) if matches!(self.ex.eqtb().get(cs), Meaning::Relax) => {}
+                Some((token, span)) => {
+                    self.ex.push_back((token, span));
+                    self.diag(DiagnosticKind::MissingLeftBrace);
+                    return true;
+                }
+                None => {
+                    self.diag(DiagnosticKind::MissingLeftBrace);
+                    return false;
+                }
             }
         }
     }
@@ -1112,6 +1134,183 @@ impl Interpreter {
     fn append_penalty(&mut self) {
         let value = self.ex.scan_int();
         self.push_node(Node::penalty(value));
+    }
+
+    /// `\char`: a character given by number.  In vertical mode TeX starts a
+    /// paragraph; there is no paragraph yet, so the character is dropped.
+    fn do_char(&mut self) {
+        let n = self.ex.scan_int();
+        let c = self.ex.char_code(n);
+        if self.mode().is_horizontal() {
+            self.append_char(c);
+        }
+    }
+
+    /// The token a character copied by `\let` stands for.  TeX's scanners
+    /// read through `get_x_token`, which hands them the character command, so
+    /// `\let\x=b` makes `\x` a letter inside `\patterns` too.
+    fn char_token(&self, token: Token) -> Token {
+        match token {
+            Token::Cs(cs) => match self.ex.eqtb().get(cs) {
+                Meaning::CharToken { ch, cat } => Token::Char(ch, cat),
+                _ => token,
+            },
+            other => other,
+        }
+    }
+
+    /// The language `\patterns` and `\hyphenation` work on: set_cur_lang
+    /// maps a value outside 1..=255 to 0 (tex.web:18257).
+    fn cur_lang(&self) -> u8 {
+        match self.ex.eqtb().int_par(IntPar::Language) {
+            n if (1..=255).contains(&n) => n as u8,
+            _ => 0,
+        }
+    }
+
+    /// `\patterns`: enter the patterns of the current language into the trie
+    /// (tex.web:18727).
+    ///
+    /// The scanner reads expanded tokens, so a macro or `\the` contributes its
+    /// characters.  A digit is a value unless the previous character was a
+    /// digit, which is how digit_sensed lets `a12` mean "a, then the letter
+    /// 1" (tex.web:18773).
+    fn do_patterns(&mut self) {
+        let language = self.cur_lang();
+        if !self.scan_left_brace() {
+            return;
+        }
+        let mut letters = [0u8; MAX_PATTERN];
+        let mut values = [0u8; MAX_PATTERN + 1];
+        let mut k = 0;
+        let mut digit_sensed = false;
+        loop {
+            let Some((token, span)) = self.ex.next_expanded_spanned() else {
+                return;
+            };
+            match self.char_token(token) {
+                Token::Char(c, Catcode::Letter | Catcode::Other) => {
+                    if digit_sensed || !c.is_ascii_digit() {
+                        let ch = if c == b'.' {
+                            // The edge of the word (tex.web:18780).
+                            0
+                        } else {
+                            let lc = self.ex.eqtb().code(Code::Lower, c);
+                            if lc == 0 {
+                                self.diag_at(DiagnosticKind::Nonletter, span);
+                            }
+                            lc as u8
+                        };
+                        if k < MAX_PATTERN {
+                            letters[k] = ch;
+                            k += 1;
+                            values[k] = 0;
+                            digit_sensed = false;
+                        }
+                    } else if k < MAX_PATTERN {
+                        values[k] = c - b'0';
+                        digit_sensed = true;
+                    }
+                }
+                // An undefined name is complained about by the expansion and
+                // then skipped (tex.web:7723); this engine stops the run on
+                // one, so the scanner reports it and carries on.
+                Token::Cs(cs) if matches!(self.ex.eqtb().get(cs), Meaning::Undefined) => {
+                    self.diag_at(DiagnosticKind::UndefinedControlSequence, span);
+                }
+                Token::Char(_, Catcode::Space) => {
+                    self.enter_pattern(language, &letters[..k], &values[..=k]);
+                    k = 0;
+                    values[0] = 0;
+                    digit_sensed = false;
+                }
+                Token::Char(_, Catcode::EndGroup) => {
+                    self.enter_pattern(language, &letters[..k], &values[..=k]);
+                    return;
+                }
+                _ => self.diag_at(DiagnosticKind::BadPatterns, span),
+            }
+        }
+    }
+
+    fn enter_pattern(&mut self, language: u8, letters: &[u8], values: &[u8]) {
+        if letters.is_empty() {
+            return;
+        }
+        if let Ok(prelum_hyphen::Inserted::Duplicate) =
+            self.hyphen.insert_pattern(language, letters, values)
+        {
+            self.diag(DiagnosticKind::DuplicatePattern);
+        }
+    }
+
+    /// `\hyphenation`: enter the exception words of the current language
+    /// (tex.web:18265).
+    fn do_hyphenation(&mut self) {
+        let language = self.cur_lang();
+        if !self.scan_left_brace() {
+            return;
+        }
+        let mut word = Vec::new();
+        let mut positions = Vec::new();
+        loop {
+            let Some((token, span)) = self.ex.next_expanded_spanned() else {
+                return;
+            };
+            match self.char_token(token) {
+                Token::Char(c, Catcode::Letter | Catcode::Other) => {
+                    self.hyph_char(c, &mut word, &mut positions);
+                }
+                // A character command is a character: `\?` from `\chardef`
+                // and `\char` followed by a number.
+                Token::Cs(cs) => match self.ex.eqtb().get(cs) {
+                    Meaning::Primitive(Primitive::Char) => {
+                        let n = self.ex.scan_int();
+                        let c = self.ex.char_code(n);
+                        self.hyph_char(c, &mut word, &mut positions);
+                    }
+                    Meaning::Char(c) => self.hyph_char(c, &mut word, &mut positions),
+                    Meaning::Undefined => {
+                        self.diag_at(DiagnosticKind::UndefinedControlSequence, span);
+                    }
+                    _ => self.diag_at(DiagnosticKind::ImproperHyphenation, span),
+                },
+                Token::Char(_, Catcode::Space) => {
+                    self.enter_exception(language, &word, &positions);
+                    word.clear();
+                    positions.clear();
+                }
+                Token::Char(_, Catcode::EndGroup) => {
+                    self.enter_exception(language, &word, &positions);
+                    return;
+                }
+                _ => self.diag_at(DiagnosticKind::ImproperHyphenation, span),
+            }
+        }
+    }
+
+    /// One character of an exception: a hyphen records a position, anything
+    /// else is lowercased and appended (tex.web:18290).
+    fn hyph_char(&mut self, ch: u8, word: &mut Vec<u8>, positions: &mut Vec<u8>) {
+        if ch == b'-' {
+            if word.len() < MAX_PATTERN {
+                positions.push(word.len() as u8);
+            }
+            return;
+        }
+        let lc = self.ex.eqtb().code(Code::Lower, ch);
+        if lc == 0 {
+            self.diag(DiagnosticKind::NotALetter);
+        } else if word.len() < MAX_PATTERN {
+            word.push(lc as u8);
+        }
+    }
+
+    fn enter_exception(&mut self, language: u8, word: &[u8], positions: &[u8]) {
+        // A word of one letter cannot be hyphenated (tex.web:18286).
+        if word.len() > 1 {
+            self.hyphen.insert_exception(language, word, positions);
+        }
     }
 
     /// Scanning lives in the expander, so its diagnostics are its own.  One log
