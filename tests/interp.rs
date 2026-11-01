@@ -1,0 +1,413 @@
+//! The main loop: assignments, conditionals, and the trip.tex frontier.
+//!
+//! Test names follow the obligations in spec/interp.allium: every obligation
+//! id, snake-cased, is a test name here.  tools/check-obligations.py fails when
+//! one is missing.
+//!
+//! TeX's character-constant prefix is written \u{60} in the sources below;
+//! Rust reads that as the character itself.
+
+use prelum_expand::{Interpreter, Meaning, Stop};
+use prelum_input::{BytesSource, Catcode, CatcodeTable, Token};
+
+fn run(src: &str) -> Interpreter {
+    let mut it = Interpreter::new(CatcodeTable::plain());
+    it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    it.run();
+    it
+}
+
+fn text(it: &Interpreter) -> String {
+    it.tokens()
+        .iter()
+        .map(|t| match t {
+            Token::Char(c, _) => char::from(*c),
+            _ => '?',
+        })
+        .collect()
+}
+
+/// The last token that is not the endline space.
+fn last_non_space(it: &Interpreter) -> Option<&Token> {
+    it.tokens()
+        .iter()
+        .rev()
+        .find(|t| **t != Token::Char(b' ', Catcode::Space))
+}
+
+// ----------------------------------------------------------------
+// enum-comparable.StopReason
+// ----------------------------------------------------------------
+
+#[test]
+fn enum_comparable_stop_reason() {
+    assert_eq!(Stop::EndOfInput, Stop::EndOfInput);
+    let it = run("\\fontdimen12\\nullfont=13pt");
+    let stop = it.stop().expect("the run stops");
+    assert_ne!(stop, Stop::EndOfInput);
+    assert_eq!(stop, it.stop().expect("and stays stopped"));
+}
+
+// ----------------------------------------------------------------
+// invariant.Interpreter.ConditionalDepthIsNotNegative
+// ----------------------------------------------------------------
+
+#[test]
+fn invariant_interpreter_conditional_depth_is_not_negative() {
+    let it = run("\\iftrue \\iffalse \\fi \\fi");
+    assert_eq!(it.conditional_depth(), 0);
+
+    // An unmatched \fi is reported and does not go below zero.
+    let it = run("\\fi");
+    assert_eq!(it.conditional_depth(), 0);
+    assert_eq!(it.diagnostics().len(), 1);
+}
+
+// ----------------------------------------------------------------
+// entity-fields.Interpreter
+// ----------------------------------------------------------------
+
+#[test]
+fn entity_fields_interpreter() {
+    let it = run("\\iftrue a\\fi b");
+    assert_eq!(it.stop(), Some(Stop::EndOfInput));
+    assert_eq!(it.conditional_depth(), 0);
+    assert_eq!(it.tokens().len(), 3, "a, b, and the endline space");
+}
+
+// ----------------------------------------------------------------
+// \catcode
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_catcode_assignment_takes_effect() {
+    let it = run("\\catcode\u{60}z=13 z");
+    assert_eq!(it.expander().lexer().catcodes().get(b'z'), Catcode::Active);
+    // The character after the assignment was tokenized with the new table.
+    assert_eq!(
+        last_non_space(&it),
+        Some(&Token::Char(b'z', Catcode::Active))
+    );
+}
+
+#[test]
+fn rule_failure_catcode_assignment_takes_effect_1() {
+    // Only the named character changes.
+    let it = run("\\catcode\u{60}z=13 +");
+    assert_eq!(it.expander().lexer().catcodes().get(b'z'), Catcode::Active);
+    assert_eq!(
+        last_non_space(&it),
+        Some(&Token::Char(b'+', Catcode::Other))
+    );
+}
+
+#[test]
+fn rule_success_catcode_is_restored_by_a_group() {
+    let it = run("{\\catcode\u{60}z=13}z");
+    assert_eq!(it.expander().lexer().catcodes().get(b'z'), Catcode::Letter);
+    assert_eq!(
+        last_non_space(&it),
+        Some(&Token::Char(b'z', Catcode::Letter))
+    );
+}
+
+#[test]
+fn rule_failure_catcode_is_restored_by_a_group_1() {
+    // Outside a group there is nothing to restore.
+    let it = run("\\catcode\u{60}z=13");
+    assert_eq!(it.expander().lexer().catcodes().get(b'z'), Catcode::Active);
+}
+
+#[test]
+fn rule_success_catcode_accepts_a_control_symbol_argument() {
+    // The character constant: \u{60}\@ is 64, and \u{60}\^^@ is 0.
+    let it = run("\\catcode\u{60}\\@=15 \\catcode\u{60}\\^^@=11");
+    assert_eq!(it.expander().lexer().catcodes().get(b'@'), Catcode::Invalid);
+    assert_eq!(it.expander().lexer().catcodes().get(0), Catcode::Letter);
+}
+
+#[test]
+fn rule_failure_catcode_accepts_a_control_symbol_argument_1() {
+    // A multi-character control sequence is not a character constant.
+    let it = run("\\catcode\u{60}\\ab=15");
+    assert_ne!(it.expander().lexer().catcodes().get(b'@'), Catcode::Invalid);
+    assert_eq!(it.diagnostics().len(), 1);
+}
+
+#[test]
+fn rule_success_catcode_can_be_queried_as_a_number() {
+    // The right-hand side of the second assignment is a query.
+    let it = run("\\catcode\u{60}#=6 \\catcode\u{60}U=\\catcode\u{60}#");
+    assert_eq!(
+        it.expander().lexer().catcodes().get(b'U'),
+        Catcode::Parameter
+    );
+}
+
+#[test]
+fn rule_failure_catcode_can_be_queried_as_a_number_1() {
+    // A bare # is not a number, so the assignment does not happen.
+    let it = run("\\catcode\u{60}U=#");
+    assert_eq!(it.expander().lexer().catcodes().get(b'U'), Catcode::Letter);
+    assert_eq!(it.diagnostics().len(), 1);
+}
+
+#[test]
+fn groups_are_recognized_by_catcode() {
+    // A group is a catcode, not a character: with ! and ? made the group
+    // delimiters, the definition between them is local to the group.
+    let it = run("\\catcode`!=1 \\catcode`?=2 \\def\\x{outer}!\\def\\x{inner}?\\x");
+    assert_eq!(text(&it).trim_end(), "outer");
+}
+
+#[test]
+fn definition_bodies_use_brace_catcodes() {
+    // With ! and ? as the brace characters, a body is still a body.
+    let it = run("\\catcode`!=1 \\catcode`?=2 \\def\\x!ab?\\x");
+    assert_eq!(text(&it).trim_end(), "ab");
+}
+
+// ----------------------------------------------------------------
+// \endlinechar
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_endlinechar_is_assignable() {
+    // The endline character is appended when a line is read, so the assignment
+    // shows up on the next line.  -1 means no endline character at all.
+    let it = run("\\endlinechar=-1\nx");
+    assert_eq!(it.expander().lexer().endlinechar(), None);
+    assert_eq!(text(&it), "x");
+}
+
+#[test]
+fn rule_failure_endlinechar_is_assignable_1() {
+    // 32 is a space, so the next line ends with one.
+    let it = run("\\endlinechar=32\nx");
+    assert_eq!(it.expander().lexer().endlinechar(), Some(32));
+    assert_eq!(text(&it), "x ");
+}
+
+// ----------------------------------------------------------------
+// scan_int
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_number_scan_discards_a_trailing_space() {
+    let it = run("\\catcode\u{60}z=13 z");
+    assert_eq!(
+        last_non_space(&it),
+        Some(&Token::Char(b'z', Catcode::Active))
+    );
+}
+
+#[test]
+fn rule_failure_number_scan_discards_a_trailing_space_1() {
+    // Without the space the z is read while the number is being scanned and is
+    // backed up as a letter; the assignment comes too late to affect it.
+    let it = run("\\catcode\u{60}z=13z");
+    assert_eq!(it.expander().lexer().catcodes().get(b'z'), Catcode::Active);
+    assert_eq!(
+        last_non_space(&it),
+        Some(&Token::Char(b'z', Catcode::Letter))
+    );
+}
+
+// ----------------------------------------------------------------
+// conditionals
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_ifx_compares_meanings_not_names() {
+    // Two undefined control sequences are equal.
+    let it = run("\\ifx\\a\\b yes\\else no\\fi");
+    assert_eq!(text(&it).trim_end(), "yes");
+    // A defined one is not.
+    let it = run("\\def\\a{}\\ifx\\a\\b yes\\else no\\fi");
+    assert_eq!(text(&it).trim_end(), "no");
+}
+
+#[test]
+fn rule_failure_ifx_compares_meanings_not_names_1() {
+    // A character and a control sequence are never the same meaning.
+    let it = run("\\ifx a\\a same\\else differ\\fi");
+    assert_eq!(text(&it).trim_end(), "differ");
+}
+
+#[test]
+fn rule_success_ifnum_compares_numbers() {
+    let it = run("\\ifnum 2<3 yes\\else no\\fi");
+    assert_eq!(text(&it).trim_end(), "yes");
+    let it = run("\\ifnum 3<3 yes\\else no\\fi");
+    assert_eq!(text(&it).trim_end(), "no");
+}
+
+#[test]
+fn rule_failure_ifnum_compares_numbers_1() {
+    let it = run("\\ifnum 2>3 a\\else b\\fi");
+    assert_eq!(text(&it).trim_end(), "b");
+}
+
+#[test]
+fn rule_success_nested_conditionals_are_skipped_correctly() {
+    let it = run("\\iffalse a\\iftrue b\\fi c\\else d\\fi");
+    assert_eq!(text(&it).trim_end(), "d");
+}
+
+#[test]
+fn rule_failure_nested_conditionals_are_skipped_correctly_1() {
+    // The inner \else belongs to the inner \if, so it does not end the skip.
+    let it = run("\\iffalse \\iftrue a\\else b\\fi \\else c\\fi");
+    assert_eq!(text(&it).trim_end(), "c");
+}
+
+#[test]
+fn rule_success_else_selects_the_other_branch() {
+    let it = run("\\iftrue a\\else b\\fi");
+    assert_eq!(text(&it).trim_end(), "a");
+    let it = run("\\iffalse a\\else b\\fi");
+    assert_eq!(text(&it).trim_end(), "b");
+}
+
+#[test]
+fn rule_failure_else_selects_the_other_branch_1() {
+    // \else with nothing open is an error, not a branch.
+    let it = run("a\\else b\\fi");
+    assert!(!it.diagnostics().is_empty());
+    assert_eq!(text(&it).trim_end(), "ab");
+}
+
+// ----------------------------------------------------------------
+// the dispatch loop
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_an_unimplemented_primitive_stops_the_run() {
+    let it = run("\\fontdimen12\\nullfont=13pt");
+    match it.stop() {
+        Some(Stop::Unsupported(cs)) => {
+            assert_eq!(it.expander().lexer().interner().name(cs), b"fontdimen");
+        }
+        other => panic!("expected a stop at \\fontdimen, got {other:?}"),
+    }
+}
+
+#[test]
+fn rule_failure_an_unimplemented_primitive_stops_the_run_1() {
+    // An implemented primitive does not stop anything.
+    let it = run("\\relax x");
+    assert_eq!(it.stop(), Some(Stop::EndOfInput));
+    assert_eq!(text(&it).trim_end(), "x");
+}
+
+#[test]
+fn rule_success_character_token_is_recorded() {
+    let it = run("ab");
+    assert_eq!(text(&it), "ab ");
+}
+
+#[test]
+fn rule_failure_character_token_is_recorded_1() {
+    // A primitive is executed, not recorded.
+    let it = run("\\relax");
+    assert!(it.tokens().is_empty());
+}
+
+// ----------------------------------------------------------------
+// definitions (specified in expand.allium, exercised through the loop)
+// ----------------------------------------------------------------
+
+#[test]
+fn definitions_are_executed() {
+    let it = run("\\def\\a{x}\\a");
+    assert_eq!(text(&it).trim_end(), "x");
+    assert_eq!(it.stop(), Some(Stop::EndOfInput));
+}
+
+#[test]
+fn xdef_expands_its_body() {
+    let it = run("\\def\\a{x}\\xdef\\b{\\a}\\b");
+    assert_eq!(text(&it).trim_end(), "x");
+}
+
+// ----------------------------------------------------------------
+// trip.tex
+// ----------------------------------------------------------------
+
+/// Where the engine currently gives up on trip.tex.
+fn trip_path() -> Option<std::path::PathBuf> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../refs/engines/texlive-source/texk/web2c/triptrap/trip.tex");
+    path.exists().then_some(path)
+}
+
+#[test]
+fn trip_reaches_the_font_wall() {
+    let Some(path) = trip_path() else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    let mut it = Interpreter::new(CatcodeTable::plain());
+    it.push_source(Box::new(
+        BytesSource::from_path(&path).expect("trip.tex is readable"),
+    ));
+    let stop = it.run();
+
+    // The first unimplemented primitive, and the line it is on.
+    let Stop::Unsupported(cs) = stop else {
+        panic!("trip.tex ran to the end, which cannot be right yet");
+    };
+    assert_eq!(it.expander().lexer().interner().name(cs), b"fontdimen");
+
+    let lexer = it.expander().lexer();
+    let cat = |c: u8| lexer.catcodes().get(c);
+
+    // Lines 2-5: the braces, the dollar, the alignment tab.
+    assert_eq!(cat(b'{'), Catcode::BeginGroup);
+    assert_eq!(cat(b'}'), Catcode::EndGroup);
+    assert_eq!(cat(b'&'), Catcode::AlignTab);
+    // Line 4: \$ was made active inside a group, so the group must have put
+    // it back.
+    assert_eq!(cat(b'$'), Catcode::MathShift);
+    // Line 8: the \catcode inside the \xdef body must NOT have run.
+    assert_eq!(cat(b'%'), Catcode::Comment);
+
+    // Lines 12-20: the iniTeX branch of the \ifx was taken.
+    assert_eq!(cat(b'#'), Catcode::Parameter);
+    assert_eq!(cat(b'U'), Catcode::Parameter, "U = the catcode of #");
+    assert_eq!(cat(b'^'), Catcode::Superscript);
+    assert_eq!(cat(b'|'), Catcode::Subscript, "line 15: | is catcode 8");
+    assert_eq!(cat(b'~'), Catcode::Ignored);
+    assert_eq!(cat(b'*'), Catcode::Space);
+    assert_eq!(cat(b'E'), Catcode::Other);
+    assert_eq!(cat(b'@'), Catcode::Invalid);
+    assert_eq!(cat(1), Catcode::Subscript, "from ^^A");
+    assert_eq!(cat(0), Catcode::Letter, "from the control symbol ^^@");
+    assert_eq!(cat(127), Catcode::Escape, "from ^^? = badness");
+
+    assert_eq!(it.diagnostics().len(), 0, "no errors before the wall");
+}
+
+#[test]
+fn trip_dol_body_holds_an_active_dollar() {
+    let Some(path) = trip_path() else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    let mut it = Interpreter::new(CatcodeTable::plain());
+    it.push_source(Box::new(
+        BytesSource::from_path(&path).expect("trip.tex is readable"),
+    ));
+    it.run();
+
+    let ex = it.expander_mut();
+    let dol = ex.lexer_mut().interner_mut().intern_multi(b"dol");
+    match ex.eqtb().get(dol) {
+        Meaning::Macro(id) => {
+            let body = &ex.eqtb().macro_(id).body;
+            assert_eq!(body.len(), 1);
+            assert_eq!(body[0].0, Token::Char(b'$', Catcode::Active));
+        }
+        other => panic!("\\dol should be a macro, got {other:?}"),
+    }
+}

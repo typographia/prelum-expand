@@ -28,11 +28,15 @@ fn run(src: &str) -> Run {
             let name = ex.lexer().interner().name(cs).to_vec();
             match name.as_slice() {
                 b"def" => {
-                    ex.define(DefKind::Local);
+                    ex.define(DefKind::Def);
                     continue;
                 }
                 b"gdef" => {
-                    ex.define(DefKind::Global);
+                    ex.define(DefKind::Gdef);
+                    continue;
+                }
+                b"xdef" => {
+                    ex.define(DefKind::Xdef);
                     continue;
                 }
                 b"let" => {
@@ -149,9 +153,12 @@ fn invariant_eqtb_save_depth_is_not_negative() {
     r.ex.begin_group();
     r.ex.eqtb_mut().set(cs, Meaning::Relax, false);
     assert_eq!(r.ex.eqtb().save_depth(), before + 1);
-    assert!(r.ex.end_group());
+    assert!(r.ex.end_group().is_some());
     assert_eq!(r.ex.eqtb().save_depth(), before);
-    assert!(!r.ex.end_group(), "closing a group that was not opened");
+    assert!(
+        r.ex.end_group().is_none(),
+        "closing a group that was not opened"
+    );
     assert_eq!(r.ex.eqtb().depth(), 0);
 }
 
@@ -172,7 +179,7 @@ fn entity_fields_eqtb() {
     r.ex.eqtb_mut().set(cs, Meaning::Relax, false);
     assert_eq!(r.ex.eqtb().get(cs), Meaning::Relax);
     assert!(r.ex.eqtb().save_depth() >= 1);
-    assert!(r.ex.end_group());
+    assert!(r.ex.end_group().is_some());
     assert_eq!(r.ex.eqtb().depth(), 0);
     assert_eq!(r.ex.eqtb().get(cs), Meaning::Undefined);
 }

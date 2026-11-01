@@ -10,14 +10,18 @@
 //! scan a definition, the interpreter decides when one happens.
 
 use crate::diag::{Diagnostic, DiagnosticKind};
-use crate::eqtb::{Eqtb, Macro, MacroId, Meaning, Primitive};
+use crate::eqtb::{Eqtb, Macro, MacroId, Meaning, Primitive, Undo};
 use prelum_input::{Catcode, CatcodeTable, Cs, Lexer, Source, SourceSpan, Spanned, Token};
 
-/// Whether a definition is local to the current group.
+/// Which of the three definition commands was read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DefKind {
-    Local,
-    Global,
+    /// `\\def`: local, body stored unexpanded.
+    Def,
+    /// `\\gdef`: global, body stored unexpanded.
+    Gdef,
+    /// `\\xdef`: global, body expanded as it is scanned.
+    Xdef,
 }
 
 /// Tokens in, expanded tokens out.
@@ -168,9 +172,15 @@ impl Expander {
         self.eqtb.begin_group();
     }
 
-    /// Returns `false` when no group was open.
-    pub fn end_group(&mut self) -> bool {
+    /// Close a group, returning the restorations the caller must apply (the
+    /// catcode table and the endline character live in the tokenizer).
+    pub fn end_group(&mut self) -> Option<Vec<Undo>> {
         self.eqtb.end_group()
+    }
+
+    /// Consume a pending `\\global`.
+    pub fn take_global(&mut self) -> bool {
+        std::mem::take(&mut self.global)
     }
 
     // ------------------------------------------------------------
@@ -301,7 +311,7 @@ impl Expander {
             self.diag(DiagnosticKind::MissingBrace);
             return Vec::new();
         };
-        if token.0 == Token::Char(b'{', Catcode::BeginGroup) {
+        if matches!(token.0, Token::Char(_, Catcode::BeginGroup)) {
             return self.scan_group(long);
         }
         if self.is_par(token.0) && !long {
@@ -318,7 +328,7 @@ impl Expander {
             self.diag(DiagnosticKind::MissingBrace);
             return Vec::new();
         };
-        if first.0 == Token::Char(b'{', Catcode::BeginGroup) {
+        if matches!(first.0, Token::Char(_, Catcode::BeginGroup)) {
             let arg = self.scan_group(long);
             self.match_delimiter(delim);
             return arg;
@@ -337,11 +347,11 @@ impl Expander {
                 return arg;
             };
             match token {
-                Token::Char(b'{', Catcode::BeginGroup) => {
+                Token::Char(_, Catcode::BeginGroup) => {
                     depth += 1;
                     arg.push((token, span));
                 }
-                Token::Char(b'}', Catcode::EndGroup) => {
+                Token::Char(_, Catcode::EndGroup) => {
                     depth -= 1;
                     if depth < 0 {
                         self.diag_at(DiagnosticKind::ExtraBrace, span);
@@ -386,11 +396,11 @@ impl Expander {
         let mut depth = 1;
         while let Some((token, span)) = self.next_spanned() {
             match token {
-                Token::Char(b'{', Catcode::BeginGroup) => {
+                Token::Char(_, Catcode::BeginGroup) => {
                     depth += 1;
                     inner.push((token, span));
                 }
-                Token::Char(b'}', Catcode::EndGroup) => {
+                Token::Char(_, Catcode::EndGroup) => {
                     depth -= 1;
                     if depth == 0 {
                         return inner;
@@ -433,12 +443,13 @@ impl Expander {
     // Assignments
     // ------------------------------------------------------------
 
-    /// `\\def`, `\\gdef`: the primitive has already been read.
+    /// `\\def`, `\\gdef`, `\\xdef`: the primitive has already been read.
     pub fn define(&mut self, kind: DefKind) {
         let global = match kind {
-            DefKind::Global => true,
-            DefKind::Local => std::mem::take(&mut self.global),
+            DefKind::Gdef | DefKind::Xdef => true,
+            DefKind::Def => std::mem::take(&mut self.global),
         };
+        let expand = kind == DefKind::Xdef;
         let long = std::mem::take(&mut self.long);
         let outer = std::mem::take(&mut self.outer);
 
@@ -459,8 +470,8 @@ impl Expander {
                 return;
             };
             match token {
-                Token::Char(b'{', Catcode::BeginGroup) => break,
-                Token::Char(b'#', Catcode::Parameter) => match self.next_spanned() {
+                Token::Char(_, Catcode::BeginGroup) => break,
+                Token::Char(_, Catcode::Parameter) => match self.next_spanned() {
                     Some((Token::Char(d, _), _)) if (b'1'..=b'9').contains(&d) => {
                         if d - b'0' != next_parameter {
                             self.diag_at(DiagnosticKind::IllegalParameter, span);
@@ -474,7 +485,7 @@ impl Expander {
             }
         }
 
-        let body = self.scan_body();
+        let body = self.scan_body(expand);
         let id = self.eqtb.add_macro(Macro {
             param_text,
             body,
@@ -484,26 +495,34 @@ impl Expander {
         self.eqtb.set(cs, Meaning::Macro(id), global);
     }
 
-    fn scan_body(&mut self) -> Vec<Spanned> {
+    /// Scan a macro body.  `expand` is true for `\\xdef`, whose body is
+    /// expanded as it is stored.
+    fn scan_body(&mut self, expand: bool) -> Vec<Spanned> {
         let mut body = Vec::new();
         let mut depth = 1;
-        while let Some((token, span)) = self.next_spanned() {
+        loop {
+            let next = if expand {
+                self.next_expanded().map(|t| (t, self.lexer.span()))
+            } else {
+                self.next_spanned()
+            };
+            let Some((token, span)) = next else { break };
             match token {
-                Token::Char(b'{', Catcode::BeginGroup) => {
+                Token::Char(_, Catcode::BeginGroup) => {
                     depth += 1;
                     body.push((token, span));
                 }
-                Token::Char(b'}', Catcode::EndGroup) => {
+                Token::Char(_, Catcode::EndGroup) => {
                     depth -= 1;
                     if depth == 0 {
                         return body;
                     }
                     body.push((token, span));
                 }
-                Token::Char(b'#', Catcode::Parameter) => match self.next_spanned() {
+                Token::Char(_, Catcode::Parameter) => match self.next_spanned() {
                     // `##` is one literal `#` (`tex.web:12238`).
-                    Some((Token::Char(b'#', Catcode::Parameter), _)) => {
-                        body.push((Token::Char(b'#', Catcode::Parameter), span));
+                    Some((Token::Char(c, Catcode::Parameter), _)) => {
+                        body.push((Token::Char(c, Catcode::Parameter), span));
                     }
                     Some((Token::Char(d, _), _)) if (b'1'..=b'9').contains(&d) => {
                         body.push((Token::Param(d - b'0'), span));

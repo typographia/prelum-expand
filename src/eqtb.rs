@@ -8,7 +8,7 @@
 //! Spec §7.3: slots are dense and numeric, never a name-keyed map, because the
 //! hot path must not hash.
 
-use prelum_input::{Cs, Spanned, Token};
+use prelum_input::{Catcode, Cs, Spanned, Token};
 
 /// What a control sequence means.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -69,10 +69,30 @@ impl Macro {
     }
 }
 
+/// A restoration to perform when a group closes.
+///
+/// Meanings are restored by the eqtb itself, because it owns them.  Catcodes
+/// and the endline character belong to the tokenizer, so they come back to the
+/// caller as a list.  TeX keeps all three in the same array and the same save
+/// stack; this is the same thing with the array split by owner.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Undo {
+    Catcode(u8, Catcode),
+    Endlinechar(Option<u8>),
+}
+
+/// One entry on the save stack.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Save {
+    Meaning(Cs, Meaning),
+    Catcode(u8, Catcode),
+    Endlinechar(Option<u8>),
+}
+
 /// The meanings, the save stack, and the macro arena.
 pub struct Eqtb {
     meanings: Vec<Meaning>,
-    save: Vec<(Cs, Meaning)>,
+    save: Vec<Save>,
     boundaries: Vec<usize>,
     macros: Vec<Macro>,
 }
@@ -111,9 +131,24 @@ impl Eqtb {
             self.meanings.resize(slot + 1, Meaning::Undefined);
         }
         if !global {
-            self.save.push((cs, self.meanings[slot]));
+            self.save.push(Save::Meaning(cs, self.meanings[slot]));
         }
         self.meanings[slot] = meaning;
+    }
+
+    /// Record a `\\catcode` assignment.  The caller writes the table; this only
+    /// remembers the old value so that `end_group` can put it back.
+    pub fn assign_catcode(&mut self, ch: u8, old: Catcode, global: bool) {
+        if !global {
+            self.save.push(Save::Catcode(ch, old));
+        }
+    }
+
+    /// Record an `\\endlinechar` assignment.
+    pub fn assign_endlinechar(&mut self, old: Option<u8>, global: bool) {
+        if !global {
+            self.save.push(Save::Endlinechar(old));
+        }
     }
 
     /// Open a group: everything assigned from now on is undone by `end_group`.
@@ -121,19 +156,24 @@ impl Eqtb {
         self.boundaries.push(self.save.len());
     }
 
-    /// Close a group.  Returns `false` if no group was open.
-    pub fn end_group(&mut self) -> bool {
-        let Some(boundary) = self.boundaries.pop() else {
-            return false;
-        };
+    /// Close a group.  Returns the restorations the caller must apply, or
+    /// `None` if no group was open.
+    pub fn end_group(&mut self) -> Option<Vec<Undo>> {
+        let boundary = self.boundaries.pop()?;
+        let mut undos = Vec::new();
         while self.save.len() > boundary {
-            let (cs, old) = self.save.pop().expect("length checked");
-            let slot = cs.index() as usize;
-            if slot < self.meanings.len() {
-                self.meanings[slot] = old;
+            match self.save.pop().expect("length checked") {
+                Save::Meaning(cs, old) => {
+                    let slot = cs.index() as usize;
+                    if slot < self.meanings.len() {
+                        self.meanings[slot] = old;
+                    }
+                }
+                Save::Catcode(ch, old) => undos.push(Undo::Catcode(ch, old)),
+                Save::Endlinechar(old) => undos.push(Undo::Endlinechar(old)),
             }
         }
-        true
+        Some(undos)
     }
 
     /// How many groups are open.

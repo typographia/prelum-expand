@@ -37,6 +37,13 @@ pub enum DiagnosticKind {
     /// itself.  TeX runs out of memory instead of reporting; this is a guard,
     /// not a behaviour to match.
     ExpansionLimit,
+    /// A number was required and the next token was not one.
+    MissingNumber,
+    /// `\\else` or `\\fi` with no conditional open, or a conditional that
+    /// ran to the end of the input.
+    UnbalancedConditional,
+    /// `\\catcode` outside 0..=15.
+    InvalidCatcode(i32),
 }
 
 /// A diagnostic and where it happened.
@@ -60,6 +67,9 @@ impl std::fmt::Display for DiagnosticKind {
             Self::MissingToken => write!(f, "Missing token inserted"),
             Self::NotACharacter(t) => write!(f, "Missing character inserted, found {t:?}"),
             Self::ExpansionLimit => write!(f, "Expansion limit exceeded"),
+            Self::MissingNumber => write!(f, "Missing number, treated as zero"),
+            Self::UnbalancedConditional => write!(f, "Unbalanced conditional"),
+            Self::InvalidCatcode(n) => write!(f, "Invalid code ({n}) for a category code"),
         }
     }
 }
