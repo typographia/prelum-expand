@@ -686,19 +686,17 @@ fn trip_reaches_the_setbox_wall() {
         assert_eq!(it.expander().eqtb().math_font(size, 2), smalltrip);
     }
 
-    // Line 29's \show prints the mode primitive, and line 30's
-    // \showthe\font prints the font line 23 selected.  The last two are the
-    // failed \showthe calls on the same line: there is no value to print, so
-    // each is an empty line until the page builder exists.
+    // Line 29's \show prints the mode primitive.  Line 30 prints the font
+    // line 23 selected, then the empty page's shrink and goal.
     assert_eq!(
         it.transcript(),
-        "\n> \\errorstopmode=\\errorstopmode.\n> \\trip .\n> .\n> .\n"
+        "\n> \\errorstopmode=\\errorstopmode.\n> \\trip .\n> 0.0pt.\n> 16383.99998pt.\n"
     );
 
     // Every diagnostic before the wall is one trip.tex asks for: two
-    // out-of-range codes on line 26, the zero a bare \countdef inserts on
-    // line 29, and the two page values line 30 reads that L1 does not have
-    // yet.  \showthe\font on the same line works, so it is not here.
+    // out-of-range codes on line 26 and the zero a bare \countdef inserts on
+    // line 29.  Nothing else reports, so the run agrees with TeX through
+    // line 32.
     let kinds: Vec<String> = it
         .diagnostics()
         .iter()
@@ -711,8 +709,6 @@ fn trip_reaches_the_setbox_wall() {
             "Bad mathchar (32768)",
             "Missing number, treated as zero",
             "Bad register code (256)",
-            "You can't use that after \\the",
-            "You can't use that after \\the",
         ]
     );
 }

@@ -127,6 +127,16 @@ pub enum Primitive {
     // scan_something_internal (tex.web:8431).  It is read by \the and
     // \number, and cannot be assigned.
     Inputlineno,
+    // The eight page quantities (set_page_dimen, tex.web:19240).  There is no
+    // page builder, so the page is empty and they have its initial values.
+    Pagegoal,
+    Pagetotal,
+    Pagestretch,
+    Pagefilstretch,
+    Pagefillstretch,
+    Pagefilllstretch,
+    Pageshrink,
+    Pagedepth,
     // A paragraph break.  The tokenizer owns the control sequence; the meaning
     // exists so that \show and \ifx see it.
     Par,
@@ -209,6 +219,14 @@ impl Primitive {
         Self::Uppercase,
         Self::Lowercase,
         Self::Inputlineno,
+        Self::Pagegoal,
+        Self::Pagetotal,
+        Self::Pagestretch,
+        Self::Pagefilstretch,
+        Self::Pagefillstretch,
+        Self::Pagefilllstretch,
+        Self::Pageshrink,
+        Self::Pagedepth,
         Self::Par,
         Self::If,
         Self::Ifcat,
@@ -289,6 +307,14 @@ impl Primitive {
             Self::Uppercase => b"uppercase",
             Self::Lowercase => b"lowercase",
             Self::Inputlineno => b"inputlineno",
+            Self::Pagegoal => b"pagegoal",
+            Self::Pagetotal => b"pagetotal",
+            Self::Pagestretch => b"pagestretch",
+            Self::Pagefilstretch => b"pagefilstretch",
+            Self::Pagefillstretch => b"pagefillstretch",
+            Self::Pagefilllstretch => b"pagefilllstretch",
+            Self::Pageshrink => b"pageshrink",
+            Self::Pagedepth => b"pagedepth",
             Self::Par => b"par",
             Self::If => b"if",
             Self::Ifcat => b"ifcat",
@@ -315,6 +341,23 @@ impl Primitive {
             Self::Textfont => Some(MathSize::Text),
             Self::Scriptfont => Some(MathSize::Script),
             Self::Scriptscriptfont => Some(MathSize::ScriptScript),
+            _ => None,
+        }
+    }
+
+    /// The index of the `page_so_far` entry a page quantity reads, if it is
+    /// one (`tex.web:19258`).
+    #[must_use]
+    pub const fn page_dimen(self) -> Option<usize> {
+        match self {
+            Self::Pagegoal => Some(0),
+            Self::Pagetotal => Some(1),
+            Self::Pagestretch => Some(2),
+            Self::Pagefilstretch => Some(3),
+            Self::Pagefillstretch => Some(4),
+            Self::Pagefilllstretch => Some(5),
+            Self::Pageshrink => Some(6),
+            Self::Pagedepth => Some(7),
             _ => None,
         }
     }

@@ -503,6 +503,16 @@ impl Interpreter {
             Primitive::Showthe => self.do_showthe(),
             Primitive::Uppercase => self.ex.shift_case(true),
             Primitive::Lowercase => self.ex.shift_case(false),
+            // The page quantities are reads here; assigning one is page
+            // builder state, so using one as a command stops the run.
+            Primitive::Pagegoal
+            | Primitive::Pagetotal
+            | Primitive::Pagestretch
+            | Primitive::Pagefilstretch
+            | Primitive::Pagefillstretch
+            | Primitive::Pagefilllstretch
+            | Primitive::Pageshrink
+            | Primitive::Pagedepth => return false,
             // A paragraph break with no paragraph builder: nothing observable.
             Primitive::Par => {}
             // A `last_item` used as a command is not an assignment.

@@ -1688,6 +1688,17 @@ impl Expander {
                 }
                 Value::Tokens(self.eqtb.toks(i).to_vec())
             }
+            // set_page_dimen (tex.web:8497): on an empty page the goal is
+            // max_dimen and every other page quantity is zero.
+            Meaning::Primitive(p) if p.page_dimen().is_some() => {
+                let which = p.page_dimen().expect("the guard checked");
+                let v = if which == 0 { MAX_DIMEN } else { 0 };
+                if level == Level::Int {
+                    Value::Int(v)
+                } else {
+                    Value::Dimen(v)
+                }
+            }
             // `\the\font` is ident_val: the identifier of the current font.
             Meaning::Primitive(Primitive::Font) => {
                 if level != Level::Tok {
