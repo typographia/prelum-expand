@@ -31,11 +31,136 @@ pub enum Meaning {
     Font(u16),
 }
 
-/// The primitives whose behaviour lives in the expander rather than the driver.
+/// A primitive.
+///
+/// TeX enters every primitive into the eqtb when it starts (`primitive`,
+/// `tex.web:12480`), so `\\let`, `\\ifx` and `\\show` all see one meaning per
+/// name.  This enum is that meaning: `\\let\\x=\\count` copies a value, not a
+/// name, and `\\ifx\\count\\dimen` is false because the two values differ.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Primitive {
+    // Expansion: acted on by `Expander::next_expanded`.
     Expandafter,
     Csname,
+    The,
+    Number,
+    // Assignments and definitions.
+    Catcode,
+    Endlinechar,
+    Defaulthyphenchar,
+    Defaultskewchar,
+    Badness,
+    Def,
+    Gdef,
+    Xdef,
+    Let,
+    Global,
+    Long,
+    Outer,
+    Begingroup,
+    Endgroup,
+    Count,
+    Dimen,
+    Countdef,
+    Dimendef,
+    Fontdimen,
+    Immediate,
+    // A paragraph break.  The tokenizer owns the control sequence; the meaning
+    // exists so that \show and \ifx see it.
+    Par,
+    // Conditionals.
+    Ifx,
+    Ifnum,
+    Iftrue,
+    Iffalse,
+    Else,
+    Fi,
+    // Diagnostics.
+    Message,
+    Show,
+    Showthe,
+}
+
+impl Primitive {
+    /// Every primitive this engine binds, in the order it binds them.
+    pub const ALL: &'static [Self] = &[
+        Self::Expandafter,
+        Self::Csname,
+        Self::The,
+        Self::Number,
+        Self::Catcode,
+        Self::Endlinechar,
+        Self::Defaulthyphenchar,
+        Self::Defaultskewchar,
+        Self::Badness,
+        Self::Def,
+        Self::Gdef,
+        Self::Xdef,
+        Self::Let,
+        Self::Global,
+        Self::Long,
+        Self::Outer,
+        Self::Begingroup,
+        Self::Endgroup,
+        Self::Count,
+        Self::Dimen,
+        Self::Countdef,
+        Self::Dimendef,
+        Self::Fontdimen,
+        Self::Immediate,
+        Self::Par,
+        Self::Ifx,
+        Self::Ifnum,
+        Self::Iftrue,
+        Self::Iffalse,
+        Self::Else,
+        Self::Fi,
+        Self::Message,
+        Self::Show,
+        Self::Showthe,
+    ];
+
+    /// The name the primitive is bound to, which is also the name TeX prints
+    /// for it (`print_cmd_chr`).
+    #[must_use]
+    pub const fn name(self) -> &'static [u8] {
+        match self {
+            Self::Expandafter => b"expandafter",
+            Self::Csname => b"csname",
+            Self::The => b"the",
+            Self::Number => b"number",
+            Self::Catcode => b"catcode",
+            Self::Endlinechar => b"endlinechar",
+            Self::Defaulthyphenchar => b"defaulthyphenchar",
+            Self::Defaultskewchar => b"defaultskewchar",
+            Self::Badness => b"badness",
+            Self::Def => b"def",
+            Self::Gdef => b"gdef",
+            Self::Xdef => b"xdef",
+            Self::Let => b"let",
+            Self::Global => b"global",
+            Self::Long => b"long",
+            Self::Outer => b"outer",
+            Self::Begingroup => b"begingroup",
+            Self::Endgroup => b"endgroup",
+            Self::Count => b"count",
+            Self::Dimen => b"dimen",
+            Self::Countdef => b"countdef",
+            Self::Dimendef => b"dimendef",
+            Self::Fontdimen => b"fontdimen",
+            Self::Immediate => b"immediate",
+            Self::Par => b"par",
+            Self::Ifx => b"ifx",
+            Self::Ifnum => b"ifnum",
+            Self::Iftrue => b"iftrue",
+            Self::Iffalse => b"iffalse",
+            Self::Else => b"else",
+            Self::Fi => b"fi",
+            Self::Message => b"message",
+            Self::Show => b"show",
+            Self::Showthe => b"showthe",
+        }
+    }
 }
 
 /// An index into the macro arena.
@@ -89,6 +214,32 @@ pub enum Undo {
     Endlinechar(Option<u8>),
 }
 
+/// An integer parameter: the `int_par` region of the eqtb, which unlike a
+/// register has a fixed, named slot (`tex.web:5029`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IntPar {
+    /// `\\badness`: the badness of the last paragraph line.
+    Badness,
+    /// `\\defaulthyphenchar`: the `\\hyphenchar` a new font gets.
+    DefaultHyphenchar,
+    /// `\\defaultskewchar`: the `\\skewchar` a new font gets.
+    DefaultSkewchar,
+}
+
+impl IntPar {
+    /// The slot in the parameter array.
+    const fn index(self) -> usize {
+        match self {
+            Self::Badness => 0,
+            Self::DefaultHyphenchar => 1,
+            Self::DefaultSkewchar => 2,
+        }
+    }
+}
+
+/// How many integer parameters exist.
+pub const INT_PARS: usize = 3;
+
 /// One entry on the save stack.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Save {
@@ -97,6 +248,7 @@ enum Save {
     Endlinechar(Option<u8>),
     Count(u16, i32),
     Dimen(u16, i32),
+    IntPar(IntPar, i32),
 }
 
 /// How many registers of each kind exist (`tex.web:4091`).
@@ -144,6 +296,7 @@ pub struct Eqtb {
     macros: Vec<Macro>,
     counts: [i32; REGISTERS],
     dimens: [i32; REGISTERS],
+    int_pars: [i32; INT_PARS],
     fonts: Vec<Font>,
 }
 
@@ -163,6 +316,7 @@ impl Eqtb {
             macros: Vec::new(),
             counts: [0; REGISTERS],
             dimens: [0; REGISTERS],
+            int_pars: [0; INT_PARS],
             // Font 0 is the null font, which exists before any ont runs.
             fonts: vec![Font::null()],
         }
@@ -244,6 +398,26 @@ impl Eqtb {
         self.dimens[slot] = value;
     }
 
+    /// The value of an integer parameter.
+    ///
+    /// # Panics
+    ///
+    /// Only if the slot arithmetic is wrong, which `index` prevents.
+    #[must_use]
+    pub fn int_par(&self, p: IntPar) -> i32 {
+        self.int_pars[p.index()]
+    }
+
+    /// Assign an integer parameter.  Unlike a font parameter this *is* on the
+    /// save stack, because TeX keeps it in the eqtb's `int_par` region.
+    pub fn set_int_par(&mut self, p: IntPar, value: i32, global: bool) {
+        let slot = p.index();
+        if !global {
+            self.save.push(Save::IntPar(p, self.int_pars[slot]));
+        }
+        self.int_pars[slot] = value;
+    }
+
     /// Open a group: everything assigned from now on is undone by `end_group`.
     pub fn begin_group(&mut self) {
         self.boundaries.push(self.save.len());
@@ -266,6 +440,7 @@ impl Eqtb {
                 Save::Endlinechar(old) => undos.push(Undo::Endlinechar(old)),
                 Save::Count(i, old) => self.counts[usize::from(i)] = old,
                 Save::Dimen(i, old) => self.dimens[usize::from(i)] = old,
+                Save::IntPar(p, old) => self.int_pars[p.index()] = old,
             }
         }
         Some(undos)

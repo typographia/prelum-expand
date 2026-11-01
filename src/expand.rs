@@ -10,7 +10,8 @@
 //! scan a definition, the interpreter decides when one happens.
 
 use crate::diag::{Diagnostic, DiagnosticKind};
-use crate::eqtb::{Eqtb, Macro, MacroId, Meaning, Primitive, Undo};
+use crate::eqtb::{Eqtb, IntPar, Macro, MacroId, Meaning, Primitive, Undo, REGISTERS};
+use crate::print::{print_int, print_scaled};
 use prelum_input::{Catcode, CatcodeTable, Cs, Lexer, Source, SourceSpan, Spanned, Token};
 
 /// Which of the three definition commands was read.
@@ -22,6 +23,35 @@ pub enum DefKind {
     Gdef,
     /// `\\xdef`: global, body expanded as it is scanned.
     Xdef,
+}
+
+/// What an internal quantity turned out to be: the `cur_val`/`cur_val_level`
+/// pair of `tex.web:8296`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Value {
+    /// An integer: a count, `\\catcode`, `\\badness`, ...
+    Int(i32),
+    /// A dimension, in scaled points.
+    Dimen(i32),
+    /// A font identifier.  Only `\\the` may produce one.
+    Ident(Cs),
+}
+
+/// The highest kind of quantity a scanner may return (`tex.web:8305`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Level {
+    Int,
+    Dimen,
+    Tok,
+}
+
+/// The unit at the end of a dimension.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Unit {
+    /// `sp`: the number is already in scaled points, and any fraction is lost.
+    Sp,
+    /// A conversion ratio: so many scaled points per unit, as num/denom.
+    Ratio(i64, i64),
 }
 
 /// Tokens in, expanded tokens out.
@@ -36,6 +66,9 @@ pub struct Expander {
     /// A pending `\\outer`.
     outer: bool,
     endcsname: Cs,
+    /// Whether the last `scan_int` ended by dropping a space (`tex.web:8770`).
+    /// `scan_dimen` needs it: a space ends a number, so no point may follow.
+    int_ended_on_space: bool,
     /// Expansions performed since the last token was returned.  TeX has no such
     /// limit — it runs until memory is exhausted — but a self-reproducing macro
     /// must not hang the process.
@@ -50,11 +83,11 @@ impl Expander {
     pub fn new(catcodes: CatcodeTable) -> Self {
         let mut lexer = Lexer::new(catcodes);
         let mut eqtb = Eqtb::new();
-        for (name, primitive) in [
-            (&b"expandafter"[..], Primitive::Expandafter),
-            (&b"csname"[..], Primitive::Csname),
-        ] {
-            let cs = lexer.interner_mut().intern_multi(name);
+        // Every primitive is a meaning in the eqtb, as in TeX
+        // (`primitive`, `tex.web:12480`), so `\\let` copies behaviour rather
+        // than a name.
+        for &primitive in Primitive::ALL {
+            let cs = lexer.interner_mut().intern_multi(primitive.name());
             eqtb.set(cs, Meaning::Primitive(primitive), true);
         }
         // `\\relax` is always defined, and it is what `\\csname` gives an
@@ -70,6 +103,7 @@ impl Expander {
             long: false,
             outer: false,
             endcsname,
+            int_ended_on_space: false,
             budget: EXPANSION_BUDGET,
         }
     }
@@ -132,6 +166,8 @@ impl Expander {
                 Meaning::Macro(id) => self.call(id),
                 Meaning::Primitive(Primitive::Expandafter) => self.expandafter(),
                 Meaning::Primitive(Primitive::Csname) => self.csname(),
+                Meaning::Primitive(Primitive::The) => self.ins_the_toks(),
+                Meaning::Primitive(Primitive::Number) => self.number(),
                 _ => return Some(token),
             }
             if self.budget == 0 {
@@ -317,7 +353,7 @@ impl Expander {
         args
     }
 
-    fn next_nonspace(&mut self) -> Option<Spanned> {
+    pub fn next_nonspace(&mut self) -> Option<Spanned> {
         loop {
             let token = self.next_spanned()?;
             if token.0 == Token::Char(b' ', Catcode::Space) {
@@ -459,6 +495,511 @@ impl Expander {
 
     fn is_par(&self, token: Token) -> bool {
         token == Token::Cs(self.lexer.par_cs())
+    }
+
+    // ------------------------------------------------------------
+    // Scanning
+    // ------------------------------------------------------------
+
+    /// The next token after expansion, spaces skipped: the
+    /// `@<Get the next non-blank non-call token@>` of `tex.web:8220`, which is
+    /// what every scanner starts with.  It expands, so `\\count\\n\\endcsname`
+    /// and `\\count\\the\\other` both work.
+    pub fn next_expanded_nonspace(&mut self) -> Option<Spanned> {
+        loop {
+            let token = self.next_expanded()?;
+            if token == Token::Char(b' ', Catcode::Space) {
+                continue;
+            }
+            return Some((token, self.lexer.span()));
+        }
+    }
+
+    /// The next token after expansion, spaces kept.  The digit loop of
+    /// `scan_int` must see the space that ends a number.
+    pub fn next_expanded_spanned(&mut self) -> Option<Spanned> {
+        self.next_expanded().map(|t| (t, self.lexer.span()))
+    }
+
+    /// `scan_int` (`tex.web:8707`).  An error yields zero: TeX reports the
+    /// error and continues with 0 (`tex.web:8803`), which is what makes
+    /// `\\countdef\\countz` with no number mean `\\count0`.
+    pub fn scan_int(&mut self) -> i32 {
+        self.scan_int_opt().unwrap_or(0)
+    }
+
+    /// `scan_int`, distinguishing a missing number from a scanned zero.
+    fn scan_int_opt(&mut self) -> Option<i32> {
+        self.int_ended_on_space = false;
+        let (mut token, mut span) = self.next_expanded_nonspace()?;
+        let mut sign = 1i32;
+        while let Token::Char(b'-' | b'+', Catcode::Other) = token {
+            if token == Token::Char(b'-', Catcode::Other) {
+                sign = -sign;
+            }
+            let next = self.next_expanded_nonspace()?;
+            token = next.0;
+            span = next.1;
+        }
+        match token {
+            // A character constant: `\\a` and `\\^^@` are the characters they
+            // name (`scan_char_num`, `tex.web:8629`).
+            Token::Char(b'`', _) => {
+                let (t, _) = self.next_expanded_nonspace()?;
+                let code = match t {
+                    Token::Char(c, _) => c,
+                    Token::Cs(cs) => match self.single_char(cs) {
+                        Some(c) => c,
+                        None => {
+                            self.diag(DiagnosticKind::MissingNumber);
+                            return None;
+                        }
+                    },
+                    _ => {
+                        self.diag(DiagnosticKind::MissingNumber);
+                        return None;
+                    }
+                };
+                Some(sign * i32::from(code))
+            }
+            Token::Char(c, _) if c.is_ascii_digit() => {
+                let mut n = i32::from(c - b'0');
+                // The terminator is read once and then either backed up or, if
+                // it is a space, dropped (`tex.web:8770`).  Dropping matters:
+                // in `\\catcode`z=13 z` the space ends the number, so the
+                // following z is digested *after* the assignment and is
+                // therefore active.  Backing the space up would leave the
+                // tokenizer in mid_line and the z would keep its old catcode.
+                while let Some((t, sp)) = self.next_expanded_spanned() {
+                    match t {
+                        Token::Char(d, _) if d.is_ascii_digit() => {
+                            n = n.saturating_mul(10).saturating_add(i32::from(d - b'0'));
+                        }
+                        Token::Char(b' ', Catcode::Space) => {
+                            self.int_ended_on_space = true;
+                            break;
+                        }
+                        _ => {
+                            self.push_back((t, sp));
+                            break;
+                        }
+                    }
+                }
+                Some(sign * n)
+            }
+            _ => match self.internal_of(token, span, Level::Int) {
+                Some(Value::Int(v) | Value::Dimen(v)) => Some(sign * v),
+                // A font is not a number, and `internal_of` has already said so
+                // and put the token back; anything else is not an internal at
+                // all, so the token goes back and the number is missing.
+                Some(Value::Ident(_)) => None,
+                None => {
+                    self.push_back((token, span));
+                    self.diag_at(DiagnosticKind::MissingNumber, span);
+                    None
+                }
+            },
+        }
+    }
+
+    /// `scan_dimen` (`tex.web:8843`): a decimal number and a unit, or an
+    /// internal dimension.  mu, fil and true are not modelled: they need muglue
+    /// and the magnification ratio.
+    pub fn scan_dimen(&mut self) -> i32 {
+        let Some((mut token, mut span)) = self.next_expanded_nonspace() else {
+            self.diag(DiagnosticKind::MissingNumber);
+            return 0;
+        };
+        let mut negative = false;
+        while let Token::Char(b'-' | b'+', Catcode::Other) = token {
+            if token == Token::Char(b'-', Catcode::Other) {
+                negative = !negative;
+            }
+            let Some(next) = self.next_expanded_nonspace() else {
+                self.diag(DiagnosticKind::MissingNumber);
+                return 0;
+            };
+            token = next.0;
+            span = next.1;
+        }
+
+        // An internal dimension: a register, or `\\fontdimen`.  A count is
+        // allowed too, and means that many scaled points.
+        match self.internal_of(token, span, Level::Dimen) {
+            Some(Value::Int(v) | Value::Dimen(v)) => return apply_sign(v, negative),
+            Some(Value::Ident(_)) | None => {}
+        }
+        self.push_back((token, span));
+
+        // The integer part, then an optional fraction.  A space ends the
+        // number for good: scan_int drops it, so no point may follow.
+        let mut cur_val = i64::from(self.scan_int());
+        let mut f = 0i64;
+        if !self.int_ended_on_space {
+            if let Some((t, sp)) = self.next_expanded_spanned() {
+                if t == Token::Char(b'.', Catcode::Other) {
+                    f = self.scan_fraction();
+                } else {
+                    self.push_back((t, sp));
+                }
+            }
+        }
+
+        // Units.  pt needs no conversion, sp discards the fraction.
+        let v = match self.scan_unit() {
+            Unit::Sp => cur_val,
+            Unit::Ratio(num, denom) => {
+                let (q, r) = xn_over_d(cur_val, num, denom);
+                cur_val = q;
+                f = (num * f + UNITY * r) / denom;
+                cur_val += f / UNITY;
+                f %= UNITY;
+                cur_val * UNITY + f
+            }
+        };
+        if v > i64::from(MAX_DIMEN) {
+            self.diag(DiagnosticKind::DimensionTooLarge);
+            return apply_sign(MAX_DIMEN, negative);
+        }
+        apply_sign(v as i32, negative)
+    }
+
+    /// The digits after the decimal point (`tex.web:8896`), as a fraction in
+    /// 0..65536.
+    fn scan_fraction(&mut self) -> i64 {
+        let mut digits = Vec::new();
+        while let Some((t, sp)) = self.next_expanded_spanned() {
+            match t {
+                Token::Char(d, _) if d.is_ascii_digit() => {
+                    if digits.len() < 17 {
+                        digits.push(d - b'0');
+                    }
+                }
+                Token::Char(b' ', Catcode::Space) => break,
+                _ => {
+                    self.push_back((t, sp));
+                    break;
+                }
+            }
+        }
+        round_decimals(&digits)
+    }
+
+    /// The unit after a dimension (`tex.web:9013`).
+    fn scan_unit(&mut self) -> Unit {
+        for (kw, ratio) in [
+            (&b"pt"[..], (1, 1)),
+            (&b"in"[..], (7227, 100)),
+            (&b"pc"[..], (12, 1)),
+            (&b"cm"[..], (7227, 254)),
+            (&b"mm"[..], (7227, 2540)),
+            (&b"bp"[..], (7227, 7200)),
+            (&b"dd"[..], (1238, 1157)),
+            (&b"cc"[..], (14856, 1157)),
+        ] {
+            if self.scan_keyword(kw) {
+                return Unit::Ratio(ratio.0, ratio.1);
+            }
+        }
+        if self.scan_keyword(b"sp") {
+            return Unit::Sp;
+        }
+        self.diag(DiagnosticKind::IllegalUnit);
+        Unit::Ratio(1, 1)
+    }
+
+    /// scan_keyword (`tex.web:10903`): match a keyword made of letters,
+    /// case-insensitively, and put it back if it does not match.
+    fn scan_keyword(&mut self, kw: &[u8]) -> bool {
+        let mut read: Vec<(u8, SourceSpan)> = Vec::with_capacity(kw.len());
+        for _ in 0..kw.len() {
+            let Some((t, sp)) = self.next_spanned() else {
+                break;
+            };
+            match t {
+                Token::Char(c, Catcode::Letter) => read.push((c, sp)),
+                _ => {
+                    self.push_back((t, sp));
+                    break;
+                }
+            }
+        }
+        let matched = read.len() == kw.len()
+            && read
+                .iter()
+                .zip(kw)
+                .all(|((c, _), k)| c.to_ascii_lowercase() == *k);
+        if matched {
+            return true;
+        }
+        let back = read
+            .into_iter()
+            .map(|(c, sp)| (Token::Char(c, Catcode::Letter), sp))
+            .collect();
+        self.push_back_all(back);
+        false
+    }
+
+    /// `scan_eight_bit_int` (`tex.web:8618`): a register number.  Out of
+    /// range is reported and becomes zero, as in TeX.
+    pub fn scan_register(&mut self) -> u16 {
+        let n = self.scan_int();
+        if !(0..REGISTERS as i32).contains(&n) {
+            self.diag(DiagnosticKind::BadRegisterCode(n));
+            return 0;
+        }
+        n as u16
+    }
+
+    /// `scan_font_ident` (`tex.web:11210`): a control sequence whose meaning
+    /// is a font.  Anything else is reported, put back, and becomes the null
+    /// font.
+    pub fn scan_font_ident(&mut self) -> u16 {
+        let Some((token, span)) = self.next_expanded_nonspace() else {
+            self.diag(DiagnosticKind::MissingFontIdentifier);
+            return 0;
+        };
+        if let Token::Cs(cs) = token {
+            if let Meaning::Font(f) = self.eqtb.get(cs) {
+                return f;
+            }
+        }
+        self.push_back((token, span));
+        self.diag_at(DiagnosticKind::MissingFontIdentifier, span);
+        0
+    }
+
+    /// `find_font_dimen` (`tex.web:11254`): the font and the parameter slot a
+    /// `\\fontdimen` operand names.
+    ///
+    /// `None` is TeX's dummy slot: the parameter is out of range and has been
+    /// reported.  Only the last font loaded may be given more parameters;
+    /// every other font reports how many it has.  The growth happens even when
+    /// the caller only reads, because `find_font_dimen` does not know.
+    pub fn find_font_dimen(&mut self) -> Option<(u16, usize)> {
+        let n = self.scan_int();
+        let f = self.scan_font_ident();
+        let count = self.eqtb.font(f).params.len();
+        let is_last = usize::from(f) + 1 == self.eqtb.font_count();
+        if n <= 0 || (n as usize > count && !is_last) {
+            let name = String::from_utf8_lossy(&self.eqtb.font(f).name).into_owned();
+            self.diag(DiagnosticKind::FontDimenOutOfRange {
+                name,
+                params: count,
+            });
+            return None;
+        }
+        if n as usize > count {
+            self.eqtb.font_mut(f).params.resize(n as usize, 0);
+        }
+        Some((f, n as usize - 1))
+    }
+
+    /// A character code: `scan_char_num` (`tex.web:8629`).  Out of range is
+    /// reported and becomes zero, as in TeX.
+    pub fn char_code(&mut self, n: i32) -> u8 {
+        if !(0..=255).contains(&n) {
+            self.diag(DiagnosticKind::BadCharacterCode(n));
+            return 0;
+        }
+        n as u8
+    }
+
+    /// The character code of a single-character control sequence: what
+    /// `\\catcode`\\@` and `\\catcode`\\^^@` ask for.
+    fn single_char(&self, cs: Cs) -> Option<u8> {
+        match self.lexer.interner().name(cs) {
+            [c] => Some(*c),
+            _ => None,
+        }
+    }
+
+    // ------------------------------------------------------------
+    // Internal quantities
+    // ------------------------------------------------------------
+
+    /// The highest kind of quantity `scan_something_internal` may return
+    /// (`tex.web:8305`).
+    fn internal_of(&mut self, token: Token, span: SourceSpan, level: Level) -> Option<Value> {
+        let Token::Cs(cs) = token else {
+            return None;
+        };
+        let value = match self.eqtb.get(cs) {
+            Meaning::Count(i) => Value::Int(self.eqtb.count(i)),
+            Meaning::Dimen(i) => {
+                let v = self.eqtb.dimen(i);
+                if level == Level::Int {
+                    Value::Int(v)
+                } else {
+                    Value::Dimen(v)
+                }
+            }
+            Meaning::Font(_) => {
+                if level == Level::Tok {
+                    return Some(Value::Ident(cs));
+                }
+                // "Fetch a token list or font identifier, provided that
+                // level=tok_val" (`tex.web:8366`): a font is not a number, so
+                // TeX backs the token up and reports a missing number.
+                self.push_back((token, span));
+                self.diag_at(DiagnosticKind::MissingNumber, span);
+                return Some(Value::Int(0));
+            }
+            Meaning::Primitive(p) => self.primitive_value(p, level)?,
+            Meaning::Undefined | Meaning::Relax | Meaning::Macro(_) => return None,
+        };
+        Some(value)
+    }
+
+    /// The primitive half of `scan_something_internal`'s case statement.
+    fn primitive_value(&mut self, p: Primitive, level: Level) -> Option<Value> {
+        let value = match p {
+            Primitive::Count => {
+                let i = self.scan_register();
+                Value::Int(self.eqtb.count(i))
+            }
+            Primitive::Dimen => {
+                let i = self.scan_register();
+                let v = self.eqtb.dimen(i);
+                if level == Level::Int {
+                    Value::Int(v)
+                } else {
+                    Value::Dimen(v)
+                }
+            }
+            Primitive::Catcode => {
+                let n = self.scan_int();
+                let ch = self.char_code(n);
+                Value::Int(i32::from(self.lexer.catcodes().get(ch).as_u8()))
+            }
+            Primitive::Badness => Value::Int(self.eqtb.int_par(IntPar::Badness)),
+            Primitive::Defaulthyphenchar => {
+                Value::Int(self.eqtb.int_par(IntPar::DefaultHyphenchar))
+            }
+            Primitive::Defaultskewchar => Value::Int(self.eqtb.int_par(IntPar::DefaultSkewchar)),
+            // `\\endlinechar` lives in the tokenizer, which is where it is
+            // observed; -1 is TeX's "no endline character".
+            Primitive::Endlinechar => Value::Int(self.lexer.endlinechar().map_or(-1, i32::from)),
+            Primitive::Fontdimen => {
+                let slot = self.find_font_dimen();
+                let v = slot.map_or(0, |(f, i)| self.eqtb.font(f).params[i]);
+                if level == Level::Int {
+                    Value::Int(v)
+                } else {
+                    Value::Dimen(v)
+                }
+            }
+            _ => return None,
+        };
+        Some(value)
+    }
+
+    // ------------------------------------------------------------
+    // `\\the` and `\\number`
+    // ------------------------------------------------------------
+
+    /// `the_toks` (`tex.web:9179`): what follows `\\the`, as a value.
+    pub fn the_toks(&mut self) -> Option<Value> {
+        let Some((token, span)) = self.next_expanded_nonspace() else {
+            self.diag(DiagnosticKind::MissingNumber);
+            return None;
+        };
+        let value = self.internal_of(token, span, Level::Tok);
+        if value.is_none() {
+            // "You can't use ... after \\the" (`tex.web:8597`).  The token is
+            // consumed, not put back.
+            self.diag_at(DiagnosticKind::CantUseAfterThe, span);
+        }
+        value
+    }
+
+    /// `ins_the_toks` (`tex.web:9213`): `\\the` inserts the printed form of
+    /// an internal quantity into the input.
+    fn ins_the_toks(&mut self) {
+        let span = self.lexer.span();
+        match self.the_toks() {
+            Some(Value::Int(v)) => self.push_string(&print_int(v), span),
+            Some(Value::Dimen(v)) => {
+                let mut s = print_scaled(v);
+                s.push_str("pt");
+                self.push_string(&s, span);
+            }
+            // The printed form of a font identifier is the identifier itself:
+            // put it back, and the main loop selects the font.
+            Some(Value::Ident(cs)) => self.push_back((Token::Cs(cs), span)),
+            None => {}
+        }
+    }
+
+    /// `\\number` (`tex.web:9225`): the decimal form of an integer.
+    fn number(&mut self) {
+        let v = self.scan_int();
+        let span = self.lexer.span();
+        self.push_string(&print_int(v), span);
+    }
+
+    /// Push a string as tokens, the way `str_toks` does (`tex.web:9150`):
+    /// every character is catcode 12 except a space, which stays a space.
+    fn push_string(&mut self, s: &str, span: SourceSpan) {
+        let tokens = s
+            .bytes()
+            .map(|b| {
+                let cat = if b == b' ' {
+                    Catcode::Space
+                } else {
+                    Catcode::Other
+                };
+                (Token::Char(b, cat), span)
+            })
+            .collect();
+        self.push_back_all(tokens);
+    }
+
+    // ------------------------------------------------------------
+    // Token lists
+    // ------------------------------------------------------------
+
+    /// `scan_toks` (`tex.web:12196`) with `macro_def=false`: one group of
+    /// tokens with the braces stripped.  `\\message` expands its argument,
+    /// which is what the `expand` flag asks for.
+    pub fn scan_tokens(&mut self, expand: bool) -> Vec<Spanned> {
+        let Some(first) = self.next_nonspace() else {
+            self.diag(DiagnosticKind::MissingBrace);
+            return Vec::new();
+        };
+        if !matches!(first.0, Token::Char(_, Catcode::BeginGroup)) {
+            // `scan_toks` wants a brace; TeX inserts one and takes the single
+            // token.  Taking the token is the observable part.
+            return vec![first];
+        }
+        let mut out = Vec::new();
+        let mut depth = 1;
+        loop {
+            let next = if expand {
+                self.next_expanded_spanned()
+            } else {
+                self.next_spanned()
+            };
+            let Some((token, span)) = next else {
+                break;
+            };
+            match token {
+                Token::Char(_, Catcode::BeginGroup) => {
+                    depth += 1;
+                    out.push((token, span));
+                }
+                Token::Char(_, Catcode::EndGroup) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return out;
+                    }
+                    out.push((token, span));
+                }
+                _ => out.push((token, span)),
+            }
+        }
+        self.diag(DiagnosticKind::MissingBrace);
+        out
     }
 
     // ------------------------------------------------------------
@@ -610,6 +1151,42 @@ impl Expander {
 
     fn diag_at(&mut self, kind: DiagnosticKind, span: SourceSpan) {
         self.diags.push(Diagnostic { kind, span });
+    }
+}
+
+// ------------------------------------------------------------
+// Fixed point
+// ------------------------------------------------------------
+
+/// 2^16 scaled points per point (`unity`, `tex.web:2177`).
+const UNITY: i64 = 65_536;
+/// 2^17, the accumulator step in `round_decimals` (`two`, `tex.web:2178`).
+const TWO: i64 = 131_072;
+/// The largest dimension TeX will produce (`max_dimen`).
+const MAX_DIMEN: i32 = (1 << 30) - 1;
+
+/// `round_decimals` (`tex.web:2189`): k decimal digits as a fraction in
+/// 0..65536, correctly rounded.
+fn round_decimals(digits: &[u8]) -> i64 {
+    let mut a: i64 = 0;
+    for &d in digits.iter().rev() {
+        a = (a + i64::from(d) * TWO) / 10;
+    }
+    (a + 1) / 2
+}
+
+/// `xn_over_d` (`tex.web:2299`): x*n/d and its remainder.  WEB splits the
+/// product to stay inside 32 bits; i64 makes that unnecessary.
+fn xn_over_d(x: i64, n: i64, d: i64) -> (i64, i64) {
+    let p = x * n;
+    (p / d, p % d)
+}
+
+fn apply_sign(v: i32, negative: bool) -> i32 {
+    if negative {
+        -v
+    } else {
+        v
     }
 }
 

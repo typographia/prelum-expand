@@ -1,0 +1,221 @@
+//! Printing: \the, \number, \message, \show and \showthe.
+//!
+//! Test names follow the obligations in spec/print.allium: every obligation id,
+//! snake-cased, is a test name here.  tools/check-obligations.py fails when one
+//! is missing.
+//!
+//! The expected strings were taken from pdftex, so a test that passes here and
+//! a run of the same input through pdftex agree.
+
+use prelum_expand::{DiagnosticKind, Interpreter, Stop};
+use prelum_input::{BytesSource, CatcodeTable, Token};
+
+fn run(src: &str) -> Interpreter {
+    let mut it = Interpreter::new(CatcodeTable::plain());
+    it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    it.run();
+    it
+}
+
+/// The characters the loop recorded, without the endline space.
+///
+/// \the inserts character tokens into the input, so the way to see what it
+/// printed is to read the tokens the main loop then records.
+fn inserted(it: &Interpreter) -> String {
+    let mut s: String = it
+        .tokens()
+        .iter()
+        .map(|t| match t {
+            Token::Char(c, _) => char::from(*c),
+            _ => '?',
+        })
+        .collect();
+    if s.ends_with(' ') {
+        s.pop();
+    }
+    s
+}
+
+// ----------------------------------------------------------------
+// \the
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_the_inserts_an_integer() {
+    let it = run("\\count0=42 \\the\\count0");
+    assert_eq!(it.stop(), Some(Stop::EndOfInput));
+    assert_eq!(it.diagnostics().len(), 0);
+    assert_eq!(inserted(&it), "42");
+}
+
+#[test]
+fn rule_failure_the_inserts_an_integer_1() {
+    // A dimension is not an integer: \the takes the other path.
+    let it = run("\\dimen0=1.5pt\\the\\dimen0");
+    assert_eq!(inserted(&it), "1.5pt");
+}
+
+#[test]
+fn rule_success_the_inserts_a_dimension() {
+    // print_scaled prints at least one digit after the point and rounds the
+    // fifth, so one scaled point is 0.00002pt.
+    assert_eq!(inserted(&run("\\dimen0=1.5pt\\the\\dimen0")), "1.5pt");
+    assert_eq!(inserted(&run("\\dimen0=-1pt\\the\\dimen0")), "-1.0pt");
+    assert_eq!(
+        inserted(&run("\\dimen0=0.00001pt\\the\\dimen0")),
+        "0.00002pt"
+    );
+    // 1in is 7227/100 pt, which is not a finite decimal: 72.26999pt.
+    assert_eq!(inserted(&run("\\dimen0=1in\\the\\dimen0")), "72.26999pt");
+}
+
+#[test]
+fn rule_failure_the_inserts_a_dimension_1() {
+    // An integer is not a dimension: no unit is printed.
+    let it = run("\\count0=42 \\the\\count0");
+    assert_eq!(inserted(&it), "42");
+}
+
+#[test]
+fn rule_success_the_rejects_a_non_internal() {
+    let it = run("\\the a");
+    assert_eq!(it.diagnostics().len(), 1);
+    assert!(matches!(
+        it.diagnostics()[0].kind,
+        DiagnosticKind::CantUseAfterThe
+    ));
+    // The offending token is consumed, so only the endline space is left.
+    assert_eq!(it.tokens().len(), 1);
+    assert_eq!(inserted(&it), "");
+}
+
+#[test]
+fn rule_failure_the_rejects_a_non_internal_1() {
+    // An internal quantity is accepted, and zero is a value like any other.
+    let it = run("\\the\\count0");
+    assert_eq!(it.diagnostics().len(), 0);
+    assert_eq!(inserted(&it), "0");
+}
+
+// ----------------------------------------------------------------
+// \number
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_number_prints_an_integer() {
+    assert_eq!(inserted(&run("\\count0=42 \\number\\count0")), "42");
+    assert_eq!(inserted(&run("\\number -3")), "-3");
+}
+
+#[test]
+fn rule_failure_number_prints_an_integer_1() {
+    // Zero is one digit, and no unit is ever printed.
+    assert_eq!(inserted(&run("\\number\\count0")), "0");
+    assert_eq!(inserted(&run("\\number 0")), "0");
+}
+
+#[test]
+fn rule_success_number_reads_a_dimension_as_scaled_points() {
+    assert_eq!(inserted(&run("\\dimen0=1.5pt\\number\\dimen0")), "98304");
+    assert_eq!(inserted(&run("\\dimen0=1pt\\number\\dimen0")), "65536");
+}
+
+#[test]
+fn rule_failure_number_reads_a_dimension_as_scaled_points_1() {
+    // An integer is already in scaled points, so it is not multiplied.
+    assert_eq!(inserted(&run("\\count0=7 \\number\\count0")), "7");
+}
+
+// ----------------------------------------------------------------
+// \message
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_message_expands_its_argument() {
+    let it = run("\\def\\a{xy}\\message{<\\a>}");
+    assert_eq!(it.transcript(), "<xy>");
+}
+
+#[test]
+fn rule_failure_message_expands_its_argument_1() {
+    // Expansion stops at a primitive: it is printed, not performed.
+    let it = run("\\def\\a{xy}\\message{<\\a\\relax>}");
+    assert_eq!(it.transcript(), "<xy\\relax >");
+}
+
+#[test]
+fn rule_success_message_prints_commands_by_name() {
+    // print_cs adds the space after a name of more than one character, so the
+    // space in the source after \\relax is not what separates the two words.
+    let it = run("\\message{a\\relax b}");
+    assert_eq!(it.transcript(), "a\\relax b");
+}
+
+#[test]
+fn rule_failure_message_prints_commands_by_name_1() {
+    // Characters print as themselves, with no space of their own.
+    let it = run("\\message{ab}");
+    assert_eq!(it.transcript(), "ab");
+}
+
+#[test]
+fn rule_success_message_separates_from_what_came_before() {
+    // issue_message prints a space when the terminal is mid-line.
+    let it = run("\\message{A}\\message{B}");
+    assert_eq!(it.transcript(), "A B");
+}
+
+#[test]
+fn rule_failure_message_separates_from_what_came_before_1() {
+    // The first message is at the start of a line, so it gets no space.
+    let it = run("\\message{A}");
+    assert_eq!(it.transcript(), "A");
+}
+
+// ----------------------------------------------------------------
+// \show and \showthe
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_show_prints_a_meaning() {
+    let it = run("\\show\\count");
+    assert_eq!(it.transcript(), "> \\count=\\count.\n");
+}
+
+#[test]
+fn rule_failure_show_prints_a_meaning_1() {
+    // Not a control sequence: there is no name= part.
+    let it = run("\\show a");
+    assert_eq!(it.transcript(), "> the letter a.\n");
+}
+
+#[test]
+fn rule_success_show_prints_a_macro() {
+    // The parameter text, the end_match token as "->", then the body.
+    let it = run("\\def\\b#1#2.{x#1y#2}\\show\\b");
+    assert_eq!(it.transcript(), "> \\b=macro:\n#1#2.->x#1y#2.\n");
+}
+
+#[test]
+fn rule_failure_show_prints_a_macro_1() {
+    // A macro with no parameters has an empty parameter text.
+    let it = run("\\def\\a{xy}\\show\\a");
+    assert_eq!(it.transcript(), "> \\a=macro:\n->xy.\n");
+}
+
+#[test]
+fn rule_success_show_the_prints_a_value() {
+    let it = run("\\count0=42 \\showthe\\count0");
+    assert_eq!(it.transcript(), "> 42.\n");
+    let it = run("\\dimen0=1.5pt\\showthe\\dimen0");
+    assert_eq!(it.transcript(), "> 1.5pt.\n");
+}
+
+#[test]
+fn rule_failure_show_the_prints_a_value_1() {
+    // A catcode is an integer, and prints without a unit.  A digit is catcode
+    // 12 (other); a letter would be 11, which is also a plausible default, so
+    // 12 is the value that proves the table was read.
+    let it = run("\\showthe\\catcode48");
+    assert_eq!(it.transcript(), "> 12.\n");
+}

@@ -1,0 +1,183 @@
+//! Printing: the inverse of the scanners.
+//!
+//! `print_scaled` (`tex.web:2211`), `print_cs` (`tex.web:5598`), `sprint_cs`
+//! (`tex.web:5623`), `show_token_list` (`tex.web:6261`) and the parts of
+//! `print_cmd_chr` (`tex.web:6355`) that `\\show` needs.
+//!
+//! Everything here returns a `String` rather than writing to a file: the only
+//! consumer is the transcript, and a `String` is what a test can compare.
+
+use crate::eqtb::{Eqtb, Meaning};
+use prelum_input::{Catcode, Cs, Lexer, Spanned, Token};
+
+/// 2^16 scaled points per point (`unity`, `tex.web:2177`).
+const UNITY: i32 = 65_536;
+
+/// The decimal form of an integer.
+#[must_use]
+pub fn print_int(v: i32) -> String {
+    v.to_string()
+}
+
+/// `print_scaled` (`tex.web:2211`): a dimension in points, to five decimal
+/// places, rounded — so 1.5pt prints as `1.5pt` (the unit is the caller's) and
+/// one scaled point prints as `0.00002`.
+///
+/// # Panics
+///
+/// Never for a dimension: callers pass `|s| <= max_dimen` (2^30-1).
+#[must_use]
+pub fn print_scaled(s: i32) -> String {
+    let mut s = s;
+    let mut out = String::new();
+    if s < 0 {
+        out.push('-');
+        s = -s;
+    }
+    out.push_str(&(s / UNITY).to_string());
+    out.push('.');
+    s = 10 * (s % UNITY) + 5;
+    let mut delta = 10;
+    loop {
+        if delta > UNITY {
+            // Round the last digit: `s:=s+@'100000-50000`.
+            s += 32_768 - 50_000;
+        }
+        out.push(char::from(b'0' + (s / UNITY) as u8));
+        s = 10 * (s % UNITY);
+        delta *= 10;
+        if s <= delta {
+            return out;
+        }
+    }
+}
+
+/// `sprint_cs` (`tex.web:5623`): a control sequence's name, with a backslash
+/// and never a trailing space.
+#[must_use]
+pub fn sprint_cs(lexer: &Lexer, cs: Cs) -> String {
+    let mut out = String::from("\\");
+    out.push_str(&String::from_utf8_lossy(lexer.interner().name(cs)));
+    out
+}
+
+/// `print_cs` (`tex.web:5598`): the name, followed by a space when it is a
+/// name of two or more characters, or a one-character name whose character is
+/// a letter.  The space is what makes `\\message{\\count0}` print `\\count 0`
+/// rather than `\\count0`.
+#[must_use]
+pub fn print_cs(lexer: &Lexer, cs: Cs) -> String {
+    let name = lexer.interner().name(cs);
+    let mut out = sprint_cs(lexer, cs);
+    let spaced = match name {
+        [c] => lexer.catcodes().get(*c) == Catcode::Letter,
+        _ => true,
+    };
+    if spaced {
+        out.push(' ');
+    }
+    out
+}
+
+/// One token, the way `show_token_list` prints it.
+///
+/// A control sequence prints through `print_cs`; a character prints as itself,
+/// whatever its catcode; a `#` of catcode 6 prints twice, because that is how a
+/// macro parameter is written.
+#[must_use]
+pub fn show_token(lexer: &Lexer, token: Token) -> String {
+    match token {
+        Token::Cs(cs) => print_cs(lexer, cs),
+        Token::Param(n) => format!("#{n}"),
+        Token::Char(c, Catcode::Parameter) => {
+            let mut out = String::new();
+            out.push(char::from(c));
+            out.push(char::from(c));
+            out
+        }
+        Token::Char(c, _) => char::from(c).to_string(),
+    }
+}
+
+/// A token list, the way `token_show` prints it.
+#[must_use]
+pub fn show_tokens(lexer: &Lexer, tokens: &[Spanned]) -> String {
+    let mut out = String::new();
+    for (token, _) in tokens {
+        out.push_str(&show_token(lexer, *token));
+    }
+    out
+}
+
+/// The meaning of a control sequence, the way `print_meaning` and
+/// `print_cmd_chr` print it after the `=` of `\\show`.
+///
+/// A macro prints its parameter text, then `->` (the `end_match` token,
+/// `tex.web:6290`), then its body — all on the line after `macro:`.
+#[must_use]
+pub fn meaning(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
+    match eqtb.get(cs) {
+        Meaning::Undefined => String::from("undefined"),
+        Meaning::Relax => String::from("\\relax"),
+        Meaning::Macro(id) => {
+            let m = eqtb.macro_(id);
+            let mut out = String::from(match (m.long, m.outer) {
+                (false, false) => "macro:",
+                (true, false) => "\\long macro:",
+                (false, true) => "\\outer macro:",
+                (true, true) => "\\long\\outer macro:",
+            });
+            out.push('\n');
+            for token in &m.param_text {
+                out.push_str(&show_token(lexer, *token));
+            }
+            out.push_str("->");
+            out.push_str(&show_tokens(lexer, &m.body));
+            out
+        }
+        Meaning::Primitive(p) => {
+            let mut out = String::from("\\");
+            out.push_str(&String::from_utf8_lossy(p.name()));
+            out
+        }
+        Meaning::Count(i) => format!("\\count{i}"),
+        Meaning::Dimen(i) => format!("\\dimen{i}"),
+        Meaning::Font(f) => {
+            let name = String::from_utf8_lossy(&eqtb.font(f).name).into_owned();
+            format!("select font {name}")
+        }
+    }
+}
+
+/// A token, the way `print_cmd_chr` prints it (`tex.web:6355`).
+///
+/// This is what `\\show` prints for a token that is not a control sequence,
+/// where there is no `name=` part: `> the letter a.`
+#[must_use]
+pub fn describe_token(lexer: &Lexer, token: Token) -> String {
+    match token {
+        Token::Cs(_) | Token::Param(_) => show_token(lexer, token),
+        Token::Char(c, cat) => {
+            let ch = char::from(c);
+            match cat {
+                Catcode::BeginGroup => format!("begin-group character {ch}"),
+                Catcode::EndGroup => format!("end-group character {ch}"),
+                Catcode::MathShift => format!("math shift character {ch}"),
+                Catcode::AlignTab => format!("alignment tab character {ch}"),
+                Catcode::Parameter => format!("macro parameter character {ch}"),
+                Catcode::Superscript => format!("superscript character {ch}"),
+                Catcode::Subscript => format!("subscript character {ch}"),
+                Catcode::Space => String::from("blank space "),
+                Catcode::Letter => format!("the letter {ch}"),
+                Catcode::Other | Catcode::Active => format!("the character {ch}"),
+                // `print_cmd_chr` has no case for these: the tokenizer never
+                // hands them to the interpreter.
+                Catcode::Escape
+                | Catcode::EndLine
+                | Catcode::Ignored
+                | Catcode::Comment
+                | Catcode::Invalid => String::from("[unknown command code!]"),
+            }
+        }
+    }
+}

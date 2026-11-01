@@ -56,6 +56,9 @@ pub enum DiagnosticKind {
     FontDimenOutOfRange { name: String, params: usize },
     /// A font identifier was required and the next token was not one.
     MissingFontIdentifier,
+    /// `\the` (or `\showthe`) was followed by something that is not an
+    /// internal quantity.
+    CantUseAfterThe,
 }
 
 /// A diagnostic and where it happened.
@@ -90,6 +93,7 @@ impl std::fmt::Display for DiagnosticKind {
                 write!(f, "Font \\{name} has only {params} fontdimen parameters")
             }
             Self::MissingFontIdentifier => write!(f, "Missing font identifier"),
+            Self::CantUseAfterThe => write!(f, "You can't use that after \\the"),
         }
     }
 }

@@ -332,6 +332,31 @@ fn rule_failure_character_token_is_recorded_1() {
 }
 
 // ----------------------------------------------------------------
+// \let of a primitive
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_let_of_a_primitive_copies_its_behaviour() {
+    // \c is now the \count primitive, so it scans a register number.
+    let it = run("\\let\\c=\\count \\c3=5");
+    assert_eq!(it.expander().eqtb().count(3), 5);
+    assert_eq!(it.diagnostics().len(), 0);
+
+    // And the copy is visible to \ifx, because it is the same meaning.
+    let it = run("\\let\\c=\\count \\ifx\\c\\count \\message{same}\\fi");
+    assert_eq!(it.transcript(), "same");
+}
+
+#[test]
+fn rule_failure_a_let_of_a_primitive_copies_its_behaviour_1() {
+    // The copy is of the meaning, so a \relax target stays inert: the digits
+    // are read as text and no register changes.
+    let it = run("\\let\\c=\\relax \\c3=5");
+    assert_eq!(it.expander().eqtb().count(3), 0);
+    assert_eq!(text(&it), "3=5 ");
+}
+
+// ----------------------------------------------------------------
 // definitions (specified in expand.allium, exercised through the loop)
 // ----------------------------------------------------------------
 
