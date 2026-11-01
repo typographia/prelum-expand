@@ -108,6 +108,10 @@ pub enum Primitive {
     Textfont,
     Scriptfont,
     Scriptscriptfont,
+    Errorstopmode,
+    Scrollmode,
+    Nonstopmode,
+    Batchmode,
     Lccode,
     Uccode,
     Sfcode,
@@ -190,6 +194,10 @@ impl Primitive {
         Self::Textfont,
         Self::Scriptfont,
         Self::Scriptscriptfont,
+        Self::Errorstopmode,
+        Self::Scrollmode,
+        Self::Nonstopmode,
+        Self::Batchmode,
         Self::Lccode,
         Self::Uccode,
         Self::Sfcode,
@@ -266,6 +274,10 @@ impl Primitive {
             Self::Textfont => b"textfont",
             Self::Scriptfont => b"scriptfont",
             Self::Scriptscriptfont => b"scriptscriptfont",
+            Self::Errorstopmode => b"errorstopmode",
+            Self::Scrollmode => b"scrollmode",
+            Self::Nonstopmode => b"nonstopmode",
+            Self::Batchmode => b"batchmode",
             Self::Lccode => b"lccode",
             Self::Uccode => b"uccode",
             Self::Sfcode => b"sfcode",
@@ -303,6 +315,18 @@ impl Primitive {
             Self::Textfont => Some(MathSize::Text),
             Self::Scriptfont => Some(MathSize::Script),
             Self::Scriptscriptfont => Some(MathSize::ScriptScript),
+            _ => None,
+        }
+    }
+
+    /// The mode a `\batchmode`-style primitive selects, if it is one.
+    #[must_use]
+    pub const fn interaction(self) -> Option<Interaction> {
+        match self {
+            Self::Batchmode => Some(Interaction::Batch),
+            Self::Nonstopmode => Some(Interaction::Nonstop),
+            Self::Scrollmode => Some(Interaction::Scroll),
+            Self::Errorstopmode => Some(Interaction::ErrorStop),
             _ => None,
         }
     }
@@ -900,6 +924,20 @@ pub enum MathSize {
     ScriptScript,
 }
 
+/// TeX's interaction mode (`interaction`, `tex.web:1747`).
+///
+/// The engine collects diagnostics and keeps going instead of stopping at the
+/// terminal, so the mode has no effect on the run yet; it is recorded because
+/// the four primitives set it and `\show` prints it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Interaction {
+    Batch,
+    Nonstop,
+    Scroll,
+    #[default]
+    ErrorStop,
+}
+
 impl MathSize {
     /// The three sizes, in `text_size`, `script_size`,
     /// `script_script_size` order.
@@ -1010,6 +1048,8 @@ pub struct Eqtb {
     fonts: Vec<Font>,
     /// The three math font tables (`math_font_base`, `tex.web:4745`).
     math_fonts: [[i32; MATH_FAMILIES]; 3],
+    /// `interaction`: global, so the save stack never touches it.
+    interaction: Interaction,
 }
 
 /// The initial code tables (`tex.web:4838`): every character maps to itself,
@@ -1077,6 +1117,7 @@ impl Eqtb {
             fonts: vec![Font::null()],
             // Every math slot starts as the null font (tex.web:4833).
             math_fonts: [[0; MATH_FAMILIES]; 3],
+            interaction: Interaction::ErrorStop,
         }
     }
 
@@ -1407,6 +1448,18 @@ impl Eqtb {
             self.save.push(Save::MathFont(size, family, old));
         }
         self.math_fonts[size.index()][usize::from(family)] = i32::from(font);
+    }
+
+    /// The current interaction mode.
+    #[must_use]
+    pub fn interaction(&self) -> Interaction {
+        self.interaction
+    }
+
+    /// Set the interaction mode.  It is a program variable, not an eqtb entry,
+    /// so it is not saved: a group does not restore it (`tex.web:23452`).
+    pub fn set_interaction(&mut self, mode: Interaction) {
+        self.interaction = mode;
     }
 
     /// The macro arena, in definition order.

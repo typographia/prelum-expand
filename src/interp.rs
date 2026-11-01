@@ -16,7 +16,8 @@
 
 use crate::diag::{Diagnostic, DiagnosticKind};
 use crate::eqtb::{
-    Code, DimenPar, Eqtb, Font, Glue, GluePar, IntPar, MathSize, Meaning, Primitive, ToksPar, Undo,
+    Code, DimenPar, Eqtb, Font, Glue, GluePar, IntPar, Interaction, MathSize, Meaning, Primitive,
+    ToksPar, Undo,
 };
 use crate::expand::{
     add_glue, div_glue, mul_glue, mult_and_add, trap_zero_glue, x_over_n, DefKind, Expander, Value,
@@ -355,6 +356,10 @@ impl Interpreter {
                     | Primitive::Textfont
                     | Primitive::Scriptfont
                     | Primitive::Scriptscriptfont
+                    | Primitive::Errorstopmode
+                    | Primitive::Scrollmode
+                    | Primitive::Nonstopmode
+                    | Primitive::Batchmode
                     | Primitive::Lccode
                     | Primitive::Uccode
                     | Primitive::Sfcode
@@ -460,6 +465,10 @@ impl Interpreter {
             Primitive::Textfont => self.do_math_font(MathSize::Text),
             Primitive::Scriptfont => self.do_math_font(MathSize::Script),
             Primitive::Scriptscriptfont => self.do_math_font(MathSize::ScriptScript),
+            Primitive::Errorstopmode => self.do_interaction(Interaction::ErrorStop),
+            Primitive::Scrollmode => self.do_interaction(Interaction::Scroll),
+            Primitive::Nonstopmode => self.do_interaction(Interaction::Nonstop),
+            Primitive::Batchmode => self.do_interaction(Interaction::Batch),
             Primitive::Lccode => self.do_code(Code::Lower),
             Primitive::Uccode => self.do_code(Code::Upper),
             Primitive::Sfcode => self.do_code(Code::SpaceFactor),
@@ -1093,6 +1102,15 @@ impl Interpreter {
             FontInt::Hyphen => font.hyphen_char = v,
             FontInt::Skew => font.skew_char = v,
         }
+    }
+
+    /// \errorstopmode, \scrollmode, \nonstopmode and \batchmode
+    /// (\new_interaction\, tex.web:23452): print a line break, then set the
+    /// mode.  The engine never stops at the terminal, so the mode is a value
+    /// it records rather than one that changes the run.
+    fn do_interaction(&mut self, mode: Interaction) {
+        self.transcript.push('\n');
+        self.ex.eqtb_mut().set_interaction(mode);
     }
 
     // ------------------------------------------------------------

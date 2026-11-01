@@ -608,7 +608,7 @@ fn trip_path() -> Option<std::path::PathBuf> {
 }
 
 #[test]
-fn trip_reaches_the_nonstopmode_wall() {
+fn trip_reaches_the_setbox_wall() {
     let Some(path) = trip_path() else {
         eprintln!("skipping: refs/ is not checked out");
         return;
@@ -625,12 +625,12 @@ fn trip_reaches_the_nonstopmode_wall() {
     ));
     let stop = it.run();
 
-    // Lines 22-25 load the fonts and fill the math table, so the first
-    // unimplemented primitive is \nonstopmode at the start of line 26.
+    // Lines 22-32 run, so the first unimplemented primitive is \setbox on
+    // line 33: from there on trip.tex needs boxes, which is L2.
     let Stop::Unsupported(cs) = stop else {
         panic!("trip.tex ran to the end, which cannot be right yet");
     };
-    assert_eq!(it.expander().lexer().interner().name(cs), b"nonstopmode");
+    assert_eq!(it.expander().lexer().interner().name(cs), b"setbox");
 
     let lexer = it.expander().lexer();
     let cat = |c: u8| lexer.catcodes().get(c);
@@ -686,7 +686,26 @@ fn trip_reaches_the_nonstopmode_wall() {
         assert_eq!(it.expander().eqtb().math_font(size, 2), smalltrip);
     }
 
-    assert_eq!(it.diagnostics().len(), 0, "no errors before the wall");
+    // Every diagnostic before the wall is one trip.tex asks for: two
+    // out-of-range codes on line 26, the zero a bare \countdef inserts on
+    // line 29, and the three values line 30 reads that L1 does not have yet.
+    let kinds: Vec<String> = it
+        .diagnostics()
+        .iter()
+        .map(|d| d.kind.to_string())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "Bad character code (256)",
+            "Bad mathchar (32768)",
+            "Missing number, treated as zero",
+            "Bad register code (256)",
+            "You can't use that after \\the",
+            "You can't use that after \\the",
+            "You can't use that after \\the",
+        ]
+    );
 }
 
 #[test]
