@@ -1,0 +1,190 @@
+//! Registers: \count and \dimen, their aliases, and the save stack.
+//!
+//! Test names follow the obligations in spec/registers.allium.
+
+use prelum_expand::Interpreter;
+use prelum_input::{BytesSource, CatcodeTable};
+
+/// max_dimen (tex.web): the largest dimension TeX will produce.
+const MAX_DIMEN: i32 = (1 << 30) - 1;
+
+fn run(src: &str) -> Interpreter {
+    let mut it = Interpreter::new(CatcodeTable::plain());
+    it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    it.run();
+    it
+}
+
+fn count(it: &Interpreter, i: u16) -> i32 {
+    it.expander().eqtb().count(i)
+}
+
+fn dimen(it: &Interpreter, i: u16) -> i32 {
+    it.expander().eqtb().dimen(i)
+}
+
+// ----------------------------------------------------------------
+// \count
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_count_assignment_takes_effect() {
+    let it = run("\\count0=5");
+    assert_eq!(count(&it, 0), 5);
+    assert_eq!(it.diagnostics().len(), 0);
+}
+
+#[test]
+fn rule_failure_count_assignment_takes_effect_1() {
+    // Only the named register changes.
+    let it = run("\\count1=5");
+    assert_eq!(count(&it, 0), 0);
+    assert_eq!(count(&it, 1), 5);
+}
+
+#[test]
+fn rule_success_count_assignment_is_local() {
+    let it = run("{\\count0=5}");
+    assert_eq!(count(&it, 0), 0);
+}
+
+#[test]
+fn rule_failure_count_assignment_is_local_1() {
+    // Only the assignment inside the group is undone.
+    let it = run("\\count0=5\\begingroup\\count0=6\\endgroup");
+    assert_eq!(count(&it, 0), 5);
+}
+
+#[test]
+fn rule_success_global_count_survives_the_group() {
+    let it = run("{\\global\\count0=5}");
+    assert_eq!(count(&it, 0), 5);
+}
+
+#[test]
+fn rule_failure_global_count_survives_the_group_1() {
+    // \global outside a group is just an assignment.
+    let it = run("\\global\\count0=5");
+    assert_eq!(count(&it, 0), 5);
+    assert_eq!(it.diagnostics().len(), 0);
+}
+
+#[test]
+fn rule_success_count_def_aliases_a_register() {
+    let it = run("\\countdef\\c=3 \\c=7");
+    assert_eq!(count(&it, 3), 7);
+}
+
+#[test]
+fn rule_failure_count_def_aliases_a_register_1() {
+    // The alias is slot 3, not slot 0.
+    let it = run("\\countdef\\c=3 \\c=7");
+    assert_eq!(count(&it, 0), 0);
+}
+
+// ----------------------------------------------------------------
+// \dimen
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_dimen_assignment_takes_effect() {
+    // 1.5pt is 1.5 * 65536 scaled points.
+    let it = run("\\dimen0=1.5pt");
+    assert_eq!(dimen(&it, 0), 98_304);
+}
+
+#[test]
+fn rule_failure_dimen_assignment_takes_effect_1() {
+    let it = run("\\dimen1=1.5pt");
+    assert_eq!(dimen(&it, 0), 0);
+    assert_eq!(dimen(&it, 1), 98_304);
+}
+
+#[test]
+fn rule_success_dimen_unit_conversion_is_exact() {
+    // 1in = 72.27pt = 7227/100 pt, which is 4736286sp after rounding.
+    let it = run("\\dimen0=1in");
+    assert_eq!(dimen(&it, 0), 4_736_286);
+}
+
+#[test]
+fn rule_failure_dimen_unit_conversion_is_exact_1() {
+    // sp needs no conversion at all.
+    let it = run("\\dimen0=1sp");
+    assert_eq!(dimen(&it, 0), 1);
+}
+
+#[test]
+fn rule_success_dimen_accepts_a_register_as_its_value() {
+    let it = run("\\dimen0=12pt \\dimen1=\\dimen0");
+    assert_eq!(dimen(&it, 0), 786_432);
+    assert_eq!(dimen(&it, 1), 786_432);
+}
+
+#[test]
+fn rule_failure_dimen_accepts_a_register_as_its_value_1() {
+    // A leading minus applies to the register's value.
+    let it = run("\\dimen0=12pt \\dimen1=-\\dimen0");
+    assert_eq!(dimen(&it, 1), -786_432);
+}
+
+#[test]
+fn rule_success_dimen_is_clamped_when_too_large() {
+    let it = run("\\dimen0=100000pt");
+    assert_eq!(dimen(&it, 0), MAX_DIMEN);
+    assert_eq!(it.diagnostics().len(), 1);
+}
+
+#[test]
+fn rule_failure_dimen_is_clamped_when_too_large_1() {
+    let it = run("\\dimen0=10pt");
+    assert_eq!(dimen(&it, 0), 655_360);
+    assert_eq!(it.diagnostics().len(), 0);
+}
+
+// ----------------------------------------------------------------
+// register numbers
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_bad_register_code_becomes_zero() {
+    // "I changed this one to zero": the assignment lands on \count0.
+    let it = run("\\count300=5");
+    assert_eq!(count(&it, 0), 5);
+    assert_eq!(it.diagnostics().len(), 1);
+}
+
+#[test]
+fn rule_failure_bad_register_code_becomes_zero_1() {
+    let it = run("\\count3=5");
+    assert_eq!(count(&it, 3), 5);
+    assert_eq!(it.diagnostics().len(), 0);
+}
+
+// ----------------------------------------------------------------
+// the conversion table, checked against pdftex
+// ----------------------------------------------------------------
+
+#[test]
+fn dimen_units_match_pdftex() {
+    // Each value is what pdftex prints for \number\dimen0 after the same
+    // assignment.  The ratios are tex.web:9013.
+    let cases: &[(&str, i32)] = &[
+        ("1in", 4_736_286),
+        ("1.5pt", 98_304),
+        ("1cm", 1_864_679),
+        ("1mm", 186_467),
+        ("1bp", 65_781),
+        ("1dd", 70_124),
+        ("1cc", 841_489),
+        ("1pc", 786_432),
+        ("1sp", 1),
+        ("0.1pt", 6_554),
+        ("1.234567pt", 80_909),
+    ];
+    for (value, expected) in cases {
+        let it = run(&format!("\\dimen0={value}"));
+        assert_eq!(dimen(&it, 0), *expected, "{value}");
+        assert_eq!(it.diagnostics().len(), 0, "{value}");
+    }
+}

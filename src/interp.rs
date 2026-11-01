@@ -11,7 +11,7 @@
 //! the stream silently; stopping makes the frontier a fact instead of a guess.
 
 use crate::diag::{Diagnostic, DiagnosticKind};
-use crate::eqtb::Undo;
+use crate::eqtb::{Meaning, Undo, REGISTERS};
 use crate::expand::{DefKind, Expander};
 use prelum_input::{Catcode, CatcodeTable, Cs, Source, SourceSpan, Spanned, Token};
 
@@ -21,6 +21,15 @@ pub enum Stop {
     EndOfInput,
     /// The first primitive this engine does not implement.
     Unsupported(Cs),
+}
+
+/// The unit at the end of a dimension.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Unit {
+    /// `sp`: the number is already in scaled points, and any fraction is lost.
+    Sp,
+    /// A conversion ratio: so many scaled points per unit, as num/denom.
+    Ratio(i64, i64),
 }
 
 /// Which branch of a conditional we are in.
@@ -65,7 +74,10 @@ struct Prims {
     else_: Cs,
     fi: Cs,
     immediate: Cs,
-    relax: Cs,
+    count: Cs,
+    dimen: Cs,
+    countdef: Cs,
+    dimendef: Cs,
 }
 
 impl Prims {
@@ -93,7 +105,10 @@ impl Prims {
             else_: i(b"else"),
             fi: i(b"fi"),
             immediate: i(b"immediate"),
-            relax: i(b"relax"),
+            count: i(b"count"),
+            dimen: i(b"dimen"),
+            countdef: i(b"countdef"),
+            dimendef: i(b"dimendef"),
         }
     }
 }
@@ -107,6 +122,9 @@ pub struct Interpreter {
     tokens: Vec<Token>,
     diags: Vec<Diagnostic>,
     stop: Option<Stop>,
+    /// Whether the last scan_int ended by dropping a space (tex.web:8770).
+    /// scan_dimen needs it: a space ends a number, so no point may follow.
+    int_ended_on_space: bool,
 }
 
 impl Interpreter {
@@ -126,6 +144,7 @@ impl Interpreter {
             tokens: Vec::new(),
             diags: Vec::new(),
             stop: None,
+            int_ended_on_space: false,
         }
     }
 
@@ -200,14 +219,36 @@ impl Interpreter {
     /// Execute one primitive.  `false` means it is not implemented.
     fn execute(&mut self, cs: Cs) -> bool {
         let p = self.p;
-        if cs == p.relax || cs == p.immediate {
+        // A meaning set by \let or \countdef takes precedence over a primitive
+        // of the same name: \let\count=\relax has to silence it.
+        match self.ex.eqtb().get(cs) {
+            Meaning::Count(i) => {
+                self.do_count_assign(i);
+                return true;
+            }
+            Meaning::Dimen(i) => {
+                self.do_dimen_assign(i);
+                return true;
+            }
+            Meaning::Relax => return true,
+            _ => {}
+        }
+        if cs == p.immediate {
             return true;
         }
         if cs == self.ex.lexer().par_cs() {
             // A paragraph break with no paragraph builder: nothing observable.
             return true;
         }
-        if cs == p.catcode {
+        if cs == p.count {
+            self.do_count();
+        } else if cs == p.dimen {
+            self.do_dimen();
+        } else if cs == p.countdef {
+            self.do_countdef();
+        } else if cs == p.dimendef {
+            self.do_dimendef();
+        } else if cs == p.catcode {
             self.do_catcode();
         } else if cs == p.endlinechar {
             self.do_endlinechar();
@@ -272,18 +313,14 @@ impl Interpreter {
     // ------------------------------------------------------------
 
     fn do_catcode(&mut self) {
-        let Some(n) = self.scan_int() else { return };
+        let n = self.scan_int();
         self.maybe_equals();
-        let Some(v) = self.scan_int() else { return };
-        if !(0..=255).contains(&n) {
-            self.diag(DiagnosticKind::MissingNumber);
-            return;
-        }
-        let Some(cat) = Catcode::from_u8(v as u8) else {
+        let v = self.scan_int();
+        let ch = self.char_code(n);
+        let Some(cat) = u8::try_from(v).ok().and_then(Catcode::from_u8) else {
             self.diag(DiagnosticKind::InvalidCatcode(v));
             return;
         };
-        let ch = n as u8;
         let old = self.ex.lexer().catcodes().get(ch);
         let global = self.ex.take_global();
         self.ex.eqtb_mut().assign_catcode(ch, old, global);
@@ -292,7 +329,7 @@ impl Interpreter {
 
     fn do_endlinechar(&mut self) {
         self.maybe_equals();
-        let Some(v) = self.scan_int() else { return };
+        let v = self.scan_int();
         let new = if (0..=255).contains(&v) {
             Some(v as u8)
         } else {
@@ -306,7 +343,17 @@ impl Interpreter {
 
     fn int_parameter(&mut self) -> i32 {
         self.maybe_equals();
-        self.scan_int().unwrap_or(0)
+        self.scan_int()
+    }
+
+    /// A character code: `scan_char_num` (`tex.web:8629`).  Out of range is
+    /// reported and becomes zero, as in TeX.
+    fn char_code(&mut self, n: i32) -> u8 {
+        if !(0..=255).contains(&n) {
+            self.diag(DiagnosticKind::BadCharacterCode(n));
+            return 0;
+        }
+        n as u8
     }
 
     fn maybe_equals(&mut self) {
@@ -335,8 +382,8 @@ impl Interpreter {
         let a = self.scan_int();
         let rel = self.next_raw().map(|t| t.0);
         let b = self.scan_int();
-        let equal = match (a, b, rel) {
-            (Some(a), Some(b), Some(Token::Char(op, _))) => match op {
+        let equal = match rel {
+            Some(Token::Char(op, _)) => match op {
                 b'<' => a < b,
                 b'>' => a > b,
                 b'=' => a == b,
@@ -423,6 +470,67 @@ impl Interpreter {
     }
 
     // ------------------------------------------------------------
+    // Registers
+    // ------------------------------------------------------------
+
+    /// The primitive \count<n>.
+    fn do_count(&mut self) {
+        let i = self.scan_register();
+        self.do_count_assign(i);
+    }
+
+    /// Assign one integer register.  Aliases made by \countdef land here too.
+    fn do_count_assign(&mut self, i: u16) {
+        self.maybe_equals();
+        let v = self.scan_int();
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set_count(i, v, global);
+    }
+
+    /// The primitive \dimen<n>.
+    fn do_dimen(&mut self) {
+        let i = self.scan_register();
+        self.do_dimen_assign(i);
+    }
+
+    /// Assign one dimension register.
+    fn do_dimen_assign(&mut self, i: u16) {
+        self.maybe_equals();
+        let v = self.scan_dimen();
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set_dimen(i, v, global);
+    }
+
+    /// \countdef\cs<n>: give \cs the meaning of \count<n>.
+    fn do_countdef(&mut self) {
+        let Some(cs) = self.ex.scan_cs() else { return };
+        self.maybe_equals();
+        let i = self.scan_register();
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set(cs, Meaning::Count(i), global);
+    }
+
+    /// \dimendef\cs<n>.
+    fn do_dimendef(&mut self) {
+        let Some(cs) = self.ex.scan_cs() else { return };
+        self.maybe_equals();
+        let i = self.scan_register();
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set(cs, Meaning::Dimen(i), global);
+    }
+
+    /// scan_eight_bit_int (tex.web:8618): a register number.  Out of range is
+    /// reported and becomes zero, as in TeX.
+    fn scan_register(&mut self) -> u16 {
+        let n = self.scan_int();
+        if !(0..REGISTERS as i32).contains(&n) {
+            self.diag(DiagnosticKind::BadRegisterCode(n));
+            return 0;
+        }
+        n as u16
+    }
+
+    // ------------------------------------------------------------
     // Scanning
     // ------------------------------------------------------------
 
@@ -437,11 +545,17 @@ impl Interpreter {
         }
     }
 
-    /// `scan_int` (`tex.web:8707`): a sign, decimal digits, a backtick
-    /// character code, or an internal integer.  The `"` (hex) and `'` (octal)
-    /// prefixes are not implemented yet.
-    fn scan_int(&mut self) -> Option<i32> {
+    /// `scan_int` (`tex.web:8707`).  An error yields zero: TeX reports the
+    /// error and continues with 0 (`tex.web:8803`), which is what makes
+    /// \countdef\countz with no number mean \count0.
+    fn scan_int(&mut self) -> i32 {
+        self.scan_int_opt().unwrap_or(0)
+    }
+
+    /// `scan_int`, distinguishing a missing number from a scanned zero.
+    fn scan_int_opt(&mut self) -> Option<i32> {
         let p = self.p;
+        self.int_ended_on_space = false;
         let (mut token, mut span) = self.next_raw()?;
         let mut sign = 1i32;
         loop {
@@ -486,7 +600,10 @@ impl Interpreter {
                         Token::Char(d, _) if d.is_ascii_digit() => {
                             n = n.saturating_mul(10).saturating_add(i32::from(d - b'0'));
                         }
-                        Token::Char(b' ', Catcode::Space) => break,
+                        Token::Char(b' ', Catcode::Space) => {
+                            self.int_ended_on_space = true;
+                            break;
+                        }
                         _ => {
                             self.ex.push_back((t, sp));
                             break;
@@ -496,7 +613,7 @@ impl Interpreter {
                 Some(sign * n)
             }
             Token::Cs(cs) if cs == p.catcode => {
-                let v = self.scan_int()?;
+                let v = self.scan_int();
                 if !(0..=255).contains(&v) {
                     self.diag(DiagnosticKind::MissingNumber);
                     return None;
@@ -510,6 +627,164 @@ impl Interpreter {
                 None
             }
         }
+    }
+
+    /// scan_dimen (tex.web:8843): a decimal number and a unit, or an internal
+    /// dimension.  mu, fil and true are not modelled: they need muglue and the
+    /// magnification ratio.
+    fn scan_dimen(&mut self) -> i32 {
+        let mut negative = false;
+        let Some((mut token, mut span)) = self.next_raw() else {
+            self.diag(DiagnosticKind::MissingNumber);
+            return 0;
+        };
+        loop {
+            match token {
+                Token::Char(b'-', _) => negative = !negative,
+                Token::Char(b'+', _) => {}
+                _ => break,
+            }
+            let Some(next) = self.next_raw() else {
+                self.diag(DiagnosticKind::MissingNumber);
+                return 0;
+            };
+            token = next.0;
+            span = next.1;
+        }
+
+        // An internal dimension: a register, or \dimen<n>.
+        if let Token::Cs(cs) = token {
+            let internal = match self.ex.eqtb().get(cs) {
+                Meaning::Dimen(i) => Some(self.ex.eqtb().dimen(i)),
+                _ if cs == self.p.dimen => {
+                    let i = self.scan_register();
+                    Some(self.ex.eqtb().dimen(i))
+                }
+                _ => None,
+            };
+            if let Some(v) = internal {
+                return apply_sign(v, negative);
+            }
+        }
+        self.ex.push_back((token, span));
+
+        // The integer part, then an optional fraction.  A space ends the
+        // number for good: scan_int drops it, so no point may follow.
+        let mut cur_val = i64::from(self.scan_int());
+        let mut f = 0i64;
+        if !self.int_ended_on_space {
+            if let Some((t, sp)) = self.ex.next_spanned() {
+                if t == Token::Char(b'.', Catcode::Other) {
+                    f = self.scan_fraction();
+                } else {
+                    self.ex.push_back((t, sp));
+                }
+            }
+        }
+
+        // Units.  pt needs no conversion, sp discards the fraction.
+        let v = match self.scan_unit() {
+            Unit::Sp => cur_val,
+            Unit::Ratio(num, denom) => {
+                let (q, r) = xn_over_d(cur_val, num, denom);
+                cur_val = q;
+                f = (num * f + UNITY * r) / denom;
+                cur_val += f / UNITY;
+                f %= UNITY;
+                cur_val * UNITY + f
+            }
+        };
+        if v > i64::from(MAX_DIMEN) {
+            self.diag(DiagnosticKind::DimensionTooLarge);
+            return apply_sign(MAX_DIMEN, negative);
+        }
+        apply_sign(v as i32, negative)
+    }
+
+    /// The digits after the decimal point (tex.web:8896), as a fraction in
+    /// 0..65536.
+    fn scan_fraction(&mut self) -> i64 {
+        let mut digits = Vec::new();
+        while let Some((t, sp)) = self.ex.next_spanned() {
+            match t {
+                Token::Char(d, _) if d.is_ascii_digit() => {
+                    if digits.len() < 17 {
+                        digits.push(d - b'0');
+                    }
+                }
+                Token::Char(b' ', Catcode::Space) => break,
+                _ => {
+                    self.ex.push_back((t, sp));
+                    break;
+                }
+            }
+        }
+        round_decimals(&digits)
+    }
+
+    /// The unit after a dimension (tex.web:9013).
+    fn scan_unit(&mut self) -> Unit {
+        if self.scan_keyword(b"pt") {
+            return Unit::Ratio(1, 1);
+        }
+        if self.scan_keyword(b"in") {
+            return Unit::Ratio(7227, 100);
+        }
+        if self.scan_keyword(b"pc") {
+            return Unit::Ratio(12, 1);
+        }
+        if self.scan_keyword(b"cm") {
+            return Unit::Ratio(7227, 254);
+        }
+        if self.scan_keyword(b"mm") {
+            return Unit::Ratio(7227, 2540);
+        }
+        if self.scan_keyword(b"bp") {
+            return Unit::Ratio(7227, 7200);
+        }
+        if self.scan_keyword(b"dd") {
+            return Unit::Ratio(1238, 1157);
+        }
+        if self.scan_keyword(b"cc") {
+            return Unit::Ratio(14856, 1157);
+        }
+        if self.scan_keyword(b"sp") {
+            return Unit::Sp;
+        }
+        self.diag(DiagnosticKind::IllegalUnit);
+        Unit::Ratio(1, 1)
+    }
+
+    /// scan_keyword (tex.web:10903): match a keyword made of letters,
+    /// case-insensitively, and put it back if it does not match.
+    fn scan_keyword(&mut self, kw: &[u8]) -> bool {
+        let mut read: Vec<(u8, SourceSpan)> = Vec::with_capacity(kw.len());
+        for _ in 0..kw.len() {
+            let Some((t, sp)) = self.ex.next_spanned() else {
+                break;
+            };
+            match t {
+                Token::Char(c, Catcode::Letter) => read.push((c, sp)),
+                _ => {
+                    self.ex.push_back((t, sp));
+                    break;
+                }
+            }
+        }
+        let matched = read.len() == kw.len()
+            && read
+                .iter()
+                .zip(kw)
+                .all(|((c, _), k)| c.to_ascii_lowercase() == *k);
+        if matched {
+            return true;
+        }
+        let back = read
+            .into_iter()
+            .map(|(c, sp)| (Token::Char(c, Catcode::Letter), sp))
+            .collect();
+        self.ex.push_back_all(back);
+        false
     }
 
     /// The character code of a single-character control sequence: what
@@ -528,6 +803,42 @@ impl Interpreter {
 
     fn diag_at(&mut self, kind: DiagnosticKind, span: SourceSpan) {
         self.diags.push(Diagnostic { kind, span });
+    }
+}
+
+// ------------------------------------------------------------
+// Fixed point
+// ------------------------------------------------------------
+
+/// 2^16 scaled points per point (\`unity\`, \`tex.web:2177\`).
+const UNITY: i64 = 65536;
+/// 2^17, the accumulator step in \`round_decimals\` (\`two\`, \`tex.web:2178\`).
+const TWO: i64 = 131_072;
+/// The largest dimension TeX will produce (\`max_dimen\`).
+const MAX_DIMEN: i32 = (1 << 30) - 1;
+
+/// \`round_decimals\` (\`tex.web:2189\`): k decimal digits as a fraction in
+/// 0..65536, correctly rounded.
+fn round_decimals(digits: &[u8]) -> i64 {
+    let mut a: i64 = 0;
+    for &d in digits.iter().rev() {
+        a = (a + i64::from(d) * TWO) / 10;
+    }
+    (a + 1) / 2
+}
+
+/// \`xn_over_d\` (\`tex.web:2299\`): x*n/d and its remainder.  WEB splits the
+/// product to stay inside 32 bits; i64 makes that unnecessary.
+fn xn_over_d(x: i64, n: i64, d: i64) -> (i64, i64) {
+    let p = x * n;
+    (p / d, p % d)
+}
+
+fn apply_sign(v: i32, negative: bool) -> i32 {
+    if negative {
+        -v
+    } else {
+        v
     }
 }
 

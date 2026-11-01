@@ -44,6 +44,14 @@ pub enum DiagnosticKind {
     UnbalancedConditional,
     /// `\\catcode` outside 0..=15.
     InvalidCatcode(i32),
+    /// A register number outside 0..=255.
+    BadRegisterCode(i32),
+    /// A character code outside 0..=255.
+    BadCharacterCode(i32),
+    /// A dimension larger than about 19 feet, or one that overflowed.
+    DimensionTooLarge,
+    /// A dimension with a unit this engine does not know.
+    IllegalUnit,
 }
 
 /// A diagnostic and where it happened.
@@ -70,6 +78,10 @@ impl std::fmt::Display for DiagnosticKind {
             Self::MissingNumber => write!(f, "Missing number, treated as zero"),
             Self::UnbalancedConditional => write!(f, "Unbalanced conditional"),
             Self::InvalidCatcode(n) => write!(f, "Invalid code ({n}) for a category code"),
+            Self::BadRegisterCode(n) => write!(f, "Bad register code ({n})"),
+            Self::BadCharacterCode(n) => write!(f, "Bad character code ({n})"),
+            Self::DimensionTooLarge => write!(f, "Dimension too large"),
+            Self::IllegalUnit => write!(f, "Illegal unit of measure (pt inserted)"),
         }
     }
 }

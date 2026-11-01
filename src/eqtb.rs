@@ -21,6 +21,11 @@ pub enum Meaning {
     Macro(MacroId),
     /// A primitive the expander itself must act on.
     Primitive(Primitive),
+    /// An integer register with a fixed index: `\countdef\countz` makes
+    /// `\countz` mean `\count0` for good.
+    Count(u16),
+    /// A dimension register with a fixed index.
+    Dimen(u16),
 }
 
 /// The primitives whose behaviour lives in the expander rather than the driver.
@@ -87,7 +92,12 @@ enum Save {
     Meaning(Cs, Meaning),
     Catcode(u8, Catcode),
     Endlinechar(Option<u8>),
+    Count(u16, i32),
+    Dimen(u16, i32),
 }
+
+/// How many registers of each kind exist (`tex.web:4091`).
+pub const REGISTERS: usize = 256;
 
 /// The meanings, the save stack, and the macro arena.
 pub struct Eqtb {
@@ -95,6 +105,8 @@ pub struct Eqtb {
     save: Vec<Save>,
     boundaries: Vec<usize>,
     macros: Vec<Macro>,
+    counts: [i32; REGISTERS],
+    dimens: [i32; REGISTERS],
 }
 
 impl Default for Eqtb {
@@ -111,6 +123,8 @@ impl Eqtb {
             save: Vec::new(),
             boundaries: Vec::new(),
             macros: Vec::new(),
+            counts: [0; REGISTERS],
+            dimens: [0; REGISTERS],
         }
     }
 
@@ -151,6 +165,45 @@ impl Eqtb {
         }
     }
 
+    /// The value of an integer register.
+    ///
+    /// # Panics
+    ///
+    /// Only if `i` is out of range, which `register_index` prevents.
+    #[must_use]
+    pub fn count(&self, i: u16) -> i32 {
+        self.counts[usize::from(i)]
+    }
+
+    /// The value of a dimension register, in scaled points.
+    ///
+    /// # Panics
+    ///
+    /// Only if `i` is out of range, which `register_index` prevents.
+    #[must_use]
+    pub fn dimen(&self, i: u16) -> i32 {
+        self.dimens[usize::from(i)]
+    }
+
+    /// Assign an integer register, saving the old value unless the assignment
+    /// is global.
+    pub fn set_count(&mut self, i: u16, value: i32, global: bool) {
+        let slot = usize::from(i);
+        if !global {
+            self.save.push(Save::Count(i, self.counts[slot]));
+        }
+        self.counts[slot] = value;
+    }
+
+    /// Assign a dimension register, in scaled points.
+    pub fn set_dimen(&mut self, i: u16, value: i32, global: bool) {
+        let slot = usize::from(i);
+        if !global {
+            self.save.push(Save::Dimen(i, self.dimens[slot]));
+        }
+        self.dimens[slot] = value;
+    }
+
     /// Open a group: everything assigned from now on is undone by `end_group`.
     pub fn begin_group(&mut self) {
         self.boundaries.push(self.save.len());
@@ -171,6 +224,8 @@ impl Eqtb {
                 }
                 Save::Catcode(ch, old) => undos.push(Undo::Catcode(ch, old)),
                 Save::Endlinechar(old) => undos.push(Undo::Endlinechar(old)),
+                Save::Count(i, old) => self.counts[usize::from(i)] = old,
+                Save::Dimen(i, old) => self.dimens[usize::from(i)] = old,
             }
         }
         Some(undos)

@@ -146,9 +146,10 @@ fn rule_success_catcode_can_be_queried_as_a_number() {
 
 #[test]
 fn rule_failure_catcode_can_be_queried_as_a_number_1() {
-    // A bare # is not a number, so the assignment does not happen.
+    // A bare # is not a number.  TeX reports that and uses zero, so U becomes
+    // an escape character rather than staying a letter (tex.web:8803).
     let it = run("\\catcode\u{60}U=#");
-    assert_eq!(it.expander().lexer().catcodes().get(b'U'), Catcode::Letter);
+    assert_eq!(it.expander().lexer().catcodes().get(b'U'), Catcode::Escape);
     assert_eq!(it.diagnostics().len(), 1);
 }
 
@@ -211,6 +212,22 @@ fn rule_failure_number_scan_discards_a_trailing_space_1() {
         last_non_space(&it),
         Some(&Token::Char(b'z', Catcode::Letter))
     );
+}
+
+#[test]
+fn rule_success_missing_number_is_zero() {
+    // A # where a number belongs is reported and becomes zero, and the
+    // assignment still happens: the endline character becomes 0.
+    let it = run("\\endlinechar=#");
+    assert_eq!(it.expander().lexer().endlinechar(), Some(0));
+    assert_eq!(it.diagnostics().len(), 1);
+}
+
+#[test]
+fn rule_failure_missing_number_is_zero_1() {
+    let it = run("\\endlinechar=5");
+    assert_eq!(it.expander().lexer().endlinechar(), Some(5));
+    assert_eq!(it.diagnostics().len(), 0);
 }
 
 // ----------------------------------------------------------------

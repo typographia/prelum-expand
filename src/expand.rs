@@ -156,6 +156,28 @@ impl Expander {
         self.lexer.push_tokens(vec![token]);
     }
 
+    /// Push several tokens back, in the order given.
+    ///
+    /// `push_back` pushes one list per call, so calling it in a loop would
+    /// reverse the tokens; this keeps them in one list.
+    pub fn push_back_all(&mut self, tokens: Vec<Spanned>) {
+        if !tokens.is_empty() {
+            self.lexer.push_tokens(tokens);
+        }
+    }
+
+    /// The next token, which must be a control sequence (`get_r_token`).
+    pub fn scan_cs(&mut self) -> Option<Cs> {
+        let (token, span) = self.next_nonspace()?;
+        match token {
+            Token::Cs(cs) => Some(cs),
+            _ => {
+                self.diag_at(DiagnosticKind::NotACommand, span);
+                None
+            }
+        }
+    }
+
     pub fn set_global(&mut self, on: bool) {
         self.global = on;
     }
