@@ -1,0 +1,17 @@
+//! L1: the equivalence table and macro expansion.
+//!
+//! The second layer of the pipeline in `docs/01-architecture.md`.  It owns the
+//! eqtb, the save stack that makes groups work, and the expansion loop that
+//! turns a token stream into a token stream.  It does not typeset, and it does
+//! not execute: the interpreter above it asks for expanded tokens and dispatches
+//! on them.
+//!
+//! The behaviour is specified in `spec/expand.allium`.
+
+pub mod diag;
+pub mod eqtb;
+pub mod expand;
+
+pub use diag::{Diagnostic, DiagnosticKind};
+pub use eqtb::{Eqtb, Macro, MacroId, Meaning, Primitive};
+pub use expand::{DefKind, Expander};

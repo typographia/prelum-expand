@@ -1,0 +1,177 @@
+//! The equivalence table.
+//!
+//! TeX keeps one dense array of meanings indexed by a control-sequence id, plus
+//! a *save stack*: every local assignment pushes the old value, and leaving a
+//! group pops back to the group's boundary.  That is the whole of `\\begingroup`
+//! and `\\endgroup`, and it is why groups cost nothing when nothing is assigned.
+//!
+//! Spec §7.3: slots are dense and numeric, never a name-keyed map, because the
+//! hot path must not hash.
+
+use prelum_input::{Cs, Spanned, Token};
+
+/// What a control sequence means.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Meaning {
+    /// Not defined.  `\\csname` turns this into `Relax`; `\\let` copies it.
+    Undefined,
+    /// `\\relax`: a control sequence that does nothing.
+    Relax,
+    /// A user macro.
+    Macro(MacroId),
+    /// A primitive the expander itself must act on.
+    Primitive(Primitive),
+}
+
+/// The primitives whose behaviour lives in the expander rather than the driver.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Primitive {
+    Expandafter,
+    Csname,
+}
+
+/// An index into the macro arena.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MacroId(u32);
+
+impl MacroId {
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        self.0
+    }
+}
+
+/// A macro definition.
+///
+/// `param_text` is the text between the name and the opening brace, with
+/// `Token::Param(n)` standing for `#n` — so `\def\a#1,#2.{..}` is
+/// `[Param(1), Char(','), Param(2), Char('.')]`.  Keeping the delimiters in one
+/// list rather than splitting them into a separate structure means `\\show`
+/// can print a definition back exactly as it was written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Macro {
+    pub param_text: Vec<Token>,
+    pub body: Vec<Spanned>,
+    /// `\\long`: the arguments may contain `\\par`.
+    pub long: bool,
+    /// `\\outer`: the macro may not appear in an argument (not enforced yet).
+    pub outer: bool,
+}
+
+impl Macro {
+    /// How many parameters the macro takes.
+    #[must_use]
+    pub fn parameter_count(&self) -> usize {
+        self.param_text
+            .iter()
+            .filter(|t| matches!(t, Token::Param(_)))
+            .count()
+    }
+}
+
+/// The meanings, the save stack, and the macro arena.
+pub struct Eqtb {
+    meanings: Vec<Meaning>,
+    save: Vec<(Cs, Meaning)>,
+    boundaries: Vec<usize>,
+    macros: Vec<Macro>,
+}
+
+impl Default for Eqtb {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Eqtb {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            meanings: Vec::new(),
+            save: Vec::new(),
+            boundaries: Vec::new(),
+            macros: Vec::new(),
+        }
+    }
+
+    /// The meaning of `cs`, or `Undefined` if the slot has never been written.
+    #[must_use]
+    pub fn get(&self, cs: Cs) -> Meaning {
+        self.meanings
+            .get(cs.index() as usize)
+            .copied()
+            .unwrap_or(Meaning::Undefined)
+    }
+
+    /// Assign a meaning.  A local assignment saves the old value, which is what
+    /// `\\endgroup` restores.
+    pub fn set(&mut self, cs: Cs, meaning: Meaning, global: bool) {
+        let slot = cs.index() as usize;
+        if slot >= self.meanings.len() {
+            self.meanings.resize(slot + 1, Meaning::Undefined);
+        }
+        if !global {
+            self.save.push((cs, self.meanings[slot]));
+        }
+        self.meanings[slot] = meaning;
+    }
+
+    /// Open a group: everything assigned from now on is undone by `end_group`.
+    pub fn begin_group(&mut self) {
+        self.boundaries.push(self.save.len());
+    }
+
+    /// Close a group.  Returns `false` if no group was open.
+    pub fn end_group(&mut self) -> bool {
+        let Some(boundary) = self.boundaries.pop() else {
+            return false;
+        };
+        while self.save.len() > boundary {
+            let (cs, old) = self.save.pop().expect("length checked");
+            let slot = cs.index() as usize;
+            if slot < self.meanings.len() {
+                self.meanings[slot] = old;
+            }
+        }
+        true
+    }
+
+    /// How many groups are open.
+    #[must_use]
+    pub fn depth(&self) -> usize {
+        self.boundaries.len()
+    }
+
+    /// How many assignments are pending restoration.
+    #[must_use]
+    pub fn save_depth(&self) -> usize {
+        self.save.len()
+    }
+
+    /// The macro arena, in definition order.
+    #[must_use]
+    pub fn macros(&self) -> &[Macro] {
+        &self.macros
+    }
+
+    /// How many macros have been defined.  Definitions are never collected:
+    /// that is what a fixed-point iteration needs to stay cheap.
+    #[must_use]
+    pub fn macro_count(&self) -> usize {
+        self.macros.len()
+    }
+
+    pub fn add_macro(&mut self, m: Macro) -> MacroId {
+        let id = MacroId(u32::try_from(self.macros.len()).expect("macro arena overflow"));
+        self.macros.push(m);
+        id
+    }
+
+    /// # Panics
+    ///
+    /// Only if `id` did not come from this table.
+    #[must_use]
+    pub fn macro_(&self, id: MacroId) -> &Macro {
+        &self.macros[id.0 as usize]
+    }
+}

@@ -1,0 +1,493 @@
+//! The test matrix `allium plan spec/expand.allium` derives.
+//!
+//! Every obligation id appears in a test name: `rule-success.X` is
+//! `rule_success_x`, `rule-failure.X.1` is `rule_failure_x_1`.
+//!
+//! The driver below is not an interpreter: it executes the seven primitives the
+//! expander needs to be testable and prints everything else.  The real
+//! interpreter (M2) will dispatch on the same tokens.
+
+use prelum_expand::{DefKind, DiagnosticKind, Expander, Meaning};
+use prelum_input::{BytesSource, CatcodeTable, Token};
+
+/// A space token, rendered as U+2423 so that it shows up in a diff.
+const SP: &str = "\u{2423}";
+
+struct Run {
+    out: Vec<String>,
+    diags: Vec<DiagnosticKind>,
+    ex: Expander,
+}
+
+fn run(src: &str) -> Run {
+    let mut ex = Expander::new(CatcodeTable::plain());
+    ex.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    let mut out = Vec::new();
+    while let Some(token) = ex.next_expanded() {
+        if let Token::Cs(cs) = token {
+            let name = ex.lexer().interner().name(cs).to_vec();
+            match name.as_slice() {
+                b"def" => {
+                    ex.define(DefKind::Local);
+                    continue;
+                }
+                b"gdef" => {
+                    ex.define(DefKind::Global);
+                    continue;
+                }
+                b"let" => {
+                    ex.let_();
+                    continue;
+                }
+                b"global" => {
+                    ex.set_global(true);
+                    continue;
+                }
+                b"long" => {
+                    ex.set_long(true);
+                    continue;
+                }
+                b"outer" => {
+                    ex.set_outer(true);
+                    continue;
+                }
+                b"begingroup" => {
+                    ex.begin_group();
+                    continue;
+                }
+                b"endgroup" => {
+                    ex.end_group();
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(render(&ex, token));
+    }
+    let diags = ex.take_diagnostics().into_iter().map(|d| d.kind).collect();
+    Run { out, diags, ex }
+}
+
+fn render(ex: &Expander, token: Token) -> String {
+    match token {
+        Token::Char(b' ', _) => SP.to_string(),
+        Token::Char(c, _) => char::from(c).to_string(),
+        Token::Cs(cs) => format!(
+            "\\{}",
+            String::from_utf8_lossy(ex.lexer().interner().name(cs))
+        ),
+        Token::Param(n) => format!("#{n}"),
+    }
+}
+
+// ----------------------------------------------------------------
+// enum-comparable.MeaningKind
+// ----------------------------------------------------------------
+
+#[test]
+fn enum_comparable_meaning_kind() {
+    assert_eq!(Meaning::Undefined, Meaning::Undefined);
+    assert_ne!(Meaning::Undefined, Meaning::Relax);
+    assert_ne!(Meaning::Relax, Meaning::Undefined);
+
+    let r = run("\\relax");
+    assert_eq!(r.out, ["\\relax"]);
+    let r = run("\\nosuchmacro");
+    assert_eq!(r.out, ["\\nosuchmacro"]);
+}
+
+// ----------------------------------------------------------------
+// value-equality.Macro
+// ----------------------------------------------------------------
+
+#[test]
+fn value_equality_macro() {
+    let a = run("\\def\\a#1{x}\\def\\b#1{x}");
+    let b = run("\\def\\a#1{x}\\def\\b#1{x}");
+    let c = run("\\def\\a#1{y}\\def\\b#1{x}");
+    let a0 = &a.ex.eqtb().macros()[0];
+    let a1 = &a.ex.eqtb().macros()[1];
+    let b0 = &b.ex.eqtb().macros()[0];
+    let c0 = &c.ex.eqtb().macros()[0];
+    assert_eq!(a0, a0, "reflexive");
+    // A span is part of the value (spec §6.3 rule 5): the same text defined at
+    // two offsets is two different values, because the diagnostics differ.
+    assert_ne!(a0, a1);
+    assert_eq!(a0.param_text, a1.param_text);
+    assert_eq!(a0.body.len(), b0.body.len());
+    assert_ne!(a0, c0, "the bodies differ");
+}
+
+// ----------------------------------------------------------------
+// entity-fields.Macro
+// ----------------------------------------------------------------
+
+#[test]
+fn entity_fields_macro() {
+    let r = run("\\def\\a#1#2{<#1|#2>}\\def\\b{x}");
+    let macros = r.ex.eqtb().macros();
+    let a = &macros[0];
+    assert_eq!(a.parameter_count(), 2);
+    assert_eq!(a.body.len(), 5, "< #1 | #2 >");
+    let b = &macros[1];
+    assert_eq!(b.parameter_count(), 0);
+    assert_eq!(b.body.len(), 1);
+}
+
+// ----------------------------------------------------------------
+// invariant.Eqtb.SaveDepthIsNotNegative
+// ----------------------------------------------------------------
+
+#[test]
+fn invariant_eqtb_save_depth_is_not_negative() {
+    let mut r = run("\\def\\a{x}");
+    assert_eq!(r.ex.eqtb().depth(), 0);
+    let before = r.ex.eqtb().save_depth();
+    assert!(before > 0, "a local definition saves the old meaning");
+
+    let cs = r.ex.lexer_mut().interner_mut().intern_multi(b"c");
+    r.ex.begin_group();
+    r.ex.eqtb_mut().set(cs, Meaning::Relax, false);
+    assert_eq!(r.ex.eqtb().save_depth(), before + 1);
+    assert!(r.ex.end_group());
+    assert_eq!(r.ex.eqtb().save_depth(), before);
+    assert!(!r.ex.end_group(), "closing a group that was not opened");
+    assert_eq!(r.ex.eqtb().depth(), 0);
+}
+
+// ----------------------------------------------------------------
+// entity-fields.Eqtb
+// ----------------------------------------------------------------
+
+#[test]
+fn entity_fields_eqtb() {
+    let mut r = run("\\def\\a{x}\\def\\b{y}");
+    assert_eq!(r.ex.eqtb().macro_count(), 2);
+    assert_eq!(r.ex.eqtb().depth(), 0);
+    assert_eq!(r.ex.eqtb().macros().len(), 2);
+
+    let cs = r.ex.lexer_mut().interner_mut().intern_multi(b"c");
+    r.ex.begin_group();
+    assert_eq!(r.ex.eqtb().depth(), 1);
+    r.ex.eqtb_mut().set(cs, Meaning::Relax, false);
+    assert_eq!(r.ex.eqtb().get(cs), Meaning::Relax);
+    assert!(r.ex.eqtb().save_depth() >= 1);
+    assert!(r.ex.end_group());
+    assert_eq!(r.ex.eqtb().depth(), 0);
+    assert_eq!(r.ex.eqtb().get(cs), Meaning::Undefined);
+}
+
+// ----------------------------------------------------------------
+// rule-success.MacroCallExpands / rule-failure.MacroCallExpands.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_macro_call_expands() {
+    assert_eq!(run("\\def\\a{x}\\a").out, ["x"]);
+    // The body is read before the rest of the line, so the order is the order
+    // of the calls.
+    assert_eq!(run("\\def\\a{1}\\def\\b{2}\\a\\b").out, ["1", "2"]);
+}
+
+#[test]
+fn rule_failure_macro_call_expands_1() {
+    // A control sequence that is not a macro is returned unchanged.
+    assert_eq!(run("\\def\\a{x}\\b").out, ["\\b"]);
+}
+
+// ----------------------------------------------------------------
+// rule-success.ParametersAreSubstituted
+// rule-failure.ParametersAreSubstituted.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_parameters_are_substituted() {
+    assert_eq!(run("\\def\\a#1{<#1>}\\a{xy}").out, ["<", "x", "y", ">", SP]);
+    assert_eq!(run("\\def\\a#1{#1#1}\\a z").out, ["z", "z", SP]);
+    assert_eq!(
+        run("\\def\\a#1#2{#2#1}\\a xy").out,
+        ["y", "x", SP],
+        "parameters are substituted in body order, not argument order"
+    );
+}
+
+#[test]
+fn rule_failure_parameters_are_substituted_1() {
+    // A macro with no parameters copies its body unchanged.
+    assert_eq!(run("\\def\\a{xy}\\a").out, ["x", "y"]);
+}
+
+// ----------------------------------------------------------------
+// rule-success.UndelimitedArgumentIsOneTokenOrAGroup
+// rule-failure.UndelimitedArgumentIsOneTokenOrAGroup.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_undelimited_argument_is_one_token_or_group() {
+    // One token.
+    assert_eq!(run("\\def\\a#1{[#1]}\\a xy").out, ["[", "x", "]", "y", SP]);
+    // One group, braces stripped.
+    assert_eq!(run("\\def\\a#1{[#1]}\\a{xy}").out, ["[", "x", "y", "]", SP]);
+    // Leading spaces are skipped before the argument.
+    assert_eq!(run("\\def\\a#1{[#1]}\\a   z").out, ["[", "z", "]", SP]);
+}
+
+#[test]
+fn rule_failure_undelimited_argument_is_one_token_or_group_1() {
+    // A delimited parameter takes everything up to its delimiter instead.
+    assert_eq!(
+        run("\\def\\a#1.{[#1]}\\a xy.").out,
+        ["[", "x", "y", "]", SP]
+    );
+}
+
+// ----------------------------------------------------------------
+// rule-success.DelimitedArgumentStopsAtTheDelimiter
+// rule-failure.DelimitedArgumentStopsAtTheDelimiter.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_delimited_argument_stops_at_the_delimiter() {
+    assert_eq!(
+        run("\\def\\a#1,#2.{#1/#2}\\a 1,2.").out,
+        ["1", "/", "2", SP]
+    );
+    // A group argument keeps its braces out of the argument, and the delimiter
+    // follows immediately.
+    assert_eq!(
+        run("\\def\\a#1.{<#1>}\\a{xy}.").out,
+        ["<", "x", "y", ">", SP]
+    );
+}
+
+#[test]
+fn rule_failure_delimited_argument_stops_at_the_delimiter_1() {
+    // Without a delimiter the parameter takes one token, and the rest is left
+    // on the input.
+    assert_eq!(
+        run("\\def\\a#1{[#1]}\\a x,y").out,
+        ["[", "x", "]", ",", "y", SP]
+    );
+}
+
+// ----------------------------------------------------------------
+// rule-success.DoubleHashIsALiteralHash
+// rule-failure.DoubleHashIsALiteralHash.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_double_hash_is_literal_hash() {
+    assert_eq!(run("\\def\\a{##}\\a").out, ["#"]);
+    assert_eq!(run("\\def\\a#1{#1##}\\a z").out, ["z", "#", SP]);
+}
+
+#[test]
+fn rule_failure_double_hash_is_literal_hash_1() {
+    // A single `#` in an argument is just a character.
+    assert_eq!(run("\\def\\a#1{#1}\\a{#}").out, ["#", SP]);
+}
+
+// ----------------------------------------------------------------
+// rule-success.DefinitionIsLocalToItsGroup
+// rule-failure.DefinitionIsLocalToItsGroup.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_definition_is_local_to_its_group() {
+    assert_eq!(
+        run("\\begingroup\\def\\a{x}\\endgroup\\a").out,
+        ["\\a"],
+        "the definition is gone, so the control sequence is just a token"
+    );
+}
+
+#[test]
+fn rule_failure_definition_is_local_to_its_group_1() {
+    // Outside a group there is nothing to restore.
+    assert_eq!(run("\\def\\a{x}\\a").out, ["x"]);
+}
+
+// ----------------------------------------------------------------
+// rule-success.GlobalDefinitionSurvivesTheGroup
+// rule-failure.GlobalDefinitionSurvivesTheGroup.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_global_definition_survives_the_group() {
+    assert_eq!(
+        run("\\begingroup\\global\\def\\a{x}\\endgroup\\a").out,
+        ["x"]
+    );
+}
+
+#[test]
+fn rule_failure_global_definition_survives_the_group_1() {
+    // The same definition without `\\global` does not survive.
+    assert_eq!(run("\\begingroup\\def\\a{x}\\endgroup\\a").out, ["\\a"]);
+}
+
+// ----------------------------------------------------------------
+// rule-success.EndGroupRestoresTheSavedMeaning
+// rule-failure.EndGroupRestoresTheSavedMeaning.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_end_group_restores_the_saved_meaning() {
+    assert_eq!(
+        run("\\def\\a{x}\\begingroup\\def\\a{y}\\endgroup\\a").out,
+        ["x"]
+    );
+}
+
+#[test]
+fn rule_failure_end_group_restores_the_saved_meaning_1() {
+    // Without a group the last definition wins.
+    assert_eq!(run("\\def\\a{x}\\def\\a{y}\\a").out, ["y"]);
+}
+
+// ----------------------------------------------------------------
+// rule-success.LetCopiesTheMeaning / rule-failure.LetCopiesTheMeaning.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_let_copies_the_meaning() {
+    // Redefining the source afterwards does not change the copy.
+    assert_eq!(run("\\def\\a{x}\\let\\b=\\a\\def\\a{y}\\b").out, ["x"]);
+}
+
+#[test]
+fn rule_failure_let_copies_the_meaning_1() {
+    // `\\let` of an undefined control sequence leaves the target undefined.
+    assert_eq!(run("\\let\\b=\\a\\b").out, ["\\b"]);
+}
+
+// ----------------------------------------------------------------
+// rule-success.LetOfUndefinedStaysUndefined
+// rule-failure.LetOfUndefinedStaysUndefined.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_let_of_undefined_stays_undefined() {
+    let mut r = run("\\let\\b=\\a\\b");
+    assert_eq!(r.out, ["\\b"]);
+    let cs_b = r.ex.lexer_mut().interner_mut().intern_single(b'b');
+    assert_eq!(r.ex.eqtb().get(cs_b), Meaning::Undefined);
+}
+
+#[test]
+fn rule_failure_let_of_undefined_stays_undefined_1() {
+    // `\\relax` is defined, so `\\let` of it gives a defined meaning.  The
+    // token is still \\b — copying a meaning does not rename it.
+    let mut r = run("\\let\\b=\\relax\\b");
+    assert_eq!(r.out, ["\\b"]);
+    let cs_b = r.ex.lexer_mut().interner_mut().intern_single(b'b');
+    assert_eq!(r.ex.eqtb().get(cs_b), Meaning::Relax);
+}
+
+// ----------------------------------------------------------------
+// rule-success.CsnameHashesTheName / rule-failure.CsnameHashesTheName.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_csname_hashes_the_name() {
+    // `\\def a{x}` defines the *single-character* control sequence \\a;
+    // `\\csname a\\endcsname` is the hashed name, which is a different
+    // control sequence, so it is undefined and becomes \\relax.
+    let r = run("\\def a{x}\\csname a\\endcsname");
+    assert_eq!(r.out, ["\\a"]);
+    // The single-character one does expand.
+    assert_eq!(run("\\def a{x}\\a").out, ["x"]);
+}
+
+#[test]
+fn rule_failure_csname_hashes_the_name_1() {
+    // A name of two letters is hashed either way, so `\\csname bb\\endcsname`
+    // is the same control sequence as `\\bb`.  (One letter would not be: see
+    // the success case.)
+    assert_eq!(run("\\def\\bb{y}\\csname bb\\endcsname").out, ["y"]);
+}
+
+// ----------------------------------------------------------------
+// rule-success.CsnameDefinesRelaxWhenUndefined
+// rule-failure.CsnameDefinesRelaxWhenUndefined.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_csname_defines_relax_when_undefined() {
+    let mut r = run("\\csname foo\\endcsname");
+    let foo = r.ex.lexer_mut().interner_mut().intern_multi(b"foo");
+    assert_eq!(r.ex.eqtb().get(foo), Meaning::Relax);
+    assert_eq!(r.out, ["\\foo"]);
+}
+
+#[test]
+fn rule_failure_csname_defines_relax_when_undefined_1() {
+    // An already-defined name keeps its meaning.
+    let r = run("\\def\\foo{x}\\csname foo\\endcsname");
+    assert_eq!(r.out, ["x"]);
+}
+
+// ----------------------------------------------------------------
+// rule-success.ExpandafterExpandsTheNextTokenFirst
+// rule-failure.ExpandafterExpandsTheNextTokenFirst.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_expandafter_expands_the_next_token_first() {
+    // \\expandafter\\a\\b expands \\b once, so \\a gets the *first* token of
+    // the expansion and the rest follows it.
+    assert_eq!(
+        run("\\def\\a#1{[#1]}\\def\\b{xy}\\expandafter\\a\\b").out,
+        ["[", "x", "]", "y"]
+    );
+}
+
+#[test]
+fn rule_failure_expandafter_expands_the_next_token_first_1() {
+    // Without it, \\a takes \\b itself, so the whole expansion lands inside
+    // the brackets.
+    assert_eq!(
+        run("\\def\\a#1{[#1]}\\def\\b{xy}\\a\\b").out,
+        ["[", "x", "y", "]"]
+    );
+}
+
+// ----------------------------------------------------------------
+// rule-success.NonLongMacroStopsAtPar
+// rule-failure.NonLongMacroStopsAtPar.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_non_long_macro_stops_at_par() {
+    let r = run("\\def\\a#1{<#1>}\\a{x\\par}");
+    assert!(r.diags.contains(&DiagnosticKind::ParagraphEnded));
+    // The argument stops at the paragraph break, which is then read as the
+    // paragraph break it is — the closing brace follows it.
+    assert_eq!(&r.out[..3], ["<", "x", ">"]);
+}
+
+#[test]
+fn rule_failure_non_long_macro_stops_at_par_1() {
+    // No paragraph break in the argument, no error.
+    let r = run("\\def\\a#1{<#1>}\\a{x}");
+    assert!(!r.diags.contains(&DiagnosticKind::ParagraphEnded));
+    assert_eq!(r.out, ["<", "x", ">", SP]);
+}
+
+// ----------------------------------------------------------------
+// rule-success.LongMacroAcceptsPar / rule-failure.LongMacroAcceptsPar.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_long_macro_accepts_par() {
+    let r = run("\\long\\def\\a#1{<#1>}\\a{x\\par}");
+    assert!(!r.diags.contains(&DiagnosticKind::ParagraphEnded));
+    assert_eq!(r.out, ["<", "x", "\\par", ">", SP]);
+}
+
+#[test]
+fn rule_failure_long_macro_accepts_par_1() {
+    // \\long is about \\par, not about running out of input.
+    let r = run("\\long\\def\\a#1{<#1>}\\a");
+    assert!(r.diags.contains(&DiagnosticKind::MissingBrace));
+}

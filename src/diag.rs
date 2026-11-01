@@ -1,0 +1,65 @@
+//! Errors are values.
+//!
+//! Spec §7.4: a bad document produces diagnostics, not a crash, and the two
+//! error modes differ in what the *driver* does with them, not in what the
+//! engine reports.  The expander therefore appends to a log and carries on, in
+//! the way TeX's `error` routine does; `--strict` is a driver policy.
+
+use prelum_input::{SourceSpan, Token};
+
+/// What went wrong.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum DiagnosticKind {
+    /// `Paragraph ended before \x was complete` — a `\par` inside the
+    /// argument of a macro that is not `\long`.
+    ParagraphEnded,
+    /// `#` not followed by `1`..`9` where a parameter was expected, or
+    /// parameters out of order.
+    IllegalParameter,
+    /// A definition or group ended at end of input.
+    MissingBrace,
+    /// `\csname` ran to the end of the input without `\endcsname`.
+    MissingEndCsname,
+    /// A token that cannot be a control-sequence name where one is required.
+    NotACommand,
+    /// A closing brace with nothing to close.
+    ExtraBrace,
+    /// The delimiter of a delimited parameter did not appear.
+    DelimiterNotFound,
+    /// `\let` of a character token, which needs a character meaning the eqtb
+    /// does not have yet.
+    LetOfACharacter,
+    /// `\expandafter` at the end of the input.
+    MissingToken,
+    /// A token inside `\csname` that is not a character.
+    NotACharacter(Token),
+    /// More than a million expansions for one token: a macro that reproduces
+    /// itself.  TeX runs out of memory instead of reporting; this is a guard,
+    /// not a behaviour to match.
+    ExpansionLimit,
+}
+
+/// A diagnostic and where it happened.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Diagnostic {
+    pub kind: DiagnosticKind,
+    pub span: SourceSpan,
+}
+
+impl std::fmt::Display for DiagnosticKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ParagraphEnded => write!(f, "Paragraph ended before the argument was complete"),
+            Self::IllegalParameter => write!(f, "Illegal parameter number in definition"),
+            Self::MissingBrace => write!(f, "File ended while scanning a definition"),
+            Self::MissingEndCsname => write!(f, "Missing \\endcsname inserted"),
+            Self::NotACommand => write!(f, "Missing control sequence inserted"),
+            Self::ExtraBrace => write!(f, "Extra }}"),
+            Self::DelimiterNotFound => write!(f, "Use of a macro did not match its definition"),
+            Self::LetOfACharacter => write!(f, "\\let of a character is not implemented"),
+            Self::MissingToken => write!(f, "Missing token inserted"),
+            Self::NotACharacter(t) => write!(f, "Missing character inserted, found {t:?}"),
+            Self::ExpansionLimit => write!(f, "Expansion limit exceeded"),
+        }
+    }
+}
