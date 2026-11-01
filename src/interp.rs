@@ -801,7 +801,7 @@ impl Interpreter {
     fn cant_use_after(&mut self, token: Token, span: SourceSpan, op: RegOp) {
         // A control word prints with a space after it, which the quote
         // would otherwise pick up.
-        let what = print::describe_token(self.ex.lexer(), token)
+        let what = print::describe_token(self.ex.lexer(), self.ex.eqtb(), token)
             .trim_end()
             .to_string();
         self.diag_at(
@@ -978,7 +978,7 @@ impl Interpreter {
     /// scanned *with* expansion, so \message{\the\count0} prints the number.
     fn do_message(&mut self) {
         let tokens = self.ex.scan_tokens(true);
-        let text = print::show_tokens(self.ex.lexer(), &tokens);
+        let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens);
         // @<Print string |s| on the terminal@> (tex.web:23556): a space first,
         // unless the terminal is at the start of a line.
         if !self.transcript.is_empty() && !self.transcript.ends_with('\n') {
@@ -995,11 +995,15 @@ impl Interpreter {
         };
         let mut line = String::from("> ");
         if let Token::Cs(cs) = token {
-            line.push_str(&print::sprint_cs(self.ex.lexer(), cs));
+            line.push_str(&print::sprint_cs(self.ex.lexer(), self.ex.eqtb(), cs));
             line.push('=');
             line.push_str(&print::meaning(self.ex.lexer(), self.ex.eqtb(), cs));
         } else {
-            line.push_str(&print::describe_token(self.ex.lexer(), token));
+            line.push_str(&print::describe_token(
+                self.ex.lexer(),
+                self.ex.eqtb(),
+                token,
+            ));
         }
         line.push('.');
         self.write_line(&line);
@@ -1015,8 +1019,8 @@ impl Interpreter {
                 s.push_str("pt");
                 s
             }
-            Some(Value::Ident(cs)) => print::print_cs(self.ex.lexer(), cs),
-            Some(Value::Tokens(list)) => print::show_tokens(self.ex.lexer(), &list),
+            Some(Value::Ident(cs)) => print::print_cs(self.ex.lexer(), self.ex.eqtb(), cs),
+            Some(Value::Tokens(list)) => print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &list),
             Some(Value::Glue(g)) => print::print_glue(&g),
             Some(Value::MuGlue(g)) => print::print_mu_glue(&g),
             None => String::new(),

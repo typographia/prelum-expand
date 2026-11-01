@@ -173,6 +173,21 @@ fn rule_failure_roman_numeral_below_one_prints_nothing_1() {
 // ----------------------------------------------------------------
 
 #[test]
+fn rule_success_meaning_uses_the_escapechar() {
+    let it = run("\\escapechar=124 \\meaning\\relax");
+    assert_eq!(inserted(&it), "|relax");
+    let it = run("\\escapechar=124 \\meaning\\count0");
+    assert_eq!(inserted(&it), "|count0");
+}
+
+#[test]
+fn rule_failure_meaning_uses_the_escapechar_1() {
+    // The default 92 is the backslash.
+    let it = run("\\meaning\\relax");
+    assert_eq!(inserted(&it), "\\relax");
+}
+
+#[test]
 fn rule_success_meaning_prints_a_meaning() {
     let it = run("\\def\\a{x}\\message{[\\meaning\\a]}");
     assert_eq!(it.transcript(), "[macro:->x]");

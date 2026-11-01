@@ -17,6 +17,32 @@ fn run(src: &str) -> Interpreter {
 // ----------------------------------------------------------------
 
 #[test]
+fn rule_success_escapechar_starts_the_name() {
+    let it = run("\\escapechar=65 \\message{[\\string\\a]}");
+    assert_eq!(it.transcript(), "[Aa]");
+}
+
+#[test]
+fn rule_failure_escapechar_starts_the_name_1() {
+    // A negative escape character is not printed.
+    let it = run("\\escapechar=-1 \\message{[\\string\\a]}");
+    assert_eq!(it.transcript(), "[a]");
+}
+
+#[test]
+fn rule_success_escapechar_outside_the_byte_range_prints_nothing() {
+    let it = run("\\escapechar=256 \\message{[\\string\\a]}");
+    assert_eq!(it.transcript(), "[a]");
+}
+
+#[test]
+fn rule_failure_escapechar_outside_the_byte_range_prints_nothing_1() {
+    // 255 is the last byte inside the range, and is printed.
+    let it = run("\\escapechar=255 \\message{[\\string\\a]}");
+    assert_eq!(it.transcript(), "[\u{ff}a]");
+}
+
+#[test]
 fn rule_success_string_of_a_character_is_an_other_character() {
     let it = run("\\message{[\\string a][\\string1][\\string#]}");
     assert_eq!(it.transcript(), "[a][1][#]");

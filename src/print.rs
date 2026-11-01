@@ -7,7 +7,7 @@
 //! Everything here returns a `String` rather than writing to a file: the only
 //! consumer is the transcript, and a `String` is what a test can compare.
 
-use crate::eqtb::{Eqtb, Glue, Meaning};
+use crate::eqtb::{Eqtb, Glue, IntPar, Meaning};
 use prelum_input::{Catcode, Cs, Lexer, Spanned, Token};
 
 /// 2^16 scaled points per point (`unity`, `tex.web:2177`).
@@ -136,11 +136,25 @@ pub fn print_mu_glue(g: &Glue) -> String {
     print_glue_unit(g, "mu")
 }
 
-/// `sprint_cs` (`tex.web:5623`): a control sequence's name, with a backslash
-/// and never a trailing space.
+/// The character `print_esc` puts before a name (`tex.web:1594`): nothing
+/// when `\escapechar` is outside `0..=255`.
 #[must_use]
-pub fn sprint_cs(lexer: &Lexer, cs: Cs) -> String {
-    let mut out = String::from("\\");
+pub fn escape_char(eqtb: &Eqtb) -> Option<char> {
+    u8::try_from(eqtb.int_par(IntPar::EscapeChar))
+        .ok()
+        .map(char::from)
+}
+
+/// The escape character as a prefix, empty when there is none.
+fn esc(eqtb: &Eqtb) -> String {
+    escape_char(eqtb).map(String::from).unwrap_or_default()
+}
+
+/// `sprint_cs` (`tex.web:5623`): a control sequence's name, with the escape
+/// character and never a trailing space.
+#[must_use]
+pub fn sprint_cs(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
+    let mut out = esc(eqtb);
     out.push_str(&String::from_utf8_lossy(lexer.interner().name(cs)));
     out
 }
@@ -162,9 +176,9 @@ pub fn meaning_inline(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
 /// a letter.  The space is what makes `\message{\count0}` print `\count 0`
 /// rather than `\count0`.
 #[must_use]
-pub fn print_cs(lexer: &Lexer, cs: Cs) -> String {
+pub fn print_cs(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
     let name = lexer.interner().name(cs);
-    let mut out = sprint_cs(lexer, cs);
+    let mut out = sprint_cs(lexer, eqtb, cs);
     let spaced = match name {
         [c] => lexer.catcodes().get(*c) == Catcode::Letter,
         _ => true,
@@ -181,9 +195,9 @@ pub fn print_cs(lexer: &Lexer, cs: Cs) -> String {
 /// whatever its catcode; a `#` of catcode 6 prints twice, because that is how a
 /// macro parameter is written.
 #[must_use]
-pub fn show_token(lexer: &Lexer, token: Token) -> String {
+pub fn show_token(lexer: &Lexer, eqtb: &Eqtb, token: Token) -> String {
     match token {
-        Token::Cs(cs) => print_cs(lexer, cs),
+        Token::Cs(cs) => print_cs(lexer, eqtb, cs),
         Token::Param(n) => format!("#{n}"),
         Token::Char(c, Catcode::Parameter) => {
             let mut out = String::new();
@@ -197,10 +211,10 @@ pub fn show_token(lexer: &Lexer, token: Token) -> String {
 
 /// A token list, the way `token_show` prints it.
 #[must_use]
-pub fn show_tokens(lexer: &Lexer, tokens: &[Spanned]) -> String {
+pub fn show_tokens(lexer: &Lexer, eqtb: &Eqtb, tokens: &[Spanned]) -> String {
     let mut out = String::new();
     for (token, _) in tokens {
-        out.push_str(&show_token(lexer, *token));
+        out.push_str(&show_token(lexer, eqtb, *token));
     }
     out
 }
@@ -214,46 +228,49 @@ pub fn show_tokens(lexer: &Lexer, tokens: &[Spanned]) -> String {
 pub fn meaning(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
     match eqtb.get(cs) {
         Meaning::Undefined => String::from("undefined"),
-        Meaning::Relax => String::from("\\relax"),
+        Meaning::Relax => format!("{}relax", esc(eqtb)),
         Meaning::Macro(id) => {
             let m = eqtb.macro_(id);
-            let mut out = String::from(match (m.long, m.outer) {
-                (false, false) => "macro:",
-                (true, false) => "\\long macro:",
-                (false, true) => "\\outer macro:",
-                (true, true) => "\\long\\outer macro:",
-            });
+            let e = esc(eqtb);
+            let mut out = match (m.long, m.outer) {
+                (false, false) => String::from("macro:"),
+                (true, false) => format!("{e}long macro:"),
+                (false, true) => format!("{e}outer macro:"),
+                (true, true) => format!("{e}long{e}outer macro:"),
+            };
             out.push('\n');
             for token in &m.param_text {
-                out.push_str(&show_token(lexer, *token));
+                out.push_str(&show_token(lexer, eqtb, *token));
             }
             out.push_str("->");
-            out.push_str(&show_tokens(lexer, &m.body));
+            out.push_str(&show_tokens(lexer, eqtb, &m.body));
             out
         }
         Meaning::Primitive(p) => {
-            let mut out = String::from("\\");
+            let mut out = esc(eqtb);
             out.push_str(&String::from_utf8_lossy(p.name()));
             out
         }
-        Meaning::Count(i) => format!("\\count{i}"),
-        Meaning::Dimen(i) => format!("\\dimen{i}"),
+        Meaning::Count(i) => format!("{}count{i}", esc(eqtb)),
+        Meaning::Dimen(i) => format!("{}dimen{i}", esc(eqtb)),
         // `print_cmd_chr` prints the primitive's name and then the value in
         // hex (`tex.web:6355`), so a character and a math character stay
         // distinguishable in the transcript.
-        Meaning::Char(c) => format!("\\char\"{}", print_hex(u32::from(c))),
-        Meaning::MathChar(m) => format!("\\mathchar\"{}", print_hex(u32::from(m))),
+        Meaning::Char(c) => format!("{}char\"{}", esc(eqtb), print_hex(u32::from(c))),
+        Meaning::MathChar(m) => {
+            format!("{}mathchar\"{}", esc(eqtb), print_hex(u32::from(m)))
+        }
         // `print_cmd_chr` prints a token register as `\toks<n>`
         // (`tex.web:6355`), whatever the list holds.
-        Meaning::Toks(i) => format!("\\toks{i}"),
+        Meaning::Toks(i) => format!("{}toks{i}", esc(eqtb)),
         // A glue register alias prints like a count alias: `\skip3`, and a
         // muglue register as `\muskip3`.
-        Meaning::Skip(i) => format!("\\skip{i}"),
-        Meaning::MuSkip(i) => format!("\\muskip{i}"),
+        Meaning::Skip(i) => format!("{}skip{i}", esc(eqtb)),
+        Meaning::MuSkip(i) => format!("{}muskip{i}", esc(eqtb)),
         // `\show` prints a token parameter as its own name, not its list:
         // `> \everypar=\everypar.` (print_cmd_chr's assign_toks case).
         Meaning::ToksPar(p) => {
-            format!("\\{}", String::from_utf8_lossy(p.name()))
+            format!("{}{}", esc(eqtb), String::from_utf8_lossy(p.name()))
         }
         // A parameter prints its value after the `=` that `do_show` already
         // wrote: show_eqtb's regions 3, 5 and 6 (tex.web:5440).
@@ -283,9 +300,9 @@ pub fn meaning(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
 /// This is what `\show` prints for a token that is not a control sequence,
 /// where there is no `name=` part: `> the letter a.`
 #[must_use]
-pub fn describe_token(lexer: &Lexer, token: Token) -> String {
+pub fn describe_token(lexer: &Lexer, eqtb: &Eqtb, token: Token) -> String {
     match token {
-        Token::Cs(_) | Token::Param(_) => show_token(lexer, token),
+        Token::Cs(_) | Token::Param(_) => show_token(lexer, eqtb, token),
         Token::Char(c, cat) => {
             let ch = char::from(c);
             match cat {

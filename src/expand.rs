@@ -1762,13 +1762,14 @@ impl Expander {
         let span = self.lexer.span();
         match token {
             Token::Cs(cs) => {
-                // `sprint_cs`: the escape and the name.  The escape is always
-                // a backslash; `\escapechar` is not consulted yet (S5).  The
-                // name is copied byte for byte, so a name that is not UTF-8
+                // `sprint_cs`: the escape character and the name.  The name
+                // is copied byte for byte, so a name that is not UTF-8
                 // survives.
                 let name = self.lexer.interner().name(cs);
                 let mut bytes = Vec::with_capacity(name.len() + 1);
-                bytes.push(b'\\');
+                if let Some(e) = crate::print::escape_char(&self.eqtb) {
+                    bytes.push(u8::try_from(u32::from(e)).unwrap_or(b'\\'));
+                }
                 bytes.extend_from_slice(name);
                 self.push_bytes(&bytes, span);
             }
@@ -1799,7 +1800,7 @@ impl Expander {
         let span = self.lexer.span();
         let text = match token {
             Token::Cs(cs) => crate::print::meaning_inline(&self.lexer, &self.eqtb, cs),
-            other => crate::print::describe_token(&self.lexer, other),
+            other => crate::print::describe_token(&self.lexer, &self.eqtb, other),
         };
         self.push_string(&text, span);
     }
