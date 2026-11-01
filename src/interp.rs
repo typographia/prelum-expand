@@ -366,6 +366,7 @@ impl Interpreter {
             Primitive::Long => self.ex.set_long(true),
             Primitive::Outer => self.ex.set_outer(true),
             Primitive::Begingroup => self.ex.begin_group(),
+            Primitive::Aftergroup => self.ex.after_group(),
             Primitive::Endgroup => match self.ex.end_group() {
                 Some(u) => self.apply(u),
                 None => self.diag(DiagnosticKind::UnbalancedConditional),

@@ -111,6 +111,10 @@ pub struct Expander {
     budget: u32,
     /// The conditionals that are open, innermost last.
     cond: Vec<Cond>,
+    /// The tokens saved by `\aftergroup`, and where each open group's run
+    /// begins.  TeX keeps one `after_token` list and saves it per level.
+    after_tokens: Vec<Spanned>,
+    after_marks: Vec<usize>,
     /// Set by `\noexpand`: the next token read through `next_expanded` is
     /// returned without expanding, and the flag is cleared.  TeX instead
     /// inserts a `\notexpanded:` marker into the input (`tex.web:7718`),
@@ -170,6 +174,8 @@ impl Expander {
             radix: 10,
             budget: EXPANSION_BUDGET,
             cond: Vec::new(),
+            after_tokens: Vec::new(),
+            after_marks: Vec::new(),
             no_expand: false,
         }
     }
@@ -321,12 +327,36 @@ impl Expander {
 
     pub fn begin_group(&mut self) {
         self.eqtb.begin_group();
+        self.after_marks.push(self.after_tokens.len());
     }
 
     /// Close a group, returning the restorations the caller must apply (the
     /// catcode table and the endline character live in the tokenizer).
+    ///
+    /// The tokens saved by `\aftergroup` for this group go back into the
+    /// input here, in the order they were saved (`end_group`,
+    /// tex.web:2789), so the main loop reads them next.
     pub fn end_group(&mut self) -> Option<Vec<Undo>> {
-        self.eqtb.end_group()
+        let undos = self.eqtb.end_group()?;
+        if let Some(mark) = self.after_marks.pop() {
+            let tokens = self.after_tokens.split_off(mark);
+            self.push_back_all(tokens);
+        }
+        Some(undos)
+    }
+
+    /// `\aftergroup` (`tex.web:23491`): save one token, read unexpanded, to be
+    /// put back when the group that is open ends.  At the outermost level
+    /// `save_for_after` does nothing (tex.web:2871), so the token is dropped.
+    pub fn after_group(&mut self) {
+        let Some(token) = self.next_token() else {
+            return;
+        };
+        let span = self.lexer.span();
+        if self.after_marks.is_empty() {
+            return;
+        }
+        self.after_tokens.push((token, span));
     }
 
     /// Consume a pending `\global`.
