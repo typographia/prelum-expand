@@ -9,8 +9,8 @@
 //! The behaviour is specified in `spec/expand.allium`, `spec/interp.allium`,
 //! `spec/registers.allium`, `spec/fonts.allium`, `spec/print.allium`,
 //! `spec/codes.allium`, `spec/chardef.allium`, `spec/toks.allium`,
-//! `spec/glue.allium`, `spec/arithmetic.allium` and
-//! `spec/parameters.allium`.
+//! `spec/glue.allium`, `spec/arithmetic.allium`,
+//! `spec/parameters.allium` and `spec/muglue.allium`.
 
 pub mod diag;
 pub mod eqtb;

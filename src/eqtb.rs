@@ -41,6 +41,9 @@ pub enum Meaning {
     Toks(u16),
     /// `skipdef`\c=3: a glue register with a fixed index.
     Skip(u16),
+    /// `muskipdef`\c=3: a muglue register with a fixed index.  Its numbers are
+    /// in mu, so it is a different kind of register from `Skip`.
+    MuSkip(u16),
     /// A named integer parameter, `\tolerance`.  The meaning carries the slot,
     /// so `\let\x=\tolerance` copies the parameter, not its value.
     IntPar(IntPar),
@@ -85,6 +88,8 @@ pub enum Primitive {
     Toksdef,
     Skip,
     Skipdef,
+    Muskip,
+    Muskipdef,
     Advance,
     Multiply,
     Divide,
@@ -142,6 +147,8 @@ impl Primitive {
         Self::Toksdef,
         Self::Skip,
         Self::Skipdef,
+        Self::Muskip,
+        Self::Muskipdef,
         Self::Advance,
         Self::Multiply,
         Self::Divide,
@@ -197,6 +204,8 @@ impl Primitive {
             Self::Toksdef => b"toksdef",
             Self::Skip => b"skip",
             Self::Skipdef => b"skipdef",
+            Self::Muskip => b"muskip",
+            Self::Muskipdef => b"muskipdef",
             Self::Advance => b"advance",
             Self::Multiply => b"multiply",
             Self::Divide => b"divide",
@@ -658,8 +667,8 @@ impl DimenPar {
 pub const DIMEN_PARS: usize = 21;
 
 /// A glue parameter: the `glue_par` region (`tex.web:4600`), in the order of
-/// `glue_base+code`.  The three mu glue parameters are not here yet: they need
-/// the mu unit (spec/glue.allium).
+/// `glue_base+code`.  The last three hold muglue, whose numbers are in mu
+/// rather than points (spec/muglue.allium).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GluePar {
     LineSkip,
@@ -677,6 +686,9 @@ pub enum GluePar {
     SpaceSkip,
     XSpaceSkip,
     ParFillSkip,
+    ThinMuSkip,
+    MedMuSkip,
+    ThickMuSkip,
 }
 
 impl GluePar {
@@ -697,12 +709,22 @@ impl GluePar {
         Self::SpaceSkip,
         Self::XSpaceSkip,
         Self::ParFillSkip,
+        Self::ThinMuSkip,
+        Self::MedMuSkip,
+        Self::ThickMuSkip,
     ];
 
     /// The slot in the parameter array.
     #[must_use]
     pub const fn index(self) -> usize {
         self as usize
+    }
+
+    /// Whether the value is muglue: its numbers are in mu, and it is scanned
+    /// and printed in that unit (`assign_mu_glue`, tex.web:4164).
+    #[must_use]
+    pub const fn is_mu(self) -> bool {
+        matches!(self, Self::ThinMuSkip | Self::MedMuSkip | Self::ThickMuSkip)
     }
 
     /// The name the primitive is bound to.
@@ -724,12 +746,15 @@ impl GluePar {
             Self::SpaceSkip => b"spaceskip",
             Self::XSpaceSkip => b"xspaceskip",
             Self::ParFillSkip => b"parfillskip",
+            Self::ThinMuSkip => b"thinmuskip",
+            Self::MedMuSkip => b"medmuskip",
+            Self::ThickMuSkip => b"thickmuskip",
         }
     }
 }
 
-/// How many glue parameters exist.
-pub const GLUE_PARS: usize = 15;
+/// How many glue parameters exist: 15 in points and 3 in mu.
+pub const GLUE_PARS: usize = 18;
 
 /// One entry on the save stack.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -743,6 +768,7 @@ enum Save {
     Code(Code, u8, i32),
     Toks(u16, Vec<Spanned>),
     Skip(u16, Glue),
+    MuSkip(u16, Glue),
     DimenPar(DimenPar, i32),
     GluePar(GluePar, Glue),
 }
@@ -810,6 +836,7 @@ pub struct Eqtb {
     codes: [[i32; 256]; CODES],
     toks: Vec<Vec<Spanned>>,
     skips: Vec<Glue>,
+    mu_skips: Vec<Glue>,
     fonts: Vec<Font>,
 }
 
@@ -872,6 +899,7 @@ impl Eqtb {
             // empty one read the same, which is why one Vec is enough.
             toks: vec![Vec::new(); REGISTERS],
             skips: vec![Glue::default(); REGISTERS],
+            mu_skips: vec![Glue::default(); REGISTERS],
             // Font 0 is the null font, which exists before any \font runs.
             fonts: vec![Font::null()],
         }
@@ -1033,6 +1061,25 @@ impl Eqtb {
         self.dimen_pars[slot] = value;
     }
 
+    /// The value of a muglue register.
+    ///
+    /// # Panics
+    ///
+    /// Only if `i` is out of range, which `scan_register` prevents.
+    #[must_use]
+    pub fn mu_skip(&self, i: u16) -> Glue {
+        self.mu_skips[usize::from(i)]
+    }
+
+    /// Assign a muglue register.
+    pub fn set_mu_skip(&mut self, i: u16, value: Glue, global: bool) {
+        let slot = usize::from(i);
+        if !global {
+            self.save.push(Save::MuSkip(i, self.mu_skips[slot]));
+        }
+        self.mu_skips[slot] = value;
+    }
+
     /// The value of a glue parameter.
     ///
     /// # Panics
@@ -1099,6 +1146,7 @@ impl Eqtb {
                 Save::Code(kind, ch, old) => self.codes[kind.index()][usize::from(ch)] = old,
                 Save::Toks(i, old) => self.toks[usize::from(i)] = old,
                 Save::Skip(i, old) => self.skips[usize::from(i)] = old,
+                Save::MuSkip(i, old) => self.mu_skips[usize::from(i)] = old,
                 Save::DimenPar(p, old) => self.dimen_pars[p.index()] = old,
                 Save::GluePar(p, old) => self.glue_pars[p.index()] = old,
             }

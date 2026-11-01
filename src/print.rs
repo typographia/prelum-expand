@@ -61,12 +61,12 @@ pub fn print_hex(v: u32) -> String {
     format!("{v:X}")
 }
 
-/// A glue component with its unit: `pt` for order 0, and `fil`, `fill` or
-/// `filll` for the rest (`print_glue`, tex.web:2293).
-fn print_glue_component(d: i32, order: u8) -> String {
+/// A glue component with its unit: the unit for order 0, and `fil`, `fill`
+/// or `filll` for the rest (`print_glue`, tex.web:2293).
+fn print_glue_component(d: i32, order: u8, unit: &str) -> String {
     let mut s = print_scaled(d);
     if order == 0 {
-        s.push_str("pt");
+        s.push_str(unit);
     } else {
         s.push_str("fi");
         for _ in 0..order {
@@ -76,22 +76,35 @@ fn print_glue_component(d: i32, order: u8) -> String {
     s
 }
 
-/// The printed form of a glue specification, the way `the_toks` builds it
-/// (tex.web:9195): the width, then `plus` and `minus` only when they are
-/// non-zero, so `10pt plus 0pt` prints as `10.0pt`.
-#[must_use]
-pub fn print_glue(g: &Glue) -> String {
+/// `print_spec` (tex.web:2300) with a unit: the width, then `plus` and
+/// `minus` only when they are non-zero, so `10pt plus 0pt` prints as
+/// `10.0pt`.
+fn print_glue_unit(g: &Glue, unit: &str) -> String {
     let mut s = print_scaled(g.width);
-    s.push_str("pt");
+    s.push_str(unit);
     if g.stretch != 0 {
         s.push_str(" plus ");
-        s.push_str(&print_glue_component(g.stretch, g.stretch_order));
+        s.push_str(&print_glue_component(g.stretch, g.stretch_order, unit));
     }
     if g.shrink != 0 {
         s.push_str(" minus ");
-        s.push_str(&print_glue_component(g.shrink, g.shrink_order));
+        s.push_str(&print_glue_component(g.shrink, g.shrink_order, unit));
     }
     s
+}
+
+/// The printed form of a glue specification, the way `the_toks` builds it
+/// (tex.web:9195).
+#[must_use]
+pub fn print_glue(g: &Glue) -> String {
+    print_glue_unit(g, "pt")
+}
+
+/// The printed form of a muglue specification: the same numbers with `mu`
+/// where glue has `pt` (`print_spec(...,"mu")`, tex.web:4700).
+#[must_use]
+pub fn print_mu_glue(g: &Glue) -> String {
+    print_glue_unit(g, "mu")
 }
 
 /// `sprint_cs` (`tex.web:5623`): a control sequence's name, with a backslash
@@ -192,8 +205,10 @@ pub fn meaning(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
         // `print_cmd_chr` prints a token register as `\toks<n>`
         // (`tex.web:6355`), whatever the list holds.
         Meaning::Toks(i) => format!("\\toks{i}"),
-        // A glue register alias prints like a count alias: `\skip3`.
+        // A glue register alias prints like a count alias: `\skip3`, and a
+        // muglue register as `\muskip3`.
         Meaning::Skip(i) => format!("\\skip{i}"),
+        Meaning::MuSkip(i) => format!("\\muskip{i}"),
         // A parameter prints its value after the `=` that `do_show` already
         // wrote: show_eqtb's regions 3, 5 and 6 (tex.web:5440).
         Meaning::IntPar(p) => print_int(eqtb.int_par(p)),
@@ -202,7 +217,14 @@ pub fn meaning(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
             s.push_str("pt");
             s
         }
-        Meaning::GluePar(p) => print_glue(&eqtb.glue_par(p)),
+        Meaning::GluePar(p) => {
+            let g = eqtb.glue_par(p);
+            if p.is_mu() {
+                print_mu_glue(&g)
+            } else {
+                print_glue(&g)
+            }
+        }
         Meaning::Font(f) => {
             let name = String::from_utf8_lossy(&eqtb.font(f).name).into_owned();
             format!("select font {name}")

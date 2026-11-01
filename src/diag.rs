@@ -56,6 +56,9 @@ pub enum DiagnosticKind {
     IllegalUnit,
     /// A `fil` with more than three `l`s: TeX clamps it to `filll`.
     IllegalUnitFilll,
+    /// A mu value and a pt value were mixed: "Incompatible glue units", and
+    /// TeX assumes 1mu = 1pt.
+    IncompatibleGlueUnits,
     /// A register command whose register is not a register: "You can't use
     /// `\relax' after \advance".
     CantUseAfter { what: String, command: &'static str },
@@ -119,6 +122,7 @@ impl std::fmt::Display for DiagnosticKind {
             Self::IllegalUnitFilll => {
                 write!(f, "Illegal unit of measure (replaced by filll)")
             }
+            Self::IncompatibleGlueUnits => write!(f, "Incompatible glue units"),
             Self::FontDimenOutOfRange { name, params } => {
                 write!(f, "Font \\{name} has only {params} fontdimen parameters")
             }

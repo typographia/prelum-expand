@@ -47,6 +47,7 @@ enum RegKind {
     Int,
     Dimen,
     Glue,
+    Mu,
 }
 
 /// The place a register command writes: a numbered register or a named
@@ -57,6 +58,7 @@ enum Place {
     Count(u16),
     Dimen(u16),
     Skip(u16),
+    MuSkip(u16),
     IntPar(IntPar),
     DimenPar(DimenPar),
     GluePar(GluePar),
@@ -68,6 +70,7 @@ impl Place {
             Self::Count(_) | Self::IntPar(_) => RegKind::Int,
             Self::Dimen(_) | Self::DimenPar(_) => RegKind::Dimen,
             Self::Skip(_) | Self::GluePar(_) => RegKind::Glue,
+            Self::MuSkip(_) => RegKind::Mu,
         }
     }
 
@@ -109,6 +112,7 @@ impl Place {
     fn glue(self, eqtb: &Eqtb) -> Glue {
         match self {
             Self::Skip(i) => eqtb.skip(i),
+            Self::MuSkip(i) => eqtb.mu_skip(i),
             Self::GluePar(p) => eqtb.glue_par(p),
             _ => unreachable!("Place::kind chose the glue accessor"),
         }
@@ -117,6 +121,7 @@ impl Place {
     fn set_glue(self, eqtb: &mut Eqtb, g: Glue, global: bool) {
         match self {
             Self::Skip(i) => eqtb.set_skip(i, g, global),
+            Self::MuSkip(i) => eqtb.set_mu_skip(i, g, global),
             Self::GluePar(p) => eqtb.set_glue_par(p, g, global),
             _ => unreachable!("Place::kind chose the glue accessor"),
         }
@@ -291,6 +296,10 @@ impl Interpreter {
                 self.do_skip_assign(i);
                 true
             }
+            Meaning::MuSkip(i) => {
+                self.do_mu_skip_assign(i);
+                true
+            }
             // A named parameter is assigned in place, with its own scanner.
             Meaning::IntPar(p) => {
                 self.do_int_par_assign(p);
@@ -322,6 +331,8 @@ impl Interpreter {
             Primitive::Toksdef => self.do_toksdef(),
             Primitive::Skip => self.do_skip(),
             Primitive::Skipdef => self.do_skipdef(),
+            Primitive::Muskip => self.do_muskip(),
+            Primitive::Muskipdef => self.do_muskipdef(),
             Primitive::Advance => self.do_register_command(RegOp::Advance),
             Primitive::Multiply => self.do_register_command(RegOp::Multiply),
             Primitive::Divide => self.do_register_command(RegOp::Divide),
@@ -548,12 +559,42 @@ impl Interpreter {
         self.ex.eqtb_mut().set_dimen_par(p, v, global);
     }
 
-    /// Assign one glue parameter.
+    /// Assign one glue parameter.  The three mu glue parameters are scanned
+    /// with the mu unit (`assign_mu_glue`, tex.web:4164).
     fn do_glue_par_assign(&mut self, p: GluePar) {
         self.maybe_equals();
-        let g = self.ex.scan_glue();
+        let g = if p.is_mu() {
+            self.ex.scan_glue_mu()
+        } else {
+            self.ex.scan_glue()
+        };
         let global = self.ex.take_global();
         self.ex.eqtb_mut().set_glue_par(p, g, global);
+    }
+
+    /// The primitive `\muskip<n>`.
+    fn do_muskip(&mut self) {
+        let i = self.ex.scan_register();
+        self.do_mu_skip_assign(i);
+    }
+
+    /// Assign one muglue register.
+    fn do_mu_skip_assign(&mut self, i: u16) {
+        self.maybe_equals();
+        let g = self.ex.scan_glue_mu();
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set_mu_skip(i, g, global);
+    }
+
+    /// `\muskipdef\cs<n>`: give `\cs` the meaning of `\muskip<n>`.
+    fn do_muskipdef(&mut self) {
+        let Some(cs) = self.ex.scan_cs() else {
+            return;
+        };
+        self.maybe_equals();
+        let i = self.ex.scan_register();
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set(cs, Meaning::MuSkip(i), global);
     }
 
     /// The three register commands, which share one scanner
@@ -587,10 +628,17 @@ impl Interpreter {
                     None => self.diag(DiagnosticKind::ArithmeticOverflow),
                 }
             }
-            RegKind::Glue => {
+            RegKind::Glue | RegKind::Mu => {
                 let old = place.glue(self.ex.eqtb());
                 let new = match op {
-                    RegOp::Advance => Some(trap_zero_glue(add_glue(self.ex.scan_glue(), old))),
+                    RegOp::Advance => {
+                        let operand = if place.kind() == RegKind::Mu {
+                            self.ex.scan_glue_mu()
+                        } else {
+                            self.ex.scan_glue()
+                        };
+                        Some(trap_zero_glue(add_glue(operand, old)))
+                    }
                     RegOp::Multiply => {
                         let n = self.ex.scan_int();
                         mul_glue(old, n)
@@ -619,12 +667,14 @@ impl Interpreter {
                 Meaning::Count(i) => Place::Count(i),
                 Meaning::Dimen(i) => Place::Dimen(i),
                 Meaning::Skip(i) => Place::Skip(i),
+                Meaning::MuSkip(i) => Place::MuSkip(i),
                 Meaning::IntPar(p) => Place::IntPar(p),
                 Meaning::DimenPar(p) => Place::DimenPar(p),
                 Meaning::GluePar(p) => Place::GluePar(p),
                 Meaning::Primitive(Primitive::Count) => Place::Count(self.ex.scan_register()),
                 Meaning::Primitive(Primitive::Dimen) => Place::Dimen(self.ex.scan_register()),
                 Meaning::Primitive(Primitive::Skip) => Place::Skip(self.ex.scan_register()),
+                Meaning::Primitive(Primitive::Muskip) => Place::MuSkip(self.ex.scan_register()),
                 _ => {
                     self.cant_use_after(token, span, op);
                     return None;
@@ -830,6 +880,7 @@ impl Interpreter {
             Some(Value::Ident(cs)) => print::print_cs(self.ex.lexer(), cs),
             Some(Value::Tokens(list)) => print::show_tokens(self.ex.lexer(), &list),
             Some(Value::Glue(g)) => print::print_glue(&g),
+            Some(Value::MuGlue(g)) => print::print_mu_glue(&g),
             None => String::new(),
         };
         self.write_line(&format!("> {text}."));

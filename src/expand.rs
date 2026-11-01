@@ -14,7 +14,7 @@ use crate::eqtb::{
     Code, DimenPar, Eqtb, Glue, GluePar, IntPar, Macro, MacroId, Meaning, Primitive, Undo,
     REGISTERS,
 };
-use crate::print::{print_glue, print_int, print_scaled};
+use crate::print::{print_glue, print_int, print_mu_glue, print_scaled};
 use prelum_input::{Catcode, CatcodeTable, Cs, Lexer, Source, SourceSpan, Spanned, Token};
 
 /// Which of the three definition commands was read.
@@ -42,14 +42,19 @@ pub enum Value {
     Tokens(Vec<Spanned>),
     /// A glue specification, from a glue register.
     Glue(Glue),
+    /// A muglue specification, whose numbers are in mu (`cur_val_level=mu_val`,
+    /// `tex.web:8312`).  It prints with mu where a glue prints with pt.
+    MuGlue(Glue),
 }
 
-/// The highest kind of quantity a scanner may return (`tex.web:8305`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// The highest kind of quantity a scanner may return (`tex.web:8305`).  The
+/// order is TeX's: a value may be converted down, never up, without a report.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Level {
     Int,
     Dimen,
     Glue,
+    Mu,
     Tok,
 }
 
@@ -612,7 +617,12 @@ impl Expander {
             Token::Char(b'\'', Catcode::Other) => self.scan_radix(8, None)?,
             Token::Char(c, _) if c.is_ascii_digit() => self.scan_radix(10, Some((token, span)))?,
             _ => match self.internal_of(token, span, Level::Int) {
-                Some(Value::Int(v) | Value::Dimen(v) | Value::Glue(Glue { width: v, .. })) => v,
+                Some(
+                    Value::Int(v)
+                    | Value::Dimen(v)
+                    | Value::Glue(Glue { width: v, .. })
+                    | Value::MuGlue(Glue { width: v, .. }),
+                ) => v,
                 // A font is not a number, and `internal_of` has already said so
                 // and put the token back; anything else is not an internal at
                 // all, so the token goes back and the number is missing.
@@ -723,12 +733,14 @@ impl Expander {
     /// `scan_dimen_order` with `infinity` set, and mu and true are not
     /// modelled: they need muglue and the magnification ratio.
     pub fn scan_dimen(&mut self) -> i32 {
-        self.scan_dimen_order(false).0
+        self.scan_dimen_order(false, false).0
     }
 
     /// The dimension and its order.  The order is non-zero only for a `fil`
     /// unit, which only glue may use (`@<Scan for fil units@>`, tex.web:8930).
-    fn scan_dimen_order(&mut self, infinity: bool) -> (i32, u8) {
+    /// `mu` admits the mu unit and reads internal quantities at the mu level
+    /// (`scan_dimen(mu,...)`, tex.web:8843).
+    fn scan_dimen_order(&mut self, infinity: bool, mu: bool) -> (i32, u8) {
         let Some((mut token, mut span)) = self.next_expanded_nonspace() else {
             self.diag(DiagnosticKind::MissingNumber);
             return (0, 0);
@@ -756,9 +768,28 @@ impl Expander {
         // `\mathchardef` make integers the same way `\count` does.
         let mut f = 0i64;
         let mut cur_val;
-        match self.internal_of(token, span, Level::Dimen) {
-            Some(Value::Dimen(v)) => return (apply_sign(v, negative), 0),
-            Some(Value::Glue(g)) => return (apply_sign(g.width, negative), 0),
+        let level = if mu { Level::Mu } else { Level::Dimen };
+        match self.internal_of(token, span, level) {
+            // A dimension internal is the answer, unless a mu unit was asked
+            // for: then TeX reports the mix and takes the number as a count of
+            // units, so a unit is scanned after it (tex.web:8876).
+            Some(Value::Dimen(v)) => {
+                if mu {
+                    self.diag(DiagnosticKind::IncompatibleGlueUnits);
+                    cur_val = i64::from(v);
+                } else {
+                    return (apply_sign(v, negative), 0);
+                }
+            }
+            Some(Value::Glue(g)) => {
+                if mu {
+                    self.diag(DiagnosticKind::IncompatibleGlueUnits);
+                    cur_val = i64::from(g.width);
+                } else {
+                    return (apply_sign(g.width, negative), 0);
+                }
+            }
+            Some(Value::MuGlue(g)) => return (apply_sign(g.width, negative), 0),
             Some(Value::Int(v)) => {
                 cur_val = i64::from(v);
                 self.skip_optional_space();
@@ -793,7 +824,7 @@ impl Expander {
 
         // Units.  pt needs no conversion, sp discards the fraction, and fil
         // is pt with an order.
-        let unit = self.scan_unit(infinity);
+        let unit = self.scan_unit(infinity, mu);
         let mut order = 0u8;
         let (num, denom) = match unit {
             Unit::Sp => (1, 1),
@@ -848,6 +879,16 @@ impl Expander {
     /// `minus`.  A glue register may stand for the whole value, and a sign
     /// negates all three components.
     pub fn scan_glue(&mut self) -> Glue {
+        self.scan_glue_level(false)
+    }
+
+    /// `scan_glue(mu_val,...)` (tex.web:9074): the same scanner with mu units,
+    /// for `\muskip` and the three mu glue parameters.
+    pub fn scan_glue_mu(&mut self) -> Glue {
+        self.scan_glue_level(true)
+    }
+
+    fn scan_glue_level(&mut self, mu: bool) -> Glue {
         let mut negative = false;
         let mut signs: Vec<Spanned> = Vec::new();
         let token = loop {
@@ -865,15 +906,22 @@ impl Expander {
             }
         };
         if let (Token::Cs(cs), _) = token {
-            // A glue register stands for the whole value, stretch and shrink
-            // included, and a sign negates all three components
+            // A glue or muglue register stands for the whole value, stretch and
+            // shrink included, and a sign negates all three components
             // (`tex.web:9083`).  Anything else is put back for scan_dimen.
             let glue_internal = matches!(
                 self.eqtb.get(cs),
-                Meaning::Skip(_) | Meaning::GluePar(_) | Meaning::Primitive(Primitive::Skip)
+                Meaning::Skip(_)
+                    | Meaning::MuSkip(_)
+                    | Meaning::GluePar(_)
+                    | Meaning::Primitive(Primitive::Skip)
+                    | Meaning::Primitive(Primitive::Muskip)
             );
             if glue_internal {
-                if let Some(Value::Glue(mut g)) = self.internal_of(token.0, token.1, Level::Glue) {
+                let level = if mu { Level::Mu } else { Level::Glue };
+                if let Some(Value::Glue(mut g) | Value::MuGlue(mut g)) =
+                    self.internal_of(token.0, token.1, level)
+                {
                     if negative {
                         g.width = -g.width;
                         g.stretch = -g.stretch;
@@ -888,16 +936,16 @@ impl Expander {
         signs.push(token);
         self.push_back_all(signs);
         let mut glue = Glue {
-            width: self.scan_dimen(),
+            width: self.scan_dimen_order(false, mu).0,
             ..Glue::default()
         };
         if self.scan_keyword(b"plus") {
-            let (v, order) = self.scan_dimen_order(true);
+            let (v, order) = self.scan_dimen_order(true, mu);
             glue.stretch = v;
             glue.stretch_order = order;
         }
         if self.scan_keyword(b"minus") {
-            let (v, order) = self.scan_dimen_order(true);
+            let (v, order) = self.scan_dimen_order(true, mu);
             glue.shrink = v;
             glue.shrink_order = order;
         }
@@ -916,7 +964,7 @@ impl Expander {
     }
 
     /// The unit after a dimension (`tex.web:9013`).
-    fn scan_unit(&mut self, infinity: bool) -> Unit {
+    fn scan_unit(&mut self, infinity: bool, mu: bool) -> Unit {
         // `@<Scan for fil units@>` (tex.web:8930): only glue stretch and
         // shrink may be infinite, and a fourth `l` is clamped to `filll`.
         if infinity && self.scan_keyword(b"fil") {
@@ -929,6 +977,12 @@ impl Expander {
                 }
             }
             return Unit::Fil(order);
+        }
+        // `@<Scan for mu units@>` (tex.web:8969): only a muglue scan knows
+        // the unit, and one mu is stored as one unit of 65536, which is what
+        // makes 1mu print as "1.0mu".
+        if mu && self.scan_keyword(b"mu") {
+            return Unit::Ratio(1, 1);
         }
         for (kw, ratio) in [
             (&b"pt"[..], (1, 1)),
@@ -1260,6 +1314,30 @@ impl Expander {
     // Internal quantities
     // ------------------------------------------------------------
 
+    /// The value of a glue specification read at `level`
+    /// (`@<Convert cur_val to a lower level@>`, tex.web:8586).  A muglue read
+    /// below the mu level, or a pt glue read at the mu level, reports
+    /// "Incompatible glue units" and keeps its numbers: 1mu is assumed to be
+    /// 1pt.
+    fn glue_value(&mut self, g: Glue, mu: bool, level: Level) -> Value {
+        if (mu && level < Level::Mu) || (!mu && level == Level::Mu) {
+            self.diag(DiagnosticKind::IncompatibleGlueUnits);
+        }
+        match level {
+            Level::Int => Value::Int(g.width),
+            Level::Dimen => Value::Dimen(g.width),
+            Level::Glue => Value::Glue(g),
+            Level::Mu => Value::MuGlue(g),
+            Level::Tok => {
+                if mu {
+                    Value::MuGlue(g)
+                } else {
+                    Value::Glue(g)
+                }
+            }
+        }
+    }
+
     /// The highest kind of quantity `scan_something_internal` may return
     /// (`tex.web:8305`).
     fn internal_of(&mut self, token: Token, span: SourceSpan, level: Level) -> Option<Value> {
@@ -1297,11 +1375,13 @@ impl Expander {
             // level@>`, tex.web:8586).
             Meaning::Skip(i) => {
                 let g = self.eqtb.skip(i);
-                match level {
-                    Level::Int => Value::Int(g.width),
-                    Level::Dimen => Value::Dimen(g.width),
-                    Level::Glue | Level::Tok => Value::Glue(g),
-                }
+                self.glue_value(g, false, level)
+            }
+            // A muglue register, and a muglue parameter, carry mu numbers; the
+            // conversion and the report are the same as for glue.
+            Meaning::MuSkip(i) => {
+                let g = self.eqtb.mu_skip(i);
+                self.glue_value(g, true, level)
             }
             // A named parameter is read at its own level and converted down,
             // exactly like a register: glue becomes its width, a dimension
@@ -1317,11 +1397,7 @@ impl Expander {
             }
             Meaning::GluePar(p) => {
                 let g = self.eqtb.glue_par(p);
-                match level {
-                    Level::Int => Value::Int(g.width),
-                    Level::Dimen => Value::Dimen(g.width),
-                    Level::Glue | Level::Tok => Value::Glue(g),
-                }
+                self.glue_value(g, p.is_mu(), level)
             }
             Meaning::Toks(i) => {
                 if level != Level::Tok {
@@ -1384,15 +1460,17 @@ impl Expander {
                 let i = self.scan_register();
                 Value::Tokens(self.eqtb.toks(i).to_vec())
             }
-            // `@<Fetch a register@>` (tex.web:8540) for `\skip<n>`.
+            // `@<Fetch a register@>` (tex.web:8540) for `\skip<n>` and
+            // `\muskip<n>`.
             Primitive::Skip => {
                 let i = self.scan_register();
                 let g = self.eqtb.skip(i);
-                match level {
-                    Level::Int => Value::Int(g.width),
-                    Level::Dimen => Value::Dimen(g.width),
-                    Level::Glue | Level::Tok => Value::Glue(g),
-                }
+                self.glue_value(g, false, level)
+            }
+            Primitive::Muskip => {
+                let i = self.scan_register();
+                let g = self.eqtb.mu_skip(i);
+                self.glue_value(g, true, level)
             }
             Primitive::Lccode => self.code_value(Code::Lower),
             Primitive::Uccode => self.code_value(Code::Upper),
@@ -1450,6 +1528,7 @@ impl Expander {
             // expansion here, because the main loop will read them next.
             Some(Value::Tokens(list)) => self.push_back_all(list),
             Some(Value::Glue(g)) => self.push_string(&print_glue(&g), span),
+            Some(Value::MuGlue(g)) => self.push_string(&print_mu_glue(&g), span),
             None => {}
         }
     }
