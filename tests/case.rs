@@ -134,19 +134,15 @@ fn rule_failure_the_list_is_scanned_unexpanded_1() {
 
 #[test]
 fn rule_success_an_active_character_is_mapped_too() {
-    let it = run("\\uccode\u{60}~=\u{60}X \\uppercase{~}");
-    assert_eq!(
-        last_non_space(&it),
-        Some(&Token::Char(b'X', Catcode::Active))
-    );
+    // The inserted token is an active X, and the main loop runs its meaning.
+    let it = run("\\catcode\u{60}X=13 \\def X{Q}\\uccode\u{60}~=\u{60}X \\uppercase{~}");
+    assert_eq!(text(&it), "Q");
 }
 
 #[test]
 fn rule_failure_an_active_character_is_mapped_too_1() {
-    // Without a mapping the active character is unchanged.
-    let it = run("\\uppercase{~}");
-    assert_eq!(
-        last_non_space(&it),
-        Some(&Token::Char(b'~', Catcode::Active))
-    );
+    // With no mapping the active character is unchanged, so its own meaning
+    // runs rather than X's.
+    let it = run("\\catcode\u{60}X=13 \\def X{Q}\\uccode\u{60}~=0 \\def~{T}\\uppercase{~}");
+    assert_eq!(text(&it), "T");
 }

@@ -249,6 +249,17 @@ impl Expander {
             if std::mem::take(&mut self.no_expand) {
                 return Some(token);
             }
+            // An active character is a control sequence with a character's
+            // name.  TeX makes this conversion inside `get_next`
+            // (tex.web:7395); this engine makes it here, on the path that
+            // executes tokens, so `get_token` still hands the character to
+            // `\string` and `\uppercase`.
+            let token = match token {
+                Token::Char(c, Catcode::Active) => {
+                    Token::Cs(self.lexer.interner_mut().intern_single(c))
+                }
+                other => other,
+            };
             let Token::Cs(cs) = token else {
                 return Some(token);
             };

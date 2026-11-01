@@ -83,11 +83,9 @@ fn entity_fields_interpreter() {
 fn rule_success_catcode_assignment_takes_effect() {
     let it = run("\\catcode\u{60}z=13 z");
     assert_eq!(it.expander().lexer().catcodes().get(b'z'), Catcode::Active);
-    // The character after the assignment was tokenized with the new table.
-    assert_eq!(
-        last_non_space(&it),
-        Some(&Token::Char(b'z', Catcode::Active))
-    );
+    // The character after the assignment was tokenized with the new table, so
+    // it is converted to the active z and, being undefined, stops the run.
+    assert!(matches!(it.stop(), Some(Stop::Unsupported(_))));
 }
 
 #[test]
@@ -196,10 +194,9 @@ fn rule_failure_endlinechar_is_assignable_1() {
 #[test]
 fn rule_success_number_scan_discards_a_trailing_space() {
     let it = run("\\catcode\u{60}z=13 z");
-    assert_eq!(
-        last_non_space(&it),
-        Some(&Token::Char(b'z', Catcode::Active))
-    );
+    // The space ends the number, so the z is digested after the assignment:
+    // it is active and undefined, which stops the run.
+    assert!(matches!(it.stop(), Some(Stop::Unsupported(_))));
 }
 
 #[test]
