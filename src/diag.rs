@@ -69,6 +69,15 @@ pub enum DiagnosticKind {
     FontDimenOutOfRange { name: String, params: usize },
     /// A font identifier was required and the next token was not one.
     MissingFontIdentifier,
+    /// `\font` could not load the metric file: "not loadable: Metric (TFM)
+    /// file not found" or "... Bad metric (TFM) file".
+    FontNotLoadable { name: String, found: bool },
+    /// `\font` was given no file name at all.
+    MissingFileName,
+    /// "Improper `at' size": TeX uses 10pt.
+    ImproperAtSize,
+    /// "Illegal magnification has been changed to 1000".
+    IllegalMagnification,
     /// `\the` (or `\showthe`) was followed by something that is not an
     /// internal quantity.
     CantUseAfterThe,
@@ -132,6 +141,20 @@ impl std::fmt::Display for DiagnosticKind {
                 write!(f, "Font \\{name} has only {params} fontdimen parameters")
             }
             Self::MissingFontIdentifier => write!(f, "Missing font identifier"),
+            Self::FontNotLoadable { name, found } => {
+                if *found {
+                    write!(f, "Font {name} not loadable: Bad metric (TFM) file")
+                } else {
+                    write!(f, "Font {name} not loadable: Metric (TFM) file not found")
+                }
+            }
+            Self::MissingFileName => write!(f, "Missing file name"),
+            Self::ImproperAtSize => {
+                write!(f, "Improper `at' size, replaced by 10pt")
+            }
+            Self::IllegalMagnification => {
+                write!(f, "Illegal magnification has been changed to 1000")
+            }
             Self::CantUseAfterThe => write!(f, "You can't use that after \\the"),
             Self::CantUseInVerticalMode { name } => {
                 write!(f, "You can't use `\\{name}' in vertical mode")

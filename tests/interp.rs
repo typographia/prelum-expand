@@ -7,7 +7,7 @@
 //! TeX's character-constant prefix is written \u{60} in the sources below;
 //! Rust reads that as the character itself.
 
-use prelum_expand::{DiagnosticKind, Interpreter, Meaning, Stop};
+use prelum_expand::{DiagnosticKind, FontSource, Interpreter, Meaning, Stop};
 use prelum_input::{BytesSource, Catcode, CatcodeTable, Token};
 
 fn run(src: &str) -> Interpreter {
@@ -42,7 +42,7 @@ fn last_non_space(it: &Interpreter) -> Option<&Token> {
 #[test]
 fn enum_comparable_stop_reason() {
     assert_eq!(Stop::EndOfInput, Stop::EndOfInput);
-    let it = run("\\font\\x=y");
+    let it = run("\\hbox");
     let stop = it.stop().expect("the run stops");
     assert_ne!(stop, Stop::EndOfInput);
     assert_eq!(stop, it.stop().expect("and stays stopped"));
@@ -499,13 +499,13 @@ fn rule_failure_else_selects_the_other_branch_1() {
 
 #[test]
 fn rule_success_an_unimplemented_primitive_stops_the_run() {
-    // \font needs a TFM reader, which is L2.
-    let it = run("\\font\\x=y");
+    // Boxes are L2; the run stops rather than guessing what \hbox consumes.
+    let it = run("\\hbox");
     match it.stop() {
         Some(Stop::Unsupported(cs)) => {
-            assert_eq!(it.expander().lexer().interner().name(cs), b"font");
+            assert_eq!(it.expander().lexer().interner().name(cs), b"hbox");
         }
-        other => panic!("expected a stop at \\font, got {other:?}"),
+        other => panic!("expected a stop at \\hbox, got {other:?}"),
     }
 }
 
@@ -589,6 +589,17 @@ fn trip_line_60_message_lands() {
     assert_eq!(it.transcript(), "\\one \\csname on line 3");
 }
 
+/// Metric files from a directory, for the runs that load a real font.
+struct DirFonts(std::path::PathBuf);
+
+impl FontSource for DirFonts {
+    fn read(&mut self, name: &[u8]) -> Option<Vec<u8>> {
+        let mut path = self.0.clone();
+        path.push(format!("{}.tfm", String::from_utf8_lossy(name)));
+        std::fs::read(path).ok()
+    }
+}
+
 /// Where the engine currently gives up on trip.tex.
 fn trip_path() -> Option<std::path::PathBuf> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -597,22 +608,29 @@ fn trip_path() -> Option<std::path::PathBuf> {
 }
 
 #[test]
-fn trip_reaches_the_font_wall() {
+fn trip_reaches_the_textfont_wall() {
     let Some(path) = trip_path() else {
         eprintln!("skipping: refs/ is not checked out");
         return;
     };
     let mut it = Interpreter::new(CatcodeTable::plain());
+    // The trip font is the one TRIP.PL describes; tectonic keeps a TFM of it.
+    let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../refs/engines/tectonic/tests/trip");
+    if fonts.exists() {
+        it.set_font_source(Box::new(DirFonts(fonts)));
+    }
     it.push_source(Box::new(
         BytesSource::from_path(&path).expect("trip.tex is readable"),
     ));
     let stop = it.run();
 
-    // The first unimplemented primitive, and the line it is on.
+    // Line 22 loads trip.tfm, so the first unimplemented primitive is the
+    // math font assignment on line 25.
     let Stop::Unsupported(cs) = stop else {
         panic!("trip.tex ran to the end, which cannot be right yet");
     };
-    assert_eq!(it.expander().lexer().interner().name(cs), b"font");
+    assert_eq!(it.expander().lexer().interner().name(cs), b"textfont");
 
     let lexer = it.expander().lexer();
     let cat = |c: u8| lexer.catcodes().get(c);
@@ -644,6 +662,24 @@ fn trip_reaches_the_font_wall() {
     let font = it.expander().eqtb().font(0);
     assert_eq!(font.params.len(), 12);
     assert_eq!(font.params[11], 851_968);
+
+    // Lines 22-24: trip at its design size, a half-size copy, and a
+    // twenty-second parameter on the copy.
+    let (trip, smalltrip) = {
+        let ex = it.expander_mut();
+        let trip = ex.lexer_mut().interner_mut().intern_multi(b"trip");
+        let smalltrip = ex.lexer_mut().interner_mut().intern_multi(b"smalltrip");
+        match (ex.eqtb().get(trip), ex.eqtb().get(smalltrip)) {
+            (Meaning::Font(a), Meaning::Font(b)) => (a, b),
+            other => panic!("lines 22-23 should define two fonts, got {other:?}"),
+        }
+    };
+    let trip_font = it.expander().eqtb().font(trip);
+    let small_font = it.expander().eqtb().font(smalltrip);
+    assert_eq!(&trip_font.name[..], b"trip");
+    assert_eq!(trip_font.size, 655_360, "10pt design size");
+    assert_eq!(small_font.size, 327_680, "scaled 500");
+    assert_eq!(small_font.params[21], 458_752, "7pt axis height");
 
     assert_eq!(it.diagnostics().len(), 0, "no errors before the wall");
 }

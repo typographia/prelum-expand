@@ -683,6 +683,44 @@ impl Expander {
         self.next_expanded().map(|t| (t, self.lexer.span()))
     }
 
+    /// `scan_file_name` (`tex.web:10206`): the characters of a file name,
+    /// with macros expanded.  A space ends the name and is consumed; any other
+    /// token that is not a character ends it and is put back.
+    pub fn scan_file_name(&mut self) -> Vec<u8> {
+        let mut name = Vec::new();
+        let mut pending = loop {
+            match self.next_expanded_spanned() {
+                Some((Token::Char(b' ', _), _)) => continue,
+                other => break other,
+            }
+        };
+        while let Some((token, span)) = pending {
+            match token {
+                Token::Char(b' ', _) => break,
+                Token::Char(c, Catcode::Letter | Catcode::Other) => name.push(c),
+                other => {
+                    self.push_back((other, span));
+                    break;
+                }
+            }
+            pending = self.next_expanded_spanned();
+        }
+        name
+    }
+
+    /// The control sequence a `\def` or a `\font` names: a control sequence
+    /// token, or a character token that names one (an active character).
+    pub fn scan_definition_target(&mut self) -> Option<Cs> {
+        let (token, span) = self.next_nonspace()?;
+        match self.control_sequence_of(token) {
+            Some(cs) => Some(cs),
+            None => {
+                self.diag_at(DiagnosticKind::NotACommand, span);
+                None
+            }
+        }
+    }
+
     /// `scan_int` (`tex.web:8707`).  An error yields zero: TeX reports the
     /// error and continues with 0 (`tex.web:8803`), which is what makes
     /// `\countdef\countz` with no number mean `\count0`.
@@ -1927,12 +1965,7 @@ impl Expander {
         let long = std::mem::take(&mut self.long);
         let outer = std::mem::take(&mut self.outer);
 
-        let Some((name, span)) = self.next_nonspace() else {
-            self.diag(DiagnosticKind::NotACommand);
-            return;
-        };
-        let Some(cs) = self.control_sequence_of(name) else {
-            self.diag_at(DiagnosticKind::NotACommand, span);
+        let Some(cs) = self.scan_definition_target() else {
             return;
         };
 

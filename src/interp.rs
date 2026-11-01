@@ -15,12 +15,34 @@
 //! the stream silently; stopping makes the frontier a fact instead of a guess.
 
 use crate::diag::{Diagnostic, DiagnosticKind};
-use crate::eqtb::{Code, DimenPar, Eqtb, Glue, GluePar, IntPar, Meaning, Primitive, ToksPar, Undo};
+use crate::eqtb::{
+    Code, DimenPar, Eqtb, Font, Glue, GluePar, IntPar, Meaning, Primitive, ToksPar, Undo,
+};
 use crate::expand::{
     add_glue, div_glue, mul_glue, mult_and_add, trap_zero_glue, x_over_n, DefKind, Expander, Value,
 };
 use crate::print;
 use prelum_input::{Catcode, CatcodeTable, Cs, Source, SourceSpan, Spanned, Token};
+
+/// Where `\font` finds a metric file.
+///
+/// The engine does no I/O of its own: the host supplies the bytes, so the same
+/// core runs in a browser and in a test without a file system.
+pub trait FontSource {
+    /// The bytes of a TFM file, or `None` when there is no such file.
+    fn read(&mut self, name: &[u8]) -> Option<Vec<u8>>;
+}
+
+/// The size a `\font` command asked for, before the design size is known.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SizeSpec {
+    /// No `at` or `scaled`: the design size.
+    Design,
+    /// `at <dimen>`.
+    At(i32),
+    /// `scaled <n>`, a thousandth of the design size.
+    Scaled(i32),
+}
 
 /// Which register command is running.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -167,6 +189,8 @@ pub struct Interpreter {
     /// The one token saved by `\afterassignment` (tex.web:23464).  It is a
     /// single halfword, not a list, so a second `\afterassignment` replaces it.
     after_token: Option<Spanned>,
+    /// Where `\font` reads metric files.
+    font_source: Option<Box<dyn FontSource>>,
 }
 
 impl Interpreter {
@@ -183,11 +207,17 @@ impl Interpreter {
             transcript: String::new(),
             stop: None,
             after_token: None,
+            font_source: None,
         }
     }
 
     pub fn push_source(&mut self, source: Box<dyn Source>) {
         self.ex.push_source(source);
+    }
+
+    /// Give `\font` a place to read metric files.
+    pub fn set_font_source(&mut self, source: Box<dyn FontSource>) {
+        self.font_source = Some(source);
     }
 
     #[must_use]
@@ -321,6 +351,7 @@ impl Interpreter {
                     | Primitive::Multiply
                     | Primitive::Divide
                     | Primitive::Fontdimen
+                    | Primitive::Font
                     | Primitive::Lccode
                     | Primitive::Uccode
                     | Primitive::Sfcode
@@ -422,6 +453,7 @@ impl Interpreter {
             Primitive::Multiply => self.do_register_command(RegOp::Multiply),
             Primitive::Divide => self.do_register_command(RegOp::Divide),
             Primitive::Fontdimen => self.do_fontdimen(),
+            Primitive::Font => self.do_font(),
             Primitive::Lccode => self.do_code(Code::Lower),
             Primitive::Uccode => self.do_code(Code::Upper),
             Primitive::Sfcode => self.do_code(Code::SpaceFactor),
@@ -943,6 +975,78 @@ impl Interpreter {
     // ------------------------------------------------------------
     // Fonts
     // ------------------------------------------------------------
+
+    /// The font primitive (new_font, tex.web:23347): load a metric file and
+    /// give a control sequence its identifier.
+    ///
+    /// The identifier is defined as the null font first, so a load that fails
+    /// leaves a usable font behind instead of an undefined control sequence
+    /// (tex.web:23367).  "at" replaces the design size; "scaled n" multiplies
+    /// it by n/1000.
+    fn do_font(&mut self) {
+        let global = self.ex.take_global();
+        let Some(target) = self.ex.scan_definition_target() else {
+            return;
+        };
+        self.maybe_equals();
+        let name = self.ex.scan_file_name();
+        if name.is_empty() {
+            self.diag(DiagnosticKind::MissingFileName);
+            self.ex.eqtb_mut().set(target, Meaning::Font(0), global);
+            return;
+        }
+        let spec = if self.ex.scan_keyword(b"at") {
+            SizeSpec::At(self.ex.scan_dimen())
+        } else if self.ex.scan_keyword(b"scaled") {
+            SizeSpec::Scaled(self.ex.scan_int())
+        } else {
+            SizeSpec::Design
+        };
+        let shown = String::from_utf8_lossy(&name).into_owned();
+        let Some(bytes) = self.font_source.as_mut().and_then(|s| s.read(&name)) else {
+            self.diag(DiagnosticKind::FontNotLoadable {
+                name: shown,
+                found: false,
+            });
+            self.ex.eqtb_mut().set(target, Meaning::Font(0), global);
+            return;
+        };
+        let Ok(tfm) = prelum_font_tfm::Tfm::parse(&bytes) else {
+            self.diag(DiagnosticKind::FontNotLoadable {
+                name: shown,
+                found: true,
+            });
+            self.ex.eqtb_mut().set(target, Meaning::Font(0), global);
+            return;
+        };
+        let design = tfm.design_size();
+        let at = match spec {
+            SizeSpec::Design => design,
+            SizeSpec::At(v) if v > 0 && v < 1_000_000_000 => v,
+            SizeSpec::At(_) => {
+                self.diag(DiagnosticKind::ImproperAtSize);
+                10 * 65_536
+            }
+            SizeSpec::Scaled(n) if n > 0 && n <= 32_768 => {
+                ((i64::from(design) * i64::from(n)) / 1000) as i32
+            }
+            SizeSpec::Scaled(_) => {
+                self.diag(DiagnosticKind::IllegalMagnification);
+                design
+            }
+        };
+        let metrics = if at == design { tfm } else { tfm.at(at) };
+        let font = Font {
+            name: name.into_boxed_slice(),
+            params: metrics.params(),
+            hyphen_char: self.ex.eqtb().int_par(IntPar::DefaultHyphenchar),
+            skew_char: self.ex.eqtb().int_par(IntPar::DefaultSkewchar),
+            size: at,
+            metrics: Some(metrics),
+        };
+        let id = self.ex.eqtb_mut().add_font(font);
+        self.ex.eqtb_mut().set(target, Meaning::Font(id), global);
+    }
 
     /// \fontdimen<n><font>=<dimen> (tex.web:11249).
     ///

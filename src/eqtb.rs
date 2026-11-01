@@ -104,6 +104,7 @@ pub enum Primitive {
     Multiply,
     Divide,
     Fontdimen,
+    Font,
     Lccode,
     Uccode,
     Sfcode,
@@ -182,6 +183,7 @@ impl Primitive {
         Self::Multiply,
         Self::Divide,
         Self::Fontdimen,
+        Self::Font,
         Self::Lccode,
         Self::Uccode,
         Self::Sfcode,
@@ -254,6 +256,7 @@ impl Primitive {
             Self::Multiply => b"multiply",
             Self::Divide => b"divide",
             Self::Fontdimen => b"fontdimen",
+            Self::Font => b"font",
             Self::Lccode => b"lccode",
             Self::Uccode => b"uccode",
             Self::Sfcode => b"sfcode",
@@ -901,8 +904,10 @@ pub struct Font {
     pub hyphen_char: i32,
     /// `\skewchar`: the character that carries an accent, or -1.
     pub skew_char: i32,
-    /// Design size in scaled points.
+    /// The size the font is used at, in scaled points.
     pub size: i32,
+    /// The metric file, already scaled to `size`.
+    pub metrics: Option<prelum_font_tfm::Tfm>,
 }
 
 impl Font {
@@ -916,6 +921,7 @@ impl Font {
             hyphen_char: i32::from(b'-'),
             skew_char: -1,
             size: 0,
+            metrics: None,
         }
     }
 }

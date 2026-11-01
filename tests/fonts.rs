@@ -2,7 +2,7 @@
 //!
 //! Test names follow the obligations in spec/fonts.allium.
 
-use prelum_expand::{DiagnosticKind, Font, Interpreter, Meaning};
+use prelum_expand::{DiagnosticKind, Font, FontSource, Interpreter, Meaning};
 use prelum_input::{BytesSource, CatcodeTable};
 
 fn run(src: &str) -> Interpreter {
@@ -25,7 +25,159 @@ fn second_font() -> Font {
         hyphen_char: 0,
         skew_char: -1,
         size: 0,
+        metrics: None,
     }
+}
+
+/// cmr10, read from the reference tree, as a font source.
+struct Cmr10;
+
+impl FontSource for Cmr10 {
+    fn read(&mut self, name: &[u8]) -> Option<Vec<u8>> {
+        if name != b"cmr10" {
+            return None;
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../refs/engines/texlive-source/texk/dvipdfm-x/tests/cmr10.tfm");
+        std::fs::read(path).ok()
+    }
+}
+
+fn run_with_cmr10(src: &str) -> Option<Interpreter> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../refs/engines/texlive-source/texk/dvipdfm-x/tests/cmr10.tfm");
+    if !path.exists() {
+        return None;
+    }
+    let mut it = Interpreter::new(CatcodeTable::plain());
+    it.set_font_source(Box::new(Cmr10));
+    it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    it.run();
+    Some(it)
+}
+
+// ----------------------------------------------------------------
+// \font
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_font_loads_a_metric_file() {
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\message{\\the\\fontdimen2\\a}") else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    assert_eq!(it.transcript(), "3.33333pt");
+    assert_eq!(it.diagnostics().len(), 0);
+    // The identifier names the font, and the font carries its metrics.
+    assert_eq!(&*font(&it, 1).name, b"cmr10");
+    assert!(font(&it, 1).metrics.is_some());
+}
+
+#[test]
+fn rule_failure_font_loads_a_metric_file_1() {
+    let Some(it) = run_with_cmr10("\\font\\a=nosuch \\message{\\the\\fontdimen2\\a}") else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    assert_eq!(it.transcript(), "0.0pt");
+    assert!(matches!(
+        it.diagnostics().first().map(|d| &d.kind),
+        Some(DiagnosticKind::FontNotLoadable { found: false, .. })
+    ));
+}
+
+#[test]
+fn rule_success_font_at_size_scales_the_metrics() {
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 at 12pt \\message{\\the\\fontdimen2\\a}") else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    assert_eq!(it.transcript(), "4.0pt");
+}
+
+#[test]
+fn rule_failure_font_at_size_scales_the_metrics_1() {
+    // Without an at size the design size is used.
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\message{\\the\\fontdimen2\\a}") else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    assert_eq!(it.transcript(), "3.33333pt");
+}
+
+#[test]
+fn rule_success_font_scaled_scales_the_metrics() {
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 scaled 500 \\message{\\the\\fontdimen2\\a}")
+    else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    assert_eq!(it.transcript(), "1.66666pt");
+}
+
+#[test]
+fn rule_failure_font_scaled_scales_the_metrics_1() {
+    // scaled 1000 is the design size.
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 scaled 1000 \\message{\\the\\fontdimen2\\a}")
+    else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    assert_eq!(it.transcript(), "3.33333pt");
+}
+
+#[test]
+fn rule_success_a_failed_load_leaves_the_null_font() {
+    let Some(mut it) = run_with_cmr10("\\font\\a=nosuch") else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    let a = it
+        .expander_mut()
+        .lexer_mut()
+        .interner_mut()
+        .intern_single(b'a');
+    assert_eq!(it.expander().eqtb().get(a), Meaning::Font(0));
+    assert_eq!(it.expander().eqtb().font_count(), 1);
+}
+
+#[test]
+fn rule_failure_a_failed_load_leaves_the_null_font_1() {
+    // A file that is there but malformed is reported the same way, with the
+    // reason saying so.
+    struct Bad;
+    impl FontSource for Bad {
+        fn read(&mut self, _: &[u8]) -> Option<Vec<u8>> {
+            Some(vec![0, 1, 2])
+        }
+    }
+    let mut it = Interpreter::new(CatcodeTable::plain());
+    it.set_font_source(Box::new(Bad));
+    it.push_source(Box::new(BytesSource::new("test", b"\\font\\a=x".to_vec())));
+    it.run();
+    assert!(matches!(
+        it.diagnostics().first().map(|d| &d.kind),
+        Some(DiagnosticKind::FontNotLoadable { found: true, .. })
+    ));
+}
+
+#[test]
+fn rule_success_font_is_local_to_its_group() {
+    let Some(it) = run_with_cmr10("{\\font\\a=cmr10}\\show\\a") else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    assert_eq!(it.transcript(), "> \\a=undefined.\n");
+}
+
+#[test]
+fn rule_failure_font_is_local_to_its_group_1() {
+    // Outside a group the identifier survives.
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\show\\a") else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    assert_eq!(it.transcript(), "> \\a=select font cmr10.\n");
 }
 
 // ----------------------------------------------------------------
