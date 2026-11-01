@@ -51,6 +51,9 @@ pub enum Meaning {
     DimenPar(DimenPar),
     /// A named glue parameter, `\parskip`.
     GluePar(GluePar),
+    /// A named token parameter, `\everypar`.  The list lives in the
+    /// parameter table, not in the meaning, so two aliases see one list.
+    ToksPar(ToksPar),
 }
 
 /// A primitive.
@@ -756,6 +759,63 @@ impl GluePar {
 /// How many glue parameters exist: 15 in points and 3 in mu.
 pub const GLUE_PARS: usize = 18;
 
+/// A token parameter: the ten fixed token-list slots of region 4
+/// (`local_base`..`toks_base-1`, `tex.web:4720`).  They are assigned like
+/// `\toks` registers but have a name instead of a number, and the paragraph
+/// builder and the page builder read them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ToksPar {
+    Output,
+    EveryPar,
+    EveryMath,
+    EveryDisplay,
+    EveryHbox,
+    EveryVbox,
+    EveryJob,
+    EveryCr,
+    ErrHelp,
+}
+
+impl ToksPar {
+    /// Every token parameter, in slot order.
+    pub const ALL: &'static [Self] = &[
+        Self::Output,
+        Self::EveryPar,
+        Self::EveryMath,
+        Self::EveryDisplay,
+        Self::EveryHbox,
+        Self::EveryVbox,
+        Self::EveryJob,
+        Self::EveryCr,
+        Self::ErrHelp,
+    ];
+
+    /// The slot in the parameter array.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The name the primitive is bound to.
+    #[must_use]
+    pub const fn name(self) -> &'static [u8] {
+        match self {
+            Self::Output => b"output",
+            Self::EveryPar => b"everypar",
+            Self::EveryMath => b"everymath",
+            Self::EveryDisplay => b"everydisplay",
+            Self::EveryHbox => b"everyhbox",
+            Self::EveryVbox => b"everyvbox",
+            Self::EveryJob => b"everyjob",
+            Self::EveryCr => b"everycr",
+            Self::ErrHelp => b"errhelp",
+        }
+    }
+}
+
+/// How many token parameters exist (`every_cr_loc-local_base+1`, `tex.web:4727`).
+pub const TOKS_PARS: usize = 9;
+
 /// One entry on the save stack.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Save {
@@ -771,6 +831,7 @@ enum Save {
     MuSkip(u16, Glue),
     DimenPar(DimenPar, i32),
     GluePar(GluePar, Glue),
+    ToksPar(ToksPar, Vec<Spanned>),
 }
 
 /// How many registers of each kind exist (`tex.web:4091`).
@@ -833,6 +894,7 @@ pub struct Eqtb {
     int_pars: [i32; INT_PARS],
     dimen_pars: [i32; DIMEN_PARS],
     glue_pars: [Glue; GLUE_PARS],
+    toks_pars: Vec<Vec<Spanned>>,
     codes: [[i32; 256]; CODES],
     toks: Vec<Vec<Spanned>>,
     skips: Vec<Glue>,
@@ -894,6 +956,7 @@ impl Eqtb {
             int_pars,
             dimen_pars: [0; DIMEN_PARS],
             glue_pars: [Glue::default(); GLUE_PARS],
+            toks_pars: vec![Vec::new(); TOKS_PARS],
             codes: initial_codes(),
             // 256 token registers, all undefined: an undefined list and an
             // empty one read the same, which is why one Vec is enough.
@@ -1099,6 +1162,27 @@ impl Eqtb {
         self.glue_pars[slot] = value;
     }
 
+    /// The contents of a token parameter, as a token list.  An unassigned
+    /// parameter is empty.
+    ///
+    /// # Panics
+    ///
+    /// Only if the slot arithmetic is wrong, which `index` prevents.
+    #[must_use]
+    pub fn toks_par(&self, p: ToksPar) -> &[Spanned] {
+        &self.toks_pars[p.index()]
+    }
+
+    /// Assign a token parameter.
+    pub fn set_toks_par(&mut self, p: ToksPar, value: Vec<Spanned>, global: bool) {
+        let slot = p.index();
+        if !global {
+            self.save
+                .push(Save::ToksPar(p, std::mem::take(&mut self.toks_pars[slot])));
+        }
+        self.toks_pars[slot] = value;
+    }
+
     /// A character code from one of the five tables.
     ///
     /// # Panics
@@ -1149,6 +1233,7 @@ impl Eqtb {
                 Save::MuSkip(i, old) => self.mu_skips[usize::from(i)] = old,
                 Save::DimenPar(p, old) => self.dimen_pars[p.index()] = old,
                 Save::GluePar(p, old) => self.glue_pars[p.index()] = old,
+                Save::ToksPar(p, old) => self.toks_pars[p.index()] = old,
             }
         }
         Some(undos)

@@ -15,12 +15,12 @@
 //! the stream silently; stopping makes the frontier a fact instead of a guess.
 
 use crate::diag::{Diagnostic, DiagnosticKind};
-use crate::eqtb::{Code, DimenPar, Eqtb, Glue, GluePar, IntPar, Meaning, Primitive, Undo};
+use crate::eqtb::{Code, DimenPar, Eqtb, Glue, GluePar, IntPar, Meaning, Primitive, ToksPar, Undo};
 use crate::expand::{
     add_glue, div_glue, mul_glue, mult_and_add, trap_zero_glue, x_over_n, DefKind, Expander, Value,
 };
 use crate::print;
-use prelum_input::{Catcode, CatcodeTable, Cs, Source, SourceSpan, Token};
+use prelum_input::{Catcode, CatcodeTable, Cs, Source, SourceSpan, Spanned, Token};
 
 /// Which register command is running.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -298,6 +298,11 @@ impl Interpreter {
             }
             Meaning::MuSkip(i) => {
                 self.do_mu_skip_assign(i);
+                true
+            }
+            // A token parameter used as a command is an assignment.
+            Meaning::ToksPar(p) => {
+                self.do_toks_par_assign(p);
                 true
             }
             // A named parameter is assigned in place, with its own scanner.
@@ -720,17 +725,44 @@ impl Interpreter {
     }
 
     /// Assign one token register (the \toks_register case of
-    /// @<Assignments@>, tex.web:22945).  The right-hand side is either a
-    /// braced token list or another token register; anything else is a
-    /// missing brace.
+    /// @<Assignments@>, tex.web:22945).
     fn do_toks_assign(&mut self, i: u16) {
         self.maybe_equals();
+        let Some(value) = self.scan_token_list() else {
+            return;
+        };
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set_toks(i, value, global);
+    }
+
+    /// Assign one token parameter (\everypar, \output, ...).  The list is
+    /// stored unexpanded, and \output's list is enclosed in braces because
+    /// the output routine is called with the page box as its argument
+    /// (tex.web:22959).
+    fn do_toks_par_assign(&mut self, p: ToksPar) {
+        self.maybe_equals();
+        let Some(mut value) = self.scan_token_list() else {
+            return;
+        };
+        if p == ToksPar::Output && !value.is_empty() {
+            let span = value[0].1;
+            value.insert(0, (Token::Char(b'{', Catcode::BeginGroup), span));
+            value.push((Token::Char(b'}', Catcode::EndGroup), span));
+        }
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set_toks_par(p, value, global);
+    }
+
+    /// The right-hand side of a token-list assignment: a braced list, or a
+    /// token parameter or token register whose list is copied
+    /// (@<If the right-hand side is a token parameter...@>, tex.web:22970).
+    fn scan_token_list(&mut self) -> Option<Vec<Spanned>> {
         // @<Get the next non-blank non-relax non-call token@> (tex.web:22950):
         // spaces and \relax are skipped, and nothing is expanded.
         let (token, span) = loop {
             let Some((t, sp)) = self.ex.next_nonspace() else {
                 self.diag(DiagnosticKind::MissingLeftBrace);
-                return;
+                return None;
             };
             if let Token::Cs(cs) = t {
                 if self.ex.eqtb().get(cs) == Meaning::Relax {
@@ -746,6 +778,7 @@ impl Interpreter {
             }
             Token::Cs(cs) => match self.ex.eqtb().get(cs) {
                 Meaning::Toks(j) => self.ex.eqtb().toks(j).to_vec(),
+                Meaning::ToksPar(p) => self.ex.eqtb().toks_par(p).to_vec(),
                 Meaning::Primitive(Primitive::Toks) => {
                     let j = self.ex.scan_register();
                     self.ex.eqtb().toks(j).to_vec()
@@ -760,8 +793,7 @@ impl Interpreter {
                 self.ex.scan_tokens(false)
             }
         };
-        let global = self.ex.take_global();
-        self.ex.eqtb_mut().set_toks(i, value, global);
+        Some(value)
     }
 
     /// \toksdef\cs<n>: give \cs the meaning of \toks<n>.

@@ -10,7 +10,8 @@
 //! `spec/registers.allium`, `spec/fonts.allium`, `spec/print.allium`,
 //! `spec/codes.allium`, `spec/chardef.allium`, `spec/toks.allium`,
 //! `spec/glue.allium`, `spec/arithmetic.allium`,
-//! `spec/parameters.allium` and `spec/muglue.allium`.
+//! `spec/parameters.allium`, `spec/muglue.allium` and
+//! `spec/tokspar.allium`.
 
 pub mod diag;
 pub mod eqtb;

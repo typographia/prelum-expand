@@ -209,6 +209,11 @@ pub fn meaning(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
         // muglue register as `\muskip3`.
         Meaning::Skip(i) => format!("\\skip{i}"),
         Meaning::MuSkip(i) => format!("\\muskip{i}"),
+        // `\show` prints a token parameter as its own name, not its list:
+        // `> \everypar=\everypar.` (print_cmd_chr's assign_toks case).
+        Meaning::ToksPar(p) => {
+            format!("\\{}", String::from_utf8_lossy(p.name()))
+        }
         // A parameter prints its value after the `=` that `do_show` already
         // wrote: show_eqtb's regions 3, 5 and 6 (tex.web:5440).
         Meaning::IntPar(p) => print_int(eqtb.int_par(p)),

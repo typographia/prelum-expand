@@ -11,7 +11,7 @@
 
 use crate::diag::{Diagnostic, DiagnosticKind};
 use crate::eqtb::{
-    Code, DimenPar, Eqtb, Glue, GluePar, IntPar, Macro, MacroId, Meaning, Primitive, Undo,
+    Code, DimenPar, Eqtb, Glue, GluePar, IntPar, Macro, MacroId, Meaning, Primitive, ToksPar, Undo,
     REGISTERS,
 };
 use crate::print::{print_glue, print_int, print_mu_glue, print_scaled};
@@ -139,6 +139,10 @@ impl Expander {
         for &p in GluePar::ALL {
             let cs = lexer.interner_mut().intern_multi(p.name());
             eqtb.set(cs, Meaning::GluePar(p), true);
+        }
+        for &p in ToksPar::ALL {
+            let cs = lexer.interner_mut().intern_multi(p.name());
+            eqtb.set(cs, Meaning::ToksPar(p), true);
         }
         // `\relax` is always defined, and it is what `\csname` gives an
         // undefined name (`tex.web:7866`).
@@ -1398,6 +1402,15 @@ impl Expander {
             Meaning::GluePar(p) => {
                 let g = self.eqtb.glue_par(p);
                 self.glue_value(g, p.is_mu(), level)
+            }
+            Meaning::ToksPar(p) => {
+                if level != Level::Tok {
+                    // A token list is not a number (tex.web:8366).
+                    self.push_back((token, span));
+                    self.diag_at(DiagnosticKind::MissingNumber, span);
+                    return Some(Value::Int(0));
+                }
+                Value::Tokens(self.eqtb.toks_par(p).to_vec())
             }
             Meaning::Toks(i) => {
                 if level != Level::Tok {
