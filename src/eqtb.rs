@@ -123,6 +123,8 @@ pub enum Primitive {
     // exists so that \show and \ifx see it.
     Par,
     // Conditionals.
+    If,
+    Ifcat,
     Ifx,
     Ifnum,
     Ifdim,
@@ -192,6 +194,8 @@ impl Primitive {
         Self::Lowercase,
         Self::Inputlineno,
         Self::Par,
+        Self::If,
+        Self::Ifcat,
         Self::Ifx,
         Self::Ifnum,
         Self::Ifdim,
@@ -262,6 +266,8 @@ impl Primitive {
             Self::Lowercase => b"lowercase",
             Self::Inputlineno => b"inputlineno",
             Self::Par => b"par",
+            Self::If => b"if",
+            Self::Ifcat => b"ifcat",
             Self::Ifx => b"ifx",
             Self::Ifnum => b"ifnum",
             Self::Ifdim => b"ifdim",

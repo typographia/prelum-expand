@@ -472,6 +472,8 @@ impl Interpreter {
             | Primitive::String
             | Primitive::Meaning
             | Primitive::Romannumeral
+            | Primitive::If
+            | Primitive::Ifcat
             | Primitive::Ifx
             | Primitive::Ifnum
             | Primitive::Ifdim

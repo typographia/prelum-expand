@@ -372,6 +372,85 @@ fn rule_failure_ifx_compares_meanings_not_names_1() {
 }
 
 #[test]
+fn rule_success_if_compares_character_codes() {
+    // The catcode is not part of the comparison.
+    let it = run("\\if aa yes\\else no\\fi");
+    assert_eq!(text(&it).trim(), "yes");
+}
+
+#[test]
+fn rule_failure_if_compares_character_codes_1() {
+    let it = run("\\if ab yes\\else no\\fi");
+    assert_eq!(text(&it).trim(), "no");
+}
+
+#[test]
+fn rule_success_if_treats_a_non_character_as_one_value() {
+    // Two control sequences both become (relax, 256), so they are equal.
+    let it = run("\\if\\relax\\relax yes\\else no\\fi");
+    assert_eq!(text(&it).trim(), "yes");
+}
+
+#[test]
+fn rule_failure_if_treats_a_non_character_as_one_value_1() {
+    // A non-character is not equal to a character.
+    let it = run("\\if\\relax a yes\\else no\\fi");
+    assert_eq!(text(&it).trim(), "no");
+}
+
+#[test]
+fn rule_success_if_expands_its_operands() {
+    // Both macros expand to x before the comparison.
+    let it = run("\\def\\a{x}\\def\\b{x}\\if\\a\\b yes\\else no\\fi");
+    assert_eq!(text(&it).trim(), "yes");
+}
+
+#[test]
+fn rule_failure_if_expands_its_operands_1() {
+    let it = run("\\def\\a{x}\\def\\b{y}\\if\\a\\b yes\\else no\\fi");
+    assert_eq!(text(&it).trim(), "no");
+}
+
+#[test]
+fn rule_success_ifcat_compares_category_codes() {
+    // Letters match letters and other characters match other characters,
+    // whatever the codes are.
+    let it = run("\\ifcat ab yes\\else no\\fi");
+    assert_eq!(text(&it).trim(), "yes");
+    let it = run("\\ifcat 12 yes\\else no\\fi");
+    assert_eq!(text(&it).trim(), "yes");
+}
+
+#[test]
+fn rule_failure_ifcat_compares_category_codes_1() {
+    // A letter and a control sequence are different command codes.
+    let it = run("\\ifcat a\\relax yes\\else no\\fi");
+    assert_eq!(text(&it).trim(), "no");
+}
+
+#[test]
+fn rule_success_a_space_after_a_character_is_an_operand() {
+    // After a character the lexer is in mid_line, so the space is a token:
+    // the operands are a and the space, not a and a.
+    let it = run("\\if a a yes\\else no\\fi");
+    assert_eq!(text(&it).trim(), "no");
+}
+
+#[test]
+fn rule_failure_a_space_after_a_character_is_an_operand_1() {
+    // With no space the two characters are compared with each other.
+    let it = run("\\if aa yes\\else no\\fi");
+    assert_eq!(text(&it).trim(), "yes");
+}
+
+#[test]
+fn ifx_does_not_skip_a_space_after_a_character_either() {
+    // The same rule for \ifx: the second operand is the space.
+    let it = run("\\ifx a a same\\else differ\\fi");
+    assert_eq!(text(&it).trim(), "differ");
+}
+
+#[test]
 fn rule_success_ifnum_compares_numbers() {
     let it = run("\\ifnum 2<3 yes\\else no\\fi");
     assert_eq!(text(&it).trim_end(), "yes");

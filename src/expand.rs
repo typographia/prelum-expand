@@ -280,7 +280,9 @@ impl Expander {
                 // why a conditional inside a scanned value is *executed*
                 // rather than returned.
                 Meaning::Primitive(
-                    p @ (Primitive::Ifx
+                    p @ (Primitive::If
+                    | Primitive::Ifcat
+                    | Primitive::Ifx
                     | Primitive::Ifnum
                     | Primitive::Ifdim
                     | Primitive::Ifodd
@@ -1229,6 +1231,16 @@ impl Expander {
             // TeX does (@<Push the condition stack@>, tex.web:9725), so a
             // delimiter that a scanner meets mid-condition is recognised as
             // this conditional's own.
+            // \if and \ifcat read both operands with get_x_token
+            // (tex.web:9827), so a macro is expanded before it is compared.
+            Primitive::If => {
+                self.cond.push(Cond::Pending);
+                self.do_if(true);
+            }
+            Primitive::Ifcat => {
+                self.cond.push(Cond::Pending);
+                self.do_if(false);
+            }
             Primitive::Ifx => {
                 self.cond.push(Cond::Pending);
                 self.do_ifx();
@@ -1260,9 +1272,27 @@ impl Expander {
         }
     }
 
+    /// `\if` compares character codes, `\ifcat` command codes
+    /// (tex.web:9826).  Both read with `get_x_token`, so the operands are
+    /// expanded, and a non-character becomes one fixed value (relax, 256):
+    /// two control sequences are equal to each other under `\if`.
+    fn do_if(&mut self, compare_chars: bool) {
+        let a = self.next_expanded();
+        let b = self.next_expanded();
+        let (cmd_a, chr_a) = classify(a);
+        let (cmd_b, chr_b) = classify(b);
+        self.condition(if compare_chars {
+            chr_a == chr_b
+        } else {
+            cmd_a == cmd_b
+        });
+    }
+
     fn do_ifx(&mut self) {
-        let a = self.next_nonspace().map(|t| t.0);
-        let b = self.next_nonspace().map(|t| t.0);
+        // get_token, not next_nonspace: a space after a character operand is
+        // a token, because the lexer has left skip_blanks (tex.web:7299).
+        let a = self.next_token();
+        let b = self.next_token();
         let equal = match (a, b) {
             (Some(a), Some(b)) => self.same_meaning(a, b),
             _ => false,
@@ -1457,7 +1487,9 @@ impl Expander {
         matches!(
             self.eqtb.get(cs),
             Meaning::Primitive(
-                Primitive::Ifx
+                Primitive::If
+                    | Primitive::Ifcat
+                    | Primitive::Ifx
                     | Primitive::Ifnum
                     | Primitive::Ifdim
                     | Primitive::Ifodd
@@ -2059,6 +2091,16 @@ fn round_decimals(digits: &[u8]) -> i64 {
         a = (a + i64::from(d) * TWO) / 10;
     }
     (a + 1) / 2
+}
+
+/// The (command, character) pair `\if` and `\ifcat` compare.  A token that
+/// is not a character is `(relax, 256)` (`tex.web:9828`), so two control
+/// sequences are equal to each other under `\if`.
+fn classify(token: Option<Token>) -> (Option<Catcode>, i32) {
+    match token {
+        Some(Token::Char(c, cat)) => (Some(cat), i32::from(c)),
+        _ => (None, 256),
+    }
 }
 
 /// `xn_over_d` (`tex.web:2299`): x*n/d and its remainder.  WEB splits the
