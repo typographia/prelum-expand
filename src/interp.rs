@@ -15,7 +15,7 @@
 //! the stream silently; stopping makes the frontier a fact instead of a guess.
 
 use crate::diag::{Diagnostic, DiagnosticKind};
-use crate::eqtb::{Code, IntPar, Meaning, Primitive, Undo};
+use crate::eqtb::{Code, DimenPar, Eqtb, Glue, GluePar, IntPar, Meaning, Primitive, Undo};
 use crate::expand::{
     add_glue, div_glue, mul_glue, mult_and_add, trap_zero_glue, x_over_n, DefKind, Expander, Value,
 };
@@ -47,6 +47,80 @@ enum RegKind {
     Int,
     Dimen,
     Glue,
+}
+
+/// The place a register command writes: a numbered register or a named
+/// parameter.  TeX's `do_register_command` accepts either, because both are
+/// entries in the eqtb (tex.web:23108).
+#[derive(Clone, Copy)]
+enum Place {
+    Count(u16),
+    Dimen(u16),
+    Skip(u16),
+    IntPar(IntPar),
+    DimenPar(DimenPar),
+    GluePar(GluePar),
+}
+
+impl Place {
+    fn kind(self) -> RegKind {
+        match self {
+            Self::Count(_) | Self::IntPar(_) => RegKind::Int,
+            Self::Dimen(_) | Self::DimenPar(_) => RegKind::Dimen,
+            Self::Skip(_) | Self::GluePar(_) => RegKind::Glue,
+        }
+    }
+
+    // The accessor must agree with kind(); do_register_command picks the
+    // accessor from kind(), so the other arms are an internal invariant.
+
+    fn int(self, eqtb: &Eqtb) -> i32 {
+        match self {
+            Self::Count(i) => eqtb.count(i),
+            Self::IntPar(p) => eqtb.int_par(p),
+            _ => unreachable!("Place::kind chose the integer accessor"),
+        }
+    }
+
+    fn set_int(self, eqtb: &mut Eqtb, v: i32, global: bool) {
+        match self {
+            Self::Count(i) => eqtb.set_count(i, v, global),
+            Self::IntPar(p) => eqtb.set_int_par(p, v, global),
+            _ => unreachable!("Place::kind chose the integer accessor"),
+        }
+    }
+
+    fn dimen(self, eqtb: &Eqtb) -> i32 {
+        match self {
+            Self::Dimen(i) => eqtb.dimen(i),
+            Self::DimenPar(p) => eqtb.dimen_par(p),
+            _ => unreachable!("Place::kind chose the dimension accessor"),
+        }
+    }
+
+    fn set_dimen(self, eqtb: &mut Eqtb, v: i32, global: bool) {
+        match self {
+            Self::Dimen(i) => eqtb.set_dimen(i, v, global),
+            Self::DimenPar(p) => eqtb.set_dimen_par(p, v, global),
+            _ => unreachable!("Place::kind chose the dimension accessor"),
+        }
+    }
+
+    fn glue(self, eqtb: &Eqtb) -> Glue {
+        match self {
+            Self::Skip(i) => eqtb.skip(i),
+            Self::GluePar(p) => eqtb.glue_par(p),
+            _ => unreachable!("Place::kind chose the glue accessor"),
+        }
+    }
+
+    fn set_glue(self, eqtb: &mut Eqtb, g: Glue, global: bool) {
+        match self {
+            Self::Skip(i) => eqtb.set_skip(i, g, global),
+            Self::GluePar(p) => eqtb.set_glue_par(p, g, global),
+            _ => unreachable!("Place::kind chose the glue accessor"),
+        }
+    }
 }
 
 /// One scalar register and its operand: `\advance` adds, `\multiply`
@@ -217,6 +291,19 @@ impl Interpreter {
                 self.do_skip_assign(i);
                 true
             }
+            // A named parameter is assigned in place, with its own scanner.
+            Meaning::IntPar(p) => {
+                self.do_int_par_assign(p);
+                true
+            }
+            Meaning::DimenPar(p) => {
+                self.do_dimen_par_assign(p);
+                true
+            }
+            Meaning::GluePar(p) => {
+                self.do_glue_par_assign(p);
+                true
+            }
             Meaning::Primitive(p) => self.primitive(p),
             // A macro never arrives here: the expander performs it.
             Meaning::Undefined | Meaning::Macro(_) => false,
@@ -248,27 +335,6 @@ impl Interpreter {
             Primitive::Skewchar => self.do_font_int(FontInt::Skew),
             Primitive::Catcode => self.do_catcode(),
             Primitive::Endlinechar => self.do_endlinechar(),
-            Primitive::Defaulthyphenchar => {
-                let v = self.int_parameter();
-                let global = self.ex.take_global();
-                self.ex
-                    .eqtb_mut()
-                    .set_int_par(IntPar::DefaultHyphenchar, v, global);
-            }
-            Primitive::Defaultskewchar => {
-                let v = self.int_parameter();
-                let global = self.ex.take_global();
-                self.ex
-                    .eqtb_mut()
-                    .set_int_par(IntPar::DefaultSkewchar, v, global);
-            }
-            Primitive::Badness => {
-                // \badness is a parameter, but it is written by the paragraph
-                // builder, never by a document; assigning it is harmless.
-                let v = self.int_parameter();
-                let global = self.ex.take_global();
-                self.ex.eqtb_mut().set_int_par(IntPar::Badness, v, global);
-            }
             Primitive::Def => self.ex.define(DefKind::Def),
             Primitive::Gdef => self.ex.define(DefKind::Gdef),
             Primitive::Xdef => self.ex.define(DefKind::Xdef),
@@ -354,11 +420,6 @@ impl Interpreter {
         let global = self.ex.take_global();
         self.ex.eqtb_mut().assign_endlinechar(old, global);
         self.ex.lexer_mut().set_endlinechar(new);
-    }
-
-    fn int_parameter(&mut self) -> i32 {
-        self.maybe_equals();
-        self.ex.scan_int()
     }
 
     fn maybe_equals(&mut self) {
@@ -470,21 +531,46 @@ impl Interpreter {
         self.ex.eqtb_mut().set_skip(i, g, global);
     }
 
+    /// Assign one integer parameter.  The scanner is scan_int, so the `=` is
+    /// optional and any integer constant is accepted (`tex.web:23253`).
+    fn do_int_par_assign(&mut self, p: IntPar) {
+        self.maybe_equals();
+        let v = self.ex.scan_int();
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set_int_par(p, v, global);
+    }
+
+    /// Assign one dimension parameter.
+    fn do_dimen_par_assign(&mut self, p: DimenPar) {
+        self.maybe_equals();
+        let v = self.ex.scan_dimen();
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set_dimen_par(p, v, global);
+    }
+
+    /// Assign one glue parameter.
+    fn do_glue_par_assign(&mut self, p: GluePar) {
+        self.maybe_equals();
+        let g = self.ex.scan_glue();
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set_glue_par(p, g, global);
+    }
+
     /// The three register commands, which share one scanner
     /// (`do_register_command`, `tex.web:23076`).
     fn do_register_command(&mut self, op: RegOp) {
-        let Some((kind, i)) = self.register_reference(op) else {
+        let Some(place) = self.register_reference(op) else {
             return;
         };
         // "by" is optional: `\advance\count0 5` is `\advance\count0 by 5`.
         self.ex.scan_keyword(b"by");
         let global = self.ex.take_global();
-        match kind {
+        match place.kind() {
             RegKind::Int => {
                 let v = self.ex.scan_int();
-                let old = self.ex.eqtb().count(i);
+                let old = place.int(self.ex.eqtb());
                 match apply_arithmetic(op, old, v) {
-                    Some(n) => self.ex.eqtb_mut().set_count(i, n, global),
+                    Some(n) => place.set_int(self.ex.eqtb_mut(), n, global),
                     None => self.diag(DiagnosticKind::ArithmeticOverflow),
                 }
             }
@@ -495,14 +581,14 @@ impl Interpreter {
                     RegOp::Advance => self.ex.scan_dimen(),
                     RegOp::Multiply | RegOp::Divide => self.ex.scan_int(),
                 };
-                let old = self.ex.eqtb().dimen(i);
+                let old = place.dimen(self.ex.eqtb());
                 match apply_arithmetic(op, old, v) {
-                    Some(n) => self.ex.eqtb_mut().set_dimen(i, n, global),
+                    Some(n) => place.set_dimen(self.ex.eqtb_mut(), n, global),
                     None => self.diag(DiagnosticKind::ArithmeticOverflow),
                 }
             }
             RegKind::Glue => {
-                let old = self.ex.eqtb().skip(i);
+                let old = place.glue(self.ex.eqtb());
                 let new = match op {
                     RegOp::Advance => Some(trap_zero_glue(add_glue(self.ex.scan_glue(), old))),
                     RegOp::Multiply => {
@@ -515,7 +601,7 @@ impl Interpreter {
                     }
                 };
                 match new {
-                    Some(g) => self.ex.eqtb_mut().set_skip(i, g, global),
+                    Some(g) => place.set_glue(self.ex.eqtb_mut(), g, global),
                     None => self.diag(DiagnosticKind::ArithmeticOverflow),
                 }
             }
@@ -526,16 +612,19 @@ impl Interpreter {
     /// meaning is a register, or one of the three primitives followed by a
     /// register number.  Anything else is "You can't use ... after
     /// `\advance`" (`tex.web:23114`) and nothing changes.
-    fn register_reference(&mut self, op: RegOp) -> Option<(RegKind, u16)> {
+    fn register_reference(&mut self, op: RegOp) -> Option<Place> {
         let (token, span) = self.ex.next_expanded_nonspace()?;
-        let (kind, i) = if let Token::Cs(cs) = token {
+        let place = if let Token::Cs(cs) = token {
             match self.ex.eqtb().get(cs) {
-                Meaning::Count(i) => (RegKind::Int, i),
-                Meaning::Dimen(i) => (RegKind::Dimen, i),
-                Meaning::Skip(i) => (RegKind::Glue, i),
-                Meaning::Primitive(Primitive::Count) => (RegKind::Int, self.ex.scan_register()),
-                Meaning::Primitive(Primitive::Dimen) => (RegKind::Dimen, self.ex.scan_register()),
-                Meaning::Primitive(Primitive::Skip) => (RegKind::Glue, self.ex.scan_register()),
+                Meaning::Count(i) => Place::Count(i),
+                Meaning::Dimen(i) => Place::Dimen(i),
+                Meaning::Skip(i) => Place::Skip(i),
+                Meaning::IntPar(p) => Place::IntPar(p),
+                Meaning::DimenPar(p) => Place::DimenPar(p),
+                Meaning::GluePar(p) => Place::GluePar(p),
+                Meaning::Primitive(Primitive::Count) => Place::Count(self.ex.scan_register()),
+                Meaning::Primitive(Primitive::Dimen) => Place::Dimen(self.ex.scan_register()),
+                Meaning::Primitive(Primitive::Skip) => Place::Skip(self.ex.scan_register()),
                 _ => {
                     self.cant_use_after(token, span, op);
                     return None;
@@ -545,7 +634,7 @@ impl Interpreter {
             self.cant_use_after(token, span, op);
             return None;
         };
-        Some((kind, i))
+        Some(place)
     }
 
     fn cant_use_after(&mut self, token: Token, span: SourceSpan, op: RegOp) {

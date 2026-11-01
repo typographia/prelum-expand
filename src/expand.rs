@@ -10,7 +10,10 @@
 //! scan a definition, the interpreter decides when one happens.
 
 use crate::diag::{Diagnostic, DiagnosticKind};
-use crate::eqtb::{Code, Eqtb, Glue, IntPar, Macro, MacroId, Meaning, Primitive, Undo, REGISTERS};
+use crate::eqtb::{
+    Code, DimenPar, Eqtb, Glue, GluePar, IntPar, Macro, MacroId, Meaning, Primitive, Undo,
+    REGISTERS,
+};
 use crate::print::{print_glue, print_int, print_scaled};
 use prelum_input::{Catcode, CatcodeTable, Cs, Lexer, Source, SourceSpan, Spanned, Token};
 
@@ -117,6 +120,20 @@ impl Expander {
         for &primitive in Primitive::ALL {
             let cs = lexer.interner_mut().intern_multi(primitive.name());
             eqtb.set(cs, Meaning::Primitive(primitive), true);
+        }
+        // The parameters are meanings too, one per named slot, so that \let
+        // copies the parameter and \ifx compares two of them (tex.web:5109).
+        for &p in IntPar::ALL {
+            let cs = lexer.interner_mut().intern_multi(p.name());
+            eqtb.set(cs, Meaning::IntPar(p), true);
+        }
+        for &p in DimenPar::ALL {
+            let cs = lexer.interner_mut().intern_multi(p.name());
+            eqtb.set(cs, Meaning::DimenPar(p), true);
+        }
+        for &p in GluePar::ALL {
+            let cs = lexer.interner_mut().intern_multi(p.name());
+            eqtb.set(cs, Meaning::GluePar(p), true);
         }
         // `\relax` is always defined, and it is what `\csname` gives an
         // undefined name (`tex.web:7866`).
@@ -853,7 +870,7 @@ impl Expander {
             // (`tex.web:9083`).  Anything else is put back for scan_dimen.
             let glue_internal = matches!(
                 self.eqtb.get(cs),
-                Meaning::Skip(_) | Meaning::Primitive(Primitive::Skip)
+                Meaning::Skip(_) | Meaning::GluePar(_) | Meaning::Primitive(Primitive::Skip)
             );
             if glue_internal {
                 if let Some(Value::Glue(mut g)) = self.internal_of(token.0, token.1, Level::Glue) {
@@ -1286,6 +1303,26 @@ impl Expander {
                     Level::Glue | Level::Tok => Value::Glue(g),
                 }
             }
+            // A named parameter is read at its own level and converted down,
+            // exactly like a register: glue becomes its width, a dimension
+            // becomes scaled points.
+            Meaning::IntPar(p) => Value::Int(self.eqtb.int_par(p)),
+            Meaning::DimenPar(p) => {
+                let v = self.eqtb.dimen_par(p);
+                if level == Level::Int {
+                    Value::Int(v)
+                } else {
+                    Value::Dimen(v)
+                }
+            }
+            Meaning::GluePar(p) => {
+                let g = self.eqtb.glue_par(p);
+                match level {
+                    Level::Int => Value::Int(g.width),
+                    Level::Dimen => Value::Dimen(g.width),
+                    Level::Glue | Level::Tok => Value::Glue(g),
+                }
+            }
             Meaning::Toks(i) => {
                 if level != Level::Tok {
                     // A token list is not a number: TeX backs the token up and
@@ -1328,11 +1365,6 @@ impl Expander {
                 let ch = self.char_code(n);
                 Value::Int(i32::from(self.lexer.catcodes().get(ch).as_u8()))
             }
-            Primitive::Badness => Value::Int(self.eqtb.int_par(IntPar::Badness)),
-            Primitive::Defaulthyphenchar => {
-                Value::Int(self.eqtb.int_par(IntPar::DefaultHyphenchar))
-            }
-            Primitive::Defaultskewchar => Value::Int(self.eqtb.int_par(IntPar::DefaultSkewchar)),
             // `\endlinechar` lives in the tokenizer, which is where it is
             // observed; -1 is TeX's "no endline character".
             Primitive::Endlinechar => Value::Int(self.lexer.endlinechar().map_or(-1, i32::from)),

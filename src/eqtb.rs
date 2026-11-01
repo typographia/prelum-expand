@@ -41,6 +41,13 @@ pub enum Meaning {
     Toks(u16),
     /// `skipdef`\c=3: a glue register with a fixed index.
     Skip(u16),
+    /// A named integer parameter, `\tolerance`.  The meaning carries the slot,
+    /// so `\let\x=\tolerance` copies the parameter, not its value.
+    IntPar(IntPar),
+    /// A named dimension parameter, `\parindent`.
+    DimenPar(DimenPar),
+    /// A named glue parameter, `\parskip`.
+    GluePar(GluePar),
 }
 
 /// A primitive.
@@ -59,9 +66,6 @@ pub enum Primitive {
     // Assignments and definitions.
     Catcode,
     Endlinechar,
-    Defaulthyphenchar,
-    Defaultskewchar,
-    Badness,
     Def,
     Gdef,
     Xdef,
@@ -119,9 +123,6 @@ impl Primitive {
         Self::Number,
         Self::Catcode,
         Self::Endlinechar,
-        Self::Defaulthyphenchar,
-        Self::Defaultskewchar,
-        Self::Badness,
         Self::Def,
         Self::Gdef,
         Self::Xdef,
@@ -177,9 +178,6 @@ impl Primitive {
             Self::Number => b"number",
             Self::Catcode => b"catcode",
             Self::Endlinechar => b"endlinechar",
-            Self::Defaulthyphenchar => b"defaulthyphenchar",
-            Self::Defaultskewchar => b"defaultskewchar",
-            Self::Badness => b"badness",
             Self::Def => b"def",
             Self::Gdef => b"gdef",
             Self::Xdef => b"xdef",
@@ -351,29 +349,387 @@ pub const CODES: usize = 5;
 
 /// An integer parameter: the `int_par` region of the eqtb, which unlike a
 /// register has a fixed, named slot (`tex.web:5029`).
+///
+/// The order is the order of `int_base+code` in `tex.web:4985`, so a slot
+/// number is a section of the source, not an accident of this file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IntPar {
-    /// `\badness`: the badness of the last paragraph line.
-    Badness,
-    /// `\defaulthyphenchar`: the `\hyphenchar` a new font gets.
+    Pretolerance,
+    Tolerance,
+    LinePenalty,
+    HyphenPenalty,
+    ExHyphenPenalty,
+    ClubPenalty,
+    WidowPenalty,
+    DisplayWidowPenalty,
+    BrokenPenalty,
+    BinOpPenalty,
+    RelPenalty,
+    PreDisplayPenalty,
+    PostDisplayPenalty,
+    InterLinePenalty,
+    DoubleHyphenDemerits,
+    FinalHyphenDemerits,
+    AdjDemerits,
+    Mag,
+    DelimiterFactor,
+    Looseness,
+    Time,
+    Day,
+    Month,
+    Year,
+    ShowBoxBreadth,
+    ShowBoxDepth,
+    HBadness,
+    VBadness,
+    Pausing,
+    TracingOnline,
+    TracingMacros,
+    TracingStats,
+    TracingParagraphs,
+    TracingPages,
+    TracingOutput,
+    TracingLostChars,
+    TracingCommands,
+    TracingRestores,
+    UCHyph,
+    OutputPenalty,
+    MaxDeadCycles,
+    HangAfter,
+    FloatingPenalty,
+    GlobalDefs,
+    Fam,
+    EscapeChar,
     DefaultHyphenchar,
-    /// `\defaultskewchar`: the `\skewchar` a new font gets.
     DefaultSkewchar,
+    NewLineChar,
+    Language,
+    LeftHyphenMin,
+    RightHyphenMin,
+    HoldingInserts,
+    ErrorContextLines,
+    /// `\badness`.  Not an `int_par` in `tex.web` (it is a `last_item`),
+    /// but this engine keeps it in the table so trip.tex line 20 can read it
+    /// before a paragraph exists (spec/interp.allium, P3).
+    Badness,
 }
 
 impl IntPar {
-    /// The slot in the parameter array.
-    const fn index(self) -> usize {
+    /// Every parameter, in slot order.
+    pub const ALL: &'static [Self] = &[
+        Self::Pretolerance,
+        Self::Tolerance,
+        Self::LinePenalty,
+        Self::HyphenPenalty,
+        Self::ExHyphenPenalty,
+        Self::ClubPenalty,
+        Self::WidowPenalty,
+        Self::DisplayWidowPenalty,
+        Self::BrokenPenalty,
+        Self::BinOpPenalty,
+        Self::RelPenalty,
+        Self::PreDisplayPenalty,
+        Self::PostDisplayPenalty,
+        Self::InterLinePenalty,
+        Self::DoubleHyphenDemerits,
+        Self::FinalHyphenDemerits,
+        Self::AdjDemerits,
+        Self::Mag,
+        Self::DelimiterFactor,
+        Self::Looseness,
+        Self::Time,
+        Self::Day,
+        Self::Month,
+        Self::Year,
+        Self::ShowBoxBreadth,
+        Self::ShowBoxDepth,
+        Self::HBadness,
+        Self::VBadness,
+        Self::Pausing,
+        Self::TracingOnline,
+        Self::TracingMacros,
+        Self::TracingStats,
+        Self::TracingParagraphs,
+        Self::TracingPages,
+        Self::TracingOutput,
+        Self::TracingLostChars,
+        Self::TracingCommands,
+        Self::TracingRestores,
+        Self::UCHyph,
+        Self::OutputPenalty,
+        Self::MaxDeadCycles,
+        Self::HangAfter,
+        Self::FloatingPenalty,
+        Self::GlobalDefs,
+        Self::Fam,
+        Self::EscapeChar,
+        Self::DefaultHyphenchar,
+        Self::DefaultSkewchar,
+        Self::NewLineChar,
+        Self::Language,
+        Self::LeftHyphenMin,
+        Self::RightHyphenMin,
+        Self::HoldingInserts,
+        Self::ErrorContextLines,
+        Self::Badness,
+    ];
+
+    /// The slot in the parameter array.  The variants are fieldless and in
+    /// slot order, so the discriminant is the slot.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The value iniTeX gives the parameter (`tex.web:5235`).  The date is a
+    /// constant because the engine must not read the host clock (RULEBOOK §2):
+    /// TeX's own fallback is noon on 4 July 1776.
+    #[must_use]
+    pub const fn initial(self) -> i32 {
         match self {
-            Self::Badness => 0,
-            Self::DefaultHyphenchar => 1,
-            Self::DefaultSkewchar => 2,
+            Self::Tolerance => 10_000,
+            Self::Mag => 1000,
+            Self::HangAfter => 1,
+            Self::MaxDeadCycles => 25,
+            Self::EscapeChar => 92,
+            Self::Time => 720,
+            Self::Day => 4,
+            Self::Month => 7,
+            Self::Year => 1776,
+            _ => 0,
+        }
+    }
+
+    /// The name the primitive is bound to.
+    #[must_use]
+    pub const fn name(self) -> &'static [u8] {
+        match self {
+            Self::Pretolerance => b"pretolerance",
+            Self::Tolerance => b"tolerance",
+            Self::LinePenalty => b"linepenalty",
+            Self::HyphenPenalty => b"hyphenpenalty",
+            Self::ExHyphenPenalty => b"exhyphenpenalty",
+            Self::ClubPenalty => b"clubpenalty",
+            Self::WidowPenalty => b"widowpenalty",
+            Self::DisplayWidowPenalty => b"displaywidowpenalty",
+            Self::BrokenPenalty => b"brokenpenalty",
+            Self::BinOpPenalty => b"binoppenalty",
+            Self::RelPenalty => b"relpenalty",
+            Self::PreDisplayPenalty => b"predisplaypenalty",
+            Self::PostDisplayPenalty => b"postdisplaypenalty",
+            Self::InterLinePenalty => b"interlinepenalty",
+            Self::DoubleHyphenDemerits => b"doublehyphendemerits",
+            Self::FinalHyphenDemerits => b"finalhyphendemerits",
+            Self::AdjDemerits => b"adjdemerits",
+            Self::Mag => b"mag",
+            Self::DelimiterFactor => b"delimiterfactor",
+            Self::Looseness => b"looseness",
+            Self::Time => b"time",
+            Self::Day => b"day",
+            Self::Month => b"month",
+            Self::Year => b"year",
+            Self::ShowBoxBreadth => b"showboxbreadth",
+            Self::ShowBoxDepth => b"showboxdepth",
+            Self::HBadness => b"hbadness",
+            Self::VBadness => b"vbadness",
+            Self::Pausing => b"pausing",
+            Self::TracingOnline => b"tracingonline",
+            Self::TracingMacros => b"tracingmacros",
+            Self::TracingStats => b"tracingstats",
+            Self::TracingParagraphs => b"tracingparagraphs",
+            Self::TracingPages => b"tracingpages",
+            Self::TracingOutput => b"tracingoutput",
+            Self::TracingLostChars => b"tracinglostchars",
+            Self::TracingCommands => b"tracingcommands",
+            Self::TracingRestores => b"tracingrestores",
+            Self::UCHyph => b"uchyph",
+            Self::OutputPenalty => b"outputpenalty",
+            Self::MaxDeadCycles => b"maxdeadcycles",
+            Self::HangAfter => b"hangafter",
+            Self::FloatingPenalty => b"floatingpenalty",
+            Self::GlobalDefs => b"globaldefs",
+            Self::Fam => b"fam",
+            Self::EscapeChar => b"escapechar",
+            Self::DefaultHyphenchar => b"defaulthyphenchar",
+            Self::DefaultSkewchar => b"defaultskewchar",
+            Self::NewLineChar => b"newlinechar",
+            Self::Language => b"language",
+            Self::LeftHyphenMin => b"lefthyphenmin",
+            Self::RightHyphenMin => b"righthyphenmin",
+            Self::HoldingInserts => b"holdinginserts",
+            Self::ErrorContextLines => b"errorcontextlines",
+            Self::Badness => b"badness",
         }
     }
 }
 
-/// How many integer parameters exist.
-pub const INT_PARS: usize = 3;
+/// How many integer parameters exist: the 54 of `tex.web` plus `\badness`.
+pub const INT_PARS: usize = 55;
+
+/// A dimension parameter: the `dimen_par` region (`tex.web:5323`), in the
+/// order of `dimen_base+code`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DimenPar {
+    ParIndent,
+    MathSurround,
+    LineSkipLimit,
+    HSize,
+    VSize,
+    MaxDepth,
+    SplitMaxDepth,
+    BoxMaxDepth,
+    HFuzz,
+    VFuzz,
+    DelimiterShortfall,
+    NullDelimiterSpace,
+    ScriptSpace,
+    PreDisplaySize,
+    DisplayWidth,
+    DisplayIndent,
+    OverfullRule,
+    HangIndent,
+    HOffset,
+    VOffset,
+    EmergencyStretch,
+}
+
+impl DimenPar {
+    /// Every dimension parameter, in slot order.
+    pub const ALL: &'static [Self] = &[
+        Self::ParIndent,
+        Self::MathSurround,
+        Self::LineSkipLimit,
+        Self::HSize,
+        Self::VSize,
+        Self::MaxDepth,
+        Self::SplitMaxDepth,
+        Self::BoxMaxDepth,
+        Self::HFuzz,
+        Self::VFuzz,
+        Self::DelimiterShortfall,
+        Self::NullDelimiterSpace,
+        Self::ScriptSpace,
+        Self::PreDisplaySize,
+        Self::DisplayWidth,
+        Self::DisplayIndent,
+        Self::OverfullRule,
+        Self::HangIndent,
+        Self::HOffset,
+        Self::VOffset,
+        Self::EmergencyStretch,
+    ];
+
+    /// The slot in the parameter array.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The name the primitive is bound to.
+    #[must_use]
+    pub const fn name(self) -> &'static [u8] {
+        match self {
+            Self::ParIndent => b"parindent",
+            Self::MathSurround => b"mathsurround",
+            Self::LineSkipLimit => b"lineskiplimit",
+            Self::HSize => b"hsize",
+            Self::VSize => b"vsize",
+            Self::MaxDepth => b"maxdepth",
+            Self::SplitMaxDepth => b"splitmaxdepth",
+            Self::BoxMaxDepth => b"boxmaxdepth",
+            Self::HFuzz => b"hfuzz",
+            Self::VFuzz => b"vfuzz",
+            Self::DelimiterShortfall => b"delimitershortfall",
+            Self::NullDelimiterSpace => b"nulldelimiterspace",
+            Self::ScriptSpace => b"scriptspace",
+            Self::PreDisplaySize => b"predisplaysize",
+            Self::DisplayWidth => b"displaywidth",
+            Self::DisplayIndent => b"displayindent",
+            Self::OverfullRule => b"overfullrule",
+            Self::HangIndent => b"hangindent",
+            Self::HOffset => b"hoffset",
+            Self::VOffset => b"voffset",
+            Self::EmergencyStretch => b"emergencystretch",
+        }
+    }
+}
+
+/// How many dimension parameters exist (`dimen_pars`, `tex.web:5323`).
+pub const DIMEN_PARS: usize = 21;
+
+/// A glue parameter: the `glue_par` region (`tex.web:4600`), in the order of
+/// `glue_base+code`.  The three mu glue parameters are not here yet: they need
+/// the mu unit (spec/glue.allium).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GluePar {
+    LineSkip,
+    BaselineSkip,
+    ParSkip,
+    AboveDisplaySkip,
+    BelowDisplaySkip,
+    AboveDisplayShortSkip,
+    BelowDisplayShortSkip,
+    LeftSkip,
+    RightSkip,
+    TopSkip,
+    SplitTopSkip,
+    TabSkip,
+    SpaceSkip,
+    XSpaceSkip,
+    ParFillSkip,
+}
+
+impl GluePar {
+    /// Every glue parameter, in slot order.
+    pub const ALL: &'static [Self] = &[
+        Self::LineSkip,
+        Self::BaselineSkip,
+        Self::ParSkip,
+        Self::AboveDisplaySkip,
+        Self::BelowDisplaySkip,
+        Self::AboveDisplayShortSkip,
+        Self::BelowDisplayShortSkip,
+        Self::LeftSkip,
+        Self::RightSkip,
+        Self::TopSkip,
+        Self::SplitTopSkip,
+        Self::TabSkip,
+        Self::SpaceSkip,
+        Self::XSpaceSkip,
+        Self::ParFillSkip,
+    ];
+
+    /// The slot in the parameter array.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The name the primitive is bound to.
+    #[must_use]
+    pub const fn name(self) -> &'static [u8] {
+        match self {
+            Self::LineSkip => b"lineskip",
+            Self::BaselineSkip => b"baselineskip",
+            Self::ParSkip => b"parskip",
+            Self::AboveDisplaySkip => b"abovedisplayskip",
+            Self::BelowDisplaySkip => b"belowdisplayskip",
+            Self::AboveDisplayShortSkip => b"abovedisplayshortskip",
+            Self::BelowDisplayShortSkip => b"belowdisplayshortskip",
+            Self::LeftSkip => b"leftskip",
+            Self::RightSkip => b"rightskip",
+            Self::TopSkip => b"topskip",
+            Self::SplitTopSkip => b"splittopskip",
+            Self::TabSkip => b"tabskip",
+            Self::SpaceSkip => b"spaceskip",
+            Self::XSpaceSkip => b"xspaceskip",
+            Self::ParFillSkip => b"parfillskip",
+        }
+    }
+}
+
+/// How many glue parameters exist.
+pub const GLUE_PARS: usize = 15;
 
 /// One entry on the save stack.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -387,6 +743,8 @@ enum Save {
     Code(Code, u8, i32),
     Toks(u16, Vec<Spanned>),
     Skip(u16, Glue),
+    DimenPar(DimenPar, i32),
+    GluePar(GluePar, Glue),
 }
 
 /// How many registers of each kind exist (`tex.web:4091`).
@@ -447,6 +805,8 @@ pub struct Eqtb {
     counts: [i32; REGISTERS],
     dimens: [i32; REGISTERS],
     int_pars: [i32; INT_PARS],
+    dimen_pars: [i32; DIMEN_PARS],
+    glue_pars: [Glue; GLUE_PARS],
     codes: [[i32; 256]; CODES],
     toks: Vec<Vec<Spanned>>,
     skips: Vec<Glue>,
@@ -493,6 +853,10 @@ impl Default for Eqtb {
 impl Eqtb {
     #[must_use]
     pub fn new() -> Self {
+        let mut int_pars = [0i32; INT_PARS];
+        for &p in IntPar::ALL {
+            int_pars[p.index()] = p.initial();
+        }
         Self {
             meanings: Vec::new(),
             save: Vec::new(),
@@ -500,7 +864,9 @@ impl Eqtb {
             macros: Vec::new(),
             counts: [0; REGISTERS],
             dimens: [0; REGISTERS],
-            int_pars: [0; INT_PARS],
+            int_pars,
+            dimen_pars: [0; DIMEN_PARS],
+            glue_pars: [Glue::default(); GLUE_PARS],
             codes: initial_codes(),
             // 256 token registers, all undefined: an undefined list and an
             // empty one read the same, which is why one Vec is enough.
@@ -648,6 +1014,44 @@ impl Eqtb {
         self.int_pars[slot] = value;
     }
 
+    /// The value of a dimension parameter, in scaled points.
+    ///
+    /// # Panics
+    ///
+    /// Only if the slot arithmetic is wrong, which `index` prevents.
+    #[must_use]
+    pub fn dimen_par(&self, p: DimenPar) -> i32 {
+        self.dimen_pars[p.index()]
+    }
+
+    /// Assign a dimension parameter.
+    pub fn set_dimen_par(&mut self, p: DimenPar, value: i32, global: bool) {
+        let slot = p.index();
+        if !global {
+            self.save.push(Save::DimenPar(p, self.dimen_pars[slot]));
+        }
+        self.dimen_pars[slot] = value;
+    }
+
+    /// The value of a glue parameter.
+    ///
+    /// # Panics
+    ///
+    /// Only if the slot arithmetic is wrong, which `index` prevents.
+    #[must_use]
+    pub fn glue_par(&self, p: GluePar) -> Glue {
+        self.glue_pars[p.index()]
+    }
+
+    /// Assign a glue parameter.
+    pub fn set_glue_par(&mut self, p: GluePar, value: Glue, global: bool) {
+        let slot = p.index();
+        if !global {
+            self.save.push(Save::GluePar(p, self.glue_pars[slot]));
+        }
+        self.glue_pars[slot] = value;
+    }
+
     /// A character code from one of the five tables.
     ///
     /// # Panics
@@ -695,6 +1099,8 @@ impl Eqtb {
                 Save::Code(kind, ch, old) => self.codes[kind.index()][usize::from(ch)] = old,
                 Save::Toks(i, old) => self.toks[usize::from(i)] = old,
                 Save::Skip(i, old) => self.skips[usize::from(i)] = old,
+                Save::DimenPar(p, old) => self.dimen_pars[p.index()] = old,
+                Save::GluePar(p, old) => self.glue_pars[p.index()] = old,
             }
         }
         Some(undos)

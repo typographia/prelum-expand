@@ -194,6 +194,15 @@ pub fn meaning(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
         Meaning::Toks(i) => format!("\\toks{i}"),
         // A glue register alias prints like a count alias: `\skip3`.
         Meaning::Skip(i) => format!("\\skip{i}"),
+        // A parameter prints its value after the `=` that `do_show` already
+        // wrote: show_eqtb's regions 3, 5 and 6 (tex.web:5440).
+        Meaning::IntPar(p) => print_int(eqtb.int_par(p)),
+        Meaning::DimenPar(p) => {
+            let mut s = print_scaled(eqtb.dimen_par(p));
+            s.push_str("pt");
+            s
+        }
+        Meaning::GluePar(p) => print_glue(&eqtb.glue_par(p)),
         Meaning::Font(f) => {
             let name = String::from_utf8_lossy(&eqtb.font(f).name).into_owned();
             format!("select font {name}")
