@@ -78,6 +78,7 @@ struct Prims {
     dimen: Cs,
     countdef: Cs,
     dimendef: Cs,
+    fontdimen: Cs,
 }
 
 impl Prims {
@@ -109,6 +110,7 @@ impl Prims {
             dimen: i(b"dimen"),
             countdef: i(b"countdef"),
             dimendef: i(b"dimendef"),
+            fontdimen: i(b"fontdimen"),
         }
     }
 }
@@ -132,6 +134,9 @@ impl Interpreter {
     pub fn new(catcodes: CatcodeTable) -> Self {
         let mut ex = Expander::new(catcodes);
         let p = Prims::new(&mut ex);
+        // \nullfont exists before any \font runs (tex.web:10784).
+        let nullfont = ex.lexer_mut().interner_mut().intern_multi(b"nullfont");
+        ex.eqtb_mut().set(nullfont, Meaning::Font(0), true);
         Self {
             ex,
             p,
@@ -248,6 +253,8 @@ impl Interpreter {
             self.do_countdef();
         } else if cs == p.dimendef {
             self.do_dimendef();
+        } else if cs == p.fontdimen {
+            self.do_fontdimen();
         } else if cs == p.catcode {
             self.do_catcode();
         } else if cs == p.endlinechar {
@@ -528,6 +535,61 @@ impl Interpreter {
             return 0;
         }
         n as u16
+    }
+
+    // ------------------------------------------------------------
+    // Fonts
+    // ------------------------------------------------------------
+
+    /// \fontdimen<n><font>=<dimen> (tex.web:11249).
+    fn do_fontdimen(&mut self) {
+        let n = self.scan_int();
+        let f = self.scan_font_ident();
+        // The error, and any growth, happens before the dimension is scanned,
+        // as in TeX: the parameter list can grow even if the value is bad.
+        let slot = self.find_font_dimen(f, n);
+        self.maybe_equals();
+        let d = self.scan_dimen();
+        if let Some(slot) = slot {
+            self.ex.eqtb_mut().font_mut(f).params[slot] = d;
+        }
+    }
+
+    /// find_font_dimen (tex.web:11255): the parameter slot, or None after an
+    /// error.  Only the last font loaded may be given more parameters; every
+    /// other font reports how many it has.
+    fn find_font_dimen(&mut self, f: u16, n: i32) -> Option<usize> {
+        let count = self.ex.eqtb().font(f).params.len();
+        let is_last = usize::from(f) + 1 == self.ex.eqtb().font_count();
+        if n <= 0 || (n as usize > count && !is_last) {
+            let name = String::from_utf8_lossy(&self.ex.eqtb().font(f).name).into_owned();
+            self.diag(DiagnosticKind::FontDimenOutOfRange {
+                name,
+                params: count,
+            });
+            return None;
+        }
+        if n as usize > count {
+            self.ex.eqtb_mut().font_mut(f).params.resize(n as usize, 0);
+        }
+        Some(n as usize - 1)
+    }
+
+    /// scan_font_ident (tex.web:11210): a control sequence whose meaning is a
+    /// font.  Anything else is reported, put back, and becomes the null font.
+    fn scan_font_ident(&mut self) -> u16 {
+        let Some((token, span)) = self.next_raw() else {
+            self.diag(DiagnosticKind::MissingFontIdentifier);
+            return 0;
+        };
+        if let Token::Cs(cs) = token {
+            if let Meaning::Font(f) = self.ex.eqtb().get(cs) {
+                return f;
+            }
+        }
+        self.ex.push_back((token, span));
+        self.diag(DiagnosticKind::MissingFontIdentifier);
+        0
     }
 
     // ------------------------------------------------------------

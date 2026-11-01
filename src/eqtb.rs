@@ -26,6 +26,9 @@ pub enum Meaning {
     Count(u16),
     /// A dimension register with a fixed index.
     Dimen(u16),
+    /// A font identifier: the meaning `\font` gives its name, and the one
+    /// `\nullfont` has from the start.
+    Font(u16),
 }
 
 /// The primitives whose behaviour lives in the expander rather than the driver.
@@ -99,6 +102,40 @@ enum Save {
 /// How many registers of each kind exist (`tex.web:4091`).
 pub const REGISTERS: usize = 256;
 
+/// A font, as far as L1 needs one.
+///
+/// Metrics — character widths, ligatures, kerns — belong to L2
+/// (`prelum-font-tfm`).  What L1 needs is the parameter list that
+/// `\fontdimen` reads and writes, and an identity that `\ifx` can compare.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Font {
+    pub name: Box<[u8]>,
+    /// The `\fontdimen` values, in scaled points.  A font starts with seven;
+    /// `\fontdimen` may add more to the last font loaded (`tex.web:11286`).
+    pub params: Vec<i32>,
+    /// `\hyphenchar`: the character that enables hyphenation, or -1.
+    pub hyphen_char: i32,
+    /// `\skewchar`: the character that carries an accent, or -1.
+    pub skew_char: i32,
+    /// Design size in scaled points.
+    pub size: i32,
+}
+
+impl Font {
+    /// The null font (`tex.web:10784`): seven zero parameters, no characters,
+    /// and the hyphen character TeX gives it.
+    #[must_use]
+    pub fn null() -> Self {
+        Self {
+            name: Box::from(&b"nullfont"[..]),
+            params: vec![0; 7],
+            hyphen_char: i32::from(b'-'),
+            skew_char: -1,
+            size: 0,
+        }
+    }
+}
+
 /// The meanings, the save stack, and the macro arena.
 pub struct Eqtb {
     meanings: Vec<Meaning>,
@@ -107,6 +144,7 @@ pub struct Eqtb {
     macros: Vec<Macro>,
     counts: [i32; REGISTERS],
     dimens: [i32; REGISTERS],
+    fonts: Vec<Font>,
 }
 
 impl Default for Eqtb {
@@ -125,6 +163,8 @@ impl Eqtb {
             macros: Vec::new(),
             counts: [0; REGISTERS],
             dimens: [0; REGISTERS],
+            // Font 0 is the null font, which exists before any ont runs.
+            fonts: vec![Font::null()],
         }
     }
 
@@ -241,6 +281,33 @@ impl Eqtb {
     #[must_use]
     pub fn save_depth(&self) -> usize {
         self.save.len()
+    }
+
+    /// A font by number.  Font 0 is always the null font.
+    ///
+    /// # Panics
+    ///
+    /// Only if `id` did not come from this table.
+    #[must_use]
+    pub fn font(&self, id: u16) -> &Font {
+        &self.fonts[usize::from(id)]
+    }
+
+    pub fn font_mut(&mut self, id: u16) -> &mut Font {
+        &mut self.fonts[usize::from(id)]
+    }
+
+    /// How many fonts exist, including the null font.
+    #[must_use]
+    pub fn font_count(&self) -> usize {
+        self.fonts.len()
+    }
+
+    /// Add a font and return its number.
+    pub fn add_font(&mut self, font: Font) -> u16 {
+        let id = u16::try_from(self.fonts.len()).expect("font table overflow");
+        self.fonts.push(font);
+        id
     }
 
     /// The macro arena, in definition order.

@@ -52,6 +52,10 @@ pub enum DiagnosticKind {
     DimensionTooLarge,
     /// A dimension with a unit this engine does not know.
     IllegalUnit,
+    /// `\\fontdimen` at zero or beyond a font's parameter count.
+    FontDimenOutOfRange { name: String, params: usize },
+    /// A font identifier was required and the next token was not one.
+    MissingFontIdentifier,
 }
 
 /// A diagnostic and where it happened.
@@ -82,6 +86,10 @@ impl std::fmt::Display for DiagnosticKind {
             Self::BadCharacterCode(n) => write!(f, "Bad character code ({n})"),
             Self::DimensionTooLarge => write!(f, "Dimension too large"),
             Self::IllegalUnit => write!(f, "Illegal unit of measure (pt inserted)"),
+            Self::FontDimenOutOfRange { name, params } => {
+                write!(f, "Font \\{name} has only {params} fontdimen parameters")
+            }
+            Self::MissingFontIdentifier => write!(f, "Missing font identifier"),
         }
     }
 }

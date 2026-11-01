@@ -42,7 +42,7 @@ fn last_non_space(it: &Interpreter) -> Option<&Token> {
 #[test]
 fn enum_comparable_stop_reason() {
     assert_eq!(Stop::EndOfInput, Stop::EndOfInput);
-    let it = run("\\fontdimen12\\nullfont=13pt");
+    let it = run("\\font\\x=y");
     let stop = it.stop().expect("the run stops");
     assert_ne!(stop, Stop::EndOfInput);
     assert_eq!(stop, it.stop().expect("and stays stopped"));
@@ -300,12 +300,13 @@ fn rule_failure_else_selects_the_other_branch_1() {
 
 #[test]
 fn rule_success_an_unimplemented_primitive_stops_the_run() {
-    let it = run("\\fontdimen12\\nullfont=13pt");
+    // \font needs a TFM reader, which is L2.
+    let it = run("\\font\\x=y");
     match it.stop() {
         Some(Stop::Unsupported(cs)) => {
-            assert_eq!(it.expander().lexer().interner().name(cs), b"fontdimen");
+            assert_eq!(it.expander().lexer().interner().name(cs), b"font");
         }
-        other => panic!("expected a stop at \\fontdimen, got {other:?}"),
+        other => panic!("expected a stop at \\font, got {other:?}"),
     }
 }
 
@@ -374,7 +375,7 @@ fn trip_reaches_the_font_wall() {
     let Stop::Unsupported(cs) = stop else {
         panic!("trip.tex ran to the end, which cannot be right yet");
     };
-    assert_eq!(it.expander().lexer().interner().name(cs), b"fontdimen");
+    assert_eq!(it.expander().lexer().interner().name(cs), b"font");
 
     let lexer = it.expander().lexer();
     let cat = |c: u8| lexer.catcodes().get(c);
@@ -401,6 +402,11 @@ fn trip_reaches_the_font_wall() {
     assert_eq!(cat(1), Catcode::Subscript, "from ^^A");
     assert_eq!(cat(0), Catcode::Letter, "from the control symbol ^^@");
     assert_eq!(cat(127), Catcode::Escape, "from ^^? = badness");
+
+    // Line 21 gave the null font a twelfth parameter: 13pt.
+    let font = it.expander().eqtb().font(0);
+    assert_eq!(font.params.len(), 12);
+    assert_eq!(font.params[11], 851_968);
 
     assert_eq!(it.diagnostics().len(), 0, "no errors before the wall");
 }
