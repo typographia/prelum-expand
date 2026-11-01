@@ -970,6 +970,7 @@ enum Save {
     GluePar(GluePar, Glue),
     ToksPar(ToksPar, Vec<Spanned>),
     MathFont(MathSize, u8, i32),
+    CurFont(u16),
 }
 
 /// How many registers of each kind exist (`tex.web:4091`).
@@ -1050,6 +1051,8 @@ pub struct Eqtb {
     math_fonts: [[i32; MATH_FAMILIES]; 3],
     /// `interaction`: global, so the save stack never touches it.
     interaction: Interaction,
+    /// `cur_font_loc`: the font a font identifier selects (`tex.web:22815`).
+    cur_font: u16,
 }
 
 /// The initial code tables (`tex.web:4838`): every character maps to itself,
@@ -1118,6 +1121,8 @@ impl Eqtb {
             // Every math slot starts as the null font (tex.web:4833).
             math_fonts: [[0; MATH_FAMILIES]; 3],
             interaction: Interaction::ErrorStop,
+            // cur_font:=null_font (tex.web:4832).
+            cur_font: 0,
         }
     }
 
@@ -1390,6 +1395,7 @@ impl Eqtb {
                 Save::MathFont(size, family, old) => {
                     self.math_fonts[size.index()][usize::from(family)] = old;
                 }
+                Save::CurFont(old) => self.cur_font = old,
             }
         }
         Some(undos)
@@ -1448,6 +1454,20 @@ impl Eqtb {
             self.save.push(Save::MathFont(size, family, old));
         }
         self.math_fonts[size.index()][usize::from(family)] = i32::from(font);
+    }
+
+    /// The font a font identifier selects.  Font 0 is the null font, so before
+    /// any selection this is the null font.
+    #[must_use]
+    pub fn cur_font(&self) -> u16 {
+        self.cur_font
+    }
+
+    /// Select a font.  `set_font` goes through `define`, so a group restores
+    /// the previous one (`tex.web:22815`).
+    pub fn set_cur_font(&mut self, font: u16) {
+        self.save.push(Save::CurFont(self.cur_font));
+        self.cur_font = font;
     }
 
     /// The current interaction mode.

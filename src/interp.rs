@@ -318,7 +318,8 @@ impl Interpreter {
     /// Prefix commands are not assignments: `\global` only sets a flag.
     fn is_assignment(&self, cs: Cs) -> bool {
         match self.ex.eqtb().get(cs) {
-            Meaning::Count(_)
+            Meaning::Font(_)
+            | Meaning::Count(_)
             | Meaning::Dimen(_)
             | Meaning::Toks(_)
             | Meaning::Skip(_)
@@ -392,9 +393,13 @@ impl Interpreter {
                 true
             }
             Meaning::Relax => true,
-            // Selecting a font changes nothing observable until there are boxes
-            // to set text in.
-            Meaning::Font(_) => true,
+            // set_font (tex.web:22815): a font identifier selects the font.
+            // Nothing is set in it yet, but the slot is an eqtb entry, so a
+            // group restores it and \afterassignment fires.
+            Meaning::Font(f) => {
+                self.ex.eqtb_mut().set_cur_font(f);
+                true
+            }
             // A character made by \chardef or \mathchardef appends itself to
             // the current list, and there are no lists yet.
             Meaning::Char(_) | Meaning::MathChar(_) => true,

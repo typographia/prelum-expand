@@ -1217,6 +1217,9 @@ impl Expander {
         if let Token::Cs(cs) = token {
             match self.eqtb.get(cs) {
                 Meaning::Font(f) => return f,
+                // `def_font` is \font itself: where a font is expected it
+                // means the current one (`tex.web:11233`).
+                Meaning::Primitive(Primitive::Font) => return self.eqtb.cur_font(),
                 Meaning::Primitive(p) => {
                     if let Some(size) = p.math_size() {
                         let family = self.scan_math_family();
@@ -1684,6 +1687,15 @@ impl Expander {
                     return Some(Value::Int(0));
                 }
                 Value::Tokens(self.eqtb.toks(i).to_vec())
+            }
+            // `\the\font` is ident_val: the identifier of the current font.
+            Meaning::Primitive(Primitive::Font) => {
+                if level != Level::Tok {
+                    self.push_back((token, span));
+                    self.diag_at(DiagnosticKind::MissingNumber, span);
+                    return Some(Value::Int(0));
+                }
+                Value::Ident(self.font_identifier(self.eqtb.cur_font()))
             }
             // A math font slot is a font identifier when read at the token
             // level; below that it is not a number, like any other font.

@@ -14,7 +14,8 @@
 //! `spec/tokspar.allium`, `spec/string.allium`, `spec/case.allium`,
 //! `spec/noexpand.allium`, `spec/aftergroup.allium`,
 //! `spec/afterassignment.allium`, `spec/active.allium`,
-//! `spec/mathfonts.allium` and `spec/interaction.allium`.
+//! `spec/mathfonts.allium`, `spec/interaction.allium` and
+//! `spec/curfont.allium`.
 
 pub mod diag;
 pub mod eqtb;
