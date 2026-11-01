@@ -12,7 +12,8 @@
 //! `spec/glue.allium`, `spec/arithmetic.allium`,
 //! `spec/parameters.allium`, `spec/muglue.allium`,
 //! `spec/tokspar.allium`, `spec/string.allium`, `spec/case.allium`,
-//! `spec/noexpand.allium` and `spec/aftergroup.allium`.
+//! `spec/noexpand.allium`, `spec/aftergroup.allium` and
+//! `spec/afterassignment.allium`.
 
 pub mod diag;
 pub mod eqtb;

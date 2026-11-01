@@ -164,6 +164,9 @@ pub struct Interpreter {
     /// the only thing a test can check.
     transcript: String,
     stop: Option<Stop>,
+    /// The one token saved by `\afterassignment` (tex.web:23464).  It is a
+    /// single halfword, not a list, so a second `\afterassignment` replaces it.
+    after_token: Option<Spanned>,
 }
 
 impl Interpreter {
@@ -179,6 +182,7 @@ impl Interpreter {
             diags: Vec::new(),
             transcript: String::new(),
             stop: None,
+            after_token: None,
         }
     }
 
@@ -266,7 +270,77 @@ impl Interpreter {
 
     /// Execute one control sequence.  `false` means it has no meaning, and the
     /// run stops.
+    ///
+    /// The hook of `\afterassignment` sits at the end of the assignment cases
+    /// of `main_control` (tex.web:23474), so it is taken here, after the
+    /// assignment has been performed and not before.
     fn execute(&mut self, cs: Cs) -> bool {
+        let assignment = self.is_assignment(cs);
+        let ok = self.dispatch(cs);
+        if assignment && ok {
+            self.run_after_assignment();
+        }
+        ok
+    }
+
+    /// Whether this control sequence performs an assignment when executed.
+    /// Prefix commands are not assignments: `\global` only sets a flag.
+    fn is_assignment(&self, cs: Cs) -> bool {
+        match self.ex.eqtb().get(cs) {
+            Meaning::Count(_)
+            | Meaning::Dimen(_)
+            | Meaning::Toks(_)
+            | Meaning::Skip(_)
+            | Meaning::MuSkip(_)
+            | Meaning::ToksPar(_)
+            | Meaning::IntPar(_)
+            | Meaning::DimenPar(_)
+            | Meaning::GluePar(_) => true,
+            Meaning::Primitive(p) => matches!(
+                p,
+                Primitive::Catcode
+                    | Primitive::Endlinechar
+                    | Primitive::Def
+                    | Primitive::Gdef
+                    | Primitive::Edef
+                    | Primitive::Xdef
+                    | Primitive::Let
+                    | Primitive::Count
+                    | Primitive::Dimen
+                    | Primitive::Countdef
+                    | Primitive::Dimendef
+                    | Primitive::Chardef
+                    | Primitive::Mathchardef
+                    | Primitive::Toks
+                    | Primitive::Toksdef
+                    | Primitive::Skip
+                    | Primitive::Skipdef
+                    | Primitive::Muskip
+                    | Primitive::Muskipdef
+                    | Primitive::Advance
+                    | Primitive::Multiply
+                    | Primitive::Divide
+                    | Primitive::Fontdimen
+                    | Primitive::Lccode
+                    | Primitive::Uccode
+                    | Primitive::Sfcode
+                    | Primitive::Mathcode
+                    | Primitive::Delcode
+                    | Primitive::Hyphenchar
+                    | Primitive::Skewchar
+            ),
+            _ => false,
+        }
+    }
+
+    /// Put the token saved by `\afterassignment` back, if any (tex.web:23474).
+    fn run_after_assignment(&mut self) {
+        if let Some(token) = self.after_token.take() {
+            self.ex.push_back(token);
+        }
+    }
+
+    fn dispatch(&mut self, cs: Cs) -> bool {
         // A meaning set by \let, \countdef or \font takes precedence over a
         // primitive of the same name: \let\count=\relax has to silence it.
         match self.ex.eqtb().get(cs) {
@@ -367,6 +441,7 @@ impl Interpreter {
             Primitive::Outer => self.ex.set_outer(true),
             Primitive::Begingroup => self.ex.begin_group(),
             Primitive::Aftergroup => self.ex.after_group(),
+            Primitive::Afterassignment => self.do_afterassignment(),
             Primitive::Endgroup => match self.ex.end_group() {
                 Some(u) => self.apply(u),
                 None => self.diag(DiagnosticKind::UnbalancedConditional),
@@ -459,6 +534,12 @@ impl Interpreter {
         let global = self.ex.take_global();
         self.ex.eqtb_mut().assign_endlinechar(old, global);
         self.ex.lexer_mut().set_endlinechar(new);
+    }
+
+    /// The primitive `\afterassignment`: save one token, read unexpanded, for
+    /// the next assignment to put back (tex.web:23470).
+    fn do_afterassignment(&mut self) {
+        self.after_token = self.ex.next_spanned();
     }
 
     fn maybe_equals(&mut self) {
