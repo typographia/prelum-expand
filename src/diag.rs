@@ -61,6 +61,8 @@ pub enum DiagnosticKind {
     CantUseAfterThe,
     /// A number larger than TeX can hold: it is replaced by 2147483647.
     NumberTooBig,
+    /// \mathchardef outside 0..=0x7FFF: TeX uses 0 instead.
+    BadMathChar(i32),
     /// `\lccode`, `\uccode`, `\sfcode`, `\mathcode` or `\delcode` outside
     /// its table's range; TeX uses 0 instead.
     InvalidCode {
@@ -105,6 +107,7 @@ impl std::fmt::Display for DiagnosticKind {
             Self::MissingFontIdentifier => write!(f, "Missing font identifier"),
             Self::CantUseAfterThe => write!(f, "You can't use that after \\the"),
             Self::NumberTooBig => write!(f, "Number too big"),
+            Self::BadMathChar(n) => write!(f, "Bad mathchar ({n})"),
             Self::InvalidCode {
                 value,
                 max,

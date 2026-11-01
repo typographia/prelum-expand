@@ -29,6 +29,12 @@ pub enum Meaning {
     /// A font identifier: the meaning `\font` gives its name, and the one
     /// `\nullfont` has from the start.
     Font(u16),
+    /// `\chardef\a=65`: a character.  Used as a command it sets that
+    /// character; until there are boxes it does nothing.
+    Char(u8),
+    /// `\mathchardef\a="2A`: a math character, class, family and character
+    /// packed into fifteen bits.
+    MathChar(u16),
 }
 
 /// A primitive.
@@ -63,6 +69,8 @@ pub enum Primitive {
     Dimen,
     Countdef,
     Dimendef,
+    Chardef,
+    Mathchardef,
     Fontdimen,
     Lccode,
     Uccode,
@@ -113,6 +121,8 @@ impl Primitive {
         Self::Dimen,
         Self::Countdef,
         Self::Dimendef,
+        Self::Chardef,
+        Self::Mathchardef,
         Self::Fontdimen,
         Self::Lccode,
         Self::Uccode,
@@ -161,6 +171,8 @@ impl Primitive {
             Self::Dimen => b"dimen",
             Self::Countdef => b"countdef",
             Self::Dimendef => b"dimendef",
+            Self::Chardef => b"chardef",
+            Self::Mathchardef => b"mathchardef",
             Self::Fontdimen => b"fontdimen",
             Self::Lccode => b"lccode",
             Self::Uccode => b"uccode",

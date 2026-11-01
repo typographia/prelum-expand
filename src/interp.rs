@@ -174,6 +174,9 @@ impl Interpreter {
             // Selecting a font changes nothing observable until there are boxes
             // to set text in.
             Meaning::Font(_) => true,
+            // A character made by \chardef or \mathchardef appends itself to
+            // the current list, and there are no lists yet.
+            Meaning::Char(_) | Meaning::MathChar(_) => true,
             Meaning::Primitive(p) => self.primitive(p),
             // A macro never arrives here: the expander performs it.
             Meaning::Undefined | Meaning::Macro(_) => false,
@@ -186,6 +189,8 @@ impl Interpreter {
             Primitive::Dimen => self.do_dimen(),
             Primitive::Countdef => self.do_countdef(),
             Primitive::Dimendef => self.do_dimendef(),
+            Primitive::Chardef => self.do_chardef(),
+            Primitive::Mathchardef => self.do_mathchardef(),
             Primitive::Fontdimen => self.do_fontdimen(),
             Primitive::Lccode => self.do_code(Code::Lower),
             Primitive::Uccode => self.do_code(Code::Upper),
@@ -483,6 +488,39 @@ impl Interpreter {
         let i = self.ex.scan_register();
         let global = self.ex.take_global();
         self.ex.eqtb_mut().set(cs, Meaning::Dimen(i), global);
+    }
+
+    /// \chardef\cs<number> (\char_def_code\, tex.web:22911): give \cs the
+    /// character as its meaning.  A number outside 0..=255 is reported by
+    /// scan_char_num and becomes 0, as in TeX.
+    fn do_chardef(&mut self) {
+        let Some(cs) = self.ex.scan_cs() else {
+            return;
+        };
+        self.maybe_equals();
+        let n = self.ex.scan_int();
+        let ch = self.ex.char_code(n);
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set(cs, Meaning::Char(ch), global);
+    }
+
+    /// \mathchardef\cs<number> (\math_char_def_code\, tex.web:22911): the
+    /// number is fifteen bits — class, family and character — and a value
+    /// outside that range is a bad mathchar, not a bad character code.
+    fn do_mathchardef(&mut self) {
+        let Some(cs) = self.ex.scan_cs() else {
+            return;
+        };
+        self.maybe_equals();
+        let n = self.ex.scan_int();
+        let value = if (0..=0x7FFF).contains(&n) {
+            n as u16
+        } else {
+            self.diag(DiagnosticKind::BadMathChar(n));
+            0
+        };
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set(cs, Meaning::MathChar(value), global);
     }
 
     /// \lccode, \uccode, \sfcode, \mathcode and \delcode (\def_code\,

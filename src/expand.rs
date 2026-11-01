@@ -686,36 +686,49 @@ impl Expander {
             span = next.1;
         }
 
-        // An internal dimension: a register, or `\\fontdimen`.  A count is
-        // allowed too, and means that many scaled points.
-        match self.internal_of(token, span, Level::Dimen) {
-            Some(Value::Int(v) | Value::Dimen(v)) => return apply_sign(v, negative),
-            Some(Value::Ident(_)) | None => {}
-        }
-        // The integer part, then an optional fraction.  A leading point means
-        // zero, because `,` is a decimal point too (`continental_point_token`,
-        // `tex.web:8689`): `,5pt` is 0.5pt.
+        // An internal dimension: a register, or `\fontdimen`.  A dimension
+        // register is already in scaled points and takes no unit
+        // (`if cur_val_level=dimen_val then goto done`, tex.web:8849).
+        //
+        // An integer is a number of *units*, so it still needs one:
+        // `\dimen0=\count0` is `\count0` points only because the missing
+        // unit is reported and pt is assumed.  `\chardef` and
+        // `\mathchardef` make integers the same way `\count` does.
         let mut f = 0i64;
-        let mut cur_val = if is_point(token) {
-            f = self.scan_fraction();
-            0
-        } else {
-            self.push_back((token, span));
-            // A space ends the number for good: scan_int drops it, so no point
-            // may follow.  A hexadecimal or octal constant has no fraction
-            // either (`if (radix=10)and(cur_tok=point_token)`, tex.web:8859).
-            let v = i64::from(self.scan_int());
-            if !self.int_ended_on_space && self.radix == 10 {
-                if let Some((t, sp)) = self.next_expanded_spanned() {
-                    if is_point(t) {
-                        f = self.scan_fraction();
-                    } else {
-                        self.push_back((t, sp));
-                    }
-                }
+        let mut cur_val;
+        match self.internal_of(token, span, Level::Dimen) {
+            Some(Value::Dimen(v)) => return apply_sign(v, negative),
+            Some(Value::Int(v)) => {
+                cur_val = i64::from(v);
+                self.skip_optional_space();
             }
-            v
-        };
+            Some(Value::Ident(_)) | None => {
+                // The integer part, then an optional fraction.  A leading
+                // point means zero, because `,` is a decimal point too
+                // (`continental_point_token`, `tex.web:8689`): `,5pt` is 0.5pt.
+                cur_val = if is_point(token) {
+                    f = self.scan_fraction();
+                    0
+                } else {
+                    self.push_back((token, span));
+                    // A space ends the number for good: scan_int drops it, so
+                    // no point may follow.  A hexadecimal or octal constant has
+                    // no fraction either (`if (radix=10)and(cur_tok=point_token)`,
+                    // tex.web:8859).
+                    let v = i64::from(self.scan_int());
+                    if !self.int_ended_on_space && self.radix == 10 {
+                        if let Some((t, sp)) = self.next_expanded_spanned() {
+                            if is_point(t) {
+                                f = self.scan_fraction();
+                            } else {
+                                self.push_back((t, sp));
+                            }
+                        }
+                    }
+                    v
+                };
+            }
+        }
 
         // Units.  pt needs no conversion, sp discards the fraction.
         let v = match self.scan_unit() {
@@ -758,6 +771,17 @@ impl Expander {
     }
 
     /// The unit after a dimension (`tex.web:9013`).
+    /// `@<Scan an optional space@>` (`tex.web:8746`): one space token after a
+    /// number is not part of it.  This is a plain `get_token`, not an
+    /// expansion, because a space is what ends a number.
+    fn skip_optional_space(&mut self) {
+        if let Some((token, span)) = self.next_spanned() {
+            if token != Token::Char(b' ', Catcode::Space) {
+                self.push_back((token, span));
+            }
+        }
+    }
+
     fn scan_unit(&mut self) -> Unit {
         for (kw, ratio) in [
             (&b"pt"[..], (1, 1)),
@@ -925,6 +949,11 @@ impl Expander {
                 self.diag_at(DiagnosticKind::MissingNumber, span);
                 return Some(Value::Int(0));
             }
+            // `char_given` and `math_char_given` are integers wherever they
+            // are used (`tex.web:8374`): `\count0=\a` after `\chardef\a=65`
+            // stores 65, and `\the\a` prints it.
+            Meaning::Char(c) => Value::Int(i32::from(c)),
+            Meaning::MathChar(m) => Value::Int(i32::from(m)),
             Meaning::Primitive(p) => self.primitive_value(p, level)?,
             Meaning::Undefined | Meaning::Relax | Meaning::Macro(_) => return None,
         };

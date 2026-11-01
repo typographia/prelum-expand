@@ -52,6 +52,15 @@ pub fn print_scaled(s: i32) -> String {
     }
 }
 
+/// `print_hex` (`tex.web:2273`): hexadecimal, upper case, no leading zeros.
+///
+/// This is how `\\show` prints a `\\chardef` and a `\\mathchardef`, so
+/// `\\chardef\\a=65` shows as `\\char"41`.
+#[must_use]
+pub fn print_hex(v: u32) -> String {
+    format!("{v:X}")
+}
+
 /// `sprint_cs` (`tex.web:5623`): a control sequence's name, with a backslash
 /// and never a trailing space.
 #[must_use]
@@ -142,6 +151,11 @@ pub fn meaning(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
         }
         Meaning::Count(i) => format!("\\count{i}"),
         Meaning::Dimen(i) => format!("\\dimen{i}"),
+        // `print_cmd_chr` prints the primitive's name and then the value in
+        // hex (`tex.web:6355`), so a character and a math character stay
+        // distinguishable in the transcript.
+        Meaning::Char(c) => format!("\\char\"{}", print_hex(u32::from(c))),
+        Meaning::MathChar(m) => format!("\\mathchar\"{}", print_hex(u32::from(m))),
         Meaning::Font(f) => {
             let name = String::from_utf8_lossy(&eqtb.font(f).name).into_owned();
             format!("select font {name}")

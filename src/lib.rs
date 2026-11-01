@@ -7,8 +7,8 @@
 //! on them.
 //!
 //! The behaviour is specified in `spec/expand.allium`, `spec/interp.allium`,
-//! `spec/registers.allium`, `spec/fonts.allium`, `spec/print.allium` and
-//! `spec/codes.allium`.
+//! `spec/registers.allium`, `spec/fonts.allium`, `spec/print.allium`,
+//! `spec/codes.allium` and `spec/chardef.allium`.
 
 pub mod diag;
 pub mod eqtb;

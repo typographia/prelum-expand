@@ -2,7 +2,7 @@
 //!
 //! Test names follow the obligations in spec/registers.allium.
 
-use prelum_expand::Interpreter;
+use prelum_expand::{DiagnosticKind, Interpreter};
 use prelum_input::{BytesSource, CatcodeTable};
 
 /// max_dimen (tex.web): the largest dimension TeX will produce.
@@ -212,4 +212,26 @@ fn rule_failure_dimension_accepts_a_comma_as_the_decimal_point_1() {
     // 1,5pt.
     let it = run("\\dimen0=15pt");
     assert_eq!(dimen(&it, 0), 983_040);
+}
+#[test]
+fn rule_success_a_count_is_read_as_points() {
+    // An integer is a number of units, so a count with no unit is that many
+    // points: 1 * 65536 scaled points, and the missing unit is reported.
+    let it = run("\\count0=1 \\dimen0=\\count0");
+    assert_eq!(dimen(&it, 0), 65_536);
+    assert_eq!(it.diagnostics().len(), 1);
+    assert_eq!(it.diagnostics()[0].kind, DiagnosticKind::IllegalUnit);
+}
+
+#[test]
+fn rule_failure_a_count_is_read_as_points_1() {
+    // A unit may still be written, and then nothing is reported: sp keeps the
+    // number as scaled points, pt multiplies it.
+    let it = run("\\count0=1 \\dimen0=\\count0 sp");
+    assert_eq!(dimen(&it, 0), 1);
+    assert_eq!(it.diagnostics().len(), 0);
+
+    let it = run("\\count0=1 \\dimen0=\\count0 pt");
+    assert_eq!(dimen(&it, 0), 65_536);
+    assert_eq!(it.diagnostics().len(), 0);
 }
