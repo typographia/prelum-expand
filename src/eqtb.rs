@@ -64,6 +64,13 @@ pub enum Primitive {
     Countdef,
     Dimendef,
     Fontdimen,
+    Lccode,
+    Uccode,
+    Sfcode,
+    Mathcode,
+    Delcode,
+    Hyphenchar,
+    Skewchar,
     Immediate,
     // A paragraph break.  The tokenizer owns the control sequence; the meaning
     // exists so that \show and \ifx see it.
@@ -107,6 +114,13 @@ impl Primitive {
         Self::Countdef,
         Self::Dimendef,
         Self::Fontdimen,
+        Self::Lccode,
+        Self::Uccode,
+        Self::Sfcode,
+        Self::Mathcode,
+        Self::Delcode,
+        Self::Hyphenchar,
+        Self::Skewchar,
         Self::Immediate,
         Self::Par,
         Self::Ifx,
@@ -148,6 +162,13 @@ impl Primitive {
             Self::Countdef => b"countdef",
             Self::Dimendef => b"dimendef",
             Self::Fontdimen => b"fontdimen",
+            Self::Lccode => b"lccode",
+            Self::Uccode => b"uccode",
+            Self::Sfcode => b"sfcode",
+            Self::Mathcode => b"mathcode",
+            Self::Delcode => b"delcode",
+            Self::Hyphenchar => b"hyphenchar",
+            Self::Skewchar => b"skewchar",
             Self::Immediate => b"immediate",
             Self::Par => b"par",
             Self::Ifx => b"ifx",
@@ -214,6 +235,78 @@ pub enum Undo {
     Endlinechar(Option<u8>),
 }
 
+/// A character code table: the five tables `def_code` writes
+/// (`tex.web:23044`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Code {
+    /// `\\lccode`: the lower-case mapping, 0..=255.
+    Lower,
+    /// `\\uccode`: the upper-case mapping, 0..=255.
+    Upper,
+    /// `\\sfcode`: the space factor, 0..=32767.
+    SpaceFactor,
+    /// `\\mathcode`: class, family and character, 0..=32768.  32768
+    /// (`"8000`) marks the character as active.
+    Math,
+    /// `\\delcode`: small family, family and character, or -1 for none.
+    Delimiter,
+}
+
+impl Code {
+    /// Every table, in slot order.
+    pub const ALL: &'static [Self] = &[
+        Self::Lower,
+        Self::Upper,
+        Self::SpaceFactor,
+        Self::Math,
+        Self::Delimiter,
+    ];
+
+    /// The slot in the code array.
+    const fn index(self) -> usize {
+        match self {
+            Self::Lower => 0,
+            Self::Upper => 1,
+            Self::SpaceFactor => 2,
+            Self::Math => 3,
+            Self::Delimiter => 4,
+        }
+    }
+
+    /// The largest legal value (`@<Let |n| be the largest legal code value@>`).
+    #[must_use]
+    pub const fn max(self) -> i32 {
+        match self {
+            Self::Lower | Self::Upper => 255,
+            Self::SpaceFactor => 32_767,
+            Self::Math => 32_768,
+            Self::Delimiter => 16_777_215,
+        }
+    }
+
+    /// Whether a negative value is legal.  Only `\\delcode` has one, and -1
+    /// means "no delimiter".
+    #[must_use]
+    pub const fn allows_negative(self) -> bool {
+        matches!(self, Self::Delimiter)
+    }
+
+    /// The table's name, for diagnostics.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Lower => "lccode",
+            Self::Upper => "uccode",
+            Self::SpaceFactor => "sfcode",
+            Self::Math => "mathcode",
+            Self::Delimiter => "delcode",
+        }
+    }
+}
+
+/// How many code tables exist.
+pub const CODES: usize = 5;
+
 /// An integer parameter: the `int_par` region of the eqtb, which unlike a
 /// register has a fixed, named slot (`tex.web:5029`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -249,6 +342,7 @@ enum Save {
     Count(u16, i32),
     Dimen(u16, i32),
     IntPar(IntPar, i32),
+    Code(Code, u8, i32),
 }
 
 /// How many registers of each kind exist (`tex.web:4091`).
@@ -297,7 +391,39 @@ pub struct Eqtb {
     counts: [i32; REGISTERS],
     dimens: [i32; REGISTERS],
     int_pars: [i32; INT_PARS],
+    codes: [[i32; 256]; CODES],
     fonts: Vec<Font>,
+}
+
+/// The initial code tables (`tex.web:4838`): every character maps to itself,
+/// digits are class 7 in family 0, letters are class 7 in family 1, space
+/// factors are 1000 except for letters (999), and every delimiter is absent
+/// except the null one.
+fn initial_codes() -> [[i32; 256]; CODES] {
+    let mut codes = [[0i32; 256]; CODES];
+    for (k, _) in (0..256).enumerate() {
+        codes[Code::Math.index()][k] = k as i32;
+        codes[Code::SpaceFactor.index()][k] = 1000;
+        codes[Code::Delimiter.index()][k] = -1;
+    }
+    // `var_code` is 0x7000: class 7, family 0, "use the current family".
+    const VAR: i32 = 0x7000;
+    for k in b'0'..=b'9' {
+        codes[Code::Math.index()][usize::from(k)] = i32::from(k) + VAR;
+    }
+    for k in b'A'..=b'Z' {
+        let lower = k + 32;
+        for ch in [k, lower] {
+            let i = usize::from(ch);
+            codes[Code::Math.index()][i] = i32::from(ch) + VAR + 0x100;
+            codes[Code::Lower.index()][i] = i32::from(lower);
+            codes[Code::Upper.index()][i] = i32::from(k);
+            codes[Code::SpaceFactor.index()][i] = 999;
+        }
+    }
+    // The null delimiter, which error recovery uses.
+    codes[Code::Delimiter.index()][usize::from(b'.')] = 0;
+    codes
 }
 
 impl Default for Eqtb {
@@ -317,7 +443,8 @@ impl Eqtb {
             counts: [0; REGISTERS],
             dimens: [0; REGISTERS],
             int_pars: [0; INT_PARS],
-            // Font 0 is the null font, which exists before any ont runs.
+            codes: initial_codes(),
+            // Font 0 is the null font, which exists before any \font runs.
             fonts: vec![Font::null()],
         }
     }
@@ -418,6 +545,27 @@ impl Eqtb {
         self.int_pars[slot] = value;
     }
 
+    /// A character code from one of the five tables.
+    ///
+    /// # Panics
+    ///
+    /// Never: the index is a `u8`.
+    #[must_use]
+    pub fn code(&self, kind: Code, ch: u8) -> i32 {
+        self.codes[kind.index()][usize::from(ch)]
+    }
+
+    /// Assign a character code.  The save stack restores it, so a group undoes
+    /// it, as with every other eqtb assignment.
+    pub fn set_code(&mut self, kind: Code, ch: u8, value: i32, global: bool) {
+        let slot = kind.index();
+        if !global {
+            self.save
+                .push(Save::Code(kind, ch, self.codes[slot][usize::from(ch)]));
+        }
+        self.codes[slot][usize::from(ch)] = value;
+    }
+
     /// Open a group: everything assigned from now on is undone by `end_group`.
     pub fn begin_group(&mut self) {
         self.boundaries.push(self.save.len());
@@ -441,6 +589,7 @@ impl Eqtb {
                 Save::Count(i, old) => self.counts[usize::from(i)] = old,
                 Save::Dimen(i, old) => self.dimens[usize::from(i)] = old,
                 Save::IntPar(p, old) => self.int_pars[p.index()] = old,
+                Save::Code(kind, ch, old) => self.codes[kind.index()][usize::from(ch)] = old,
             }
         }
         Some(undos)

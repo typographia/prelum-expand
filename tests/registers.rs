@@ -188,3 +188,28 @@ fn dimen_units_match_pdftex() {
         assert_eq!(it.diagnostics().len(), 0, "{value}");
     }
 }
+
+// ----------------------------------------------------------------
+// the continental decimal point
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_dimension_accepts_a_comma_as_the_decimal_point() {
+    // tex.web:8689: a comma is the European decimal point, so 1,5pt is 1.5pt.
+    let it = run("\\dimen0=1,5pt");
+    assert_eq!(dimen(&it, 0), 98_304);
+    assert_eq!(it.diagnostics().len(), 0);
+
+    // And a leading point means zero, so ,5pt is half a point.
+    let it = run("\\dimen0=,5pt");
+    assert_eq!(dimen(&it, 0), 32_768);
+    assert_eq!(it.diagnostics().len(), 0);
+}
+
+#[test]
+fn rule_failure_dimension_accepts_a_comma_as_the_decimal_point_1() {
+    // The comma is a point, not a thousands separator: 15pt is ten times
+    // 1,5pt.
+    let it = run("\\dimen0=15pt");
+    assert_eq!(dimen(&it, 0), 983_040);
+}

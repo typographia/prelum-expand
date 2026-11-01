@@ -10,7 +10,7 @@
 //! scan a definition, the interpreter decides when one happens.
 
 use crate::diag::{Diagnostic, DiagnosticKind};
-use crate::eqtb::{Eqtb, IntPar, Macro, MacroId, Meaning, Primitive, Undo, REGISTERS};
+use crate::eqtb::{Code, Eqtb, IntPar, Macro, MacroId, Meaning, Primitive, Undo, REGISTERS};
 use crate::print::{print_int, print_scaled};
 use prelum_input::{Catcode, CatcodeTable, Cs, Lexer, Source, SourceSpan, Spanned, Token};
 
@@ -69,6 +69,9 @@ pub struct Expander {
     /// Whether the last `scan_int` ended by dropping a space (`tex.web:8770`).
     /// `scan_dimen` needs it: a space ends a number, so no point may follow.
     int_ended_on_space: bool,
+    /// The radix of the last `scan_int` (`tex.web:8760`).  `scan_dimen` may
+    /// not scan a fraction after a hexadecimal or octal constant.
+    radix: u32,
     /// Expansions performed since the last token was returned.  TeX has no such
     /// limit — it runs until memory is exhausted — but a self-reproducing macro
     /// must not hang the process.
@@ -104,6 +107,7 @@ impl Expander {
             outer: false,
             endcsname,
             int_ended_on_space: false,
+            radix: 10,
             budget: EXPANSION_BUDGET,
         }
     }
@@ -531,75 +535,134 @@ impl Expander {
     /// `scan_int`, distinguishing a missing number from a scanned zero.
     fn scan_int_opt(&mut self) -> Option<i32> {
         self.int_ended_on_space = false;
+        self.radix = 10;
         let (mut token, mut span) = self.next_expanded_nonspace()?;
-        let mut sign = 1i32;
+        let mut negative = false;
         while let Token::Char(b'-' | b'+', Catcode::Other) = token {
             if token == Token::Char(b'-', Catcode::Other) {
-                sign = -sign;
+                negative = !negative;
             }
             let next = self.next_expanded_nonspace()?;
             token = next.0;
             span = next.1;
         }
-        match token {
+        let value = match token {
             // A character constant: `\\a` and `\\^^@` are the characters they
-            // name (`scan_char_num`, `tex.web:8629`).
-            Token::Char(b'`', _) => {
-                let (t, _) = self.next_expanded_nonspace()?;
-                let code = match t {
-                    Token::Char(c, _) => c,
-                    Token::Cs(cs) => match self.single_char(cs) {
-                        Some(c) => c,
-                        None => {
-                            self.diag(DiagnosticKind::MissingNumber);
-                            return None;
-                        }
-                    },
-                    _ => {
-                        self.diag(DiagnosticKind::MissingNumber);
-                        return None;
-                    }
-                };
-                Some(sign * i32::from(code))
-            }
-            Token::Char(c, _) if c.is_ascii_digit() => {
-                let mut n = i32::from(c - b'0');
-                // The terminator is read once and then either backed up or, if
-                // it is a space, dropped (`tex.web:8770`).  Dropping matters:
-                // in `\\catcode`z=13 z` the space ends the number, so the
-                // following z is digested *after* the assignment and is
-                // therefore active.  Backing the space up would leave the
-                // tokenizer in mid_line and the z would keep its old catcode.
-                while let Some((t, sp)) = self.next_expanded_spanned() {
-                    match t {
-                        Token::Char(d, _) if d.is_ascii_digit() => {
-                            n = n.saturating_mul(10).saturating_add(i32::from(d - b'0'));
-                        }
-                        Token::Char(b' ', Catcode::Space) => {
-                            self.int_ended_on_space = true;
-                            break;
-                        }
-                        _ => {
-                            self.push_back((t, sp));
-                            break;
-                        }
-                    }
-                }
-                Some(sign * n)
-            }
+            // name (`@<Scan an alphabetic character code@>`, `tex.web:8732`).
+            Token::Char(b'`', _) => self.scan_char_constant()?,
+            // A radix prefix (`@<Scan a numeric constant@>`, `tex.web:8760`).
+            Token::Char(b'"', Catcode::Other) => self.scan_radix(16, None)?,
+            Token::Char(b'\'', Catcode::Other) => self.scan_radix(8, None)?,
+            Token::Char(c, _) if c.is_ascii_digit() => self.scan_radix(10, Some((token, span)))?,
             _ => match self.internal_of(token, span, Level::Int) {
-                Some(Value::Int(v) | Value::Dimen(v)) => Some(sign * v),
+                Some(Value::Int(v) | Value::Dimen(v)) => v,
                 // A font is not a number, and `internal_of` has already said so
                 // and put the token back; anything else is not an internal at
                 // all, so the token goes back and the number is missing.
-                Some(Value::Ident(_)) => None,
+                Some(Value::Ident(_)) => return None,
                 None => {
                     self.push_back((token, span));
                     self.diag_at(DiagnosticKind::MissingNumber, span);
-                    None
+                    return None;
                 }
             },
+        };
+        Some(apply_sign(value, negative))
+    }
+
+    /// `@<Scan an alphabetic character code@>` (`tex.web:8732`): the character
+    /// after a backtick, which may be a one-character control sequence.
+    ///
+    /// The token is read without expansion, as TeX reads it: `\\catcode`\\a`
+    /// asks about the character a, not about whatever `\\a` might expand to.
+    fn scan_char_constant(&mut self) -> Option<i32> {
+        let (token, _) = self.next_spanned()?;
+        let code = match token {
+            Token::Char(c, _) => c,
+            Token::Cs(cs) => match self.single_char(cs) {
+                Some(c) => c,
+                None => {
+                    self.diag(DiagnosticKind::MissingNumber);
+                    return None;
+                }
+            },
+            _ => {
+                self.diag(DiagnosticKind::MissingNumber);
+                return None;
+            }
+        };
+        // A space after a character constant is ignored, so that \`B behaves
+        // like a numeric constant (\`@<Scan an optional space@>\`, tex.web:8746).
+        if let Some((token, span)) = self.next_expanded_spanned() {
+            if token != Token::Char(b' ', Catcode::Space) {
+                self.push_back((token, span));
+            }
         }
+        Some(i32::from(code))
+    }
+
+    /// `@<Scan a numeric constant@>` (`tex.web:8760`): digits in `radix`, which
+    /// is 10 unless a `"` or `'` prefix asked for 16 or 8.
+    ///
+    /// A constant too large for TeX becomes infinity (`@'17777777777`,
+    /// 2147483647) and is reported once, as TeX does.
+    fn scan_radix(&mut self, radix: u32, first: Option<Spanned>) -> Option<i32> {
+        self.radix = radix;
+        let mut value: i64 = 0;
+        let mut any = false;
+        let mut too_big = false;
+        let mut pending = first;
+        loop {
+            let (token, span) = match pending.take() {
+                Some(t) => t,
+                None => match self.next_expanded_spanned() {
+                    Some(t) => t,
+                    None => break,
+                },
+            };
+            let digit = match token {
+                Token::Char(c, _) if c.is_ascii_digit() => u32::from(c - b'0'),
+                Token::Char(c, Catcode::Letter | Catcode::Other)
+                    if radix == 16 && c.is_ascii_hexdigit() =>
+                {
+                    u32::from(c.to_ascii_uppercase() - b'A') + 10
+                }
+                _ => {
+                    // The terminator is read once and then either backed up or,
+                    // if it is a space, dropped (`tex.web:8770`).  Dropping
+                    // matters: in `\\catcode`z=13 z` the space ends the number, so
+                    // the following z is digested *after* the assignment and is
+                    // therefore active.  Backing the space up would leave the
+                    // tokenizer in mid_line and the z would keep its old
+                    // catcode.
+                    if token == Token::Char(b' ', Catcode::Space) {
+                        self.int_ended_on_space = true;
+                    } else {
+                        self.push_back((token, span));
+                    }
+                    break;
+                }
+            };
+            if digit >= radix {
+                self.push_back((token, span));
+                break;
+            }
+            any = true;
+            value = value * i64::from(radix) + i64::from(digit);
+            if value > i64::from(INFINITY) {
+                value = i64::from(INFINITY);
+                if !too_big {
+                    too_big = true;
+                    self.diag(DiagnosticKind::NumberTooBig);
+                }
+            }
+        }
+        if !any {
+            // "Express astonishment that no number was here" (tex.web:8795).
+            self.diag(DiagnosticKind::MissingNumber);
+            return None;
+        }
+        Some(value as i32)
     }
 
     /// `scan_dimen` (`tex.web:8843`): a decimal number and a unit, or an
@@ -629,21 +692,30 @@ impl Expander {
             Some(Value::Int(v) | Value::Dimen(v)) => return apply_sign(v, negative),
             Some(Value::Ident(_)) | None => {}
         }
-        self.push_back((token, span));
-
-        // The integer part, then an optional fraction.  A space ends the
-        // number for good: scan_int drops it, so no point may follow.
-        let mut cur_val = i64::from(self.scan_int());
+        // The integer part, then an optional fraction.  A leading point means
+        // zero, because `,` is a decimal point too (`continental_point_token`,
+        // `tex.web:8689`): `,5pt` is 0.5pt.
         let mut f = 0i64;
-        if !self.int_ended_on_space {
-            if let Some((t, sp)) = self.next_expanded_spanned() {
-                if t == Token::Char(b'.', Catcode::Other) {
-                    f = self.scan_fraction();
-                } else {
-                    self.push_back((t, sp));
+        let mut cur_val = if is_point(token) {
+            f = self.scan_fraction();
+            0
+        } else {
+            self.push_back((token, span));
+            // A space ends the number for good: scan_int drops it, so no point
+            // may follow.  A hexadecimal or octal constant has no fraction
+            // either (`if (radix=10)and(cur_tok=point_token)`, tex.web:8859).
+            let v = i64::from(self.scan_int());
+            if !self.int_ended_on_space && self.radix == 10 {
+                if let Some((t, sp)) = self.next_expanded_spanned() {
+                    if is_point(t) {
+                        f = self.scan_fraction();
+                    } else {
+                        self.push_back((t, sp));
+                    }
                 }
             }
-        }
+            v
+        };
 
         // Units.  pt needs no conversion, sp discards the fraction.
         let v = match self.scan_unit() {
@@ -795,6 +867,14 @@ impl Expander {
         Some((f, n as usize - 1))
     }
 
+    /// One of the five code tables (`@<Fetch a character code from some
+    /// table@>`, `tex.web:8360`): the character number is scanned first.
+    fn code_value(&mut self, kind: Code) -> Value {
+        let n = self.scan_int();
+        let ch = self.char_code(n);
+        Value::Int(self.eqtb.code(kind, ch))
+    }
+
     /// A character code: `scan_char_num` (`tex.web:8629`).  Out of range is
     /// reported and becomes zero, as in TeX.
     pub fn char_code(&mut self, n: i32) -> u8 {
@@ -888,6 +968,20 @@ impl Expander {
                 } else {
                     Value::Dimen(v)
                 }
+            }
+            Primitive::Lccode => self.code_value(Code::Lower),
+            Primitive::Uccode => self.code_value(Code::Upper),
+            Primitive::Sfcode => self.code_value(Code::SpaceFactor),
+            Primitive::Mathcode => self.code_value(Code::Math),
+            Primitive::Delcode => self.code_value(Code::Delimiter),
+            // `@<Fetch a font integer@>` (`tex.web:8575`).
+            Primitive::Hyphenchar => {
+                let f = self.scan_font_ident();
+                Value::Int(self.eqtb.font(f).hyphen_char)
+            }
+            Primitive::Skewchar => {
+                let f = self.scan_font_ident();
+                Value::Int(self.eqtb.font(f).skew_char)
             }
             _ => return None,
         };
@@ -1164,6 +1258,14 @@ const UNITY: i64 = 65_536;
 const TWO: i64 = 131_072;
 /// The largest dimension TeX will produce (`max_dimen`).
 const MAX_DIMEN: i32 = (1 << 30) - 1;
+/// The largest number TeX knows (`infinity`, `@'17777777777`).
+const INFINITY: i32 = i32::MAX;
+
+/// Whether a token is a decimal point.  TeX accepts `,` as well as `.`
+/// (`continental_point_token`, `tex.web:8689`).
+fn is_point(token: Token) -> bool {
+    token == Token::Char(b'.', Catcode::Other) || token == Token::Char(b',', Catcode::Other)
+}
 
 /// `round_decimals` (`tex.web:2189`): k decimal digits as a fraction in
 /// 0..65536, correctly rounded.

@@ -7,7 +7,8 @@
 //! on them.
 //!
 //! The behaviour is specified in `spec/expand.allium`, `spec/interp.allium`,
-//! `spec/registers.allium`, `spec/fonts.allium` and `spec/print.allium`.
+//! `spec/registers.allium`, `spec/fonts.allium`, `spec/print.allium` and
+//! `spec/codes.allium`.
 
 pub mod diag;
 pub mod eqtb;
@@ -16,6 +17,6 @@ pub mod interp;
 pub mod print;
 
 pub use diag::{Diagnostic, DiagnosticKind};
-pub use eqtb::{Eqtb, Font, Macro, MacroId, Meaning, Primitive, Undo};
+pub use eqtb::{Code, Eqtb, Font, Macro, MacroId, Meaning, Primitive, Undo};
 pub use expand::{DefKind, Expander, Value};
 pub use interp::{Interpreter, Stop};

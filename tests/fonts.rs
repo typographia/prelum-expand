@@ -181,3 +181,59 @@ fn rule_failure_font_parameters_are_not_saved_by_groups_1() {
     assert_eq!(it.expander().eqtb().count(0), 0);
     assert_eq!(font(&it, 0).params[0], 327_680);
 }
+// ----------------------------------------------------------------
+// \hyphenchar and \skewchar
+// ----------------------------------------------------------------
+
+/// The characters the loop recorded, without the endline space.
+fn inserted(it: &Interpreter) -> String {
+    let mut s: String = it
+        .tokens()
+        .iter()
+        .map(|t| match t {
+            prelum_input::Token::Char(c, _) => char::from(*c),
+            _ => '?',
+        })
+        .collect();
+    if s.ends_with(' ') {
+        s.pop();
+    }
+    s
+}
+
+#[test]
+fn rule_success_font_integer_assignment_takes_effect() {
+    let it = run("\\hyphenchar\\nullfont=1 \\the\\hyphenchar\\nullfont");
+    assert_eq!(inserted(&it), "1");
+    assert_eq!(font(&it, 0).hyphen_char, 1);
+    assert_eq!(it.diagnostics().len(), 0);
+
+    let it = run("\\skewchar\\nullfont=\u{60}B \\the\\skewchar\\nullfont");
+    assert_eq!(inserted(&it), "66");
+    assert_eq!(font(&it, 0).skew_char, 66);
+}
+
+#[test]
+fn rule_failure_font_integer_assignment_takes_effect_1() {
+    // The two integers are independent, and the null font starts with a
+    // hyphen (45) for one and -1 for the other.
+    let it = run("\\hyphenchar\\nullfont=1");
+    assert_eq!(font(&it, 0).hyphen_char, 1);
+    assert_eq!(font(&it, 0).skew_char, -1);
+    assert_eq!(inserted(&run("\\the\\hyphenchar\\nullfont")), "45");
+}
+
+#[test]
+fn rule_success_font_integers_are_not_saved_by_groups() {
+    let it = run("{\\hyphenchar\\nullfont=1}");
+    assert_eq!(font(&it, 0).hyphen_char, 1);
+}
+
+#[test]
+fn rule_failure_font_integers_are_not_saved_by_groups_1() {
+    // A register assigned in the same group *is* undone, which is what makes
+    // the font integer's survival a fact about the save stack.
+    let it = run("{\\count0=5\\hyphenchar\\nullfont=1}");
+    assert_eq!(it.expander().eqtb().count(0), 0);
+    assert_eq!(font(&it, 0).hyphen_char, 1);
+}

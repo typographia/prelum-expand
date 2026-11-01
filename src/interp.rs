@@ -15,7 +15,7 @@
 //! the stream silently; stopping makes the frontier a fact instead of a guess.
 
 use crate::diag::{Diagnostic, DiagnosticKind};
-use crate::eqtb::{IntPar, Meaning, Primitive, Undo};
+use crate::eqtb::{Code, IntPar, Meaning, Primitive, Undo};
 use crate::expand::{DefKind, Expander, Value};
 use crate::print;
 use prelum_input::{Catcode, CatcodeTable, Cs, Source, SourceSpan, Token};
@@ -26,6 +26,13 @@ pub enum Stop {
     EndOfInput,
     /// The first control sequence this engine does not implement.
     Unsupported(Cs),
+}
+
+/// Which font integer \hyphenchar and \skewchar write.
+#[derive(Clone, Copy)]
+enum FontInt {
+    Hyphen,
+    Skew,
 }
 
 /// Which branch of a conditional we are in.
@@ -180,6 +187,13 @@ impl Interpreter {
             Primitive::Countdef => self.do_countdef(),
             Primitive::Dimendef => self.do_dimendef(),
             Primitive::Fontdimen => self.do_fontdimen(),
+            Primitive::Lccode => self.do_code(Code::Lower),
+            Primitive::Uccode => self.do_code(Code::Upper),
+            Primitive::Sfcode => self.do_code(Code::SpaceFactor),
+            Primitive::Mathcode => self.do_code(Code::Math),
+            Primitive::Delcode => self.do_code(Code::Delimiter),
+            Primitive::Hyphenchar => self.do_font_int(FontInt::Hyphen),
+            Primitive::Skewchar => self.do_font_int(FontInt::Skew),
             Primitive::Catcode => self.do_catcode(),
             Primitive::Endlinechar => self.do_endlinechar(),
             Primitive::Defaulthyphenchar => {
@@ -471,6 +485,33 @@ impl Interpreter {
         self.ex.eqtb_mut().set(cs, Meaning::Dimen(i), global);
     }
 
+    /// \lccode, \uccode, \sfcode, \mathcode and \delcode (\def_code\,
+    /// tex.web:23044).  Each table has its own range; an illegal value is
+    /// reported and 0 is stored instead.
+    fn do_code(&mut self, kind: Code) {
+        let n = self.ex.scan_int();
+        let ch = self.ex.char_code(n);
+        self.maybe_equals();
+        let v = self.ex.scan_int();
+        let legal = if kind.allows_negative() {
+            v <= kind.max()
+        } else {
+            (0..=kind.max()).contains(&v)
+        };
+        let value = if legal {
+            v
+        } else {
+            self.diag(DiagnosticKind::InvalidCode {
+                value: v,
+                max: kind.max(),
+                nonnegative: !kind.allows_negative(),
+            });
+            0
+        };
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set_code(kind, ch, value, global);
+    }
+
     // ------------------------------------------------------------
     // Fonts
     // ------------------------------------------------------------
@@ -485,6 +526,19 @@ impl Interpreter {
         let d = self.ex.scan_dimen();
         if let Some((f, i)) = slot {
             self.ex.eqtb_mut().font_mut(f).params[i] = d;
+        }
+    }
+
+    /// \hyphenchar and \skewchar (\assign_font_int\, tex.web:23326): a
+    /// per-font integer.  Like the parameters, a group does not restore it.
+    fn do_font_int(&mut self, which: FontInt) {
+        let f = self.ex.scan_font_ident();
+        self.maybe_equals();
+        let v = self.ex.scan_int();
+        let font = self.ex.eqtb_mut().font_mut(f);
+        match which {
+            FontInt::Hyphen => font.hyphen_char = v,
+            FontInt::Skew => font.skew_char = v,
         }
     }
 

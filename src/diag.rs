@@ -59,6 +59,16 @@ pub enum DiagnosticKind {
     /// `\the` (or `\showthe`) was followed by something that is not an
     /// internal quantity.
     CantUseAfterThe,
+    /// A number larger than TeX can hold: it is replaced by 2147483647.
+    NumberTooBig,
+    /// `\lccode`, `\uccode`, `\sfcode`, `\mathcode` or `\delcode` outside
+    /// its table's range; TeX uses 0 instead.
+    InvalidCode {
+        value: i32,
+        max: i32,
+        /// Whether the value must be non-negative.  All but \\delcode must be.
+        nonnegative: bool,
+    },
 }
 
 /// A diagnostic and where it happened.
@@ -94,6 +104,18 @@ impl std::fmt::Display for DiagnosticKind {
             }
             Self::MissingFontIdentifier => write!(f, "Missing font identifier"),
             Self::CantUseAfterThe => write!(f, "You can't use that after \\the"),
+            Self::NumberTooBig => write!(f, "Number too big"),
+            Self::InvalidCode {
+                value,
+                max,
+                nonnegative,
+            } => {
+                if *nonnegative {
+                    write!(f, "Invalid code ({value}), should be in the range 0..{max}")
+                } else {
+                    write!(f, "Invalid code ({value}), should be at most {max}")
+                }
+            }
         }
     }
 }
