@@ -169,6 +169,66 @@ fn rule_failure_roman_numeral_below_one_prints_nothing_1() {
 }
 
 // ----------------------------------------------------------------
+// \meaning
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_meaning_prints_a_meaning() {
+    let it = run("\\def\\a{x}\\message{[\\meaning\\a]}");
+    assert_eq!(it.transcript(), "[macro:->x]");
+    let it = run("\\message{[\\meaning\\a][\\meaning\\relax]}");
+    assert_eq!(it.transcript(), "[undefined][\\relax]");
+}
+
+#[test]
+fn rule_failure_meaning_prints_a_meaning_1() {
+    // A character has no meaning in this sense; it has a description.
+    let it = run("\\message{[\\meaning a]}");
+    assert_eq!(it.transcript(), "[the letter a]");
+}
+
+#[test]
+fn rule_success_meaning_prints_a_character() {
+    let it = run("\\message{[\\meaning a][\\meaning1]}");
+    assert_eq!(it.transcript(), "[the letter a][the character 1]");
+}
+
+#[test]
+fn rule_failure_meaning_prints_a_character_1() {
+    // A control sequence is not a character.
+    let it = run("\\message{[\\meaning\\a]}");
+    assert_eq!(it.transcript(), "[undefined]");
+}
+
+#[test]
+fn rule_success_meaning_does_not_expand_its_argument() {
+    // The body is printed by show_token_list, which puts a space after a
+    // control sequence.
+    let it = run("\\def\\b{x}\\def\\a{\\b}\\message{[\\meaning\\a]}");
+    assert_eq!(it.transcript(), "[macro:->\\b ]");
+}
+
+#[test]
+fn rule_failure_meaning_does_not_expand_its_argument_1() {
+    // The macro itself, not its expansion.
+    let it = run("\\def\\b{x}\\def\\a{\\b}\\message{[\\meaning\\a][\\a]}");
+    assert_eq!(it.transcript(), "[macro:->\\b ][x]");
+}
+
+#[test]
+fn rule_success_meaning_has_no_line_break() {
+    let it = run("\\def\\a{x}\\message{[\\meaning\\a]}");
+    assert!(!it.transcript().contains('\n'));
+}
+
+#[test]
+fn rule_failure_meaning_has_no_line_break_1() {
+    // \show does print the break, because its selector is the terminal.
+    let it = run("\\def\\a{x}\\show\\a");
+    assert_eq!(it.transcript(), "> \\a=macro:\n->x.\n");
+}
+
+// ----------------------------------------------------------------
 // \message
 
 // ----------------------------------------------------------------

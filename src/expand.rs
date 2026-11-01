@@ -245,6 +245,7 @@ impl Expander {
                 Meaning::Primitive(Primitive::The) => self.ins_the_toks(),
                 Meaning::Primitive(Primitive::Number) => self.number(),
                 Meaning::Primitive(Primitive::String) => self.string(),
+                Meaning::Primitive(Primitive::Meaning) => self.meaning(),
                 Meaning::Primitive(Primitive::Romannumeral) => self.romannumeral(),
                 // Conditionals are expandable: `expand` has a case for
                 // `if_test` and for `fi_or_else` (tex.web:7690), which is
@@ -1627,6 +1628,22 @@ impl Expander {
         }
     }
 
+    /// `\meaning` (`tex.web:9274`): the printed meaning of one token, read
+    /// unexpanded, as characters.  `print_meaning` writes the same text that
+    /// `\show` writes after the `=`, except that `print_ln` writes nothing
+    /// when the selector is a string (tex.web:1473), so the line break
+    /// between a macro's header and its body is not part of it.
+    fn meaning(&mut self) {
+        let Some(token) = self.next_token() else {
+            return;
+        };
+        let span = self.lexer.span();
+        let text = match token {
+            Token::Cs(cs) => crate::print::meaning_inline(&self.lexer, &self.eqtb, cs),
+            other => crate::print::describe_token(&self.lexer, other),
+        };
+        self.push_string(&text, span);
+    }
     /// `\romannumeral` (`tex.web:9260`): an integer as lowercase roman
     /// numerals, inserted as characters.
     fn romannumeral(&mut self) {

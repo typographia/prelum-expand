@@ -394,6 +394,7 @@ impl Interpreter {
             | Primitive::The
             | Primitive::Number
             | Primitive::String
+            | Primitive::Meaning
             | Primitive::Romannumeral
             | Primitive::Ifx
             | Primitive::Ifnum

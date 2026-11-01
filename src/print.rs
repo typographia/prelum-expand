@@ -145,6 +145,18 @@ pub fn sprint_cs(lexer: &Lexer, cs: Cs) -> String {
     out
 }
 
+/// The text `\meaning` inserts: `print_meaning` (`tex.web:6323`) without the
+/// line break that `\show` prints.  `print_ln` writes nothing when the
+/// selector is a string (`tex.web:1473`), so the newline after a macro's
+/// header is the only difference between the two forms.
+#[must_use]
+pub fn meaning_inline(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
+    let mut text = meaning(lexer, eqtb, cs);
+    if let Some(i) = text.find('\n') {
+        text.remove(i);
+    }
+    text
+}
 /// `print_cs` (`tex.web:5598`): the name, followed by a space when it is a
 /// name of two or more characters, or a one-character name whose character is
 /// a letter.  The space is what makes `\message{\count0}` print `\count 0`
