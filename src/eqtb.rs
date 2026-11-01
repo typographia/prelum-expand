@@ -8,6 +8,7 @@
 //! Spec §7.3: slots are dense and numeric, never a name-keyed map, because the
 //! hot path must not hash.
 
+use prelum_box::Node;
 use prelum_input::{Catcode, Cs, Spanned, Token};
 
 /// What a control sequence means.
@@ -29,9 +30,12 @@ pub enum Meaning {
     /// A font identifier: the meaning `\font` gives its name, and the one
     /// `\nullfont` has from the start.
     Font(u16),
-    /// `\chardef\a=65`: a character.  Used as a command it sets that
-    /// character; until there are boxes it does nothing.
+    /// `\chardef\a=65`: a character.  Used as a command it appends that
+    /// character in horizontal mode.
     Char(u8),
+    /// `\let\x=a`: a character *token*, with the catcode it had.  It behaves
+    /// as the token would, so `\let\x={` makes `\x` open a group.
+    CharToken { ch: u8, cat: Catcode },
     /// `\mathchardef\a="2A`: a math character, class, family and character
     /// packed into fifteen bits.
     MathChar(u16),
@@ -119,6 +123,22 @@ pub enum Primitive {
     Delcode,
     Hyphenchar,
     Skewchar,
+    // Lists and boxes.
+    Hbox,
+    Vbox,
+    Vtop,
+    Setbox,
+    Box,
+    Copy,
+    Wd,
+    Ht,
+    Dp,
+    Hrule,
+    Vrule,
+    Hskip,
+    Vskip,
+    Kern,
+    Penalty,
     Immediate,
     // Case shifting: a token list rewritten in place and put back.
     Uppercase,
@@ -215,6 +235,21 @@ impl Primitive {
         Self::Delcode,
         Self::Hyphenchar,
         Self::Skewchar,
+        Self::Hbox,
+        Self::Vbox,
+        Self::Vtop,
+        Self::Setbox,
+        Self::Box,
+        Self::Copy,
+        Self::Wd,
+        Self::Ht,
+        Self::Dp,
+        Self::Hrule,
+        Self::Vrule,
+        Self::Hskip,
+        Self::Vskip,
+        Self::Kern,
+        Self::Penalty,
         Self::Immediate,
         Self::Uppercase,
         Self::Lowercase,
@@ -303,6 +338,21 @@ impl Primitive {
             Self::Delcode => b"delcode",
             Self::Hyphenchar => b"hyphenchar",
             Self::Skewchar => b"skewchar",
+            Self::Hbox => b"hbox",
+            Self::Vbox => b"vbox",
+            Self::Vtop => b"vtop",
+            Self::Setbox => b"setbox",
+            Self::Box => b"box",
+            Self::Copy => b"copy",
+            Self::Wd => b"wd",
+            Self::Ht => b"ht",
+            Self::Dp => b"dp",
+            Self::Hrule => b"hrule",
+            Self::Vrule => b"vrule",
+            Self::Hskip => b"hskip",
+            Self::Vskip => b"vskip",
+            Self::Kern => b"kern",
+            Self::Penalty => b"penalty",
             Self::Immediate => b"immediate",
             Self::Uppercase => b"uppercase",
             Self::Lowercase => b"lowercase",
@@ -1014,6 +1064,7 @@ enum Save {
     ToksPar(ToksPar, Vec<Spanned>),
     MathFont(MathSize, u8, i32),
     CurFont(u16),
+    Box(u16, Option<Node>),
 }
 
 /// How many registers of each kind exist (`tex.web:4091`).
@@ -1096,6 +1147,9 @@ pub struct Eqtb {
     interaction: Interaction,
     /// `cur_font_loc`: the font a font identifier selects (`tex.web:22815`).
     cur_font: u16,
+    /// The box registers (`box_base`, `tex.web:4782`).  A register is void
+    /// when it holds nothing, which is how `\box0` empties it.
+    boxes: Vec<Option<Node>>,
 }
 
 /// The initial code tables (`tex.web:4838`): every character maps to itself,
@@ -1166,6 +1220,8 @@ impl Eqtb {
             interaction: Interaction::ErrorStop,
             // cur_font:=null_font (tex.web:4832).
             cur_font: 0,
+            // Every box register starts void (tex.web:4831).
+            boxes: vec![None; REGISTERS],
         }
     }
 
@@ -1284,6 +1340,32 @@ impl Eqtb {
             self.save.push(Save::Skip(i, self.skips[slot]));
         }
         self.skips[slot] = value;
+    }
+
+    /// The box in a box register, or `None` when the register is void.
+    ///
+    /// # Panics
+    ///
+    /// Only if `i` is out of range, which `scan_register` prevents.
+    #[must_use]
+    pub fn box_register(&self, i: u16) -> Option<&Node> {
+        self.boxes[usize::from(i)].as_ref()
+    }
+
+    /// Store a box in a box register, saving the old contents unless the
+    /// assignment is global.
+    pub fn set_box_register(&mut self, i: u16, value: Option<Node>, global: bool) {
+        let slot = usize::from(i);
+        if !global {
+            self.save.push(Save::Box(i, self.boxes[slot].clone()));
+        }
+        self.boxes[slot] = value;
+    }
+
+    /// Empty a box register without saving it: `\box` takes the box "at the
+    /// same level" (tex.web:20945), so a group does not put it back.
+    pub fn take_box_register(&mut self, i: u16) -> Option<Node> {
+        self.boxes[usize::from(i)].take()
     }
 
     /// The value of an integer parameter.
@@ -1439,6 +1521,7 @@ impl Eqtb {
                     self.math_fonts[size.index()][usize::from(family)] = old;
                 }
                 Save::CurFont(old) => self.cur_font = old,
+                Save::Box(i, old) => self.boxes[usize::from(i)] = old,
             }
         }
         Some(undos)

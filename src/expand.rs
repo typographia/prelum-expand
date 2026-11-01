@@ -1727,6 +1727,13 @@ impl Expander {
                 return Some(Value::Int(0));
             }
             Meaning::Primitive(p) => self.primitive_value(p, level)?,
+            // A character token is not a number: TeX backs it up and reports
+            // a missing number, as it does for a token list.
+            Meaning::CharToken { .. } => {
+                self.push_back((token, span));
+                self.diag_at(DiagnosticKind::MissingNumber, span);
+                return Some(Value::Int(0));
+            }
             Meaning::Undefined | Meaning::Relax | Meaning::Macro(_) => return None,
         };
         Some(value)
@@ -2136,8 +2143,11 @@ impl Expander {
         };
         let meaning = match token {
             Token::Cs(cs) => self.eqtb.get(cs),
-            _ => {
-                self.diag_at(DiagnosticKind::LetOfACharacter, span);
+            // `\let\x=a` copies the token, not a meaning: `\x` becomes a
+            // character with that catcode, so `\let\x={` opens a group.
+            Token::Char(ch, cat) => Meaning::CharToken { ch, cat },
+            Token::Param(_) => {
+                self.diag_at(DiagnosticKind::MissingToken, span);
                 Meaning::Undefined
             }
         };

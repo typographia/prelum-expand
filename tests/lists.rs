@@ -1,0 +1,502 @@
+//! The current list: modes, boxes, rules and glue.
+//!
+//! Test names follow the obligations in spec/lists.allium.
+
+use prelum_box::{is_running, Dimensions, Node, Order};
+use prelum_expand::{FontSource, Interpreter, Mode, Stop};
+use prelum_font_tfm::Tfm;
+use prelum_input::{BytesSource, CatcodeTable};
+
+/// TeX's escape character, written as a constant because the sources in this
+/// file may not contain it literally.
+const ESC: char = '\u{60}';
+
+/// cmr10, read from the reference tree, as a font source.
+struct Cmr10;
+
+impl FontSource for Cmr10 {
+    fn read(&mut self, name: &[u8]) -> Option<Vec<u8>> {
+        if name != b"cmr10" {
+            return None;
+        }
+        std::fs::read(tfm_path()).ok()
+    }
+}
+
+fn tfm_path() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../refs/engines/texlive-source/texk/dvipdfm-x/tests/cmr10.tfm")
+}
+
+fn refs_are_checked_out() -> bool {
+    tfm_path().exists()
+}
+
+/// Run with cmr10 available and the font selected as \a.
+fn run_with_cmr10(src: &str) -> Option<Interpreter> {
+    if !refs_are_checked_out() {
+        return None;
+    }
+    let mut it = Interpreter::new(CatcodeTable::plain());
+    it.set_font_source(Box::new(Cmr10));
+    it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    it.run();
+    Some(it)
+}
+
+/// Run with no font source: every font is the null font.
+fn run(src: &str) -> Interpreter {
+    let mut it = Interpreter::new(CatcodeTable::plain());
+    it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    it.run();
+    it
+}
+
+/// A character's metrics, straight from the metric file.
+fn metrics(ch: u8) -> Dimensions {
+    let bytes = std::fs::read(tfm_path()).expect("cmr10.tfm");
+    let tfm = Tfm::parse(&bytes).expect("a valid TFM");
+    let info = tfm.char_info(u16::from(ch)).expect("the character exists");
+    Dimensions::new(info.width, info.height, info.depth)
+}
+
+fn dims_of(it: &Interpreter, n: u16) -> Dimensions {
+    match it.expander().eqtb().box_register(n).expect("a box") {
+        Node::HList(b) => b.dims,
+        Node::VList(b) => b.dims,
+        Node::Rule(r) => r.dims,
+        other => panic!("register {n} does not hold a box: {other:?}"),
+    }
+}
+
+fn list_of(it: &Interpreter, n: u16) -> &[Node] {
+    match it.expander().eqtb().box_register(n).expect("a box") {
+        Node::HList(b) => &b.list,
+        Node::VList(b) => &b.list,
+        other => panic!("register {n} does not hold a box: {other:?}"),
+    }
+}
+
+fn diagnostics(it: &Interpreter) -> Vec<String> {
+    it.diagnostics()
+        .iter()
+        .map(|d| d.kind.to_string())
+        .collect()
+}
+
+// ----------------------------------------------------------------
+// The mode stack
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_every_run_starts_in_vertical_mode() {
+    let it = Interpreter::new(CatcodeTable::plain());
+    assert_eq!(it.mode(), Mode::Vertical);
+    assert!(it.list().is_empty());
+    assert_eq!(it.box_depth(), 0);
+}
+
+#[test]
+fn rule_failure_every_run_starts_in_vertical_mode_1() {
+    // A vertical item belongs to the page, and an \hbox command there is the
+    // paragraph frontier: the run stops instead of guessing.
+    let it = run("\\vskip 3pt");
+    assert_eq!(it.list().len(), 1);
+    let it = run("\\hbox{A}");
+    let Some(Stop::Unsupported(cs)) = it.stop() else {
+        panic!("an \\hbox in vertical mode should stop the run");
+    };
+    assert_eq!(it.expander().lexer().interner().name(cs), b"hbox");
+    assert_eq!(it.mode(), Mode::Vertical);
+}
+
+#[test]
+fn rule_success_a_character_becomes_a_glyph_in_horizontal_mode() {
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\hbox{A}") else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    let list = list_of(&it, 0);
+    assert_eq!(list.len(), 1);
+    match &list[0] {
+        Node::Glyph(g) => {
+            assert_eq!(g.ch, u32::from(b'A'));
+            assert_eq!(g.dims, metrics(b'A'));
+            assert_eq!(dims_of(&it, 0), metrics(b'A'));
+        }
+        other => panic!("expected a glyph, got {other:?}"),
+    }
+    assert!(it.diagnostics().is_empty());
+}
+
+#[test]
+fn rule_failure_a_character_becomes_a_glyph_in_horizontal_mode_1() {
+    // The null font has no metrics, so the character is reported and nothing
+    // is appended.
+    let it = run("\\setbox0=\\hbox{A}");
+    assert!(list_of(&it, 0).is_empty());
+    assert_eq!(
+        diagnostics(&it),
+        ["Missing character: there is no character 65 in the current font"]
+    );
+}
+
+// ----------------------------------------------------------------
+// Boxes
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_an_hbox_is_restricted_horizontal() {
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\hbox{A}") else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    assert!(matches!(
+        it.expander().eqtb().box_register(0),
+        Some(Node::HList(_))
+    ));
+    assert_eq!(dims_of(&it, 0).width, metrics(b'A').width);
+    assert!(it.list().is_empty(), "\\setbox appends nothing to the page");
+}
+
+#[test]
+fn rule_failure_an_hbox_is_restricted_horizontal_1() {
+    // A box is not a paragraph: \hbox as a command in vertical mode stops the
+    // run, while \setbox builds it in restricted horizontal mode.
+    let it = run("\\hbox{A}");
+    assert!(matches!(it.stop(), Some(Stop::Unsupported(_))));
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\hbox{A}") else {
+        return;
+    };
+    assert_eq!(it.mode(), Mode::Vertical, "the outer mode is unchanged");
+    assert_eq!(it.box_depth(), 0);
+}
+
+#[test]
+fn rule_success_a_vbox_is_internal_vertical() {
+    let it = run("\\setbox0=\\vbox{\\hrule width 5pt height 2pt}");
+    assert!(matches!(
+        it.expander().eqtb().box_register(0),
+        Some(Node::VList(_))
+    ));
+    assert_eq!(dims_of(&it, 0), Dimensions::new(5 * 65_536, 2 * 65_536, 0));
+}
+
+#[test]
+fn rule_failure_a_vbox_is_internal_vertical_1() {
+    // The depth is capped by \boxmaxdepth with the excess moved into the
+    // height, and a skip inside a vbox is vertical glue.
+    let it = run("\\boxmaxdepth=4pt \\setbox0=\\vbox{\\hrule height 4pt depth 10pt}");
+    assert_eq!(dims_of(&it, 0).depth, 4 * 65_536);
+    assert_eq!(dims_of(&it, 0).height, 10 * 65_536);
+    let it = run("\\setbox0=\\vbox{\\vskip 3pt}");
+    assert!(matches!(list_of(&it, 0)[0], Node::Glue(_)));
+}
+
+#[test]
+fn rule_success_a_box_group_restores_its_assignments() {
+    let it = run("\\count0=1 \\setbox0=\\hbox{\\count0=2}\\showthe\\count0");
+    assert_eq!(it.expander().eqtb().count(0), 1);
+    assert_eq!(it.transcript(), "> 1.\n");
+}
+
+#[test]
+fn rule_failure_a_box_group_restores_its_assignments_1() {
+    // The box group is a group like any other: \global still escapes it.
+    let it = run("\\count0=1 \\setbox0=\\hbox{\\global\\count0=2}");
+    assert_eq!(it.expander().eqtb().count(0), 2);
+}
+
+// ----------------------------------------------------------------
+// Box registers
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_setbox_stores_the_box_in_the_register() {
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\hbox{A}") else {
+        return;
+    };
+    assert!(it.expander().eqtb().box_register(0).is_some());
+    assert!(it.list().is_empty());
+}
+
+#[test]
+fn rule_failure_setbox_stores_the_box_in_the_register_1() {
+    // The = is optional, and what is stored is the packed box, not the list.
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0\\hbox{A}") else {
+        return;
+    };
+    assert!(it.expander().eqtb().box_register(0).is_some());
+    assert!(it.diagnostics().is_empty());
+}
+
+#[test]
+fn rule_success_every_box_register_starts_void() {
+    let it = Interpreter::new(CatcodeTable::plain());
+    for n in 0..256 {
+        assert!(
+            it.expander().eqtb().box_register(n).is_none(),
+            "register {n} starts void"
+        );
+    }
+}
+
+#[test]
+fn rule_failure_every_box_register_starts_void_1() {
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\hbox{A}") else {
+        return;
+    };
+    assert!(it.expander().eqtb().box_register(0).is_some());
+    assert!(it.expander().eqtb().box_register(1).is_none());
+}
+
+#[test]
+fn rule_success_a_box_register_is_restored_by_a_group() {
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\hbox{A}{\\setbox0=\\hbox{BB}}")
+    else {
+        return;
+    };
+    assert_eq!(dims_of(&it, 0).width, metrics(b'A').width);
+}
+
+#[test]
+fn rule_failure_a_box_register_is_restored_by_a_group_1() {
+    let Some(it) =
+        run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\hbox{A}{\\global\\setbox0=\\hbox{BB}}")
+    else {
+        return;
+    };
+    let two = metrics(b'B').width + metrics(b'B').width;
+    assert_eq!(dims_of(&it, 0).width, two);
+}
+
+#[test]
+fn rule_success_box_moves_the_register_and_copy_does_not() {
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\hbox{A}\\setbox1=\\copy0")
+    else {
+        return;
+    };
+    assert!(it.expander().eqtb().box_register(0).is_some());
+    assert!(it.expander().eqtb().box_register(1).is_some());
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\hbox{A}\\setbox1=\\box0") else {
+        return;
+    };
+    assert!(it.expander().eqtb().box_register(0).is_none());
+    assert!(it.expander().eqtb().box_register(1).is_some());
+}
+
+#[test]
+fn rule_failure_box_moves_the_register_and_copy_does_not_1() {
+    // \box empties the register at the same level: a group does not put the
+    // box back, which is what pdftex does too.
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\hbox{A}{\\box0}") else {
+        return;
+    };
+    assert!(it.expander().eqtb().box_register(0).is_none());
+}
+
+// ----------------------------------------------------------------
+// Box dimensions
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_box_dimension_can_be_assigned() {
+    let Some(it) =
+        run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\hbox{A}\\wd0=5pt \\ht0=6pt \\dp0=7pt")
+    else {
+        return;
+    };
+    assert_eq!(
+        dims_of(&it, 0),
+        Dimensions::new(5 * 65_536, 6 * 65_536, 7 * 65_536)
+    );
+}
+
+#[test]
+fn rule_failure_a_box_dimension_can_be_assigned_1() {
+    // A void register gets a void box first, so the value has a home.
+    let it = run("\\wd0=5pt");
+    assert_eq!(dims_of(&it, 0), Dimensions::new(5 * 65_536, 0, 0));
+    assert!(list_of(&it, 0).is_empty());
+}
+
+// ----------------------------------------------------------------
+// Rules, skips, kerns
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_rule_with_no_dimension_follows_its_box() {
+    // \hrule leaves its width running, and packing ignores a running width.
+    let it = run("\\setbox0=\\vbox{\\hrule}");
+    let Node::Rule(rule) = &list_of(&it, 0)[0] else {
+        panic!("expected a rule");
+    };
+    assert!(is_running(rule.dims.width));
+    assert_eq!(rule.dims.height, 26_214);
+    assert_eq!(dims_of(&it, 0).width, 0);
+    assert_eq!(dims_of(&it, 0).height, 26_214);
+}
+
+#[test]
+fn rule_failure_a_rule_with_no_dimension_follows_its_box_1() {
+    // A dimension the user gives is not running, and \vrule is the mirror
+    // image: its width is given and its height and depth run.
+    let it = run("\\setbox0=\\vbox{\\hrule width 5pt height 2pt}");
+    let Node::Rule(rule) = &list_of(&it, 0)[0] else {
+        panic!("expected a rule");
+    };
+    assert!(!is_running(rule.dims.width));
+    assert_eq!(rule.dims.width, 5 * 65_536);
+    let it = run("\\setbox0=\\hbox{\\vrule}");
+    let Node::Rule(rule) = &list_of(&it, 0)[0] else {
+        panic!("expected a rule");
+    };
+    assert_eq!(rule.dims.width, 26_214);
+    assert!(is_running(rule.dims.height));
+    assert!(is_running(rule.dims.depth));
+    assert_eq!(dims_of(&it, 0).height, 0, "a running height is not ink");
+}
+
+#[test]
+fn rule_success_a_rule_belongs_to_one_mode() {
+    // \hrule builds in a vertical list and \vrule in a horizontal one.
+    let it = run("\\setbox0=\\vbox{\\hrule}\\setbox1=\\hbox{\\vrule}");
+    assert!(matches!(list_of(&it, 0)[0], Node::Rule(_)));
+    assert!(matches!(list_of(&it, 1)[0], Node::Rule(_)));
+    assert!(diagnostics(&it).is_empty());
+}
+
+#[test]
+fn rule_failure_a_rule_belongs_to_one_mode_1() {
+    // The other mode reports the command and does not scan its dimensions.
+    let it = run("\\setbox0=\\hbox{\\hrule}");
+    assert_eq!(
+        diagnostics(&it),
+        [format!("You can't use {ESC}\\hrule' in horizontal mode")]
+    );
+    assert!(list_of(&it, 0).is_empty());
+    let it = run("\\vrule");
+    assert_eq!(
+        diagnostics(&it),
+        [format!("You can't use {ESC}\\vrule' in vertical mode")]
+    );
+    assert!(it.list().is_empty());
+}
+
+#[test]
+fn rule_success_a_skip_becomes_glue_in_its_mode() {
+    let it = run("\\setbox0=\\hbox{\\hskip 3pt plus 1fil}");
+    match &list_of(&it, 0)[0] {
+        Node::Glue(g) => {
+            assert_eq!(g.width, 3 * 65_536);
+            assert_eq!(g.stretch, 65_536);
+            assert_eq!(g.stretch_order, Order::Fil);
+        }
+        other => panic!("expected glue, got {other:?}"),
+    }
+    let it = run("\\setbox0=\\vbox{\\vskip 2pt minus 1pt}");
+    match &list_of(&it, 0)[0] {
+        Node::Glue(g) => assert_eq!(g.width, 2 * 65_536),
+        other => panic!("expected glue, got {other:?}"),
+    }
+    assert!(it.diagnostics().is_empty());
+}
+
+#[test]
+fn rule_failure_a_skip_becomes_glue_in_its_mode_1() {
+    // The wrong skip for the mode is reported and not appended.
+    let it = run("\\hskip 3pt");
+    assert!(it.list().is_empty());
+    assert_eq!(
+        diagnostics(&it),
+        [format!("You can't use {ESC}\\hskip' in vertical mode")]
+    );
+    let it = run("\\setbox0=\\hbox{\\vskip}");
+    assert!(list_of(&it, 0).is_empty());
+    assert_eq!(
+        diagnostics(&it),
+        [format!("You can't use {ESC}\\vskip' in horizontal mode")]
+    );
+}
+
+#[test]
+fn rule_success_a_kern_and_a_penalty_are_nodes() {
+    let it = run("\\setbox0=\\hbox{\\kern 3pt}\\setbox1=\\vbox{\\penalty100}");
+    assert_eq!(list_of(&it, 0), [Node::kern(3 * 65_536)]);
+    assert_eq!(list_of(&it, 1), [Node::penalty(100)]);
+}
+
+#[test]
+fn rule_failure_a_kern_and_a_penalty_are_nodes_1() {
+    // A kern is a width and nothing else; a negative one is legal.
+    let it = run("\\setbox0=\\hbox{\\kern -3pt}");
+    assert_eq!(list_of(&it, 0), [Node::kern(-3 * 65_536)]);
+    assert_eq!(dims_of(&it, 0).width, -3 * 65_536);
+    assert_eq!(dims_of(&it, 0).height, 0);
+}
+
+// ----------------------------------------------------------------
+// Packing, as the builder calls it
+// ----------------------------------------------------------------
+
+#[test]
+fn an_hbox_to_its_target_is_packed() {
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\hbox to 10pt{A}") else {
+        return;
+    };
+    assert_eq!(dims_of(&it, 0).width, 10 * 65_536);
+}
+
+#[test]
+fn a_space_becomes_glue() {
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\hbox{A A}") else {
+        return;
+    };
+    let list = list_of(&it, 0);
+    assert_eq!(list.len(), 3);
+    match &list[1] {
+        Node::Glue(g) => assert_eq!(g.width, metrics(b' ').width),
+        other => panic!("expected a space glue, got {other:?}"),
+    }
+}
+
+#[test]
+fn nested_boxes_append_to_the_inner_list() {
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\hbox{A\\hbox{B}}") else {
+        return;
+    };
+    let list = list_of(&it, 0);
+    assert_eq!(list.len(), 2);
+    assert!(matches!(list[1], Node::HList(_)));
+    assert_eq!(
+        dims_of(&it, 0).width,
+        metrics(b'A').width + metrics(b'B').width
+    );
+}
+
+#[test]
+fn a_void_box_appends_nothing() {
+    let it = run("\\box0");
+    assert!(it.list().is_empty());
+    assert!(it.diagnostics().is_empty());
+}
+
+#[test]
+fn let_of_a_character_copies_the_token() {
+    // \let\x=A makes \x the letter A: in an hbox it sets that character, with
+    // the catcode the source token had.
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\let\\x=A \\setbox0=\\hbox{\\x}") else {
+        return;
+    };
+    match &list_of(&it, 0)[0] {
+        Node::Glyph(g) => {
+            assert_eq!(g.ch, u32::from(b'A'));
+            assert_eq!(g.dims, metrics(b'A'));
+        }
+        other => panic!("expected a glyph, got {other:?}"),
+    }
+    // The catcode travels with it: \let\y={ opens a group, so the
+    // assignment inside it is undone when the closing brace arrives.
+    let it = run("\\count0=5 \\let\\y={\\y\\count0=2}\\showthe\\count0");
+    assert_eq!(it.expander().eqtb().count(0), 5);
+}

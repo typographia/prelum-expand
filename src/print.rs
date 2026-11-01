@@ -253,6 +253,16 @@ pub fn meaning(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
         }
         Meaning::Count(i) => format!("{}count{i}", esc(eqtb)),
         Meaning::Dimen(i) => format!("{}dimen{i}", esc(eqtb)),
+        // A character copied by \let prints as the token it was
+        // (print_cmd_chr's other_char and letter cases).
+        Meaning::CharToken { ch, cat } => {
+            let what = if cat == Catcode::Letter {
+                "letter"
+            } else {
+                "character"
+            };
+            format!("the {what} {}", ch as char)
+        }
         // `print_cmd_chr` prints the primitive's name and then the value in
         // hex (`tex.web:6355`), so a character and a math character stay
         // distinguishable in the transcript.

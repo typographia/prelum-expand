@@ -26,4 +26,4 @@ pub mod print;
 pub use diag::{Diagnostic, DiagnosticKind};
 pub use eqtb::{Code, Eqtb, Font, Interaction, Macro, MacroId, MathSize, Meaning, Primitive, Undo};
 pub use expand::{DefKind, Expander, Value};
-pub use interp::{FontSource, Interpreter, Stop};
+pub use interp::{FontSource, Interpreter, Mode, Stop};

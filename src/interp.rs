@@ -3,8 +3,8 @@
 //! `main_control` (`tex.web:20034`): read an expanded token, and if it is a
 //! primitive, execute it.  This is the top of L1 and it will grow upwards — the
 //! mode stack, the paragraph builder and `\shipout` all attach here — but what
-//! it does now is what trip.tex needs before it needs boxes: assignments,
-//! definitions, conditionals, registers, fonts, and printing.
+//! it does now is what trip.tex needs: assignments, definitions, conditionals,
+//! registers, fonts, printing, and the list builder that fills boxes.
 //!
 //! Dispatch is by *meaning*, not by name: every primitive is a value in the
 //! eqtb, so `\let\x=\count` gives `\x` the behaviour of `\count`, and
@@ -23,6 +23,7 @@ use crate::expand::{
     add_glue, div_glue, mul_glue, mult_and_add, trap_zero_glue, x_over_n, DefKind, Expander, Value,
 };
 use crate::print;
+use prelum_box::{Dimensions, Glue as BoxGlue, HList, Node, Order, Target, VList, NULL_DIMEN};
 use prelum_input::{Catcode, CatcodeTable, Cs, Source, SourceSpan, Spanned, Token};
 
 /// Where `\font` finds a metric file.
@@ -43,6 +44,123 @@ enum SizeSpec {
     At(i32),
     /// `scaled <n>`, a thousandth of the design size.
     Scaled(i32),
+}
+
+/// The mode a list is being built in (`tex.web:20320`).
+///
+/// TeX also has the two math modes; they arrive with math lists.  The vertical
+/// mode is the page, the internal vertical mode is the inside of a `\vbox`,
+/// and the restricted horizontal mode is the inside of an `\hbox`.  There is
+/// no unrestricted horizontal mode yet, because that is a paragraph.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// The page, or a `\vbox` that has already been packed.
+    Vertical,
+    /// The inside of a `\vbox` or `\vtop`.
+    InternalVertical,
+    /// A paragraph.  The paragraph builder does not exist yet.
+    Horizontal,
+    /// The inside of an `\hbox`.
+    RestrictedHorizontal,
+}
+
+impl Mode {
+    /// Whether nodes are appended horizontally.
+    #[must_use]
+    pub const fn is_horizontal(self) -> bool {
+        matches!(self, Mode::Horizontal | Mode::RestrictedHorizontal)
+    }
+}
+
+/// Which dimension of a box `\wd`, `\ht` and `\dp` write.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BoxDim {
+    Width,
+    Height,
+    Depth,
+}
+
+/// The box a void register gets when one of its dimensions is assigned:
+/// an empty hlist with no dimensions, TeX's `new_null_box`.
+fn void_box() -> Node {
+    Node::HList(HList::default())
+}
+
+/// The box crate's glue, from the eqtb's.
+fn box_glue(g: Glue) -> BoxGlue {
+    BoxGlue {
+        width: g.width,
+        stretch: g.stretch,
+        shrink: g.shrink,
+        stretch_order: order_of(g.stretch_order),
+        shrink_order: order_of(g.shrink_order),
+    }
+}
+
+fn order_of(o: u8) -> Order {
+    match o {
+        0 => Order::Normal,
+        1 => Order::Fil,
+        2 => Order::Fill,
+        _ => Order::Filll,
+    }
+}
+
+/// Which box command is building a level.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BoxKind {
+    Hbox,
+    Vbox,
+    Vtop,
+}
+
+/// Where a finished box goes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BoxTarget {
+    /// Append it to the enclosing list, packed to this size.
+    Append { spec: Target },
+    /// Store it in a box register, packed to this size.
+    Register {
+        index: u16,
+        global: bool,
+        spec: Target,
+    },
+}
+
+impl BoxTarget {
+    fn spec(self) -> Target {
+        match self {
+            BoxTarget::Append { spec } | BoxTarget::Register { spec, .. } => spec,
+        }
+    }
+
+    fn with_spec(self, spec: Target) -> BoxTarget {
+        match self {
+            BoxTarget::Append { .. } => BoxTarget::Append { spec },
+            BoxTarget::Register { index, global, .. } => BoxTarget::Register {
+                index,
+                global,
+                spec,
+            },
+        }
+    }
+}
+
+/// One open list, with the mode that says what may be appended to it.
+struct Level {
+    mode: Mode,
+    list: Vec<Node>,
+}
+
+/// One open group, in step with the eqtb's save stack.
+///
+/// A plain brace and a box both open a group, but only the box has a list to
+/// pack when the matching brace arrives.
+enum Group {
+    /// A `{` in the input, or `\begingroup`.
+    Plain,
+    /// The body of a box command.
+    Box { target: BoxTarget, kind: BoxKind },
 }
 
 /// Which register command is running.
@@ -190,6 +308,10 @@ pub struct Interpreter {
     /// The one token saved by `\afterassignment` (tex.web:23464).  It is a
     /// single halfword, not a list, so a second `\afterassignment` replaces it.
     after_token: Option<Spanned>,
+    /// The open lists, innermost last.  The first level is the page.
+    levels: Vec<Level>,
+    /// The open groups, in step with the eqtb's save stack.
+    groups: Vec<Group>,
     /// Where `\font` reads metric files.
     font_source: Option<Box<dyn FontSource>>,
 }
@@ -209,6 +331,11 @@ impl Interpreter {
             stop: None,
             after_token: None,
             font_source: None,
+            levels: vec![Level {
+                mode: Mode::Vertical,
+                list: Vec::new(),
+            }],
+            groups: Vec::new(),
         }
     }
 
@@ -234,6 +361,24 @@ impl Interpreter {
     #[must_use]
     pub fn tokens(&self) -> &[Token] {
         &self.tokens
+    }
+
+    /// The mode the innermost list is being built in.
+    #[must_use]
+    pub fn mode(&self) -> Mode {
+        self.levels.last().expect("there is always a level").mode
+    }
+
+    /// The innermost open list: the page, unless a box is still open.
+    #[must_use]
+    pub fn list(&self) -> &[Node] {
+        &self.levels.last().expect("there is always a level").list
+    }
+
+    /// How many boxes are open.
+    #[must_use]
+    pub fn box_depth(&self) -> usize {
+        self.levels.len() - 1
     }
 
     #[must_use]
@@ -286,15 +431,7 @@ impl Interpreter {
                 }
                 // A group is a *catcode*, not a character: \catcode`a=1
                 // makes a begin-group token out of a.
-                Token::Char(_, Catcode::BeginGroup) => self.ex.begin_group(),
-                Token::Char(_, Catcode::EndGroup) => {
-                    let undos = self.ex.end_group();
-                    match undos {
-                        Some(u) => self.apply(u),
-                        None => self.diag(DiagnosticKind::ExtraBrace),
-                    }
-                }
-                other => self.tokens.push(other),
+                other => self.execute_token(other),
             }
         }
     }
@@ -368,6 +505,10 @@ impl Interpreter {
                     | Primitive::Delcode
                     | Primitive::Hyphenchar
                     | Primitive::Skewchar
+                    | Primitive::Setbox
+                    | Primitive::Wd
+                    | Primitive::Ht
+                    | Primitive::Dp
             ),
             _ => false,
         }
@@ -400,9 +541,21 @@ impl Interpreter {
                 self.ex.eqtb_mut().set_cur_font(f);
                 true
             }
-            // A character made by \chardef or \mathchardef appends itself to
-            // the current list, and there are no lists yet.
-            Meaning::Char(_) | Meaning::MathChar(_) => true,
+            // A character made by \chardef appends itself to the current list
+            // in horizontal mode, as a character token would.
+            Meaning::Char(n) => {
+                if self.mode().is_horizontal() {
+                    self.append_char(n);
+                }
+                true
+            }
+            // A character copied by \let behaves as the character token did.
+            Meaning::CharToken { ch, cat } => {
+                self.execute_token(Token::Char(ch, cat));
+                true
+            }
+            // A math character needs a math list, which does not exist yet.
+            Meaning::MathChar(_) => true,
             // A token register used as a command is an assignment, never a
             // value: \the\toks0 is the way to read one.
             Meaning::Toks(i) => {
@@ -491,13 +644,10 @@ impl Interpreter {
             Primitive::Global => self.ex.set_global(true),
             Primitive::Long => self.ex.set_long(true),
             Primitive::Outer => self.ex.set_outer(true),
-            Primitive::Begingroup => self.ex.begin_group(),
+            Primitive::Begingroup => self.begin_plain_group(),
             Primitive::Aftergroup => self.ex.after_group(),
             Primitive::Afterassignment => self.do_afterassignment(),
-            Primitive::Endgroup => match self.ex.end_group() {
-                Some(u) => self.apply(u),
-                None => self.diag(DiagnosticKind::UnbalancedConditional),
-            },
+            Primitive::Endgroup => self.do_endgroup(),
             Primitive::Message => self.do_message(),
             Primitive::Show => self.do_show(),
             Primitive::Showthe => self.do_showthe(),
@@ -513,6 +663,62 @@ impl Interpreter {
             | Primitive::Pagefilllstretch
             | Primitive::Pageshrink
             | Primitive::Pagedepth => return false,
+            // Lists and boxes.
+            Primitive::Hbox => {
+                // In vertical mode TeX turns this into a paragraph; there is
+                // no paragraph builder, so the run stops here.
+                if !self.mode().is_horizontal() {
+                    return false;
+                }
+                self.make_box(
+                    BoxKind::Hbox,
+                    BoxTarget::Append {
+                        spec: Target::Natural,
+                    },
+                );
+            }
+            Primitive::Vbox => {
+                self.make_box(
+                    BoxKind::Vbox,
+                    BoxTarget::Append {
+                        spec: Target::Natural,
+                    },
+                );
+            }
+            Primitive::Vtop => {
+                self.make_box(
+                    BoxKind::Vtop,
+                    BoxTarget::Append {
+                        spec: Target::Natural,
+                    },
+                );
+            }
+            Primitive::Setbox => self.do_setbox(),
+            Primitive::Box => {
+                self.insert_box(
+                    BoxTarget::Append {
+                        spec: Target::Natural,
+                    },
+                    false,
+                );
+            }
+            Primitive::Copy => {
+                self.insert_box(
+                    BoxTarget::Append {
+                        spec: Target::Natural,
+                    },
+                    true,
+                );
+            }
+            Primitive::Wd => self.do_box_dimen(BoxDim::Width),
+            Primitive::Ht => self.do_box_dimen(BoxDim::Height),
+            Primitive::Dp => self.do_box_dimen(BoxDim::Depth),
+            Primitive::Hrule => self.append_rule(false),
+            Primitive::Vrule => self.append_rule(true),
+            Primitive::Hskip => self.append_skip(false),
+            Primitive::Vskip => self.append_skip(true),
+            Primitive::Kern => self.append_kern(),
+            Primitive::Penalty => self.append_penalty(),
             // A paragraph break with no paragraph builder: nothing observable.
             Primitive::Par => {}
             // A `last_item` used as a command is not an assignment.
@@ -548,6 +754,364 @@ impl Interpreter {
             | Primitive::Fi => {}
         }
         true
+    }
+
+    // ------------------------------------------------------------
+    // Lists and boxes
+    // ------------------------------------------------------------
+
+    /// A `{` or a `\begingroup`: a plain group, which saves values but has no
+    /// list to pack.
+    fn begin_plain_group(&mut self) {
+        self.ex.begin_group();
+        self.groups.push(Group::Plain);
+    }
+
+    /// A `}`: close the innermost group.  A box group packs its list first.
+    fn end_group(&mut self) {
+        match self.groups.pop() {
+            None => self.diag(DiagnosticKind::ExtraBrace),
+            Some(Group::Plain) => self.close_group(),
+            Some(Group::Box { target, kind }) => {
+                // vpackage reads \boxmaxdepth before the level is unsaved, so
+                // an assignment inside the box applies (tex.web:21064).
+                let max_depth = self.ex.eqtb().dimen_par(DimenPar::BoxMaxDepth);
+                let level = self.levels.pop().expect("a box level is always pushed");
+                self.close_group();
+                let mut node = match level.mode {
+                    Mode::InternalVertical => {
+                        Node::VList(VList::packed(level.list, target.spec(), max_depth))
+                    }
+                    _ => Node::HList(HList::packed(level.list, target.spec())),
+                };
+                if kind == BoxKind::Vtop {
+                    if let Node::VList(v) = &mut node {
+                        // The height comes from the first item, and the rest
+                        // becomes depth (tex.web:21096).
+                        let h = match v.list.first() {
+                            Some(Node::HList(b)) => b.dims.height,
+                            Some(Node::VList(b)) => b.dims.height,
+                            Some(Node::Rule(r)) => r.dims.height,
+                            _ => 0,
+                        };
+                        v.dims.depth = v.dims.depth - h + v.dims.height;
+                        v.dims.height = h;
+                    }
+                }
+                self.box_end(target, node);
+            }
+        }
+    }
+
+    /// `\endgroup`: a group that a brace did not open.
+    fn do_endgroup(&mut self) {
+        if !matches!(self.groups.last(), Some(Group::Plain)) {
+            self.diag(DiagnosticKind::UnbalancedConditional);
+            return;
+        }
+        self.groups.pop();
+        self.close_group();
+    }
+
+    fn close_group(&mut self) {
+        match self.ex.end_group() {
+            Some(u) => self.apply(u),
+            None => self.diag(DiagnosticKind::ExtraBrace),
+        }
+    }
+
+    /// A token that is not a control sequence: a brace opens or closes a
+    /// group, and anything else is appended to the current list if the mode
+    /// takes it.  A character copied by `\let` comes here too, so it behaves
+    /// exactly as the original token would.
+    fn execute_token(&mut self, token: Token) {
+        match token {
+            Token::Char(_, Catcode::BeginGroup) => self.begin_plain_group(),
+            Token::Char(_, Catcode::EndGroup) => self.end_group(),
+            other => self.append_token(other),
+        }
+    }
+
+    /// A token the main loop does not dispatch: in horizontal mode a
+    /// character becomes a node, and every token is still recorded.
+    fn append_token(&mut self, token: Token) {
+        if self.mode().is_horizontal() {
+            match &token {
+                Token::Char(b' ', Catcode::Space) => self.append_space(),
+                Token::Char(c, Catcode::Letter | Catcode::Other) => self.append_char(*c),
+                _ => {}
+            }
+        }
+        self.tokens.push(token);
+    }
+
+    /// A character in a horizontal list: a glyph with the metrics of the
+    /// current font, resolved now so that packing never reads a font.
+    fn append_char(&mut self, ch: u8) {
+        let font = self.ex.eqtb().cur_font();
+        let dims = self
+            .ex
+            .eqtb()
+            .font(font)
+            .metrics
+            .as_ref()
+            .and_then(|tfm| tfm.char_info(u16::from(ch)))
+            .map(|info| Dimensions::new(info.width, info.height, info.depth));
+        match dims {
+            Some(dims) => self.push_node(Node::glyph(font, u32::from(ch), dims)),
+            None => self.diag(DiagnosticKind::MissingCharacter(ch)),
+        }
+    }
+
+    /// A space in a horizontal list: glue as wide as the font's space.
+    fn append_space(&mut self) {
+        let font = self.ex.eqtb().cur_font();
+        let width = self
+            .ex
+            .eqtb()
+            .font(font)
+            .metrics
+            .as_ref()
+            .and_then(|tfm| tfm.char_info(u16::from(b' ')))
+            .map(|info| info.width);
+        if let Some(width) = width {
+            self.push_node(Node::glue(BoxGlue::new(width, 0, 0)));
+        }
+    }
+
+    fn push_node(&mut self, node: Node) {
+        self.levels
+            .last_mut()
+            .expect("there is always a level")
+            .list
+            .push(node);
+    }
+
+    /// Put a finished box where its context asked for it.
+    fn box_end(&mut self, target: BoxTarget, node: Node) {
+        match target {
+            BoxTarget::Append { .. } => self.push_node(node),
+            BoxTarget::Register { index, global, .. } => {
+                self.ex
+                    .eqtb_mut()
+                    .set_box_register(index, Some(node), global);
+            }
+        }
+    }
+
+    /// The `to` or `spread` before the brace (tex.web:21044).
+    fn scan_box_spec(&mut self) -> Target {
+        if self.ex.scan_keyword(b"to") {
+            Target::To(self.ex.scan_dimen())
+        } else if self.ex.scan_keyword(b"spread") {
+            Target::Spread(self.ex.scan_dimen())
+        } else {
+            Target::Natural
+        }
+    }
+
+    /// `scan_left_brace` (tex.web:8194): expand until a begin-group token.
+    fn scan_left_brace(&mut self) -> bool {
+        match self.ex.next_expanded_nonspace() {
+            Some((Token::Char(_, Catcode::BeginGroup), _)) => true,
+            Some((token, span)) => {
+                self.ex.push_back((token, span));
+                self.diag(DiagnosticKind::MissingLeftBrace);
+                false
+            }
+            None => {
+                self.diag(DiagnosticKind::MissingLeftBrace);
+                false
+            }
+        }
+    }
+
+    /// Start a box: scan the target and the brace, then push a level.  The
+    /// main loop fills it until the matching brace, which packs it.
+    fn make_box(&mut self, kind: BoxKind, target: BoxTarget) {
+        let spec = self.scan_box_spec();
+        if !self.scan_left_brace() {
+            return;
+        }
+        let mode = match kind {
+            BoxKind::Hbox => Mode::RestrictedHorizontal,
+            BoxKind::Vbox | BoxKind::Vtop => Mode::InternalVertical,
+        };
+        self.levels.push(Level {
+            mode,
+            list: Vec::new(),
+        });
+        self.ex.begin_group();
+        self.groups.push(Group::Box {
+            target: target.with_spec(spec),
+            kind,
+        });
+    }
+
+    /// `scan_box` (tex.web:21035): the next thing must make a box.
+    fn scan_box(&mut self, target: BoxTarget) {
+        let Some((token, span)) = self.ex.next_expanded_nonspace() else {
+            self.diag(DiagnosticKind::BoxExpected);
+            return;
+        };
+        let Token::Cs(cs) = token else {
+            self.ex.push_back((token, span));
+            self.diag(DiagnosticKind::BoxExpected);
+            return;
+        };
+        match self.ex.eqtb().get(cs) {
+            Meaning::Primitive(Primitive::Hbox) => self.make_box(BoxKind::Hbox, target),
+            Meaning::Primitive(Primitive::Vbox) => self.make_box(BoxKind::Vbox, target),
+            Meaning::Primitive(Primitive::Vtop) => self.make_box(BoxKind::Vtop, target),
+            Meaning::Primitive(Primitive::Box) => self.insert_box(target, false),
+            Meaning::Primitive(Primitive::Copy) => self.insert_box(target, true),
+            Meaning::Primitive(Primitive::Hrule) => {
+                if let Some(node) = self.checked_rule(false) {
+                    self.box_end(target, node);
+                }
+            }
+            Meaning::Primitive(Primitive::Vrule) => {
+                if let Some(node) = self.checked_rule(true) {
+                    self.box_end(target, node);
+                }
+            }
+            _ => {
+                self.ex.push_back((token, span));
+                self.diag(DiagnosticKind::BoxExpected);
+            }
+        }
+    }
+
+    /// `\setbox<n>=`: the box is stored when its closing brace arrives.
+    fn do_setbox(&mut self) {
+        let n = self.ex.scan_register();
+        self.maybe_equals();
+        let global = self.ex.take_global();
+        self.scan_box(BoxTarget::Register {
+            index: n,
+            global,
+            spec: Target::Natural,
+        });
+    }
+
+    /// `\box` and `\copy` (tex.web:20942): insert a register's box.  `\box`
+    /// empties the register at the same level, which is not undone by a group.
+    fn insert_box(&mut self, target: BoxTarget, copy: bool) {
+        let n = self.ex.scan_register();
+        let Some(node) = self.ex.eqtb().box_register(n).cloned() else {
+            return;
+        };
+        if !copy {
+            self.ex.eqtb_mut().take_box_register(n);
+        }
+        self.box_end(target, node);
+    }
+
+    /// `\wd`, `\ht`, `\dp`: write one dimension of a box in a register.  A
+    /// void register gets a void box first, so the value has a home.
+    fn do_box_dimen(&mut self, which: BoxDim) {
+        let n = self.ex.scan_register();
+        self.maybe_equals();
+        let value = self.ex.scan_dimen();
+        let global = self.ex.take_global();
+        let mut node = self
+            .ex
+            .eqtb()
+            .box_register(n)
+            .cloned()
+            .unwrap_or_else(void_box);
+        let dims = match &mut node {
+            Node::HList(b) => Some(&mut b.dims),
+            Node::VList(b) => Some(&mut b.dims),
+            Node::Rule(r) => Some(&mut r.dims),
+            _ => None,
+        };
+        if let Some(dims) = dims {
+            match which {
+                BoxDim::Width => dims.width = value,
+                BoxDim::Height => dims.height = value,
+                BoxDim::Depth => dims.depth = value,
+            }
+        }
+        self.ex.eqtb_mut().set_box_register(n, Some(node), global);
+    }
+
+    /// `\hrule` and `\vrule` as commands: a rule belongs to the mode that
+    /// takes it, and the wrong mode is reported without scanning the rule
+    /// (tex.web:20523).
+    fn append_rule(&mut self, vrule: bool) {
+        if let Some(node) = self.checked_rule(vrule) {
+            self.push_node(node);
+        }
+    }
+
+    /// The mode check `append_rule` shares with `\setbox0=\hrule`.
+    fn checked_rule(&mut self, vrule: bool) -> Option<Node> {
+        let horizontal = self.mode().is_horizontal();
+        if vrule != horizontal {
+            let name = if vrule { "vrule" } else { "hrule" };
+            if horizontal {
+                self.diag(DiagnosticKind::CantUseInHorizontalMode { name });
+            } else {
+                self.diag(DiagnosticKind::CantUseInVerticalMode { name });
+            }
+            return None;
+        }
+        Some(self.scan_rule(vrule))
+    }
+
+    /// `scan_rule_spec` (tex.web:9115): the defaults, then `width`, `height`
+    /// and `depth` in any order.  A dimension the user did not give is
+    /// running, which the page writer resolves against the enclosing box.
+    fn scan_rule(&mut self, vrule: bool) -> Node {
+        const DEFAULT_RULE: i32 = 26_214;
+        let (mut width, mut height, mut depth) = if vrule {
+            (DEFAULT_RULE, NULL_DIMEN, NULL_DIMEN)
+        } else {
+            (NULL_DIMEN, DEFAULT_RULE, 0)
+        };
+        loop {
+            if self.ex.scan_keyword(b"width") {
+                width = self.ex.scan_dimen();
+            } else if self.ex.scan_keyword(b"height") {
+                height = self.ex.scan_dimen();
+            } else if self.ex.scan_keyword(b"depth") {
+                depth = self.ex.scan_dimen();
+            } else {
+                break;
+            }
+        }
+        Node::rule(width, height, depth)
+    }
+
+    /// `\hskip` and `\vskip`: glue in the mode it belongs to.  The mode is
+    /// checked before the glue is scanned, as the case dispatch of
+    /// `main_control` does (tex.web:20530).
+    fn append_skip(&mut self, vskip: bool) {
+        let horizontal = self.mode().is_horizontal();
+        if vskip == horizontal {
+            let name = if vskip { "vskip" } else { "hskip" };
+            if horizontal {
+                self.diag(DiagnosticKind::CantUseInHorizontalMode { name });
+            } else {
+                self.diag(DiagnosticKind::CantUseInVerticalMode { name });
+            }
+            return;
+        }
+        let glue = self.ex.scan_glue();
+        self.push_node(Node::glue(box_glue(glue)));
+    }
+
+    /// `\kern`: a width with no stretch and no shrink, in either mode.
+    fn append_kern(&mut self) {
+        let width = self.ex.scan_dimen();
+        self.push_node(Node::kern(width));
+    }
+
+    /// `\penalty`: a number a line or page breaker may read.
+    fn append_penalty(&mut self) {
+        let value = self.ex.scan_int();
+        self.push_node(Node::penalty(value));
     }
 
     /// Scanning lives in the expander, so its diagnostics are its own.  One log

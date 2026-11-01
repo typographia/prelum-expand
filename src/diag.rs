@@ -28,9 +28,6 @@ pub enum DiagnosticKind {
     ExtraBrace,
     /// The delimiter of a delimited parameter did not appear.
     DelimiterNotFound,
-    /// `\let` of a character token, which needs a character meaning the eqtb
-    /// does not have yet.
-    LetOfACharacter,
     /// `\expandafter` at the end of the input.
     MissingToken,
     /// A token inside `\csname` that is not a character.
@@ -86,6 +83,15 @@ pub enum DiagnosticKind {
     /// mode here, because there is no paragraph builder yet, and this is the
     /// message TeX gives at top level.
     CantUseInVerticalMode { name: &'static str },
+    /// "You can't use `\\vskip' in horizontal mode": a vertical item in a
+    /// horizontal list, or the reverse.
+    CantUseInHorizontalMode { name: &'static str },
+    /// "A <box> was supposed to be here": `\\setbox0=` or `\\box` was
+    /// followed by something that is not a box.
+    BoxExpected,
+    /// "Missing character: There is no character in the current font": a
+    /// character the font has no metrics for.
+    MissingCharacter(u8),
     /// A number larger than TeX can hold: it is replaced by 2147483647.
     NumberTooBig,
     /// \mathchardef outside 0..=0x7FFF: TeX uses 0 instead.
@@ -121,7 +127,6 @@ impl std::fmt::Display for DiagnosticKind {
             Self::NotACommand => write!(f, "Missing control sequence inserted"),
             Self::ExtraBrace => write!(f, "Extra }}"),
             Self::DelimiterNotFound => write!(f, "Use of a macro did not match its definition"),
-            Self::LetOfACharacter => write!(f, "\\let of a character is not implemented"),
             Self::MissingToken => write!(f, "Missing token inserted"),
             Self::NotACharacter(t) => write!(f, "Missing character inserted, found {t:?}"),
             Self::ExpansionLimit => write!(f, "Expansion limit exceeded"),
@@ -162,6 +167,14 @@ impl std::fmt::Display for DiagnosticKind {
             Self::CantUseInVerticalMode { name } => {
                 write!(f, "You can't use `\\{name}' in vertical mode")
             }
+            Self::CantUseInHorizontalMode { name } => {
+                write!(f, "You can't use `\\{name}' in horizontal mode")
+            }
+            Self::BoxExpected => write!(f, "A <box> was supposed to be here"),
+            Self::MissingCharacter(n) => write!(
+                f,
+                "Missing character: there is no character {n} in the current font"
+            ),
             Self::NumberTooBig => write!(f, "Number too big"),
             Self::BadMathChar(n) => write!(f, "Bad mathchar ({n})"),
             Self::BadNumber(n) => write!(f, "Bad number ({n})"),

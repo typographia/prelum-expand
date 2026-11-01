@@ -7,6 +7,7 @@
 //! TeX's character-constant prefix is written \u{60} in the sources below;
 //! Rust reads that as the character itself.
 
+use prelum_box::{is_running, Node};
 use prelum_expand::{DiagnosticKind, FontSource, Interpreter, MathSize, Meaning, Stop};
 use prelum_input::{BytesSource, Catcode, CatcodeTable, Token};
 
@@ -608,7 +609,7 @@ fn trip_path() -> Option<std::path::PathBuf> {
 }
 
 #[test]
-fn trip_reaches_the_setbox_wall() {
+fn trip_reaches_the_hyphenation_wall() {
     let Some(path) = trip_path() else {
         eprintln!("skipping: refs/ is not checked out");
         return;
@@ -625,12 +626,12 @@ fn trip_reaches_the_setbox_wall() {
     ));
     let stop = it.run();
 
-    // Lines 22-32 run, so the first unimplemented primitive is \setbox on
-    // line 33: from there on trip.tex needs boxes, which is L2.
+    // Lines 22-71 run, so the first unimplemented primitive is \hyphenation
+    // on line 72: from there on trip.tex needs the hyphenation tables.
     let Stop::Unsupported(cs) = stop else {
         panic!("trip.tex ran to the end, which cannot be right yet");
     };
-    assert_eq!(it.expander().lexer().interner().name(cs), b"setbox");
+    assert_eq!(it.expander().lexer().interner().name(cs), b"hyphenation");
 
     let lexer = it.expander().lexer();
     let cat = |c: u8| lexer.catcodes().get(c);
@@ -687,16 +688,55 @@ fn trip_reaches_the_setbox_wall() {
     }
 
     // Line 29's \show prints the mode primitive.  Line 30 prints the font
-    // line 23 selected, then the empty page's shrink and goal.
+    // line 23 selected, then the empty page's shrink and goal; line 60 adds
+    // its \message.
     assert_eq!(
         it.transcript(),
-        "\n> \\errorstopmode=\\errorstopmode.\n> \\trip .\n> 0.0pt.\n> 16383.99998pt.\n"
+        "\n> \\errorstopmode=\\errorstopmode.\n> \\trip .\n> 0.0pt.\n> 16383.99998pt.\n\
+         \\one \\csname on line 60"
     );
+
+    // Line 33 builds a vbox holding an hrule and \skip200 (10pt), then sets
+    // its width to -2pt; the rule's width is running, so the box is 0 wide
+    // before the assignment.  Its height is 0.4pt of rule plus 10pt of glue.
+    let box200 = it.expander().eqtb().box_register(200).expect("box 200");
+    let Node::VList(v) = box200 else {
+        panic!("line 33 should store a vbox in 200, got {box200:?}");
+    };
+    assert_eq!(v.dims.width, -131_072, "-2pt");
+    assert_eq!(v.dims.height, 681_574, "0.4pt + 10pt");
+    assert_eq!(v.dims.depth, 0);
+    assert_eq!(v.list.len(), 2);
+    match &v.list[0] {
+        Node::Rule(r) => {
+            assert!(is_running(r.dims.width), "an hrule has a running width");
+            assert_eq!(r.dims.height, 26_214, "0.4pt");
+        }
+        other => panic!("the vbox should start with a rule, got {other:?}"),
+    }
+    match &v.list[1] {
+        Node::Glue(g) => assert_eq!(g.width, 655_360, "\\skip200 is 10pt"),
+        other => panic!("the vbox should end with glue, got {other:?}"),
+    }
+
+    // Line 33 also sets box 100 to \hbox{A} in the font line 23 selected.
+    let box100 = it.expander().eqtb().box_register(100).expect("box 100");
+    let Node::HList(h) = box100 else {
+        panic!("line 33 should store an hbox in 100, got {box100:?}");
+    };
+    assert_eq!(h.dims.width, 131_072, "A is 2pt wide in the trip font");
+    match &h.list[0] {
+        Node::Glyph(g) => {
+            assert_eq!(g.font, trip);
+            assert_eq!(g.ch, u32::from(b'A'));
+        }
+        other => panic!("the hbox should hold one glyph, got {other:?}"),
+    }
 
     // Every diagnostic before the wall is one trip.tex asks for: two
     // out-of-range codes on line 26 and the zero a bare \countdef inserts on
     // line 29.  Nothing else reports, so the run agrees with TeX through
-    // line 32.
+    // line 71.
     let kinds: Vec<String> = it
         .diagnostics()
         .iter()
