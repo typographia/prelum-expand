@@ -10,8 +10,8 @@
 //! scan a definition, the interpreter decides when one happens.
 
 use crate::diag::{Diagnostic, DiagnosticKind};
-use crate::eqtb::{Code, Eqtb, IntPar, Macro, MacroId, Meaning, Primitive, Undo, REGISTERS};
-use crate::print::{print_int, print_scaled};
+use crate::eqtb::{Code, Eqtb, Glue, IntPar, Macro, MacroId, Meaning, Primitive, Undo, REGISTERS};
+use crate::print::{print_glue, print_int, print_scaled};
 use prelum_input::{Catcode, CatcodeTable, Cs, Lexer, Source, SourceSpan, Spanned, Token};
 
 /// Which of the three definition commands was read.
@@ -37,6 +37,8 @@ pub enum Value {
     Ident(Cs),
     /// A token list, from a token register.  Only `\\the` may produce one.
     Tokens(Vec<Spanned>),
+    /// A glue specification, from a glue register.
+    Glue(Glue),
 }
 
 /// The highest kind of quantity a scanner may return (`tex.web:8305`).
@@ -44,6 +46,7 @@ pub enum Value {
 enum Level {
     Int,
     Dimen,
+    Glue,
     Tok,
 }
 
@@ -54,6 +57,9 @@ enum Unit {
     Sp,
     /// A conversion ratio: so many scaled points per unit, as num/denom.
     Ratio(i64, i64),
+    /// `fil`, `fill` or `filll`: a unit of infinite stretch, with its order
+    /// (1, 2 or 3).  Only glue stretch and shrink may use it.
+    Fil(u8),
 }
 
 /// Which branch of a conditional we are in.
@@ -589,7 +595,7 @@ impl Expander {
             Token::Char(b'\'', Catcode::Other) => self.scan_radix(8, None)?,
             Token::Char(c, _) if c.is_ascii_digit() => self.scan_radix(10, Some((token, span)))?,
             _ => match self.internal_of(token, span, Level::Int) {
-                Some(Value::Int(v) | Value::Dimen(v)) => v,
+                Some(Value::Int(v) | Value::Dimen(v) | Value::Glue(Glue { width: v, .. })) => v,
                 // A font is not a number, and `internal_of` has already said so
                 // and put the token back; anything else is not an internal at
                 // all, so the token goes back and the number is missing.
@@ -696,12 +702,19 @@ impl Expander {
     }
 
     /// `scan_dimen` (`tex.web:8843`): a decimal number and a unit, or an
-    /// internal dimension.  mu, fil and true are not modelled: they need muglue
-    /// and the magnification ratio.
+    /// internal dimension.  A `fil` unit is only reachable through
+    /// `scan_dimen_order` with `infinity` set, and mu and true are not
+    /// modelled: they need muglue and the magnification ratio.
     pub fn scan_dimen(&mut self) -> i32 {
+        self.scan_dimen_order(false).0
+    }
+
+    /// The dimension and its order.  The order is non-zero only for a `fil`
+    /// unit, which only glue may use (`@<Scan for fil units@>`, tex.web:8930).
+    fn scan_dimen_order(&mut self, infinity: bool) -> (i32, u8) {
         let Some((mut token, mut span)) = self.next_expanded_nonspace() else {
             self.diag(DiagnosticKind::MissingNumber);
-            return 0;
+            return (0, 0);
         };
         let mut negative = false;
         while let Token::Char(b'-' | b'+', Catcode::Other) = token {
@@ -710,7 +723,7 @@ impl Expander {
             }
             let Some(next) = self.next_expanded_nonspace() else {
                 self.diag(DiagnosticKind::MissingNumber);
-                return 0;
+                return (0, 0);
             };
             token = next.0;
             span = next.1;
@@ -727,7 +740,8 @@ impl Expander {
         let mut f = 0i64;
         let mut cur_val;
         match self.internal_of(token, span, Level::Dimen) {
-            Some(Value::Dimen(v)) => return apply_sign(v, negative),
+            Some(Value::Dimen(v)) => return (apply_sign(v, negative), 0),
+            Some(Value::Glue(g)) => return (apply_sign(g.width, negative), 0),
             Some(Value::Int(v)) => {
                 cur_val = i64::from(v);
                 self.skip_optional_space();
@@ -760,26 +774,36 @@ impl Expander {
             }
         }
 
-        // Units.  pt needs no conversion, sp discards the fraction.
-        let v = match self.scan_unit() {
-            Unit::Sp => cur_val,
-            Unit::Ratio(num, denom) => {
-                let (q, r) = xn_over_d(cur_val, num, denom);
-                cur_val = q;
-                f = (num * f + UNITY * r) / denom;
-                cur_val += f / UNITY;
-                f %= UNITY;
-                cur_val * UNITY + f
+        // Units.  pt needs no conversion, sp discards the fraction, and fil
+        // is pt with an order.
+        let unit = self.scan_unit(infinity);
+        let mut order = 0u8;
+        let (num, denom) = match unit {
+            Unit::Sp => (1, 1),
+            Unit::Ratio(n, d) => (n, d),
+            Unit::Fil(o) => {
+                order = o;
+                (1, 1)
             }
+        };
+        let v = if matches!(unit, Unit::Sp) {
+            cur_val
+        } else {
+            let (q, r) = xn_over_d(cur_val, num, denom);
+            cur_val = q;
+            f = (num * f + UNITY * r) / denom;
+            cur_val += f / UNITY;
+            f %= UNITY;
+            cur_val * UNITY + f
         };
         // @<Scan an optional space@> after the units (tex.web:8864): the
         // space that ends `1pt` is not a token of the text.
         self.skip_optional_space();
         if v > i64::from(MAX_DIMEN) {
             self.diag(DiagnosticKind::DimensionTooLarge);
-            return apply_sign(MAX_DIMEN, negative);
+            return (apply_sign(MAX_DIMEN, negative), 0);
         }
-        apply_sign(v as i32, negative)
+        (apply_sign(v as i32, negative), order)
     }
 
     /// The digits after the decimal point (`tex.web:8896`), as a fraction in
@@ -803,7 +827,66 @@ impl Expander {
         round_decimals(&digits)
     }
 
-    /// The unit after a dimension (`tex.web:9013`).
+    /// `scan_glue` (tex.web:9074): a width, then an optional `plus` and
+    /// `minus`.  A glue register may stand for the whole value, and a sign
+    /// negates all three components.
+    pub fn scan_glue(&mut self) -> Glue {
+        let mut negative = false;
+        let mut signs: Vec<Spanned> = Vec::new();
+        let token = loop {
+            let Some((t, sp)) = self.next_expanded_nonspace() else {
+                self.diag(DiagnosticKind::MissingNumber);
+                return Glue::default();
+            };
+            match t {
+                Token::Char(b'-', Catcode::Other) => {
+                    negative = !negative;
+                    signs.push((t, sp));
+                }
+                Token::Char(b'+', Catcode::Other) => signs.push((t, sp)),
+                _ => break (t, sp),
+            }
+        };
+        if let (Token::Cs(cs), _) = token {
+            // A glue register stands for the whole value, stretch and shrink
+            // included, and a sign negates all three components
+            // (`tex.web:9083`).  Anything else is put back for scan_dimen.
+            let glue_internal = matches!(
+                self.eqtb.get(cs),
+                Meaning::Skip(_) | Meaning::Primitive(Primitive::Skip)
+            );
+            if glue_internal {
+                if let Some(Value::Glue(mut g)) = self.internal_of(token.0, token.1, Level::Glue) {
+                    if negative {
+                        g.width = -g.width;
+                        g.stretch = -g.stretch;
+                        g.shrink = -g.shrink;
+                    }
+                    return g;
+                }
+            }
+        }
+        // Not a register: put the sign and the value back for scan_dimen,
+        // which is where the width comes from.
+        signs.push(token);
+        self.push_back_all(signs);
+        let mut glue = Glue {
+            width: self.scan_dimen(),
+            ..Glue::default()
+        };
+        if self.scan_keyword(b"plus") {
+            let (v, order) = self.scan_dimen_order(true);
+            glue.stretch = v;
+            glue.stretch_order = order;
+        }
+        if self.scan_keyword(b"minus") {
+            let (v, order) = self.scan_dimen_order(true);
+            glue.shrink = v;
+            glue.shrink_order = order;
+        }
+        glue
+    }
+
     /// `@<Scan an optional space@>` (`tex.web:8746`): one space token after a
     /// number is not part of it.  TeX reads it with `get_x_token`, so a macro
     /// that expands to a space ends the number too.
@@ -815,7 +898,21 @@ impl Expander {
         }
     }
 
-    fn scan_unit(&mut self) -> Unit {
+    /// The unit after a dimension (`tex.web:9013`).
+    fn scan_unit(&mut self, infinity: bool) -> Unit {
+        // `@<Scan for fil units@>` (tex.web:8930): only glue stretch and
+        // shrink may be infinite, and a fourth `l` is clamped to `filll`.
+        if infinity && self.scan_keyword(b"fil") {
+            let mut order = 1u8;
+            while self.scan_keyword(b"l") {
+                if order == 3 {
+                    self.diag(DiagnosticKind::IllegalUnitFilll);
+                } else {
+                    order += 1;
+                }
+            }
+            return Unit::Fil(order);
+        }
         for (kw, ratio) in [
             (&b"pt"[..], (1, 1)),
             (&b"in"[..], (7227, 100)),
@@ -1178,6 +1275,17 @@ impl Expander {
             // stores 65, and `\the\a` prints it.
             Meaning::Char(c) => Value::Int(i32::from(c)),
             Meaning::MathChar(m) => Value::Int(i32::from(m)),
+            // A glue register is a glue value at the glue level, and its
+            // width at every lower level (`@<Convert cur_val to a lower
+            // level@>`, tex.web:8586).
+            Meaning::Skip(i) => {
+                let g = self.eqtb.skip(i);
+                match level {
+                    Level::Int => Value::Int(g.width),
+                    Level::Dimen => Value::Dimen(g.width),
+                    Level::Glue | Level::Tok => Value::Glue(g),
+                }
+            }
             Meaning::Toks(i) => {
                 if level != Level::Tok {
                     // A token list is not a number: TeX backs the token up and
@@ -1244,6 +1352,16 @@ impl Expander {
                 let i = self.scan_register();
                 Value::Tokens(self.eqtb.toks(i).to_vec())
             }
+            // `@<Fetch a register@>` (tex.web:8540) for `\skip<n>`.
+            Primitive::Skip => {
+                let i = self.scan_register();
+                let g = self.eqtb.skip(i);
+                match level {
+                    Level::Int => Value::Int(g.width),
+                    Level::Dimen => Value::Dimen(g.width),
+                    Level::Glue | Level::Tok => Value::Glue(g),
+                }
+            }
             Primitive::Lccode => self.code_value(Code::Lower),
             Primitive::Uccode => self.code_value(Code::Upper),
             Primitive::Sfcode => self.code_value(Code::SpaceFactor),
@@ -1299,6 +1417,7 @@ impl Expander {
             // A token register's contents are inserted as they are: no
             // expansion here, because the main loop will read them next.
             Some(Value::Tokens(list)) => self.push_back_all(list),
+            Some(Value::Glue(g)) => self.push_string(&print_glue(&g), span),
             None => {}
         }
     }

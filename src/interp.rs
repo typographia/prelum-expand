@@ -172,6 +172,11 @@ impl Interpreter {
                 self.do_toks_assign(i);
                 true
             }
+            // A glue register used as a command is an assignment too.
+            Meaning::Skip(i) => {
+                self.do_skip_assign(i);
+                true
+            }
             Meaning::Primitive(p) => self.primitive(p),
             // A macro never arrives here: the expander performs it.
             Meaning::Undefined | Meaning::Macro(_) => false,
@@ -188,6 +193,8 @@ impl Interpreter {
             Primitive::Mathchardef => self.do_mathchardef(),
             Primitive::Toks => self.do_toks(),
             Primitive::Toksdef => self.do_toksdef(),
+            Primitive::Skip => self.do_skip(),
+            Primitive::Skipdef => self.do_skipdef(),
             Primitive::Fontdimen => self.do_fontdimen(),
             Primitive::Lccode => self.do_code(Code::Lower),
             Primitive::Uccode => self.do_code(Code::Upper),
@@ -406,6 +413,31 @@ impl Interpreter {
         self.ex.eqtb_mut().set(cs, Meaning::MathChar(value), global);
     }
 
+    /// The primitive `\skip<n>`.
+    fn do_skip(&mut self) {
+        let i = self.ex.scan_register();
+        self.do_skip_assign(i);
+    }
+
+    /// Assign one glue register.
+    fn do_skip_assign(&mut self, i: u16) {
+        self.maybe_equals();
+        let g = self.ex.scan_glue();
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set_skip(i, g, global);
+    }
+
+    /// `\skipdef\cs<n>`: give `\cs` the meaning of `\skip<n>`.
+    fn do_skipdef(&mut self) {
+        let Some(cs) = self.ex.scan_cs() else {
+            return;
+        };
+        self.maybe_equals();
+        let i = self.ex.scan_register();
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set(cs, Meaning::Skip(i), global);
+    }
+
     /// The primitive \toks<n>: assign a token register.
     fn do_toks(&mut self) {
         let i = self.ex.scan_register();
@@ -572,6 +604,7 @@ impl Interpreter {
             }
             Some(Value::Ident(cs)) => print::print_cs(self.ex.lexer(), cs),
             Some(Value::Tokens(list)) => print::show_tokens(self.ex.lexer(), &list),
+            Some(Value::Glue(g)) => print::print_glue(&g),
             None => String::new(),
         };
         self.write_line(&format!("> {text}."));

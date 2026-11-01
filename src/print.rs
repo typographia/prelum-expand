@@ -7,7 +7,7 @@
 //! Everything here returns a `String` rather than writing to a file: the only
 //! consumer is the transcript, and a `String` is what a test can compare.
 
-use crate::eqtb::{Eqtb, Meaning};
+use crate::eqtb::{Eqtb, Glue, Meaning};
 use prelum_input::{Catcode, Cs, Lexer, Spanned, Token};
 
 /// 2^16 scaled points per point (`unity`, `tex.web:2177`).
@@ -59,6 +59,39 @@ pub fn print_scaled(s: i32) -> String {
 #[must_use]
 pub fn print_hex(v: u32) -> String {
     format!("{v:X}")
+}
+
+/// A glue component with its unit: `pt` for order 0, and `fil`, `fill` or
+/// `filll` for the rest (`print_glue`, tex.web:2293).
+fn print_glue_component(d: i32, order: u8) -> String {
+    let mut s = print_scaled(d);
+    if order == 0 {
+        s.push_str("pt");
+    } else {
+        s.push_str("fi");
+        for _ in 0..order {
+            s.push('l');
+        }
+    }
+    s
+}
+
+/// The printed form of a glue specification, the way `the_toks` builds it
+/// (tex.web:9195): the width, then `plus` and `minus` only when they are
+/// non-zero, so `10pt plus 0pt` prints as `10.0pt`.
+#[must_use]
+pub fn print_glue(g: &Glue) -> String {
+    let mut s = print_scaled(g.width);
+    s.push_str("pt");
+    if g.stretch != 0 {
+        s.push_str(" plus ");
+        s.push_str(&print_glue_component(g.stretch, g.stretch_order));
+    }
+    if g.shrink != 0 {
+        s.push_str(" minus ");
+        s.push_str(&print_glue_component(g.shrink, g.shrink_order));
+    }
+    s
 }
 
 /// `sprint_cs` (`tex.web:5623`): a control sequence's name, with a backslash
@@ -159,6 +192,8 @@ pub fn meaning(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
         // `print_cmd_chr` prints a token register as `\toks<n>`
         // (`tex.web:6355`), whatever the list holds.
         Meaning::Toks(i) => format!("\\toks{i}"),
+        // A glue register alias prints like a count alias: `\skip3`.
+        Meaning::Skip(i) => format!("\\skip{i}"),
         Meaning::Font(f) => {
             let name = String::from_utf8_lossy(&eqtb.font(f).name).into_owned();
             format!("select font {name}")

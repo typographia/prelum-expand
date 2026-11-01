@@ -39,6 +39,8 @@ pub enum Meaning {
     /// lives in the register file, not in the meaning, so two aliases of one
     /// register see the same list.
     Toks(u16),
+    /// `skipdef`\c=3: a glue register with a fixed index.
+    Skip(u16),
 }
 
 /// A primitive.
@@ -77,6 +79,8 @@ pub enum Primitive {
     Mathchardef,
     Toks,
     Toksdef,
+    Skip,
+    Skipdef,
     Fontdimen,
     Lccode,
     Uccode,
@@ -132,6 +136,8 @@ impl Primitive {
         Self::Mathchardef,
         Self::Toks,
         Self::Toksdef,
+        Self::Skip,
+        Self::Skipdef,
         Self::Fontdimen,
         Self::Lccode,
         Self::Uccode,
@@ -185,6 +191,8 @@ impl Primitive {
             Self::Mathchardef => b"mathchardef",
             Self::Toks => b"toks",
             Self::Toksdef => b"toksdef",
+            Self::Skip => b"skip",
+            Self::Skipdef => b"skipdef",
             Self::Fontdimen => b"fontdimen",
             Self::Lccode => b"lccode",
             Self::Uccode => b"uccode",
@@ -369,6 +377,7 @@ enum Save {
     IntPar(IntPar, i32),
     Code(Code, u8, i32),
     Toks(u16, Vec<Spanned>),
+    Skip(u16, Glue),
 }
 
 /// How many registers of each kind exist (`tex.web:4091`).
@@ -408,6 +417,18 @@ impl Font {
     }
 }
 
+/// A glue specification: a width, and the stretch and shrink that a line
+/// breaker may use.  TeX stores the two in scaled points plus an order, so
+/// `5fil` is 5pt of stretch with order 1 (tex.web:9064).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Glue {
+    pub width: i32,
+    pub stretch: i32,
+    pub stretch_order: u8,
+    pub shrink: i32,
+    pub shrink_order: u8,
+}
+
 /// The meanings, the save stack, and the macro arena.
 pub struct Eqtb {
     meanings: Vec<Meaning>,
@@ -419,6 +440,7 @@ pub struct Eqtb {
     int_pars: [i32; INT_PARS],
     codes: [[i32; 256]; CODES],
     toks: Vec<Vec<Spanned>>,
+    skips: Vec<Glue>,
     fonts: Vec<Font>,
 }
 
@@ -474,6 +496,7 @@ impl Eqtb {
             // 256 token registers, all undefined: an undefined list and an
             // empty one read the same, which is why one Vec is enough.
             toks: vec![Vec::new(); REGISTERS],
+            skips: vec![Glue::default(); REGISTERS],
             // Font 0 is the null font, which exists before any \font runs.
             fonts: vec![Font::null()],
         }
@@ -576,6 +599,26 @@ impl Eqtb {
         self.toks[slot] = value;
     }
 
+    /// The value of a glue register.
+    ///
+    /// # Panics
+    ///
+    /// Only if `i` is out of range, which `scan_register` prevents.
+    #[must_use]
+    pub fn skip(&self, i: u16) -> Glue {
+        self.skips[usize::from(i)]
+    }
+
+    /// Assign a glue register, saving the old value unless the assignment is
+    /// global.
+    pub fn set_skip(&mut self, i: u16, value: Glue, global: bool) {
+        let slot = usize::from(i);
+        if !global {
+            self.save.push(Save::Skip(i, self.skips[slot]));
+        }
+        self.skips[slot] = value;
+    }
+
     /// The value of an integer parameter.
     ///
     /// # Panics
@@ -642,6 +685,7 @@ impl Eqtb {
                 Save::IntPar(p, old) => self.int_pars[p.index()] = old,
                 Save::Code(kind, ch, old) => self.codes[kind.index()][usize::from(ch)] = old,
                 Save::Toks(i, old) => self.toks[usize::from(i)] = old,
+                Save::Skip(i, old) => self.skips[usize::from(i)] = old,
             }
         }
         Some(undos)

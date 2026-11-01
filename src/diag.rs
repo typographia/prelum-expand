@@ -54,6 +54,8 @@ pub enum DiagnosticKind {
     DimensionTooLarge,
     /// A dimension with a unit this engine does not know.
     IllegalUnit,
+    /// A `fil` with more than three `l`s: TeX clamps it to `filll`.
+    IllegalUnitFilll,
     /// `\\fontdimen` at zero or beyond a font's parameter count.
     FontDimenOutOfRange { name: String, params: usize },
     /// A font identifier was required and the next token was not one.
@@ -104,6 +106,9 @@ impl std::fmt::Display for DiagnosticKind {
             Self::BadCharacterCode(n) => write!(f, "Bad character code ({n})"),
             Self::DimensionTooLarge => write!(f, "Dimension too large"),
             Self::IllegalUnit => write!(f, "Illegal unit of measure (pt inserted)"),
+            Self::IllegalUnitFilll => {
+                write!(f, "Illegal unit of measure (replaced by filll)")
+            }
             Self::FontDimenOutOfRange { name, params } => {
                 write!(f, "Font \\{name} has only {params} fontdimen parameters")
             }
