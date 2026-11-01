@@ -319,8 +319,14 @@ impl Interpreter {
                 true
             }
             Meaning::Primitive(p) => self.primitive(p),
-            // A macro never arrives here: the expander performs it.
-            Meaning::Undefined | Meaning::Macro(_) => false,
+            // A macro arrives here only through `\noexpand`, which hands the
+            // call to the main loop unexpanded (tex.web:7510).  Everything
+            // else is performed by the expander.
+            Meaning::Macro(id) => {
+                self.ex.call_macro(id);
+                true
+            }
+            Meaning::Undefined => false,
         }
     }
 
@@ -383,6 +389,7 @@ impl Interpreter {
             // The expandable primitives are consumed by `next_expanded`, and a
             // \let alias of one is expandable too, so these cannot arrive.
             Primitive::Expandafter
+            | Primitive::Noexpand
             | Primitive::Csname
             | Primitive::The
             | Primitive::Number

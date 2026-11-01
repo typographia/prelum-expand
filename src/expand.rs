@@ -111,6 +111,12 @@ pub struct Expander {
     budget: u32,
     /// The conditionals that are open, innermost last.
     cond: Vec<Cond>,
+    /// Set by `\noexpand`: the next token read through `next_expanded` is
+    /// returned without expanding, and the flag is cleared.  TeX instead
+    /// inserts a `\notexpanded:` marker into the input (`tex.web:7718`),
+    /// which every `get_next` consumes; `next_token` and `next_spanned`
+    /// clear the flag for the same reason.
+    no_expand: bool,
 }
 
 /// How many expansions one token may cost before we give up.
@@ -164,6 +170,7 @@ impl Expander {
             radix: 10,
             budget: EXPANSION_BUDGET,
             cond: Vec::new(),
+            no_expand: false,
         }
     }
 
@@ -208,8 +215,11 @@ impl Expander {
         self.endcsname
     }
 
-    /// The next token, unexpanded.
+    /// The next token, unexpanded.  A `\noexpand` that is waiting is
+    /// consumed here too: `get_token` reads the marker and returns the token
+    /// that follows it.
     pub fn next_token(&mut self) -> Option<Token> {
+        self.no_expand = false;
         self.lexer.next_token()
     }
 
@@ -218,12 +228,19 @@ impl Expander {
     pub fn next_expanded(&mut self) -> Option<Token> {
         loop {
             let token = self.lexer.next_token()?;
+            // `\noexpand` marks exactly one token (`tex.web:7510`).
+            if std::mem::take(&mut self.no_expand) {
+                return Some(token);
+            }
             let Token::Cs(cs) = token else {
                 return Some(token);
             };
             match self.eqtb.get(cs) {
                 Meaning::Macro(id) => self.call(id),
                 Meaning::Primitive(Primitive::Expandafter) => self.expandafter(),
+                // `no_expand` sets the flag; the loop then reads the next
+                // token and returns it unexpanded.
+                Meaning::Primitive(Primitive::Noexpand) => self.no_expand = true,
                 Meaning::Primitive(Primitive::Csname) => self.csname(),
                 Meaning::Primitive(Primitive::The) => self.ins_the_toks(),
                 Meaning::Primitive(Primitive::Number) => self.number(),
@@ -258,6 +275,7 @@ impl Expander {
 
     /// The next token with its span.
     pub fn next_spanned(&mut self) -> Option<Spanned> {
+        self.no_expand = false;
         let token = self.lexer.next_token()?;
         Some((token, self.lexer.span()))
     }
@@ -318,6 +336,15 @@ impl Expander {
     // ------------------------------------------------------------
     // Expansion
     // ------------------------------------------------------------
+
+    /// Perform a macro call from outside the expansion loop.
+    ///
+    /// `\noexpand` can hand a macro token to the main loop, where TeX's
+    /// `main_control` performs it too: the marker only stops the *expansion*
+    /// of a scan, not the execution of a command.
+    pub fn call_macro(&mut self, id: MacroId) {
+        self.call(id);
+    }
 
     fn call(&mut self, id: MacroId) {
         let param_text = self.eqtb.macro_(id).param_text.clone();

@@ -66,6 +66,7 @@ pub enum Meaning {
 pub enum Primitive {
     // Expansion: acted on by `Expander::next_expanded`.
     Expandafter,
+    Noexpand,
     Csname,
     The,
     Number,
@@ -136,6 +137,7 @@ impl Primitive {
     /// Every primitive this engine binds, in the order it binds them.
     pub const ALL: &'static [Self] = &[
         Self::Expandafter,
+        Self::Noexpand,
         Self::Csname,
         Self::The,
         Self::Number,
@@ -199,6 +201,7 @@ impl Primitive {
     pub const fn name(self) -> &'static [u8] {
         match self {
             Self::Expandafter => b"expandafter",
+            Self::Noexpand => b"noexpand",
             Self::Csname => b"csname",
             Self::The => b"the",
             Self::Number => b"number",
