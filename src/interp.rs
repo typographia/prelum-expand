@@ -177,6 +177,12 @@ impl Interpreter {
             // A character made by \chardef or \mathchardef appends itself to
             // the current list, and there are no lists yet.
             Meaning::Char(_) | Meaning::MathChar(_) => true,
+            // A token register used as a command is an assignment, never a
+            // value: \the\toks0 is the way to read one.
+            Meaning::Toks(i) => {
+                self.do_toks_assign(i);
+                true
+            }
             Meaning::Primitive(p) => self.primitive(p),
             // A macro never arrives here: the expander performs it.
             Meaning::Undefined | Meaning::Macro(_) => false,
@@ -191,6 +197,8 @@ impl Interpreter {
             Primitive::Dimendef => self.do_dimendef(),
             Primitive::Chardef => self.do_chardef(),
             Primitive::Mathchardef => self.do_mathchardef(),
+            Primitive::Toks => self.do_toks(),
+            Primitive::Toksdef => self.do_toksdef(),
             Primitive::Fontdimen => self.do_fontdimen(),
             Primitive::Lccode => self.do_code(Code::Lower),
             Primitive::Uccode => self.do_code(Code::Upper),
@@ -523,6 +531,68 @@ impl Interpreter {
         self.ex.eqtb_mut().set(cs, Meaning::MathChar(value), global);
     }
 
+    /// The primitive \toks<n>: assign a token register.
+    fn do_toks(&mut self) {
+        let i = self.ex.scan_register();
+        self.do_toks_assign(i);
+    }
+
+    /// Assign one token register (the \toks_register case of
+    /// @<Assignments@>, tex.web:22945).  The right-hand side is either a
+    /// braced token list or another token register; anything else is a
+    /// missing brace.
+    fn do_toks_assign(&mut self, i: u16) {
+        self.maybe_equals();
+        // @<Get the next non-blank non-relax non-call token@> (tex.web:22950):
+        // spaces and \relax are skipped, and nothing is expanded.
+        let (token, span) = loop {
+            let Some((t, sp)) = self.ex.next_nonspace() else {
+                self.diag(DiagnosticKind::MissingLeftBrace);
+                return;
+            };
+            if let Token::Cs(cs) = t {
+                if self.ex.eqtb().get(cs) == Meaning::Relax {
+                    continue;
+                }
+            }
+            break (t, sp);
+        };
+        let value = match token {
+            Token::Char(_, Catcode::BeginGroup) => {
+                self.ex.push_back((token, span));
+                self.ex.scan_tokens(false)
+            }
+            Token::Cs(cs) => match self.ex.eqtb().get(cs) {
+                Meaning::Toks(j) => self.ex.eqtb().toks(j).to_vec(),
+                Meaning::Primitive(Primitive::Toks) => {
+                    let j = self.ex.scan_register();
+                    self.ex.eqtb().toks(j).to_vec()
+                }
+                _ => {
+                    self.ex.push_back((token, span));
+                    self.ex.scan_tokens(false)
+                }
+            },
+            _ => {
+                self.ex.push_back((token, span));
+                self.ex.scan_tokens(false)
+            }
+        };
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set_toks(i, value, global);
+    }
+
+    /// \toksdef\cs<n>: give \cs the meaning of \toks<n>.
+    fn do_toksdef(&mut self) {
+        let Some(cs) = self.ex.scan_cs() else {
+            return;
+        };
+        self.maybe_equals();
+        let i = self.ex.scan_register();
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set(cs, Meaning::Toks(i), global);
+    }
+
     /// \lccode, \uccode, \sfcode, \mathcode and \delcode (\def_code\,
     /// tex.web:23044).  Each table has its own range; an illegal value is
     /// reported and 0 is stored instead.
@@ -626,6 +696,7 @@ impl Interpreter {
                 s
             }
             Some(Value::Ident(cs)) => print::print_cs(self.ex.lexer(), cs),
+            Some(Value::Tokens(list)) => print::show_tokens(self.ex.lexer(), &list),
             None => String::new(),
         };
         self.write_line(&format!("> {text}."));

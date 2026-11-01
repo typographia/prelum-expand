@@ -18,6 +18,8 @@ pub enum DiagnosticKind {
     IllegalParameter,
     /// A definition or group ended at end of input.
     MissingBrace,
+    /// A token list was expected and the next token was not `{`.
+    MissingLeftBrace,
     /// `\csname` ran to the end of the input without `\endcsname`.
     MissingEndCsname,
     /// A token that cannot be a control-sequence name where one is required.
@@ -86,6 +88,7 @@ impl std::fmt::Display for DiagnosticKind {
             Self::ParagraphEnded => write!(f, "Paragraph ended before the argument was complete"),
             Self::IllegalParameter => write!(f, "Illegal parameter number in definition"),
             Self::MissingBrace => write!(f, "File ended while scanning a definition"),
+            Self::MissingLeftBrace => write!(f, "Missing {{ inserted"),
             Self::MissingEndCsname => write!(f, "Missing \\endcsname inserted"),
             Self::NotACommand => write!(f, "Missing control sequence inserted"),
             Self::ExtraBrace => write!(f, "Extra }}"),

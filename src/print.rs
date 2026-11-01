@@ -156,6 +156,9 @@ pub fn meaning(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
         // distinguishable in the transcript.
         Meaning::Char(c) => format!("\\char\"{}", print_hex(u32::from(c))),
         Meaning::MathChar(m) => format!("\\mathchar\"{}", print_hex(u32::from(m))),
+        // `print_cmd_chr` prints a token register as `\toks<n>`
+        // (`tex.web:6355`), whatever the list holds.
+        Meaning::Toks(i) => format!("\\toks{i}"),
         Meaning::Font(f) => {
             let name = String::from_utf8_lossy(&eqtb.font(f).name).into_owned();
             format!("select font {name}")

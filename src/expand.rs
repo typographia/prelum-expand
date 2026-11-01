@@ -27,7 +27,7 @@ pub enum DefKind {
 
 /// What an internal quantity turned out to be: the `cur_val`/`cur_val_level`
 /// pair of `tex.web:8296`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Value {
     /// An integer: a count, `\\catcode`, `\\badness`, ...
     Int(i32),
@@ -35,6 +35,8 @@ pub enum Value {
     Dimen(i32),
     /// A font identifier.  Only `\\the` may produce one.
     Ident(Cs),
+    /// A token list, from a token register.  Only `\\the` may produce one.
+    Tokens(Vec<Spanned>),
 }
 
 /// The highest kind of quantity a scanner may return (`tex.web:8305`).
@@ -559,7 +561,7 @@ impl Expander {
                 // A font is not a number, and `internal_of` has already said so
                 // and put the token back; anything else is not an internal at
                 // all, so the token goes back and the number is missing.
-                Some(Value::Ident(_)) => return None,
+                Some(Value::Ident(_) | Value::Tokens(_)) => return None,
                 None => {
                     self.push_back((token, span));
                     self.diag_at(DiagnosticKind::MissingNumber, span);
@@ -702,7 +704,7 @@ impl Expander {
                 cur_val = i64::from(v);
                 self.skip_optional_space();
             }
-            Some(Value::Ident(_)) | None => {
+            Some(Value::Ident(_) | Value::Tokens(_)) | None => {
                 // The integer part, then an optional fraction.  A leading
                 // point means zero, because `,` is a decimal point too
                 // (`continental_point_token`, `tex.web:8689`): `,5pt` is 0.5pt.
@@ -954,6 +956,21 @@ impl Expander {
             // stores 65, and `\the\a` prints it.
             Meaning::Char(c) => Value::Int(i32::from(c)),
             Meaning::MathChar(m) => Value::Int(i32::from(m)),
+            Meaning::Toks(i) => {
+                if level != Level::Tok {
+                    // A token list is not a number: TeX backs the token up and
+                    // reports, as it does for a font (`tex.web:8366`).
+                    self.push_back((token, span));
+                    self.diag_at(DiagnosticKind::MissingNumber, span);
+                    return Some(Value::Int(0));
+                }
+                Value::Tokens(self.eqtb.toks(i).to_vec())
+            }
+            Meaning::Primitive(Primitive::Toks) if level != Level::Tok => {
+                self.push_back((token, span));
+                self.diag_at(DiagnosticKind::MissingNumber, span);
+                return Some(Value::Int(0));
+            }
             Meaning::Primitive(p) => self.primitive_value(p, level)?,
             Meaning::Undefined | Meaning::Relax | Meaning::Macro(_) => return None,
         };
@@ -997,6 +1014,13 @@ impl Expander {
                 } else {
                     Value::Dimen(v)
                 }
+            }
+            // `@<Fetch a token list or font identifier, provided that
+            // level=tok_val@>` (`tex.web:8397`): the register number is
+            // scanned, and the list is copied out.
+            Primitive::Toks => {
+                let i = self.scan_register();
+                Value::Tokens(self.eqtb.toks(i).to_vec())
             }
             Primitive::Lccode => self.code_value(Code::Lower),
             Primitive::Uccode => self.code_value(Code::Upper),
@@ -1050,6 +1074,9 @@ impl Expander {
             // The printed form of a font identifier is the identifier itself:
             // put it back, and the main loop selects the font.
             Some(Value::Ident(cs)) => self.push_back((Token::Cs(cs), span)),
+            // A token register's contents are inserted as they are: no
+            // expansion here, because the main loop will read them next.
+            Some(Value::Tokens(list)) => self.push_back_all(list),
             None => {}
         }
     }
@@ -1091,8 +1118,12 @@ impl Expander {
             return Vec::new();
         };
         if !matches!(first.0, Token::Char(_, Catcode::BeginGroup)) {
-            // `scan_toks` wants a brace; TeX inserts one and takes the single
-            // token.  Taking the token is the observable part.
+            // `scan_toks` wants a brace; TeX reports one missing, inserts it,
+            // and scans on to the matching `}`.  Scanning on swallows the rest
+            // of the input after a stray `\\toks0=x`, so this takes the one
+            // token and reports instead — the same diagnosis, one token
+            // instead of a whole file.
+            self.diag_at(DiagnosticKind::MissingLeftBrace, first.1);
             return vec![first];
         }
         let mut out = Vec::new();

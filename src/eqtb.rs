@@ -35,6 +35,10 @@ pub enum Meaning {
     /// `\mathchardef\a="2A`: a math character, class, family and character
     /// packed into fifteen bits.
     MathChar(u16),
+    /// `\toksdef\t=3`: a token register with a fixed index.  The list itself
+    /// lives in the register file, not in the meaning, so two aliases of one
+    /// register see the same list.
+    Toks(u16),
 }
 
 /// A primitive.
@@ -71,6 +75,8 @@ pub enum Primitive {
     Dimendef,
     Chardef,
     Mathchardef,
+    Toks,
+    Toksdef,
     Fontdimen,
     Lccode,
     Uccode,
@@ -123,6 +129,8 @@ impl Primitive {
         Self::Dimendef,
         Self::Chardef,
         Self::Mathchardef,
+        Self::Toks,
+        Self::Toksdef,
         Self::Fontdimen,
         Self::Lccode,
         Self::Uccode,
@@ -173,6 +181,8 @@ impl Primitive {
             Self::Dimendef => b"dimendef",
             Self::Chardef => b"chardef",
             Self::Mathchardef => b"mathchardef",
+            Self::Toks => b"toks",
+            Self::Toksdef => b"toksdef",
             Self::Fontdimen => b"fontdimen",
             Self::Lccode => b"lccode",
             Self::Uccode => b"uccode",
@@ -346,7 +356,7 @@ impl IntPar {
 pub const INT_PARS: usize = 3;
 
 /// One entry on the save stack.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 enum Save {
     Meaning(Cs, Meaning),
     Catcode(u8, Catcode),
@@ -355,6 +365,7 @@ enum Save {
     Dimen(u16, i32),
     IntPar(IntPar, i32),
     Code(Code, u8, i32),
+    Toks(u16, Vec<Spanned>),
 }
 
 /// How many registers of each kind exist (`tex.web:4091`).
@@ -404,6 +415,7 @@ pub struct Eqtb {
     dimens: [i32; REGISTERS],
     int_pars: [i32; INT_PARS],
     codes: [[i32; 256]; CODES],
+    toks: Vec<Vec<Spanned>>,
     fonts: Vec<Font>,
 }
 
@@ -456,6 +468,9 @@ impl Eqtb {
             dimens: [0; REGISTERS],
             int_pars: [0; INT_PARS],
             codes: initial_codes(),
+            // 256 token registers, all undefined: an undefined list and an
+            // empty one read the same, which is why one Vec is enough.
+            toks: vec![Vec::new(); REGISTERS],
             // Font 0 is the null font, which exists before any \font runs.
             fonts: vec![Font::null()],
         }
@@ -537,6 +552,27 @@ impl Eqtb {
         self.dimens[slot] = value;
     }
 
+    /// The contents of a token register, as a token list.
+    ///
+    /// # Panics
+    ///
+    /// Only if `i` is out of range, which `scan_register` prevents.
+    #[must_use]
+    pub fn toks(&self, i: u16) -> &[Spanned] {
+        &self.toks[usize::from(i)]
+    }
+
+    /// Assign a token register, saving the old list unless the assignment is
+    /// global.
+    pub fn set_toks(&mut self, i: u16, value: Vec<Spanned>, global: bool) {
+        let slot = usize::from(i);
+        if !global {
+            self.save
+                .push(Save::Toks(i, std::mem::take(&mut self.toks[slot])));
+        }
+        self.toks[slot] = value;
+    }
+
     /// The value of an integer parameter.
     ///
     /// # Panics
@@ -602,6 +638,7 @@ impl Eqtb {
                 Save::Dimen(i, old) => self.dimens[usize::from(i)] = old,
                 Save::IntPar(p, old) => self.int_pars[p.index()] = old,
                 Save::Code(kind, ch, old) => self.codes[kind.index()][usize::from(ch)] = old,
+                Save::Toks(i, old) => self.toks[usize::from(i)] = old,
             }
         }
         Some(undos)
