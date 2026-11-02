@@ -390,6 +390,16 @@ pub struct Interpreter {
     end_u_template_cs: Cs,
 }
 
+/// The metrics the paragraph builder reads when a hyphen falls inside a
+/// ligature and the word has to be set again.
+struct FontMetrics<'a>(&'a Eqtb);
+
+impl prelum_par::FontMetrics for FontMetrics<'_> {
+    fn tfm(&self, font: u16) -> Option<&prelum_font_tfm::Tfm> {
+        self.0.font(font).metrics.as_ref()
+    }
+}
+
 impl Interpreter {
     #[must_use]
     pub fn new(catcodes: CatcodeTable) -> Self {
@@ -1599,6 +1609,7 @@ impl Interpreter {
         for k in 0..=255u8 {
             lccode[usize::from(k)] = self.ex.eqtb().code(Code::Lower, k) as u8;
         }
+        let metrics = FontMetrics(self.ex.eqtb());
         let hyphenator = self.hyphen_glyph().map(|hyphen| prelum_par::Hyphenator {
             table: &self.hyphen,
             lccode: &lccode,
@@ -1606,6 +1617,7 @@ impl Interpreter {
             left: norm_min(self.ex.eqtb().int_par(IntPar::LeftHyphenMin)),
             right: norm_min(self.ex.eqtb().int_par(IntPar::RightHyphenMin)),
             hyphen,
+            metrics: Some(&metrics),
         });
         let lines = prelum_par::break_lines(&list, &params, hyphenator.as_ref());
 
