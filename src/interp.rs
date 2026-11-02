@@ -413,6 +413,9 @@ pub struct Interpreter {
     sink: Option<Box<dyn FileSink>>,
     /// `\immediate` was seen: the next command is not deferred.
     immediate: bool,
+    /// The shift a `\moveleft`, `\moveright`, `\raise` or `\lower`
+    /// asked for, waiting for the next box (tex.web:21035).
+    shift: i32,
     /// The open alignments, innermost last (tex.web:15306).
     aligns: Vec<align::Alignment>,
     /// `\endtemplate` and the end of a `u` template, interned once.
@@ -461,6 +464,7 @@ impl Interpreter {
             streams: Default::default(),
             sink: None,
             immediate: false,
+            shift: 0,
             levels: vec![Level {
                 mode: Mode::Vertical,
                 list: Vec::new(),
@@ -910,6 +914,10 @@ impl Interpreter {
                     true,
                 );
             }
+            Primitive::Moveleft => self.do_shift("moveleft", -1, true),
+            Primitive::Moveright => self.do_shift("moveright", 1, true),
+            Primitive::Raise => self.do_shift("raise", -1, false),
+            Primitive::Lower => self.do_shift("lower", 1, false),
             Primitive::Wd => self.do_box_dimen(BoxDim::Width),
             Primitive::Ht => self.do_box_dimen(BoxDim::Height),
             Primitive::Dp => self.do_box_dimen(BoxDim::Depth),
@@ -1211,14 +1219,18 @@ impl Interpreter {
     }
 
     /// Put a finished box where its context asked for it.
-    fn box_end(&mut self, target: BoxTarget, node: Node) {
+    fn box_end(&mut self, target: BoxTarget, mut node: Node) {
         match target {
             // On a vertical list a box takes the interline glue box_end asks
             // for with append_to_vlist (tex.web:20889).
             BoxTarget::Append { .. } if !self.mode().is_horizontal() => {
+                self.apply_shift(&mut node);
                 self.append_to_vlist(node);
             }
-            BoxTarget::Append { .. } => self.push_node(node),
+            BoxTarget::Append { .. } => {
+                self.apply_shift(&mut node);
+                self.push_node(node);
+            }
             BoxTarget::Register { index, global, .. } => {
                 self.ex
                     .eqtb_mut()
@@ -1229,11 +1241,43 @@ impl Interpreter {
             // the one other node that reaches here, and it has no list that
             // could become one.
             BoxTarget::Ship { .. } => {
+                self.apply_shift(&mut node);
                 if matches!(node, Node::HList(_) | Node::VList(_)) {
                     self.pages.push(node);
                     self.ex.eqtb_mut().set_int_par(IntPar::DeadCycles, 0, true);
                 }
             }
+        }
+    }
+
+    /// `\moveleft`, `\moveright`, `\raise` and `\lower`
+    /// (tex.web:21035): a dimension the next box is shifted by when it joins
+    /// the list.  The two pairs belong to different modes, and the sign is the
+    /// direction the box moves.
+    fn do_shift(&mut self, name: &'static str, sign: i32, vertical: bool) {
+        let dimension = self.ex.scan_dimen();
+        let vertical_mode = matches!(self.mode(), Mode::Vertical | Mode::InternalVertical);
+        if vertical && !vertical_mode {
+            self.diag(DiagnosticKind::CantUseInHorizontalMode { name });
+            return;
+        }
+        if !vertical && vertical_mode {
+            self.diag(DiagnosticKind::CantUseInVerticalMode { name });
+            return;
+        }
+        self.shift = dimension.saturating_mul(sign);
+    }
+
+    /// Give a box the shift the last shift command asked for, and forget it.
+    fn apply_shift(&mut self, node: &mut Node) {
+        let shift = std::mem::take(&mut self.shift);
+        if shift == 0 {
+            return;
+        }
+        match node {
+            Node::HList(b) => b.shift = b.shift.saturating_add(shift),
+            Node::VList(b) => b.shift = b.shift.saturating_add(shift),
+            _ => {}
         }
     }
 
