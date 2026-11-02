@@ -1,0 +1,176 @@
+//! The node-list printer: \showbox and \showlists.
+//!
+//! Test names follow the obligations in spec/showbox.allium.
+
+use prelum_expand::{FontSource, Interpreter};
+use prelum_input::{BytesSource, CatcodeTable};
+
+struct Cmr10;
+
+impl FontSource for Cmr10 {
+    fn read(&mut self, name: &[u8]) -> Option<Vec<u8>> {
+        if name != b"cmr10" {
+            return None;
+        }
+        std::fs::read(tfm_path()).ok()
+    }
+}
+
+fn tfm_path() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../refs/engines/texlive-source/texk/dvipdfm-x/tests/cmr10.tfm")
+}
+
+/// Run with cmr10 selected as \a and return what was printed.
+fn show(src: &str) -> Option<String> {
+    if !tfm_path().exists() {
+        return None;
+    }
+    let mut it = Interpreter::new(CatcodeTable::plain());
+    it.set_font_source(Box::new(Cmr10));
+    let text = format!(
+        r"\font\a=cmr10 \a \baselineskip=12pt \showboxdepth=9999 \showboxbreadth=9999 {src}"
+    );
+    it.push_source(Box::new(BytesSource::new("test", text.into_bytes())));
+    it.run();
+    Some(it.take_transcript())
+}
+
+/// The lines of the transcript, without the trailing empty one.
+fn lines(text: &str) -> Vec<&str> {
+    text.trim_end_matches('\n').split('\n').collect()
+}
+
+#[test]
+fn rule_success_a_box_is_printed_with_its_dimensions() {
+    // \hbox(h+d)xw, then its items one per line, each indented one period.
+    let Some(text) = show(r"\setbox0=\hbox{A}\showbox0") else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    assert_eq!(
+        lines(&text),
+        [r"> \box0=", r"\hbox(6.83331+0.0)x7.50002", r".\a A"]
+    );
+}
+
+#[test]
+fn rule_success_a_void_register_prints_void() {
+    let Some(text) = show(r"\showbox5") else {
+        return;
+    };
+    assert_eq!(lines(&text), [r"> \box5=void"]);
+}
+
+#[test]
+fn rule_success_a_glue_node_carries_its_parameter() {
+    // Interline glue remembers the parameter it came from, glue the user
+    // wrote does not (tex.web:3793).
+    let Some(text) = show(r"\setbox0=\vbox{\hbox{A}\hbox{B}}\showbox0") else {
+        return;
+    };
+    assert_eq!(
+        lines(&text),
+        [
+            r"> \box0=",
+            r"\vbox(18.83331+0.0)x7.50002",
+            r".\hbox(6.83331+0.0)x7.50002",
+            r"..\a A",
+            r".\glue(\baselineskip) 5.16669",
+            r".\hbox(6.83331+0.0)x7.08336",
+            r"..\a B",
+        ]
+    );
+}
+
+#[test]
+fn rule_success_a_kern_and_a_penalty_print_their_values() {
+    let Some(text) = show(r"\setbox0=\hbox{A\kern2pt B}\showbox0") else {
+        return;
+    };
+    assert_eq!(
+        lines(&text),
+        [
+            r"> \box0=",
+            r"\hbox(6.83331+0.0)x16.58337",
+            r".\a A",
+            r".\kern 2.0",
+            r".\a B",
+        ]
+    );
+}
+
+#[test]
+fn rule_success_a_running_rule_prints_a_star() {
+    // A rule with a running dimension prints it as *, as scan_rule_spec left
+    // it (tex.web:3780).
+    let Some(text) = show(r"\setbox0=\vbox{\hrule width 3pt}\showbox0") else {
+        return;
+    };
+    assert_eq!(
+        lines(&text),
+        [r"> \box0=", r"\vbox(0.4+0.0)x3.0", r".\rule(0.4+0.0)x3.0"]
+    );
+}
+
+#[test]
+fn rule_success_the_depth_limit_cuts_the_nesting() {
+    // \showboxdepth=0 prints the box but not its list, and marks the cut with
+    // a pair of brackets (tex.web:3682).
+    let Some(text) = show(r"\showboxdepth=0 \setbox0=\vbox{\hbox{A}}\showbox0") else {
+        return;
+    };
+    assert_eq!(
+        lines(&text),
+        [r"> \box0=", r"\vbox(6.83331+0.0)x7.50002 []"]
+    );
+}
+
+#[test]
+fn rule_success_the_breadth_limit_cuts_the_list() {
+    // \showboxbreadth=1 prints one item per level and then "etc.".
+    let Some(text) =
+        show(r"\showboxdepth=1 \showboxbreadth=1 \setbox0=\vbox{\hbox{A}\hbox{B}}\showbox0")
+    else {
+        return;
+    };
+    assert_eq!(
+        lines(&text),
+        [
+            r"> \box0=",
+            r"\vbox(18.83331+0.0)x7.50002",
+            r".\hbox(6.83331+0.0)x7.50002 []",
+            r".etc.",
+        ]
+    );
+}
+
+#[test]
+fn rule_success_a_shrunk_box_prints_its_glue_set() {
+    // A box whose glue was shrunk prints the ratio, with a minus sign.
+    let Some(text) = show(r"\setbox0=\hbox to 2pt{A B}\showbox0") else {
+        return;
+    };
+    let printed = lines(&text);
+    assert_eq!(printed[1], r"\hbox(6.83331+0.0)x2.0, glue set - 1.0");
+}
+
+#[test]
+fn rule_success_showlists_prints_every_level() {
+    // Every level from the page outwards, with the line it was entered on,
+    // and \prevdepth for a vertical one (show_activities, tex.web:4394).
+    let Some(text) = show(r"A\showlists") else {
+        return;
+    };
+    assert_eq!(
+        lines(&text),
+        [
+            r"### vertical mode entered at line 0",
+            r"\glue(\parskip) 0.0",
+            r"prevdepth ignored",
+            r"### horizontal mode entered at line 1",
+            r"\hbox(0.0+0.0)x0.0",
+            r"\a A",
+        ]
+    );
+}

@@ -112,7 +112,7 @@ impl Interpreter {
         self.groups.push(super::Group::Align);
         self.ex.set_align_state(-1_000_000);
         let preamble = self.scan_preamble();
-        let trailing = box_glue(self.ex.eqtb().glue_par(GluePar::TabSkip));
+        let trailing = box_glue(self.ex.eqtb().glue_par(GluePar::TabSkip)).named(b"tabskip");
         self.aligns.push(Alignment {
             mode,
             spec,
@@ -134,6 +134,7 @@ impl Interpreter {
         self.levels.push(Level {
             mode,
             list: Vec::new(),
+            line: self.ex.lexer().line() as i32,
             prevdepth: IGNORE_DEPTH,
         });
         self.push_every_cr();
@@ -172,7 +173,7 @@ impl Interpreter {
                 break;
             }
             // The tabskip in force when the column starts.
-            let tab_skip = box_glue(self.ex.eqtb().glue_par(GluePar::TabSkip));
+            let tab_skip = box_glue(self.ex.eqtb().glue_par(GluePar::TabSkip)).named(b"tabskip");
             let column = preamble.len();
             let (u, _after_u) = self.scan_template_u(token, column, &mut loop_at);
             let (v, after_v) = self.scan_template_v();
@@ -301,6 +302,7 @@ impl Interpreter {
                 self.levels.push(Level {
                     mode,
                     list: Vec::new(),
+                    line: self.ex.lexer().line() as i32,
                     prevdepth: IGNORE_DEPTH,
                 });
                 self.groups.push(super::Group::AlignNoAlign);
@@ -338,6 +340,7 @@ impl Interpreter {
                 Mode::InternalVertical
             },
             list: Vec::new(),
+            line: self.ex.lexer().line() as i32,
             prevdepth: IGNORE_DEPTH,
         });
     }
@@ -476,6 +479,7 @@ impl Interpreter {
                     Mode::InternalVertical
                 },
                 list: Vec::new(),
+                line: self.ex.lexer().line() as i32,
                 prevdepth: IGNORE_DEPTH,
             });
         }

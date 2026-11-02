@@ -23,6 +23,7 @@ use crate::expand::{
     add_glue, div_glue, mul_glue, mult_and_add, trap_zero_glue, x_over_n, DefKind, Expander, Value,
 };
 use crate::print;
+use crate::show;
 use prelum_box::{Dimensions, Glue as BoxGlue, HList, Node, Order, Target, VList, NULL_DIMEN};
 use prelum_hyphen::{Hyphenation, MAX_PATTERN};
 use prelum_input::{Catcode, CatcodeTable, Cs, Source, SourceSpan, Spanned, Token};
@@ -97,6 +98,9 @@ fn box_glue(g: Glue) -> BoxGlue {
         shrink: g.shrink,
         stretch_order: order_of(g.stretch_order),
         shrink_order: order_of(g.shrink_order),
+        // The name belongs to the node, not to the eqtb's value: a caller
+        // that read a parameter adds it with `named`.
+        name: None,
     }
 }
 
@@ -156,12 +160,14 @@ impl BoxTarget {
 }
 
 /// The depth TeX records for "nothing here yet" (tex.web:4321).
-const IGNORE_DEPTH: i32 = -65_536_000;
+pub(crate) const IGNORE_DEPTH: i32 = -65_536_000;
 
 /// One open list, with the mode that says what may be appended to it.
 struct Level {
     mode: Mode,
     list: Vec<Node>,
+    /// The input line the level was entered on, which `\showlists` prints.
+    line: i32,
     /// "\prevdepth" (tex.web:4335): the depth of the last box in a vertical
     /// list, which the interline glue is measured from.
     prevdepth: i32,
@@ -363,6 +369,7 @@ impl Interpreter {
             levels: vec![Level {
                 mode: Mode::Vertical,
                 list: Vec::new(),
+                line: 0,
                 prevdepth: IGNORE_DEPTH,
             }],
             groups: Vec::new(),
@@ -696,6 +703,8 @@ impl Interpreter {
             Primitive::Endgroup => self.do_endgroup(),
             Primitive::Message => self.do_message(),
             Primitive::Show => self.do_show(),
+            Primitive::Showbox => self.do_showbox(),
+            Primitive::Showlists => self.do_showlists(),
             Primitive::Showthe => self.do_showthe(),
             Primitive::Uppercase => self.ex.shift_case(true),
             Primitive::Lowercase => self.ex.shift_case(false),
@@ -996,7 +1005,7 @@ impl Interpreter {
     fn append_space(&mut self) {
         let spaceskip = self.ex.eqtb().glue_par(GluePar::SpaceSkip);
         if spaceskip != Glue::default() {
-            self.push_node(Node::glue(box_glue(spaceskip)));
+            self.push_node(Node::glue(box_glue(spaceskip).named(b"spaceskip")));
             return;
         }
         // fontdimen 2, 3 and 4 are the space, its stretch and its shrink.
@@ -1082,6 +1091,7 @@ impl Interpreter {
         self.levels.push(Level {
             mode,
             list: Vec::new(),
+            line: self.ex.lexer().line() as i32,
             prevdepth: IGNORE_DEPTH,
         });
         self.ex.begin_group();
@@ -1358,11 +1368,12 @@ impl Interpreter {
         // at the very start of a \vbox (tex.web:21120).
         if self.mode() == Mode::Vertical || !self.list().is_empty() {
             let g = self.ex.eqtb().glue_par(GluePar::ParSkip);
-            self.push_node(Node::glue(box_glue(g)));
+            self.push_node(Node::glue(box_glue(g).named(b"parskip")));
         }
         self.levels.push(Level {
             mode: Mode::Horizontal,
             list: Vec::new(),
+            line: self.ex.lexer().line() as i32,
             prevdepth: IGNORE_DEPTH,
         });
         if indented {
@@ -1443,9 +1454,9 @@ impl Interpreter {
         let e = self.ex.eqtb();
         prelum_par::Params {
             width: e.dimen_par(DimenPar::HSize),
-            par_fillskip: box_glue(e.glue_par(GluePar::ParFillSkip)),
-            left_skip: box_glue(e.glue_par(GluePar::LeftSkip)),
-            right_skip: box_glue(e.glue_par(GluePar::RightSkip)),
+            par_fillskip: box_glue(e.glue_par(GluePar::ParFillSkip)).named(b"parfillskip"),
+            left_skip: box_glue(e.glue_par(GluePar::LeftSkip)).named(b"leftskip"),
+            right_skip: box_glue(e.glue_par(GluePar::RightSkip)).named(b"rightskip"),
             pretolerance: e.int_par(IntPar::Pretolerance),
             tolerance: e.int_par(IntPar::Tolerance),
             line_penalty: e.int_par(IntPar::LinePenalty),
@@ -1493,9 +1504,9 @@ impl Interpreter {
             let d = baseline.width - prev - node.dims().height;
             let limit = self.ex.eqtb().dimen_par(DimenPar::LineSkipLimit);
             let glue = if d < limit {
-                box_glue(self.ex.eqtb().glue_par(GluePar::LineSkip))
+                box_glue(self.ex.eqtb().glue_par(GluePar::LineSkip)).named(b"lineskip")
             } else {
-                let mut g = box_glue(baseline);
+                let mut g = box_glue(baseline).named(b"baselineskip");
                 g.width = d;
                 g
             };
@@ -2310,6 +2321,32 @@ impl Interpreter {
             None => String::new(),
         };
         self.write_line(&format!("> {text}."));
+    }
+
+    /// `\showbox<n>` (tex.web:23714): the box in register n, or "void".
+    fn do_showbox(&mut self) {
+        let n = self.ex.scan_register();
+        let text = {
+            let node = self.ex.eqtb().box_register(n);
+            show::Printer::new(self.ex.lexer(), self.ex.eqtb()).show_box(n, node)
+        };
+        self.write_line(&text);
+    }
+
+    /// `\showlists` (show_activities, tex.web:4394): every level of the nest.
+    fn do_showlists(&mut self) {
+        let views: Vec<show::LevelView<'_>> = self
+            .levels
+            .iter()
+            .map(|level| show::LevelView {
+                mode: level.mode,
+                line: level.line,
+                prevdepth: level.prevdepth,
+                list: &level.list,
+            })
+            .collect();
+        let text = show::Printer::new(self.ex.lexer(), self.ex.eqtb()).show_lists(&views);
+        self.write_line(&text);
     }
 
     /// `print_nl` plus `print_ln` (tex.web:1464): a diagnostic starts on a

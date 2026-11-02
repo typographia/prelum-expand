@@ -1,0 +1,281 @@
+//! The node-list printer: \showbox and \showlists.
+//!
+//! show_node_list (tex.web:3679) prints a box the way \showbox does, with
+//! the indentation, the depth limit and the breadth limit TeX uses.  The
+//! numbers are \print_scaled, so 6.83331 is a scaled point count divided by
+//! 65536; glue prints its parameter name when the node remembers one.
+
+use prelum_box::{is_running, Glue, GlueSetting, Node, Order, Scaled, Sign};
+
+/// One point, in scaled points.
+const UNITY: i32 = 65_536;
+use prelum_input::Lexer;
+
+use crate::eqtb::{Eqtb, IntPar};
+use crate::interp::Mode;
+use crate::print;
+
+/// One level of the nest, as \showlists sees it.
+pub struct LevelView<'a> {
+    /// The mode of the level.
+    pub mode: Mode,
+    /// The line the level was entered on.
+    pub line: i32,
+    /// \prevdepth, for a vertical level.
+    pub prevdepth: i32,
+    /// The list itself.
+    pub list: &'a [Node],
+}
+
+/// The printer.  It borrows the tables because a glyph prints its font's
+/// identifier and the escape character comes from the eqtb.
+pub struct Printer<'a> {
+    lexer: &'a Lexer,
+    eqtb: &'a Eqtb,
+    depth: i32,
+    breadth: i32,
+    out: String,
+}
+
+impl<'a> Printer<'a> {
+    /// A printer limited by \showboxdepth and \showboxbreadth.
+    #[must_use]
+    pub fn new(lexer: &'a Lexer, eqtb: &'a Eqtb) -> Self {
+        let depth = eqtb.int_par(IntPar::ShowBoxDepth);
+        let mut breadth = eqtb.int_par(IntPar::ShowBoxBreadth);
+        // show_box (tex.web:3894): a breadth of zero or less means five.
+        if breadth <= 0 {
+            breadth = 5;
+        }
+        Printer {
+            lexer,
+            eqtb,
+            depth,
+            breadth,
+            out: String::new(),
+        }
+    }
+
+    /// \showbox n (tex.web:23714): the header and the box, or "void".
+    #[must_use]
+    pub fn show_box(mut self, n: u16, node: Option<&Node>) -> String {
+        self.out.push_str("> \\box");
+        self.out.push_str(&n.to_string());
+        self.out.push('=');
+        match node {
+            None => self.out.push_str("void"),
+            Some(node) => {
+                self.list(std::slice::from_ref(node), 0);
+                self.out.push('\n');
+            }
+        }
+        self.out
+    }
+
+    /// \showlists (show_activities, tex.web:4394): every level, from the
+    /// page outwards, with the line it was entered on.
+    #[must_use]
+    pub fn show_lists(mut self, levels: &[LevelView<'_>]) -> String {
+        for level in levels {
+            self.out.push_str("### ");
+            self.out.push_str(mode_name(level.mode));
+            self.out.push_str(" entered at line ");
+            self.out.push_str(&level.line.to_string());
+            self.list(level.list, 0);
+            self.out.push('\n');
+            if !level.mode.is_horizontal() {
+                if level.prevdepth == crate::interp::IGNORE_DEPTH {
+                    self.out.push_str("prevdepth ignored");
+                } else {
+                    self.out.push_str("prevdepth ");
+                    self.out.push_str(&print::print_scaled(level.prevdepth));
+                }
+                self.out.push('\n');
+            }
+        }
+        self.out
+    }
+
+    /// node_list_display: the prefix of periods, then the nodes.
+    fn list(&mut self, nodes: &[Node], level: i32) {
+        if level > self.depth {
+            if !nodes.is_empty() {
+                self.out.push_str(" []");
+            }
+            return;
+        }
+        let mut n = 0;
+        for node in nodes {
+            self.out.push('\n');
+            for _ in 0..level {
+                self.out.push('.');
+            }
+            n += 1;
+            if n > self.breadth {
+                self.out.push_str("etc.");
+                return;
+            }
+            self.node(node, level);
+        }
+    }
+
+    fn node(&mut self, node: &Node, level: i32) {
+        match node {
+            Node::Glyph(g) => self.font_and_char(g.font, g.ch),
+            Node::HList(b) => {
+                self.box_line("h", b.dims, b.shift, b.setting);
+                self.list(&b.list, level + 1);
+            }
+            Node::VList(b) => {
+                self.box_line("v", b.dims, b.shift, b.setting);
+                self.list(&b.list, level + 1);
+            }
+            Node::Rule(r) => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("rule(");
+                self.rule_dimen(r.dims.height);
+                self.out.push('+');
+                self.rule_dimen(r.dims.depth);
+                self.out.push_str(")x");
+                self.rule_dimen(r.dims.width);
+            }
+            Node::Glue(g) => self.glue(g),
+            Node::Kern(w) => {
+                // An explicit kern is set off from the word by a space
+                // (tex.web:3813).
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("kern ");
+                self.out.push_str(&print::print_scaled(*w));
+            }
+            Node::Penalty(p) => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("penalty ");
+                self.out.push_str(&p.to_string());
+            }
+            Node::Discretionary(d) => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("discretionary");
+                self.list(&d.pre, level + 1);
+                self.out.push('|');
+                self.list(&d.post, level + 1);
+            }
+        }
+    }
+
+    /// \hbox(h+d)xw, with the glue set and the shift TeX prints after it.
+    fn box_line(
+        &mut self,
+        kind: &str,
+        dims: prelum_box::Dimensions,
+        shift: Scaled,
+        setting: GlueSetting,
+    ) {
+        self.out.push_str(&print::escape(self.eqtb));
+        self.out.push_str(kind);
+        self.out.push_str("box(");
+        self.out.push_str(&print::print_scaled(dims.height));
+        self.out.push('+');
+        self.out.push_str(&print::print_scaled(dims.depth));
+        self.out.push_str(")x");
+        self.out.push_str(&print::print_scaled(dims.width));
+        if setting.sign != Sign::Normal {
+            self.out.push_str(", glue set ");
+            if setting.sign == Sign::Shrinking {
+                self.out.push_str("- ");
+            }
+            let value = setting.ratio.apply(UNITY);
+            self.out.push_str(&print::print_scaled(value));
+            match setting.order {
+                Order::Normal => {}
+                Order::Fil => self.out.push_str("fil"),
+                Order::Fill => self.out.push_str("fill"),
+                Order::Filll => self.out.push_str("filll"),
+            }
+        }
+        if shift != 0 {
+            self.out.push_str(", shifted ");
+            self.out.push_str(&print::print_scaled(shift));
+        }
+    }
+
+    fn rule_dimen(&mut self, d: Scaled) {
+        if is_running(d) {
+            self.out.push('*');
+        } else {
+            self.out.push_str(&print::print_scaled(d));
+        }
+    }
+
+    /// \glue(\baselineskip) 5.16669: the name only when the node remembers
+    /// the parameter it came from (tex.web:3793).
+    fn glue(&mut self, g: &Glue) {
+        self.out.push_str(&print::escape(self.eqtb));
+        self.out.push_str("glue");
+        if let Some(name) = g.name {
+            self.out.push('(');
+            self.out.push_str(&print::escape(self.eqtb));
+            self.out.push_str(&String::from_utf8_lossy(name));
+            self.out.push(')');
+        }
+        self.out.push(' ');
+        self.out.push_str(&spec(g));
+    }
+
+    /// print_font_and_char (tex.web:3752): the font's identifier, a space,
+    /// then the character.
+    fn font_and_char(&mut self, font: u16, ch: u32) {
+        let id = self.eqtb.font(font).id;
+        if let Some(cs) = id {
+            self.out
+                .push_str(&print::sprint_cs(self.lexer, self.eqtb, cs));
+        }
+        self.out.push(' ');
+        self.out.push_str(&print_ascii(ch as u8));
+    }
+}
+
+/// print_spec with an empty unit (tex.web:2300): the width, then "plus" and
+/// "minus" only when they are non-zero.
+fn spec(g: &Glue) -> String {
+    let mut s = print::print_scaled(g.width);
+    for (amount, order, word) in [
+        (g.stretch, g.stretch_order, " plus "),
+        (g.shrink, g.shrink_order, " minus "),
+    ] {
+        if amount == 0 {
+            continue;
+        }
+        s.push_str(word);
+        s.push_str(&print::print_scaled(amount));
+        match order {
+            Order::Normal => {}
+            Order::Fil => s.push_str("fil"),
+            Order::Fill => s.push_str("fill"),
+            Order::Filll => s.push_str("filll"),
+        }
+    }
+    s
+}
+
+/// print_ASCII (tex.web:3720): a character of the font's own encoding.
+fn print_ascii(c: u8) -> String {
+    if c < 128 {
+        String::from(char::from(c))
+    } else if c < 192 {
+        let mut s = String::from("^^");
+        s.push(char::from(c - 128 + 64));
+        s
+    } else {
+        String::from(char::from(c - 128))
+    }
+}
+
+/// print_mode (tex.web:3752): the mode's name, without the word "mode".
+fn mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Vertical => "vertical mode",
+        Mode::InternalVertical => "internal vertical mode",
+        Mode::Horizontal => "horizontal mode",
+        Mode::RestrictedHorizontal => "restricted horizontal mode",
+    }
+}

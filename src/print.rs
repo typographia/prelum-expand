@@ -129,11 +129,25 @@ pub fn print_glue(g: &Glue) -> String {
     print_glue_unit(g, "pt")
 }
 
+/// The printed form a node list uses: the same numbers with no unit at all
+/// (`print_spec(...,0)`, tex.web:3797).
+#[must_use]
+pub fn print_spec(g: &Glue) -> String {
+    print_glue_unit(g, "")
+}
+
 /// The printed form of a muglue specification: the same numbers with `mu`
 /// where glue has `pt` (`print_spec(...,"mu")`, tex.web:4700).
 #[must_use]
 pub fn print_mu_glue(g: &Glue) -> String {
     print_glue_unit(g, "mu")
+}
+
+/// The escape character as a prefix, empty when there is none, for the node
+/// printer.
+#[must_use]
+pub fn escape(eqtb: &Eqtb) -> String {
+    esc(eqtb)
 }
 
 /// The character `print_esc` puts before a name (`tex.web:1594`): nothing

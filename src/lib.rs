@@ -16,13 +16,15 @@
 //! `spec/afterassignment.allium`, `spec/active.allium`,
 //! `spec/mathfonts.allium`, `spec/interaction.allium`,
 //! `spec/curfont.allium`, `spec/pagedims.allium`, `spec/lists.allium`,
-//! `spec/par.allium`, `spec/align.allium` and `spec/unbox.allium`.
+//! `spec/par.allium`, `spec/align.allium`, `spec/unbox.allium` and
+//! `spec/showbox.allium`.
 
 pub mod diag;
 pub mod eqtb;
 pub mod expand;
 pub mod interp;
 pub mod print;
+pub mod show;
 
 pub use diag::{Diagnostic, DiagnosticKind};
 pub use eqtb::{Code, Eqtb, Font, Interaction, Macro, MacroId, MathSize, Meaning, Primitive, Undo};

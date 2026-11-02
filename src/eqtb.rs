@@ -207,6 +207,10 @@ pub enum Primitive {
     Message,
     Show,
     Showthe,
+    /// `\showbox`: the box in a register, printed (tex.web:23714).
+    Showbox,
+    /// `\showlists`: the whole nest, printed (show_activities, tex.web:4394).
+    Showlists,
 }
 
 impl Primitive {
@@ -328,6 +332,8 @@ impl Primitive {
         Self::Message,
         Self::Show,
         Self::Showthe,
+        Self::Showbox,
+        Self::Showlists,
     ];
 
     /// The name the primitive is bound to, which is also the name TeX prints
@@ -451,6 +457,8 @@ impl Primitive {
             Self::Message => b"message",
             Self::Show => b"show",
             Self::Showthe => b"showthe",
+            Self::Showbox => b"showbox",
+            Self::Showlists => b"showlists",
         }
     }
 
