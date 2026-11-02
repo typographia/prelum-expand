@@ -129,6 +129,10 @@ pub enum Primitive {
     Vtop,
     /// `\vsplit<n> to <dimen>` (tex.web:19047).
     Vsplit,
+    /// `\leaders`, `\cleaders` and `\xleaders` (tex.web:20902).
+    Leaders,
+    Cleaders,
+    Xleaders,
     // Alignments.
     Halign,
     /// `\setlanguage`: sets `\language` (tex.web:18257).
@@ -313,6 +317,9 @@ impl Primitive {
         Self::Vbox,
         Self::Vtop,
         Self::Vsplit,
+        Self::Leaders,
+        Self::Cleaders,
+        Self::Xleaders,
         Self::Halign,
         Self::Setlanguage,
         Self::Valign,
@@ -476,6 +483,9 @@ impl Primitive {
             Self::Vbox => b"vbox",
             Self::Vtop => b"vtop",
             Self::Vsplit => b"vsplit",
+            Self::Leaders => b"leaders",
+            Self::Cleaders => b"cleaders",
+            Self::Xleaders => b"xleaders",
             Self::Halign => b"halign",
             Self::Setlanguage => b"setlanguage",
             Self::Valign => b"valign",

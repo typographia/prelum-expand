@@ -157,6 +157,10 @@ fn show(nodes: &[Node], depth: usize, out: &mut String) {
                 let _ = writeln!(out, "{pad}insert {}", ins.class);
                 show(&ins.list, depth + 1, out);
             }
+            Node::Leaders(l) => {
+                let _ = writeln!(out, "{pad}leaders");
+                show(std::slice::from_ref(&l.leader), depth + 1, out);
+            }
         }
     }
 }

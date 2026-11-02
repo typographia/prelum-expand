@@ -129,6 +129,7 @@ fn kinds(list: &[Node]) -> Vec<&'static str> {
             Node::Ligature(_) => "ligature",
             Node::Discretionary(_) => "disc",
             Node::Ins(_) => "insert",
+            Node::Leaders(_) => "leaders",
         })
         .collect()
 }

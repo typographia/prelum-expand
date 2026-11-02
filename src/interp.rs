@@ -26,7 +26,9 @@ use crate::expand::{
 };
 use crate::print;
 use crate::show;
-use prelum_box::{Dimensions, Glue as BoxGlue, HList, Node, Order, Target, VList, NULL_DIMEN};
+use prelum_box::{
+    Dimensions, Glue as BoxGlue, HList, LeaderKind, Node, Order, Target, VList, NULL_DIMEN,
+};
 use prelum_hyphen::{Hyphenation, MAX_PATTERN};
 use prelum_input::{BytesSource, Catcode, CatcodeTable, Cs, Source, SourceSpan, Spanned, Token};
 
@@ -183,6 +185,9 @@ enum BoxTarget {
     /// The material of an `\insert`: it becomes an insertion node for this
     /// class rather than a box (tex.web:21220).
     Insert { class: u8, spec: Target },
+    /// The box a `\leaders` repeats: it waits for the skip that says how
+    /// much room it fills (tex.web:20915).
+    Leader { kind: LeaderKind, spec: Target },
 }
 
 impl BoxTarget {
@@ -191,7 +196,8 @@ impl BoxTarget {
             BoxTarget::Append { spec }
             | BoxTarget::Register { spec, .. }
             | BoxTarget::Ship { spec }
-            | BoxTarget::Insert { spec, .. } => spec,
+            | BoxTarget::Insert { spec, .. }
+            | BoxTarget::Leader { spec, .. } => spec,
         }
     }
 
@@ -205,6 +211,7 @@ impl BoxTarget {
             },
             BoxTarget::Ship { .. } => BoxTarget::Ship { spec },
             BoxTarget::Insert { class, .. } => BoxTarget::Insert { class, spec },
+            BoxTarget::Leader { kind, .. } => BoxTarget::Leader { kind, spec },
         }
     }
 }
@@ -430,6 +437,9 @@ pub struct Interpreter {
     /// The insertion classes the current page has taken, and how full each
     /// one is (tex.web:19199).
     page_inserts: Vec<PageInsert>,
+    /// The box a `\leaders` repeats, waiting for the skip that follows it
+    /// (tex.web:20915).
+    pending_leader: Option<(LeaderKind, Node)>,
     /// The open alignments, innermost last (tex.web:15306).
     aligns: Vec<align::Alignment>,
     /// `\endtemplate` and the end of a `u` template, interned once.
@@ -480,6 +490,7 @@ impl Interpreter {
             immediate: false,
             shift: 0,
             pending_inserts: Vec::new(),
+            pending_leader: None,
             page_inserts: Vec::new(),
             levels: vec![Level {
                 mode: Mode::Vertical,
@@ -867,6 +878,27 @@ impl Interpreter {
     }
 
     fn primitive(&mut self, p: Primitive, immediate: bool) -> bool {
+        // A \leaders must be followed by the glue that says how much room
+        // there is to fill (tex.web:20915).  Any other command drops the
+        // pattern that was just scanned.
+        if self.pending_leader.is_some()
+            && !matches!(
+                p,
+                Primitive::Hskip
+                    | Primitive::Vskip
+                    | Primitive::Hfil
+                    | Primitive::Hfill
+                    | Primitive::Hss
+                    | Primitive::Hfilneg
+                    | Primitive::Vfil
+                    | Primitive::Vfill
+                    | Primitive::Vss
+                    | Primitive::Vfilneg
+            )
+        {
+            self.diag(DiagnosticKind::LeadersNeedGlue);
+            self.pending_leader = None;
+        }
         match p {
             Primitive::Count => self.do_count(),
             Primitive::Dimen => self.do_dimen(),
@@ -1011,6 +1043,9 @@ impl Interpreter {
             Primitive::Dp => self.do_box_dimen(BoxDim::Depth),
             Primitive::Hrule => self.append_rule(false),
             Primitive::Vrule => self.append_rule(true),
+            Primitive::Leaders => self.leader_ship(LeaderKind::Normal),
+            Primitive::Cleaders => self.leader_ship(LeaderKind::Centered),
+            Primitive::Xleaders => self.leader_ship(LeaderKind::Expanded),
             Primitive::Hskip => self.append_skip(false),
             Primitive::Hfil
             | Primitive::Hfill
@@ -1356,6 +1391,11 @@ impl Interpreter {
                 } else {
                     self.push_node(ins);
                 }
+            }
+            // The box a \leaders scanned is the pattern; the glue that
+            // follows turns it into a leader node (tex.web:20902).
+            BoxTarget::Leader { kind, .. } => {
+                self.pending_leader = Some((kind, node));
             }
             BoxTarget::Ship { .. } => {
                 self.apply_shift(&mut node);
@@ -1713,14 +1753,34 @@ impl Interpreter {
             // the caller ended it first.
             if self.mode() == Mode::RestrictedHorizontal {
                 self.diag(DiagnosticKind::CantUseInHorizontalMode { name: "vskip" });
+                self.pending_leader = None;
                 return;
             }
         } else if !self.mode().is_horizontal() {
             // A \hskip in vertical mode starts a paragraph (tex.web:21104).
             self.new_graf(true);
         }
-        let glue = self.ex.scan_glue();
-        self.push_node(Node::glue(box_glue(glue)));
+        let glue = box_glue(self.ex.scan_glue());
+        let node = self.leader_or_glue(glue);
+        self.push_node(node);
+    }
+
+    /// The glue just scanned, or the leader node it completes.
+    fn leader_or_glue(&mut self, glue: prelum_box::Glue) -> Node {
+        match self.pending_leader.take() {
+            Some((kind, leader)) => Node::leaders(kind, glue, leader),
+            None => Node::glue(glue),
+        }
+    }
+
+    /// \leaders, \cleaders and \xleaders (tex.web:20902): scan the box or
+    /// rule that is to be repeated.  The glue that follows, scanned by the
+    /// next command, decides how much room there is to fill with copies.
+    fn leader_ship(&mut self, kind: LeaderKind) {
+        self.scan_box(BoxTarget::Leader {
+            kind,
+            spec: Target::Natural,
+        });
     }
 
     /// `append_glue` for the infinite shorthands (tex.web:20596): the
@@ -1747,12 +1807,13 @@ impl Interpreter {
         if vskip && self.mode() == Mode::RestrictedHorizontal {
             let name = std::str::from_utf8(p.name()).unwrap_or("vskip");
             self.diag(DiagnosticKind::CantUseInHorizontalMode { name });
+            self.pending_leader = None;
             return;
         }
         if !vskip && !self.mode().is_horizontal() {
             self.new_graf(true);
         }
-        self.push_node(Node::glue(BoxGlue {
+        let glue = prelum_box::Glue {
             width: 0,
             stretch,
             shrink,
@@ -1763,7 +1824,9 @@ impl Interpreter {
                 Order::Fil
             },
             name: None,
-        }));
+        };
+        let node = self.leader_or_glue(glue);
+        self.push_node(node);
     }
 
     /// `\kern`: a width with no stretch and no shrink, in either mode.

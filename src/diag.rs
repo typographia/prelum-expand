@@ -34,6 +34,9 @@ pub enum DiagnosticKind {
     MissingTo,
     /// `\vsplit` on a box that is not a `\vbox` (tex.web:19073).
     VsplitNeedsVbox,
+    /// `\leaders` not followed by the skip that says how much room it
+    /// fills (tex.web:20925).
+    LeadersNeedGlue,
     /// A token inside `\csname` that is not a character.
     NotACharacter(Token),
     /// More than a million expansions for one token: a macro that reproduces
@@ -199,6 +202,7 @@ impl std::fmt::Display for DiagnosticKind {
             Self::MissingToken => write!(f, "Missing token inserted"),
             Self::MissingTo => write!(f, "Missing `to' inserted"),
             Self::VsplitNeedsVbox => write!(f, "\\vsplit needs a \\vbox"),
+            Self::LeadersNeedGlue => write!(f, "Leaders not followed by proper glue"),
             Self::NotACharacter(t) => write!(f, "Missing character inserted, found {t:?}"),
             Self::ExpansionLimit => write!(f, "Expansion limit exceeded"),
             Self::MissingNumber => write!(f, "Missing number, treated as zero"),

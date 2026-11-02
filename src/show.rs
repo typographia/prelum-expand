@@ -157,6 +157,19 @@ impl<'a> Printer<'a> {
                 self.rule_dimen(r.dims.width);
             }
             Node::Glue(g) => self.glue(g),
+            // A leader is a glue node that knows what to repeat
+            // (tex.web:22070).
+            Node::Leaders(l) => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str(match l.kind {
+                    prelum_box::LeaderKind::Normal => "leaders",
+                    prelum_box::LeaderKind::Centered => "cleaders",
+                    prelum_box::LeaderKind::Expanded => "xleaders",
+                });
+                self.out.push(' ');
+                self.out.push_str(&spec(&l.glue));
+                self.list(std::slice::from_ref(&l.leader), level + 1);
+            }
             Node::Kern(w) => {
                 // An explicit kern is set off from the word by a space
                 // (tex.web:3813).
