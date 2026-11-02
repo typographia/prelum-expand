@@ -1243,6 +1243,10 @@ pub struct PageSoFar {
     pub contents: bool,
     /// `page_max_depth`: \maxdepth, frozen when the page started.
     pub max_depth: i32,
+    /// `least_page_cost`: the cheapest break cost seen on this page.
+    pub least_cost: i32,
+    /// `best_page_break`: the index in the page list of that break.
+    pub best_break: Option<usize>,
 }
 
 impl Default for PageSoFar {
@@ -1255,6 +1259,8 @@ impl Default for PageSoFar {
             shrink: 0,
             contents: false,
             max_depth: 0,
+            least_cost: 1_073_741_823,
+            best_break: None,
         }
     }
 }

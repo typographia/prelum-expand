@@ -1,20 +1,33 @@
-//! The page builder's measurements (tex.web:19460).
+//! The page builder: contributions, the breakpoints and fire_up.
 //!
-//! Only the accumulation half is here: contributions to the page, the
-//! \topskip glue before the first box, the glue that waits for the next box,
-//! and the \maxdepth clamp.  Breaking the page at a legal point and running
-//! \output is the next slice; until then the page grows without bound and
-//! \pagegoal stays the \vsize it was frozen at.
+//! At every legal breakpoint TeX computes a cost from the badness of the page
+//! and the penalty, remembers the cheapest break, and fires the page when the
+//! cost is awful or the penalty ejects (tex.web:19552).  Firing packs the
+//! material up to the break into a \vbox at \pagegoal and starts a new page
+//! with the rest.
+//!
+//! There is no \output yet: a fired page goes to the host-visible list
+//! Interpreter::pages, which is where an output routine would find it in
+//! \box255.
 //!
 //! A node reaches this module only when it is appended to the outermost
 //! vertical list, which is the page.  A box inside a \vbox is packed by
 //! prelum-box and never contributes on its own.
 
-use prelum_box::{is_running, Glue, Node};
+use prelum_box::{is_running, Glue, Node, Target, VList};
 
 use crate::eqtb::{DimenPar, GluePar};
 
 use super::Interpreter;
+
+/// The cost of a break that cannot be taken (awful_bad).
+const AWFUL_BAD: i32 = 1_073_741_823;
+/// The largest finite badness (inf_bad).
+const INF_BAD: i32 = 10_000;
+/// \pagebreak's penalty (eject_penalty).
+const EJECT_PENALTY: i32 = -10_000;
+/// The cost of a break whose badness is infinite (deplorable).
+const DEPLORABLE: i32 = 100_000;
 
 impl Interpreter {
     /// Contribute one node to the page (tex.web:19460).
@@ -22,16 +35,27 @@ impl Interpreter {
         match node {
             // Glue and kerns at the top of a page are discarded: there is
             // nothing for them to separate (tex.web:19495).
-            Node::Glue(_) | Node::Kern(_) if !self.ex.eqtb().page().contents => {}
-            // A glue after a box is a legal breakpoint, so TeX does not
-            // measure it until the next box shows where the page would break
-            // (tex.web:19496).  A penalty is a breakpoint too, and has no
-            // size.
-            Node::Glue(_) | Node::Kern(_) => {
-                self.page_pending.push(node.clone());
-                self.page_list().push(node);
+            Node::Glue(_) | Node::Kern(_) | Node::Penalty(_) if !self.ex.eqtb().page().contents => {
             }
-            Node::Penalty(_) => self.page_list().push(node),
+            // A glue after a box is a legal breakpoint with no penalty, and
+            // it is not measured until the next box shows where the page
+            // would break (tex.web:19496).
+            Node::Glue(_) => {
+                let at = self.levels[0].list.len();
+                self.levels[0].list.push(node.clone());
+                self.page_pending.push(node);
+                self.break_at(at, 0);
+            }
+            Node::Kern(_) => {
+                self.page_pending.push(node.clone());
+                self.levels[0].list.push(node);
+            }
+            // A penalty is a breakpoint and has no size.
+            Node::Penalty(value) => {
+                let at = self.levels[0].list.len();
+                self.levels[0].list.push(node);
+                self.break_at(at, value);
+            }
             Node::HList(_) | Node::VList(_) | Node::Rule(_) => {
                 self.start_page(&node);
                 self.flush_page_pending();
@@ -111,6 +135,89 @@ impl Interpreter {
             page.depth = page.max_depth;
         }
     }
+
+    /// A legal breakpoint: cost the break, remember it if it is the cheapest,
+    /// and fire the page when it is awful or ejects (tex.web:19552).
+    fn break_at(&mut self, at: usize, penalty: i32) {
+        let page = *self.ex.eqtb().page();
+        let badness = if page.total < page.goal {
+            // Any infinite stretch makes the page as good as it can be.
+            if page.stretch[1] != 0 || page.stretch[2] != 0 || page.stretch[3] != 0 {
+                0
+            } else {
+                badness(page.goal - page.total, page.stretch[0])
+            }
+        } else if page.total - page.goal > page.shrink {
+            AWFUL_BAD
+        } else {
+            badness(page.total - page.goal, page.shrink)
+        };
+        let cost = if badness < AWFUL_BAD {
+            if penalty <= EJECT_PENALTY {
+                penalty
+            } else if badness < INF_BAD {
+                badness + penalty
+            } else {
+                DEPLORABLE
+            }
+        } else {
+            badness
+        };
+        if cost <= page.least_cost {
+            let page = self.ex.eqtb_mut().page_mut();
+            page.best_break = Some(at);
+            page.least_cost = cost;
+        }
+        if cost == AWFUL_BAD || penalty <= EJECT_PENALTY {
+            self.fire_up();
+        }
+    }
+
+    /// Ship the page up to the best break, and start a new page with what is
+    /// left (tex.web:19630).
+    fn fire_up(&mut self) {
+        let page = *self.ex.eqtb().page();
+        let Some(cut) = page.best_break else {
+            return;
+        };
+        let rest = self.levels[0].list.split_off(cut);
+        let body = std::mem::take(&mut self.levels[0].list);
+        let packed = VList::packed(body, Target::To(page.goal), page.max_depth);
+        self.pages.push(Node::VList(packed));
+        *self.ex.eqtb_mut().page_mut() = crate::eqtb::PageSoFar::default();
+        self.page_pending.clear();
+        // The break node heads the remainder; at the top of the new page a
+        // glue or a penalty is discarded, which is what TeX does with it.
+        // Re-contributing can fire again, and each fire consumes at least the
+        // break node, so the recursion is bounded by the number of nodes.
+        for node in rest {
+            self.contribute(node);
+        }
+    }
+}
+
+/// badness (tex.web:2337): how bad it is to stretch or shrink by t when s is
+/// available.  The cube is computed on a scaled r so that a large ratio
+/// cannot overflow.
+fn badness(t: i32, s: i32) -> i32 {
+    if t == 0 {
+        return 0;
+    }
+    if s <= 0 {
+        return INF_BAD;
+    }
+    let r = if t <= 7_230_584 {
+        (i64::from(t) * 297 / i64::from(s)) as i32
+    } else if s >= 1_663_497 {
+        t / (s / 297)
+    } else {
+        t
+    };
+    if r > 1290 {
+        return INF_BAD;
+    }
+    let r = i64::from(r);
+    ((r * r * r + 131_072) / 262_144) as i32
 }
 
 /// A box's height and depth, with a running dimension read as zero: the page

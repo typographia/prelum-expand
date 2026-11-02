@@ -341,6 +341,8 @@ pub struct Interpreter {
     /// Glue and kerns on the page that wait for the next box before they are
     /// measured (tex.web:19496).
     page_pending: Vec<Node>,
+    /// The pages that have been fired, oldest first.
+    pages: Vec<Node>,
     /// The one token saved by `\afterassignment` (tex.web:23464).  It is a
     /// single halfword, not a list, so a second `\afterassignment` replaces it.
     after_token: Option<Spanned>,
@@ -377,6 +379,7 @@ impl Interpreter {
             stop: None,
             cancel_boundary: false,
             page_pending: Vec::new(),
+            pages: Vec::new(),
             after_token: None,
             font_source: None,
             levels: vec![Level {
@@ -467,6 +470,13 @@ impl Interpreter {
     #[must_use]
     pub fn stop(&self) -> Option<Stop> {
         self.stop
+    }
+
+    /// The pages the page builder has fired, oldest first.  Until \output
+    /// exists this is where a shipped page goes instead of \box255.
+    #[must_use]
+    pub fn pages(&self) -> &[Node] {
+        &self.pages
     }
 
     /// Conditionals opened and not yet closed.

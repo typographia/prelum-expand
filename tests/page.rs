@@ -4,6 +4,7 @@
 //! Test names follow the obligations in spec/page.allium.  The expected
 //! transcripts are pdftex's, from the same input.
 
+use prelum_box::{Node, VList};
 use prelum_expand::Interpreter;
 use prelum_input::{BytesSource, CatcodeTable};
 
@@ -111,4 +112,116 @@ fn rule_success_the_page_goal_is_vsize_when_the_page_starts() {
         r"\setbox0=\hbox{\vrule height 6pt width 1pt}\box0 \vsize=50pt \showthe\pagegoal",
     ));
     assert_eq!(it.transcript(), "> 100.0pt.\n");
+}
+
+/// The node kinds of a page's list, for a readable assertion.
+fn kinds(list: &[Node]) -> Vec<&'static str> {
+    list.iter()
+        .map(|n| match n {
+            Node::Glue(_) => "glue",
+            Node::Kern(_) => "kern",
+            Node::Penalty(_) => "penalty",
+            Node::HList(_) => "hbox",
+            Node::VList(_) => "vbox",
+            Node::Rule(_) => "rule",
+            Node::Glyph(_) => "glyph",
+            Node::Discretionary(_) => "disc",
+        })
+        .collect()
+}
+
+fn page_box(it: &Interpreter, n: usize) -> &VList {
+    match &it.pages()[n] {
+        Node::VList(v) => v,
+        other => panic!("page {n} is not a box: {other:?}"),
+    }
+}
+
+/// A page of 20pt with two 6pt boxes and no interline glue to speak of.
+const TWO_BOXES: &str = r"\vsize=20pt \topskip=10pt \maxdepth=5pt \baselineskip=0pt \lineskip=0pt \lineskiplimit=0pt
+    \setbox0=\hbox{\vrule height 6pt width 1pt}\box0
+    \setbox1=\hbox{\vrule height 6pt width 1pt}\box1";
+
+// ----------------------------------------------------------------
+// rule-success.APageFiresAtAnEjectPenalty
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_page_fires_at_an_eject_penalty() {
+    // pdftex: \vbox(20.0+0.0)x1.0, \glue(\topskip) 4.0, two boxes.
+    let it = run(&page(&format!("{TWO_BOXES} \\penalty-10000")));
+    assert_eq!(it.pages().len(), 1);
+    let page = page_box(&it, 0);
+    assert_eq!(page.dims.height, 20 * 65_536);
+    assert_eq!(page.dims.width, 65_536);
+    assert_eq!(kinds(&page.list), ["glue", "hbox", "glue", "hbox"]);
+}
+
+// ----------------------------------------------------------------
+// rule-success.AnOverfullPageFiresUp
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_an_overfull_page_fires_up() {
+    // The page is 10pt tall, so the second box overfills it.  The interline
+    // glue before that box was the last cheap break, so it fires there.
+    let it = run(&page(
+        r"\vsize=10pt \topskip=10pt \maxdepth=5pt \baselineskip=0pt \lineskip=0pt \lineskiplimit=0pt
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0
+          \setbox1=\hbox{\vrule height 6pt width 1pt}\box1
+          \penalty 0",
+    ));
+    assert_eq!(it.pages().len(), 1);
+    let page = page_box(&it, 0);
+    assert_eq!(page.dims.height, 10 * 65_536);
+    assert_eq!(kinds(&page.list), ["glue", "hbox"]);
+}
+
+// ----------------------------------------------------------------
+// rule-success.TheBreakGoesWhereThePageFits
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_the_break_goes_where_the_page_fits() {
+    // Three 6pt boxes on a 20pt page: the third overfills it, and the last
+    // cheap break is the interline glue before it, so two boxes stay.
+    let it = run(&page(
+        r"\vsize=20pt
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0
+          \setbox1=\hbox{\vrule height 6pt width 1pt}\box1
+          \setbox2=\hbox{\vrule height 6pt width 1pt}\box2
+          \penalty 0",
+    ));
+    assert_eq!(it.pages().len(), 1);
+    let page = page_box(&it, 0);
+    assert_eq!(kinds(&page.list), ["glue", "hbox", "glue", "hbox"]);
+}
+
+// ----------------------------------------------------------------
+// rule-success.AFiredPageIsPackedToTheGoal
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_fired_page_is_packed_to_the_goal() {
+    // vpackage sets the height to \pagegoal, not to the natural height.
+    let it = run(&page(
+        r"\vsize=30pt \setbox0=\hbox{\vrule height 6pt width 1pt}\box0 \penalty-10000",
+    ));
+    assert_eq!(it.pages().len(), 1);
+    assert_eq!(page_box(&it, 0).dims.height, 30 * 65_536);
+}
+
+// ----------------------------------------------------------------
+// rule-success.TheRemainderStartsTheNextPage
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_the_remainder_starts_the_next_page() {
+    let it = run(&page(
+        r"\setbox0=\hbox{\vrule height 6pt width 1pt}\box0 \penalty-10000
+          \setbox1=\hbox{\vrule height 6pt width 1pt}\box1 \penalty-10000",
+    ));
+    assert_eq!(it.pages().len(), 2);
+    assert_eq!(kinds(&page_box(&it, 0).list), ["glue", "hbox"]);
+    assert_eq!(kinds(&page_box(&it, 1).list), ["glue", "hbox"]);
 }
