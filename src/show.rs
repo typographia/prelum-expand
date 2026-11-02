@@ -122,6 +122,23 @@ impl<'a> Printer<'a> {
     fn node(&mut self, node: &Node, level: i32) {
         match node {
             Node::Glyph(g) => self.font_and_char(g.font, g.ch),
+            // tex.web:3840: the ligature's own character, then the characters
+            // it replaced, with a bar for each implicit boundary that took
+            // part.
+            Node::Ligature(l) => {
+                self.font_and_char(l.font, l.ch);
+                self.out.push_str(" (ligature ");
+                if l.boundaries > 1 {
+                    self.out.push('|');
+                }
+                for &c in &l.components {
+                    self.out.push_str(&print_ascii(c));
+                }
+                if l.boundaries % 2 == 1 {
+                    self.out.push('|');
+                }
+                self.out.push(')');
+            }
             Node::HList(b) => {
                 self.box_line("h", b.dims, b.shift, b.setting);
                 self.list(&b.list, level + 1);
@@ -259,7 +276,15 @@ fn spec(g: &Glue) -> String {
 
 /// print_ASCII (tex.web:3720): a character of the font's own encoding.
 fn print_ascii(c: u8) -> String {
-    if c < 128 {
+    // print_char goes through xchr, which the terminal maps to the ^^ form
+    // for the characters that have no visible glyph of their own.
+    if c < 32 {
+        let mut s = String::from("^^");
+        s.push(char::from(c + 64));
+        s
+    } else if c == 127 {
+        String::from("^^?")
+    } else if c < 128 {
         String::from(char::from(c))
     } else if c < 192 {
         let mut s = String::from("^^");

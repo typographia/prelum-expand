@@ -175,3 +175,40 @@ fn rule_success_showlists_prints_every_level() {
         ]
     );
 }
+
+// ----------------------------------------------------------------
+// rule-success.ALigaturePrintsItsComponents
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_ligature_prints_its_components() {
+    // pdftex: .\\a ^^L (ligature fi)
+    let Some(text) = show(r"\setbox0=\hbox{fi}\showbox0") else {
+        return;
+    };
+    assert_eq!(
+        lines(&text),
+        [
+            r"> \box0=",
+            r"\hbox(6.94444+0.0)x5.55557",
+            r".\a ^^L (ligature fi)"
+        ]
+    );
+}
+
+// ----------------------------------------------------------------
+// The negative side, which the rule's single obligation does not name
+// ----------------------------------------------------------------
+
+#[test]
+fn a_plain_glyph_prints_without_the_word_ligature() {
+    // A plain glyph prints as the font and the character alone: the word
+    // "ligature" appears only when the node is one.
+    let Some(text) = show(r"\setbox0=\hbox{f}\showbox0") else {
+        return;
+    };
+    assert_eq!(
+        lines(&text),
+        [r"> \box0=", r"\hbox(6.94444+0.0)x3.05557", r".\a f"]
+    );
+}

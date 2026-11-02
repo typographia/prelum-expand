@@ -5,11 +5,14 @@
 //! before anything is appended.  That is why the loop reads tokens itself --
 //! the characters that make up "fi" are never three separate nodes.
 //!
-//! What is not modelled: the ligature node's component list, which TeX keeps
-//! for hyphenating a ligature later, the discretionary TeX inserts after a
-//! word ending in an explicit hyphen, and the pass-over bit of the op byte.
-//! A ligature is appended as one glyph, and an instruction with a>0 is run as
-//! the same instruction with a=0 (see spec/ligature.allium, P5).
+//! A ligature keeps the characters it replaced (tex.web:3003): "ffi" is one
+//! node whose component list is f, f, i, which is what `\showbox` prints and
+//! what hyphenation will read when it looks for a break inside a word.
+//!
+//! What is not modelled: the pass-over bit of the op byte, so an instruction
+//! with a>0 is run as the same instruction with a=0, and the discretionary TeX
+//! inserts after a word ending in an explicit hyphen (spec/ligature.allium,
+//! P5 and P6).
 
 use prelum_box::{Dimensions, Node};
 use prelum_font_tfm::{LigKern, Tfm};
@@ -58,11 +61,28 @@ impl Interpreter {
         } else {
             Some(u32::from(first))
         };
+        // The characters the left and right cursors stand for.  A boundary is
+        // not one of them, so its list is empty.
+        let mut l_comp: Vec<u8> = if start_at_boundary {
+            Vec::new()
+        } else {
+            vec![first]
+        };
+        let mut r_comp: Vec<u8>;
+        // Whether the left and right boundaries took part in the ligature
+        // (tex.web:3013).
+        let mut lft_hit = start_at_boundary;
+        let mut rt_hit = false;
         let mut bchar = boundary;
         let (mut cur_r, mut at_end) = if start_at_boundary {
             (Some(u32::from(first)), false)
         } else {
             self.next_lig_char(&mut bchar)
+        };
+        r_comp = if at_end {
+            Vec::new()
+        } else {
+            cur_r.map(|ch| vec![ch as u8]).unwrap_or_default()
         };
 
         let mut steps = 0u32;
@@ -84,34 +104,64 @@ impl Interpreter {
             };
             match step {
                 Step::Stop => {
-                    self.emit(cur_l, font);
+                    self.emit(cur_l, font, &l_comp, boundaries(lft_hit, rt_hit));
                     if at_end || cur_r.is_none() {
                         break;
                     }
                     cur_l = cur_r;
+                    l_comp = std::mem::take(&mut r_comp);
+                    lft_hit = false;
                     (cur_r, at_end) = self.next_lig_char(&mut bchar);
+                    r_comp = if at_end {
+                        Vec::new()
+                    } else {
+                        cur_r.map(|ch| vec![ch as u8]).unwrap_or_default()
+                    };
                 }
                 Step::Kern(width) => {
-                    self.emit(cur_l, font);
+                    self.emit(cur_l, font, &l_comp, boundaries(lft_hit, rt_hit));
                     self.push_node(Node::kern(width));
                     if at_end || cur_r.is_none() {
                         break;
                     }
                     cur_l = cur_r;
+                    l_comp = std::mem::take(&mut r_comp);
+                    lft_hit = false;
                     (cur_r, at_end) = self.next_lig_char(&mut bchar);
+                    r_comp = if at_end {
+                        Vec::new()
+                    } else {
+                        cur_r.map(|ch| vec![ch as u8]).unwrap_or_default()
+                    };
                 }
                 Step::Left(ch) => {
+                    // The right character becomes part of the ligature.
+                    if at_end {
+                        rt_hit = true;
+                    } else {
+                        l_comp.append(&mut r_comp);
+                    }
                     cur_l = Some(ch);
                     if at_end {
                         // The right boundary was consumed too: the ligature is
                         // the last character of the word (tex.web:20301).
-                        self.emit(cur_l, font);
+                        self.emit(cur_l, font, &l_comp, boundaries(lft_hit, rt_hit));
                         break;
                     }
                     (cur_r, at_end) = self.next_lig_char(&mut bchar);
+                    r_comp = if at_end {
+                        Vec::new()
+                    } else {
+                        cur_r.map(|ch| vec![ch as u8]).unwrap_or_default()
+                    };
                 }
                 Step::LeftKeep(ch) => cur_l = Some(ch),
-                Step::Right(ch) => cur_r = Some(ch),
+                Step::Right(ch) => {
+                    // The right character is replaced, so its components are
+                    // the replacement alone.
+                    cur_r = Some(ch);
+                    r_comp = vec![ch as u8];
+                }
             }
         }
     }
@@ -174,7 +224,10 @@ impl Interpreter {
     }
 
     /// One character as a glyph, with the metrics of the current font.
-    fn emit(&mut self, ch: Option<u32>, font: u16) {
+    ///
+    /// A character that replaced several is a ligature node carrying the
+    /// characters it replaced (tex.web:3003).
+    fn emit(&mut self, ch: Option<u32>, font: u16, components: &[u8], boundaries: u8) {
         let Some(ch) = ch else {
             return;
         };
@@ -187,6 +240,10 @@ impl Interpreter {
             .and_then(|tfm| tfm.char_info(u16::try_from(ch).ok()?))
             .map(|info| Dimensions::new(info.width, info.height, info.depth));
         match dims {
+            Some(dims) if components.len() > 1 => {
+                let node = Node::ligature(font, ch, dims, components.to_vec(), boundaries);
+                self.push_node(node);
+            }
             Some(dims) => self.push_node(Node::glyph(font, ch, dims)),
             None => self.missing_character(ch as u8),
         }
@@ -232,6 +289,11 @@ fn search(tfm: &Tfm, k: usize, cur_r: u32, restart: bool) -> Step {
     }
 }
 
+/// The subtype bits of a ligature node (tex.web:3013).
+fn boundaries(left: bool, right: bool) -> u8 {
+    u8::from(left) * 2 + u8::from(right)
+}
+
 /// What the matching instruction asks for (tex.web:20285).
 fn action(tfm: &Tfm, inst: &LigKern) -> Step {
     let c = inst.0[2];
@@ -243,12 +305,12 @@ fn action(tfm: &Tfm, inst: &LigKern) -> Step {
     let ch = u32::from(inst.0[3]);
     // The op byte is 4a+2b+c: c says whether the right character survives, b
     // whether the left one does, and a how many characters are passed over.
-    // Prelum sets a ligature as one glyph and keeps no component list, so the
-    // pass-over bit is not modelled: an instruction with a>0 acts as the same
+    // Prelum keeps the component list, so b and c are exact; the pass-over bit
+    // is not modelled, and an instruction with a>0 acts as the same
     // instruction with a=0.
     match c & 0x7f {
-        1 | 7 => Step::LeftKeep(ch),
         2 | 3 | 6 => Step::Right(ch),
+        7 | 11 => Step::LeftKeep(ch),
         _ => Step::Left(ch),
     }
 }

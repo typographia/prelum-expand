@@ -115,6 +115,14 @@ fn show(nodes: &[Node], depth: usize, out: &mut String) {
             Node::Glyph(g) => {
                 let _ = writeln!(out, "{pad}{}", char::from(g.ch as u8));
             }
+            Node::Ligature(l) => {
+                let components: String = l.components.iter().map(|&c| char::from(c)).collect();
+                let _ = writeln!(
+                    out,
+                    "{pad}{} (ligature {components})",
+                    char::from(l.ch as u8)
+                );
+            }
             Node::Glue(g) => {
                 let _ = writeln!(
                     out,

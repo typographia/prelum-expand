@@ -126,6 +126,7 @@ fn kinds(list: &[Node]) -> Vec<&'static str> {
             Node::VList(_) => "vbox",
             Node::Rule(_) => "rule",
             Node::Glyph(_) => "glyph",
+            Node::Ligature(_) => "ligature",
             Node::Discretionary(_) => "disc",
         })
         .collect()

@@ -60,6 +60,8 @@ fn glyphs(nodes: &[Node]) -> Vec<u8> {
         .iter()
         .filter_map(|n| match n {
             Node::Glyph(g) => Some(g.ch as u8),
+            // A ligature stands for one glyph in the output.
+            Node::Ligature(l) => Some(l.ch as u8),
             _ => None,
         })
         .collect()
@@ -403,4 +405,51 @@ fn rule_failure_a_ligature_program_is_bounded_1() {
         return;
     };
     assert_eq!(glyphs(&list), vec![0x0E], "{}", dump(&list));
+}
+
+// ----------------------------------------------------------------
+// rule-success.ALigatureKeepsItsComponents
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_ligature_keeps_its_components() {
+    let Some(list) = set("cmr10", "ffi") else {
+        return;
+    };
+    match &list[0] {
+        Node::Ligature(l) => {
+            assert_eq!(l.ch, 0x0E);
+            assert_eq!(l.components, vec![b'f', b'f', b'i']);
+            assert_eq!(l.boundaries, 0);
+        }
+        other => panic!("expected a ligature, got {other:?}"),
+    }
+
+    let Some(list) = set("cmr10", "fi") else {
+        return;
+    };
+    match &list[0] {
+        Node::Ligature(l) => assert_eq!(l.components, vec![b'f', b'i']),
+        other => panic!("expected a ligature, got {other:?}"),
+    }
+}
+
+// ----------------------------------------------------------------
+// rule-failure.ALigatureKeepsItsComponents.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_failure_a_ligature_keeps_its_components_1() {
+    // A character that ligated with nothing stays a plain glyph: the list is
+    // only built when a ligature instruction fires.
+    let Some(list) = set("cmr10", "f") else {
+        return;
+    };
+    assert!(matches!(list[0], Node::Glyph(_)), "{:?}", list[0]);
+
+    // "f i" is two glyphs with glue between them, not a ligature.
+    let Some(list) = set("cmr10", "f i") else {
+        return;
+    };
+    assert!(list.iter().all(|n| !matches!(n, Node::Ligature(_))));
 }
