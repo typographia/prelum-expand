@@ -224,6 +224,12 @@ impl Expander {
         &self.eqtb
     }
 
+    /// The eqtb and the lexer together, for a loader that has to read tokens
+    /// from one and write meanings into the other at the same time.
+    pub fn parts_mut(&mut self) -> (&mut Eqtb, &mut Lexer) {
+        (&mut self.eqtb, &mut self.lexer)
+    }
+
     pub fn eqtb_mut(&mut self) -> &mut Eqtb {
         &mut self.eqtb
     }

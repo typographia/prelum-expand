@@ -309,6 +309,9 @@ fn apply_arithmetic(op: RegOp, old: i32, v: i32) -> Option<i32> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Stop {
     EndOfInput,
+    /// `\dump`: the run ended so that the host can write the tables
+    /// (tex.web:20471).  Nothing is written by the interpreter.
+    Dumped,
     /// The first control sequence this engine does not implement.
     Unsupported(Cs),
 }
@@ -424,6 +427,10 @@ impl Interpreter {
 
     /// The hyphenation tables `\patterns` and `\hyphenation` fill.
     #[must_use]
+    pub fn hyphenation_mut(&mut self) -> &mut Hyphenation {
+        &mut self.hyphen
+    }
+
     pub fn hyphenation(&self) -> &Hyphenation {
         &self.hyphen
     }
@@ -481,6 +488,11 @@ impl Interpreter {
                         return Stop::Unsupported(cs);
                     }
                     self.absorb();
+                    // `\dump` ends the run from inside a command, the way
+                    // `stop` does in main_control (tex.web:20465).
+                    if let Some(stop) = self.stop {
+                        return stop;
+                    }
                 }
                 // A group is a *catcode*, not a character: \catcode`a=1
                 // makes a begin-group token out of a.
@@ -702,6 +714,7 @@ impl Interpreter {
             Primitive::Afterassignment => self.do_afterassignment(),
             Primitive::Endgroup => self.do_endgroup(),
             Primitive::Message => self.do_message(),
+            Primitive::Dump => self.do_dump(),
             Primitive::Show => self.do_show(),
             Primitive::Showbox => self.do_showbox(),
             Primitive::Showlists => self.do_showlists(),
@@ -2321,6 +2334,17 @@ impl Interpreter {
             None => String::new(),
         };
         self.write_line(&format!("> {text}."));
+    }
+
+    /// `\dump` (tex.web:20471): the tables are written by the host and the
+    /// run ends.  A dump inside a group is refused, because the format would
+    /// capture half of a group (tex.web:23821).
+    fn do_dump(&mut self) {
+        if !self.groups.is_empty() {
+            self.diag(DiagnosticKind::CantDumpInGroup);
+            return;
+        }
+        self.stop = Some(Stop::Dumped);
     }
 
     /// `\showbox<n>` (tex.web:23714): the box in register n, or "void".

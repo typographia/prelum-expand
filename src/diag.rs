@@ -107,6 +107,9 @@ pub enum DiagnosticKind {
     /// "Incompatible list can't be unboxed": an `\\hbox` unboxed into a
     /// vertical list, or a `\\vbox` into a horizontal one (tex.web:21341).
     IncompatibleList,
+    /// "You can't dump inside a group": `\\dump` with the save stack
+    /// non-empty (tex.web:23821).
+    CantDumpInGroup,
     /// "Missing character: There is no character in the current font": a
     /// character the font has no metrics for.
     MissingCharacter(u8),
@@ -217,6 +220,7 @@ impl std::fmt::Display for DiagnosticKind {
             }
             Self::BoxExpected => write!(f, "A <box> was supposed to be here"),
             Self::IncompatibleList => write!(f, "Incompatible list can't be unboxed"),
+            Self::CantDumpInGroup => write!(f, "You can't dump inside a group"),
             Self::MissingCharacter(n) => write!(
                 f,
                 "Missing character: there is no character {n} in the current font"

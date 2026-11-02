@@ -619,7 +619,7 @@ fn trip_path() -> Option<std::path::PathBuf> {
 }
 
 #[test]
-fn trip_reaches_the_dump_wall() {
+fn trip_dumps_at_line_92() {
     let Some(path) = trip_path() else {
         eprintln!("skipping: refs/ is not checked out");
         return;
@@ -636,13 +636,11 @@ fn trip_reaches_the_dump_wall() {
     ));
     let stop = it.run();
 
-    // Lines 22-91 run.  Line 90 is `\let\next=\dump`, and \dump
-    // is not implemented, so `\next` copies an undefined meaning; the run
-    // stops where line 92 calls it.
-    let Stop::Unsupported(cs) = stop else {
-        panic!("trip.tex ran to the end, which cannot be right yet");
-    };
-    assert_eq!(it.expander().lexer().interner().name(cs), b"next");
+    // Lines 22-92 run.  Line 90 is a \let of \next to \dump, and line 92
+    // calls it: the dump ends the run, which is what the first pass of trip
+    // is supposed to do.
+    assert_eq!(stop, Stop::Dumped);
+    assert!(it.transcript().contains("on line 60"));
 
     let lexer = it.expander().lexer();
     let cat = |c: u8| lexer.catcodes().get(c);

@@ -211,6 +211,9 @@ pub enum Primitive {
     Showbox,
     /// `\showlists`: the whole nest, printed (show_activities, tex.web:4394).
     Showlists,
+    /// `\dump`: write the tables and stop (`stop`, tex.web:20471).  The
+    /// interpreter only ends the run; the host writes the file.
+    Dump,
 }
 
 impl Primitive {
@@ -334,7 +337,21 @@ impl Primitive {
         Self::Showthe,
         Self::Showbox,
         Self::Showlists,
+        Self::Dump,
     ];
+
+    /// The slot in `ALL`.
+    ///
+    /// A format writes this number instead of the name, and the engine hash in
+    /// its header is what makes the numbering safe to change: a format from a
+    /// build that numbered primitives differently is refused before it is read.
+    #[must_use]
+    pub fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|&p| p == self)
+            .expect("every primitive is in ALL")
+    }
 
     /// The name the primitive is bound to, which is also the name TeX prints
     /// for it (`print_cmd_chr`).
@@ -459,6 +476,7 @@ impl Primitive {
             Self::Showthe => b"showthe",
             Self::Showbox => b"showbox",
             Self::Showlists => b"showlists",
+            Self::Dump => b"dump",
         }
     }
 
