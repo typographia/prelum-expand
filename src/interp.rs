@@ -619,6 +619,12 @@ impl Interpreter {
             }
             match token {
                 Token::Cs(cs) => {
+                    // `\end` and `\dump` eject what is left on the page
+                    // before they end the run (tex.web:20486).
+                    if self.eject_for_end(cs) {
+                        self.absorb();
+                        continue;
+                    }
                     if !self.execute(cs) {
                         self.absorb();
                         self.stop = Some(Stop::Unsupported(cs));
@@ -641,6 +647,55 @@ impl Interpreter {
                 other => self.execute_token(other),
             }
         }
+    }
+
+    /// `its_all_over` (tex.web:20486): the `\end` or `\dump` that ends the
+    /// run waits until the page and the current list are empty and the last
+    /// output was not a dead cycle.
+    ///
+    /// When something is left, TeX appends `\hbox to \hsize{}`, `\vfill`
+    /// and `\penalty-10000` to the current list, builds the page, and puts
+    /// the command back on the input so that it tries again.  This is what
+    /// ships the last page of a document that never says `\eject`.
+    ///
+    /// The return value says whether the command was deferred, in which case
+    /// the caller must not execute it.
+    fn eject_for_end(&mut self, cs: Cs) -> bool {
+        if !matches!(
+            self.ex.eqtb().get(cs),
+            Meaning::Primitive(Primitive::End | Primitive::Dump)
+        ) {
+            return false;
+        }
+        // Only the outermost vertical list is the page.  An `\end` inside an
+        // open group or box has no page to eject, so it ends the run there
+        // rather than appending to a list that can never fire.
+        if self.levels.len() != 1 {
+            return false;
+        }
+        let all_over =
+            self.levels[0].list.is_empty() && self.ex.eqtb().int_par(IntPar::DeadCycles) == 0;
+        if all_over {
+            return false;
+        }
+        self.ex.push_back((Token::Cs(cs), SourceSpan::SYNTHETIC));
+        // `\hbox to \hsize{}`: an empty line that fills the measure, so
+        // that the \vfill has something to push against.
+        let hsize = self.ex.eqtb().dimen_par(DimenPar::HSize);
+        let empty = Node::HList(HList::packed(Vec::new(), Target::To(hsize)));
+        self.push_node(empty);
+        // `\vfill`: 0pt plus 1fill, which is one point of stretch at the
+        // second order of infinity (tex.web:20596).
+        self.push_node(Node::glue(BoxGlue {
+            width: 0,
+            stretch: 65_536,
+            shrink: 0,
+            stretch_order: Order::Fill,
+            shrink_order: Order::Normal,
+            name: None,
+        }));
+        self.push_node(Node::penalty(-10_000));
+        true
     }
 
     /// Execute one control sequence.  `false` means it has no meaning, and the

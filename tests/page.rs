@@ -366,3 +366,28 @@ fn rule_success_the_remainder_waits_for_the_routine() {
     assert_eq!(second.list[1].dims().height, 2 * 65_536);
     assert_eq!(second.list[3].dims().height, 6 * 65_536);
 }
+
+// ----------------------------------------------------------------
+// rule-success.TheLastPageIsShippedAtEnd
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_the_last_page_is_shipped_at_end() {
+    // \end ejects what is left, so a document with no \eject still ships
+    // its last page: \hbox to \hsize{}, \vfill and \penalty-10000 are
+    // contributed and the page fires (tex.web:20486).
+    let it = run(&page(
+        r"\setbox0=\hbox{\vrule height 6pt width 1pt}\box0\end",
+    ));
+    assert_eq!(it.pages().len(), 1);
+    // The break is at the \penalty, so the page holds the box, the empty
+    // \hbox to \hsize{} and the \vfill, and the penalty is not on it.
+    assert_eq!(
+        kinds(&page_box(&it, 0).list),
+        ["glue", "hbox", "hbox", "glue"]
+    );
+
+    // A page with nothing on it is not shipped at all.
+    let it = run(&page(r"\end"));
+    assert!(it.pages().is_empty());
+}
