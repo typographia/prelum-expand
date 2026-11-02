@@ -30,6 +30,10 @@ pub enum DiagnosticKind {
     DelimiterNotFound,
     /// `\expandafter` at the end of the input.
     MissingToken,
+    /// `\vsplit<n>` without the keyword `to` (tex.web:20997).
+    MissingTo,
+    /// `\vsplit` on a box that is not a `\vbox` (tex.web:19073).
+    VsplitNeedsVbox,
     /// A token inside `\csname` that is not a character.
     NotACharacter(Token),
     /// More than a million expansions for one token: a macro that reproduces
@@ -193,6 +197,8 @@ impl std::fmt::Display for DiagnosticKind {
             Self::ExtraBrace => write!(f, "Extra }}"),
             Self::DelimiterNotFound => write!(f, "Use of a macro did not match its definition"),
             Self::MissingToken => write!(f, "Missing token inserted"),
+            Self::MissingTo => write!(f, "Missing `to' inserted"),
+            Self::VsplitNeedsVbox => write!(f, "\\vsplit needs a \\vbox"),
             Self::NotACharacter(t) => write!(f, "Missing character inserted, found {t:?}"),
             Self::ExpansionLimit => write!(f, "Expansion limit exceeded"),
             Self::MissingNumber => write!(f, "Missing number, treated as zero"),

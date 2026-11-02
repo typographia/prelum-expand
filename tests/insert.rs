@@ -83,28 +83,58 @@ fn rule_success_an_insertion_that_fits_fills_its_box() {
 }
 
 #[test]
-fn rule_success_an_insertion_that_does_not_fit_is_held_over() {
-    // \dimen0=10pt cannot hold 20pt, so the class overflows: the goal is
-    // untouched, the box stays void, and the node is held for the next page.
+fn rule_success_an_insertion_that_does_not_fit_is_split() {
+    // \dimen0=10pt cannot hold 20pt, so the class overflows.  The material
+    // is one glue, and a leading glue is not a legal breakpoint, so the best
+    // break is the end of the list: the whole 20pt is the head.  pdftex
+    // prints the same three answers.
     let it = run(&page(
         r"\dimen0=10pt \count0=1000
           \insert0{\vskip 20pt}\showthe\pagegoal
           \penalty-10000
           \showbox0\showthe\insertpenalties",
     ));
-    assert_eq!(it.transcript(), "> 100.0pt.\n> \\box0=void\n> 1.\n");
+    assert_eq!(
+        it.transcript(),
+        "> 80.0pt.\n> \\box0=\n\\vbox(20.0+0.0)x0.0 []\n\n> 0.\n"
+    );
+}
+
+#[test]
+fn rule_success_the_remainder_is_pruned_for_the_next_page() {
+    // 15pt of material under a 10pt cap: the glue after the first box is a
+    // legal breakpoint, so the page takes 5pt and the rest is held over with
+    // \splittopskip before its first box, shortened by that box's height.
+    let it = run(&page(
+        r"\dimen0=10pt \count0=1000 \splittopskip=10pt \showboxdepth=3
+          \insert0{\hbox{\vrule height 5pt width 1pt}\vskip 5pt
+                   \hbox{\vrule height 5pt width 1pt}}
+          \showthe\pagegoal
+          \penalty-10000
+          \showbox0\showlists",
+    ));
+    let text = it.transcript();
+    // 100 - 5: the head is the first box alone.
+    assert!(text.starts_with("> 95.0pt.\n"), "{text}");
+    assert!(text.contains("\\vbox(5.0+0.0)x1.0"), "{text}");
+    // The remainder is an insertion of its own, 10pt tall: the 5pt of
+    // \splittopskip that the box does not use, plus the box.
+    assert!(text.contains("\\insert0, natural size 10.0"), "{text}");
+    assert!(text.contains("\\glue(\\splittopskip) 5.0"), "{text}");
 }
 
 #[test]
 fn rule_success_a_held_over_insertion_pays_its_floating_penalty() {
-    // The first insertion overflows the class; the second pays
-    // \floatingpenalty at once and takes no room.
+    // The first insertion overflows the class and is split at the end of its
+    // list, which ejects and so takes 10000 off \insertpenalties; the
+    // second pays \floatingpenalty and takes no room.  pdftex: -9900 and
+    // 80pt.
     let it = run(&page(
         r"\dimen0=10pt \count0=1000 \floatingpenalty=100
           \insert0{\vskip 20pt}\insert0{\vskip 1pt}
           \showthe\insertpenalties\showthe\pagegoal",
     ));
-    assert_eq!(it.transcript(), "> 100.\n> 100.0pt.\n");
+    assert_eq!(it.transcript(), "> -9900.\n> 80.0pt.\n");
 }
 
 #[test]

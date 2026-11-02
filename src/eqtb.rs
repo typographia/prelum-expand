@@ -127,6 +127,8 @@ pub enum Primitive {
     Hbox,
     Vbox,
     Vtop,
+    /// `\vsplit<n> to <dimen>` (tex.web:19047).
+    Vsplit,
     // Alignments.
     Halign,
     /// `\setlanguage`: sets `\language` (tex.web:18257).
@@ -310,6 +312,7 @@ impl Primitive {
         Self::Hbox,
         Self::Vbox,
         Self::Vtop,
+        Self::Vsplit,
         Self::Halign,
         Self::Setlanguage,
         Self::Valign,
@@ -472,6 +475,7 @@ impl Primitive {
             Self::Hbox => b"hbox",
             Self::Vbox => b"vbox",
             Self::Vtop => b"vtop",
+            Self::Vsplit => b"vsplit",
             Self::Halign => b"halign",
             Self::Setlanguage => b"setlanguage",
             Self::Valign => b"valign",
@@ -1065,8 +1069,18 @@ impl DimenPar {
     /// `\prevdepth`, which is "nothing here yet" (tex.web:4832).
     #[must_use]
     pub const fn initial(self) -> i32 {
+        /// One point, in scaled points.
+        const UNITY: i32 = 65_536;
         match self {
             Self::Prevdepth => crate::interp::IGNORE_DEPTH,
+            // tex.web:2320: \maxdepth is 4pt, and the two split depths are
+            // unbounded until the user says otherwise.
+            Self::MaxDepth => 4 * UNITY,
+            Self::SplitMaxDepth | Self::BoxMaxDepth => prelum_box::MAX_DIMEN,
+            Self::DelimiterShortfall => 5 * UNITY,
+            // 1.2pt, which is 12/10 of a point.
+            Self::NullDelimiterSpace => 12 * UNITY / 10,
+            Self::ScriptSpace => UNITY / 2,
             _ => 0,
         }
     }
@@ -1098,6 +1112,17 @@ pub enum GluePar {
     ThinMuSkip,
     MedMuSkip,
     ThickMuSkip,
+}
+
+/// A glue specification with both orders normal, for the initial values.
+const fn normal_glue(width: i32, stretch: i32, shrink: i32) -> Glue {
+    Glue {
+        width,
+        stretch,
+        shrink,
+        stretch_order: 0,
+        shrink_order: 0,
+    }
 }
 
 impl GluePar {
@@ -1134,6 +1159,38 @@ impl GluePar {
     #[must_use]
     pub const fn is_mu(self) -> bool {
         matches!(self, Self::ThinMuSkip | Self::MedMuSkip | Self::ThickMuSkip)
+    }
+
+    /// The value the parameter starts with (tex.web:2321).
+    ///
+    /// \baselineskip is 12pt and \parskip is 0pt plus 1pt, so a plain
+    /// document has lines 12pt apart and paragraphs set off from each other;
+    /// \topskip and \splittopskip are 10pt, and \parfillskip is 0pt plus
+    /// 1fil, which is what pushes the last line of a paragraph left.
+    #[must_use]
+    pub const fn initial(self) -> Glue {
+        /// One point, in scaled points.
+        const UNITY: i32 = 65_536;
+        match self {
+            Self::BaselineSkip => normal_glue(12 * UNITY, 0, 0),
+            Self::ParSkip => normal_glue(0, UNITY, 0),
+            Self::AboveDisplaySkip | Self::BelowDisplaySkip => {
+                normal_glue(10 * UNITY, 2 * UNITY, 5 * UNITY)
+            }
+            Self::AboveDisplayShortSkip | Self::BelowDisplayShortSkip => {
+                normal_glue(7 * UNITY, 2 * UNITY, 4 * UNITY)
+            }
+            Self::TopSkip | Self::SplitTopSkip => normal_glue(10 * UNITY, 0, 0),
+            // 0pt plus 1fil: the stretch is one unit of the highest order.
+            Self::ParFillSkip => Glue {
+                width: 0,
+                stretch: UNITY,
+                shrink: 0,
+                stretch_order: 1,
+                shrink_order: 0,
+            },
+            _ => normal_glue(0, 0, 0),
+        }
     }
 
     /// The name the primitive is bound to.
@@ -1518,6 +1575,10 @@ impl Eqtb {
         for &p in DimenPar::ALL {
             dimen_pars[p.index()] = p.initial();
         }
+        let mut glue_pars = [Glue::default(); GLUE_PARS];
+        for &p in GluePar::ALL {
+            glue_pars[p.index()] = p.initial();
+        }
         Self {
             meanings: Vec::new(),
             save: Vec::new(),
@@ -1527,7 +1588,7 @@ impl Eqtb {
             dimens: [0; REGISTERS],
             int_pars,
             dimen_pars,
-            glue_pars: [Glue::default(); GLUE_PARS],
+            glue_pars,
             toks_pars: vec![Vec::new(); TOKS_PARS],
             codes: initial_codes(),
             // 256 token registers, all undefined: an undefined list and an

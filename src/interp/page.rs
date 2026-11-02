@@ -25,19 +25,37 @@ use prelum_input::Token;
 
 use super::Interpreter;
 
+/// What happens to one insertion when the page fires.
+#[derive(Clone, Copy)]
+enum Taken {
+    /// The whole list joins `\box<n>`.
+    Whole,
+    /// The list is cut at this index: the head joins `\box<n>` and the
+    /// rest is held over.
+    Split(usize),
+    /// The page does not take the node at all.
+    Held,
+}
+
 /// What the page has taken of one insertion class (tex.web:19199).
 pub(super) struct PageInsert {
     /// The class, 0 to 254.
     pub class: u8,
     /// The height plus depth of the material taken so far.
     pub height: i32,
-    /// The class overflowed: the material of a later insertion floats to the
-    /// next page and pays `\floatingpenalty` (tex.web:19590).
+    /// `type(r) == split_up`: the class overflowed, so the material of a
+    /// later insertion floats to the next page and pays
+    /// `\floatingpenalty` (tex.web:19590).
     pub split: bool,
-    /// The index in the page list of the last insertion this class accepted.
-    /// TeX keeps the same fact as `best_ins_ptr` (tex.web:19611); a node
-    /// after it is held over.
+    /// `last_ins_ptr`: the index in the page list of the most recent
+    /// insertion this class would at least partly take (tex.web:19183).
     pub last: Option<usize>,
+    /// `best_ins_ptr`: the same fact at the cheapest break so far, so a
+    /// page that breaks before a later insertion does not take it.
+    pub best: Option<usize>,
+    /// `broken_ins` and `broken_ptr`: the insertion that was split, and
+    /// the index in its own list where the remainder starts (tex.web:19199).
+    pub broken: Option<(usize, usize)>,
 }
 
 /// The cost of a break that cannot be taken (awful_bad).
@@ -184,6 +202,8 @@ impl Interpreter {
                         height: existing,
                         split: false,
                         last: None,
+                        best: None,
+                        broken: None,
                     },
                 );
                 i
@@ -204,14 +224,64 @@ impl Interpreter {
         let count = self.ex.eqtb().count(n);
         let h = scale(ins.height, count);
         let dimen = self.ex.eqtb().dimen(n);
+        // The node is the most recent one this class would take, whether or
+        // not it fits (tex.web:19611).
+        self.page_inserts[at_entry].last = Some(at);
         if (h <= 0 || h <= delta) && ins.height + self.page_inserts[at_entry].height <= dimen {
             let entry = &mut self.page_inserts[at_entry];
-            entry.height += ins.height;
-            entry.last = Some(at);
+            entry.height = entry.height.saturating_add(ins.height);
             self.ex.eqtb_mut().page_mut().goal -= h;
         } else {
-            self.page_inserts[at_entry].split = true;
+            self.split_insertion(at_entry, ins, at);
         }
+    }
+
+    /// Find the best way to split an insertion that does not fit
+    /// (tex.web:19649).
+    ///
+    /// The room left is the page's slack, scaled back up by `\count<n>`,
+    /// and no more than `\dimen<n>` leaves.  The split-off part takes the
+    /// natural height the break found, the goal shrinks by that share, and
+    /// the class becomes `split_up` so that later insertions float.
+    fn split_insertion(&mut self, at_entry: usize, ins: &prelum_box::Ins, at: usize) {
+        let class = ins.class;
+        let n = u16::from(class);
+        let page = *self.ex.eqtb().page();
+        let count = self.ex.eqtb().count(n);
+        let dimen = self.ex.eqtb().dimen(n);
+        let mut room = if count <= 0 {
+            MAX_DIMEN
+        } else {
+            let slack = page.goal - page.total - page.depth;
+            if count == 1000 {
+                slack
+            } else {
+                slack / count * 1000
+            }
+        };
+        // No more than the class has left under dimen<n>.
+        let cap = dimen.saturating_sub(self.page_inserts[at_entry].height);
+        if room > cap {
+            room = cap;
+        }
+        let split = prelum_box::vert_break(&ins.list, room, ins.split_depth);
+        let entry = &mut self.page_inserts[at_entry];
+        entry.height = entry.height.saturating_add(split.height);
+        entry.split = true;
+        entry.broken = Some((at, split.at));
+        let share = scale(split.height, count);
+        self.ex.eqtb_mut().page_mut().goal -= share;
+        // The break's own penalty joins the held-over total, and a break at
+        // the end of the material ejects (tex.web:19660).
+        let penalty = match ins.list.get(split.at) {
+            None => EJECT_PENALTY,
+            Some(Node::Penalty(p)) => *p,
+            Some(_) => 0,
+        };
+        let held = self.ex.eqtb().int_par(IntPar::InsertPenalties);
+        self.ex
+            .eqtb_mut()
+            .set_int_par(IntPar::InsertPenalties, held.saturating_add(penalty), true);
     }
 
     /// Move the insertions on the page into their boxes, and return the ones
@@ -224,32 +294,69 @@ impl Interpreter {
         self.ex
             .eqtb_mut()
             .set_int_par(IntPar::InsertPenalties, 0, true);
-        let mut taken: Vec<(Box<prelum_box::Ins>, bool)> = Vec::new();
+        let mut plan: Vec<(Box<prelum_box::Ins>, Taken)> = Vec::new();
         for (at, node) in self.levels[0].list.iter().enumerate() {
             let Node::Ins(ins) = node else {
                 continue;
             };
-            let entry = self.page_inserts.iter().find(|e| e.class == ins.class);
-            let fits = match entry {
-                Some(e) => !e.split && matches!(e.last, Some(last) if at <= last),
-                None => false,
+            let taken = match self.page_inserts.iter().find(|e| e.class == ins.class) {
+                None => Taken::Held,
+                Some(entry) => match entry.best {
+                    // No insertion of this class is on the page.
+                    None => Taken::Held,
+                    // The page breaks before this one.
+                    Some(best) if at > best => Taken::Held,
+                    // This is the last one the page takes, and it may be the
+                    // one that was split (tex.web:19858).
+                    Some(best) => match entry.broken {
+                        Some((broken, at_in_list)) if broken == best => Taken::Split(at_in_list),
+                        _ => Taken::Whole,
+                    },
+                },
             };
-            taken.push((ins.clone(), !fits));
+            plan.push((ins.clone(), taken));
         }
         let mut held = Vec::new();
-        for (ins, hold) in taken {
-            if hold {
-                let count = self.ex.eqtb().int_par(IntPar::InsertPenalties);
-                self.ex
-                    .eqtb_mut()
-                    .set_int_par(IntPar::InsertPenalties, count + 1, true);
-                held.push(Node::Ins(ins));
-            } else {
-                self.append_to_insertion_box(ins.class, ins.list);
+        for (ins, taken) in plan {
+            match taken {
+                Taken::Whole => self.append_to_insertion_box(ins.class, ins.list),
+                Taken::Split(at_in_list) => {
+                    let mut list = ins.list;
+                    let at_in_list = at_in_list.min(list.len());
+                    let rest = list.split_off(at_in_list);
+                    self.append_to_insertion_box(ins.class, list);
+                    // The remainder is pruned and becomes a fresh insertion
+                    // for the next page (tex.web:19862).
+                    let rest = prelum_box::prune_page_top(rest, ins.split_top);
+                    if !rest.is_empty() {
+                        let dims = VList::natural(&rest, MAX_DIMEN);
+                        held.push(Node::ins(prelum_box::Ins::new(
+                            ins.class,
+                            rest,
+                            dims.height.saturating_add(dims.depth),
+                            ins.split_top,
+                            ins.split_depth,
+                            ins.float_cost,
+                        )));
+                        self.count_held();
+                    }
+                }
+                Taken::Held => {
+                    self.count_held();
+                    held.push(Node::Ins(ins));
+                }
             }
         }
         self.page_inserts.clear();
         held
+    }
+
+    /// Raise `\insertpenalties` by one: an insertion is held over.
+    fn count_held(&mut self) {
+        let count = self.ex.eqtb().int_par(IntPar::InsertPenalties);
+        self.ex
+            .eqtb_mut()
+            .set_int_par(IntPar::InsertPenalties, count.saturating_add(1), true);
     }
 
     /// Append material to `\box<n>`, the box an insertion of class n fills
@@ -328,12 +435,15 @@ impl Interpreter {
             if page.stretch[1] != 0 || page.stretch[2] != 0 || page.stretch[3] != 0 {
                 0
             } else {
-                badness(page.goal - page.total, page.stretch[0])
+                prelum_box::badness(
+                    i64::from(page.goal - page.total),
+                    i64::from(page.stretch[0]),
+                )
             }
         } else if page.total - page.goal > page.shrink {
             AWFUL_BAD
         } else {
-            badness(page.total - page.goal, page.shrink)
+            prelum_box::badness(i64::from(page.total - page.goal), i64::from(page.shrink))
         };
         let held = self.ex.eqtb().int_par(IntPar::InsertPenalties);
         let mut cost = if badness < AWFUL_BAD {
@@ -358,6 +468,11 @@ impl Interpreter {
             page.best_break = Some(at);
             page.best_size = page.goal;
             page.least_cost = cost;
+            // The insertions that are on the page at this break are the ones
+            // this page would take (tex.web:19566).
+            for entry in &mut self.page_inserts {
+                entry.best = entry.last;
+            }
         }
         if cost == AWFUL_BAD || penalty <= EJECT_PENALTY {
             self.fire_up();
@@ -468,30 +583,6 @@ fn scale(height: i32, count: i32) -> i32 {
     }
     let scaled = i64::from(height / 1000) * i64::from(count);
     scaled.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
-}
-
-/// badness (tex.web:2337): how bad it is to stretch or shrink by t when s is
-/// available.  The cube is computed on a scaled r so that a large ratio
-/// cannot overflow.
-fn badness(t: i32, s: i32) -> i32 {
-    if t == 0 {
-        return 0;
-    }
-    if s <= 0 {
-        return INF_BAD;
-    }
-    let r = if t <= 7_230_584 {
-        (i64::from(t) * 297 / i64::from(s)) as i32
-    } else if s >= 1_663_497 {
-        t / (s / 297)
-    } else {
-        t
-    };
-    if r > 1290 {
-        return INF_BAD;
-    }
-    let r = i64::from(r);
-    ((r * r * r + 131_072) / 262_144) as i32
 }
 
 /// A box's height and depth, with a running dimension read as zero: the page

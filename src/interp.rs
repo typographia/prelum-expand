@@ -893,6 +893,18 @@ impl Interpreter {
                     },
                 );
             }
+            // \vsplit is a box command, so it is reached through scan_box
+            // (as the right-hand side of \setbox, or as the whole command).
+            Primitive::Vsplit => {
+                if let Some(node) = self.do_vsplit() {
+                    self.box_end(
+                        BoxTarget::Append {
+                            spec: Target::Natural,
+                        },
+                        node,
+                    );
+                }
+            }
             Primitive::Vtop => {
                 self.make_box(
                     BoxKind::Vtop,
@@ -1400,6 +1412,11 @@ impl Interpreter {
             Meaning::Primitive(Primitive::Hbox) => self.make_box(BoxKind::Hbox, target),
             Meaning::Primitive(Primitive::Vbox) => self.make_box(BoxKind::Vbox, target),
             Meaning::Primitive(Primitive::Vtop) => self.make_box(BoxKind::Vtop, target),
+            Meaning::Primitive(Primitive::Vsplit) => {
+                if let Some(node) = self.do_vsplit() {
+                    self.box_end(target, node);
+                }
+            }
             Meaning::Primitive(Primitive::Box) => self.insert_box(target, false),
             Meaning::Primitive(Primitive::Copy) => self.insert_box(target, true),
             Meaning::Primitive(Primitive::Hrule) => {
@@ -1417,6 +1434,49 @@ impl Interpreter {
                 self.diag(DiagnosticKind::BoxExpected);
             }
         }
+    }
+
+    /// `\vsplit<n> to <dimen>` (tex.web:20993): the top of `\box<n>` is
+    /// split off and the rest stays in the register.
+    ///
+    /// The split-off part is packed at the height asked for, with
+    /// `\splitmaxdepth` as the depth limit; the remainder is pruned of its
+    /// leading glue and given `\splittopskip` before its first box
+    /// (tex.web:19065).
+    fn do_vsplit(&mut self) -> Option<Node> {
+        let n = self.ex.scan_register();
+        if !self.ex.scan_keyword(b"to") {
+            self.diag(DiagnosticKind::MissingTo);
+        }
+        let height = self.ex.scan_dimen();
+        let split_depth = self.ex.eqtb().dimen_par(DimenPar::SplitMaxDepth);
+        let split_top = box_glue(self.ex.eqtb().glue_par(GluePar::SplitTopSkip));
+        let node = self.ex.eqtb().box_register(n).cloned()?;
+        let Node::VList(v) = node else {
+            self.diag(DiagnosticKind::VsplitNeedsVbox);
+            return None;
+        };
+        let split = prelum_box::vert_break(&v.list, height, split_depth);
+        let mut list = v.list;
+        let at = split.at.min(list.len());
+        let rest = prelum_box::prune_page_top(list.split_off(at), split_top);
+        // The remainder replaces the register; a box that was entirely
+        // extracted leaves it void.
+        let remainder = if rest.is_empty() {
+            None
+        } else {
+            Some(Node::VList(VList::packed(
+                rest,
+                Target::Natural,
+                prelum_box::MAX_DIMEN,
+            )))
+        };
+        self.ex.eqtb_mut().set_box_register(n, remainder, true);
+        Some(Node::VList(VList::packed(
+            list,
+            Target::To(height),
+            split_depth,
+        )))
     }
 
     /// `\setbox<n>=`: the box is stored when its closing brace arrives.

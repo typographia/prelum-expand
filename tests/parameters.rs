@@ -55,9 +55,13 @@ fn rule_success_a_dimension_parameter_takes_a_dimension() {
 
 #[test]
 fn rule_failure_a_dimension_parameter_takes_a_dimension_1() {
-    // A dimension parameter is not a glue parameter: its neighbour is 0pt.
-    let it = run("\\parindent=1pt \\showthe\\boxmaxdepth");
+    // A dimension parameter is not a glue parameter: its neighbour keeps its
+    // own value, and \\mathsurround starts at 0pt.
+    let it = run("\\parindent=1pt \\showthe\\mathsurround");
     assert_eq!(it.transcript(), "> 0.0pt.\n");
+    // \\boxmaxdepth starts at \\maxdimen, as tex.web:2320 sets it.
+    let it = run("\\parindent=1pt \\showthe\\boxmaxdepth");
+    assert_eq!(it.transcript(), "> 16383.99998pt.\n");
 }
 
 #[test]
@@ -163,8 +167,9 @@ fn rule_failure_a_glue_parameter_is_its_width_below_the_glue_level_1() {
 
 #[test]
 fn rule_success_show_prints_the_parameter_and_its_value() {
+    // \parskip starts at 0pt plus 1pt, which \show prints in full.
     let it = run("\\show\\parskip");
-    assert_eq!(it.transcript(), "> \\parskip=0.0pt.\n");
+    assert_eq!(it.transcript(), "> \\parskip=0.0pt plus 1.0pt.\n");
 
     let it = run("\\show\\tolerance");
     assert_eq!(it.transcript(), "> \\tolerance=10000.\n");
@@ -242,8 +247,15 @@ fn rule_success_parameters_start_at_their_initial_values() {
     let it = run("\\message{\\the\\tolerance,\\the\\mag,\\the\\hangafter,\\the\\maxdeadcycles,\\the\\escapechar,\\the\\day,\\the\\month,\\the\\year,\\the\\time}");
     assert_eq!(it.transcript(), "10000,1000,1,25,92,4,7,1776,720");
 
+    // tex.web:2321: the glue parameters have their own initial values.
     let it = run("\\showthe\\parskip");
-    assert_eq!(it.transcript(), "> 0.0pt.\n");
+    assert_eq!(it.transcript(), "> 0.0pt plus 1.0pt.\n");
+
+    let it = run("\\showthe\\baselineskip");
+    assert_eq!(it.transcript(), "> 12.0pt.\n");
+
+    let it = run("\\showthe\\parfillskip");
+    assert_eq!(it.transcript(), "> 0.0pt plus 1.0fil.\n");
 
     let it = run("\\showthe\\parindent");
     assert_eq!(it.transcript(), "> 0.0pt.\n");
