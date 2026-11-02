@@ -182,6 +182,11 @@ pub enum Primitive {
     Immediate,
     /// `\write`: the expanded tokens go to a stream (tex.web:24847).
     Write,
+    /// `\openout`: a stream number becomes a file (tex.web:24930).
+    Openout,
+    /// `\closeout`: the file is written and the stream is free again
+    /// (tex.web:24956).
+    Closeout,
     /// `\input`: read a file and run it (tex.web:10260).
     Input,
     /// `\end`: finish the run (tex.web:20490).
@@ -339,6 +344,8 @@ impl Primitive {
         Self::Noboundary,
         Self::Immediate,
         Self::Write,
+        Self::Openout,
+        Self::Closeout,
         Self::Input,
         Self::End,
         Self::Uppercase,
@@ -496,6 +503,8 @@ impl Primitive {
             Self::Noboundary => b"noboundary",
             Self::Immediate => b"immediate",
             Self::Write => b"write",
+            Self::Openout => b"openout",
+            Self::Closeout => b"closeout",
             Self::Input => b"input",
             Self::End => b"end",
             Self::Uppercase => b"uppercase",

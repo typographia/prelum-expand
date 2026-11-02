@@ -209,3 +209,136 @@ fn rule_failure_end_stops_the_run_1() {
     let it = run(r"\message{one}\message{two}");
     assert_eq!(it.transcript(), "one two");
 }
+
+// ----------------------------------------------------------------
+// Write streams: \openout, \closeout, and where a \write goes
+// ----------------------------------------------------------------
+
+/// A sink that keeps every file in memory, so a test can read it back.
+#[derive(Clone, Default)]
+struct Sink(std::rc::Rc<std::cell::RefCell<HashMap<String, String>>>);
+
+impl prelum_expand::FileSink for Sink {
+    fn write(&mut self, name: &str, text: &str) -> bool {
+        self.0
+            .borrow_mut()
+            .insert(name.to_string(), text.to_string());
+        true
+    }
+}
+
+/// A run with a sink, and the files it wrote.
+fn run_to_files(src: &str) -> (Interpreter, HashMap<String, String>) {
+    let mut it = Interpreter::new(CatcodeTable::plain());
+    let sink = Sink::default();
+    it.set_file_sink(Box::new(sink.clone()));
+    it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    it.run();
+    let files = sink.0.borrow().clone();
+    (it, files)
+}
+
+#[test]
+fn rule_success_an_open_stream_is_a_file() {
+    let (it, files) =
+        run_to_files(r"\immediate\openout0=toc \immediate\write0{chapter one}\closeout0");
+    assert_eq!(files["toc.tex"], "chapter one\n");
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+}
+
+#[test]
+fn rule_success_a_write_goes_to_its_stream() {
+    let (it, files) = run_to_files(
+        r"\openout0=aux \immediate\write0{to the file}\immediate\write16{to the log}\closeout0",
+    );
+    assert_eq!(files["aux.tex"], "to the file\n");
+    assert_eq!(it.transcript(), "to the log\n");
+}
+
+#[test]
+fn rule_success_a_closed_stream_is_a_file_no_more() {
+    let (it, files) = run_to_files(r"\openout0=aux \write0{one}\closeout0 \write0{two}");
+    assert_eq!(files["aux.tex"], "one\n");
+    assert_eq!(it.transcript(), "two\n", "a closed stream is the terminal");
+    assert!(
+        it.diagnostics()
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::StreamNotOpen { number: 0 }),
+        "{:?}",
+        it.diagnostics()
+    );
+}
+
+#[test]
+fn rule_success_a_stream_number_must_be_a_stream() {
+    let (it, files) = run_to_files(r"\openout16=log \openout-1=x");
+    assert!(
+        files.is_empty(),
+        "no file is written for a stream that is not one"
+    );
+    assert_eq!(
+        it.diagnostics()
+            .iter()
+            .filter(|d| matches!(d.kind, DiagnosticKind::BadStream(_)))
+            .count(),
+        2,
+        "{:?}",
+        it.diagnostics()
+    );
+}
+
+#[test]
+fn an_open_stream_is_closed_at_the_end() {
+    let (_, files) = run_to_files(r"\openout0=aux \write0{one}\end");
+    assert_eq!(files["aux.tex"], "one\n", "\\end closes the streams");
+}
+
+#[test]
+fn a_stream_cannot_be_opened_twice() {
+    let (it, files) = run_to_files(r"\openout0=aux \openout0=other \write0{one}\closeout0");
+    assert_eq!(files["aux.tex"], "one\n", "the first name wins");
+    assert!(
+        it.diagnostics()
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::StreamAlreadyOpen { number: 0 }),
+        "{:?}",
+        it.diagnostics()
+    );
+}
+
+// ----------------------------------------------------------------
+// rule-failure.AWriteGoesToItsStream.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_failure_a_write_goes_to_its_stream_1() {
+    // A stream that was never opened is not a file: its text is the
+    // terminal's, and the diagnostic says why.
+    let (it, files) = run_to_files(r"\immediate\write0{nowhere}");
+    assert!(files.is_empty());
+    assert_eq!(it.transcript(), "nowhere\n");
+    assert!(
+        it.diagnostics()
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::StreamNotOpen { number: 0 }),
+        "{:?}",
+        it.diagnostics()
+    );
+}
+
+// ----------------------------------------------------------------
+// rule-failure.AStreamNumberMustBeAStream.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_failure_a_stream_number_must_be_a_stream_1() {
+    // A number that is a stream is not reported.
+    let (it, _) = run_to_files(r"\openout15=x \closeout15");
+    assert!(
+        !it.diagnostics()
+            .iter()
+            .any(|d| matches!(d.kind, DiagnosticKind::BadStream(_))),
+        "{:?}",
+        it.diagnostics()
+    );
+}

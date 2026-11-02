@@ -121,6 +121,16 @@ pub enum DiagnosticKind {
     /// A `\write` without `\immediate`: TeX keeps the token list in a whatsit
     /// until the page is shipped, and this engine has no whatsit yet.
     DeferredWrite,
+    /// `\openout` or `\closeout` with a number that is not a stream
+    /// (tex.web:24930).
+    BadStream(i32),
+    /// `\openout` on a stream that is already a file.
+    StreamAlreadyOpen { number: i32 },
+    /// `\write` or `\closeout` on a stream that is not open: TeX writes
+    /// to the terminal and says "No file ...".
+    StreamNotOpen { number: i32 },
+    /// The host could not write a file a stream closed.
+    WriteFailed { name: String },
     /// "Missing character: There is no character in the current font": a
     /// character the font has no metrics for.
     MissingCharacter(u8),
@@ -240,6 +250,12 @@ impl std::fmt::Display for DiagnosticKind {
                 f,
                 "Deferred \\write is not implemented; the text is written now"
             ),
+            Self::BadStream(n) => write!(f, "Bad stream number ({n})"),
+            Self::StreamAlreadyOpen { number } => {
+                write!(f, "Stream {number} is already open")
+            }
+            Self::StreamNotOpen { number } => write!(f, "No stream {number} is open"),
+            Self::WriteFailed { name } => write!(f, "I can't write `{name}'"),
             Self::MissingCharacter(n) => write!(
                 f,
                 "Missing character: there is no character {n} in the current font"

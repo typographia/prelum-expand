@@ -52,6 +52,31 @@ pub trait FileSource {
     fn read(&mut self, name: &str) -> Option<Vec<u8>>;
 }
 
+/// Where a write stream's file goes.
+///
+/// The interpreter holds a stream's text until it is closed and then hands
+/// over the whole file, so that the engine stays a library: it never touches
+/// the file system itself, and a test can read back exactly what was written.
+pub trait FileSink {
+    /// Write `text` as `name`; `false` when it could not be written.
+    fn write(&mut self, name: &str, text: &str) -> bool;
+}
+
+/// One open write stream: the file it will become and the lines so far.
+struct Stream {
+    name: String,
+    text: String,
+}
+
+/// The index of a write stream, if `number` names one: only 0 to 15 are files
+/// (tex.web:24930).
+fn stream_index(number: i32) -> Option<usize> {
+    match number {
+        0..=15 => usize::try_from(number).ok(),
+        _ => None,
+    }
+}
+
 /// The size a `\font` command asked for, before the design size is known.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SizeSpec {
@@ -381,6 +406,11 @@ pub struct Interpreter {
     font_source: Option<Box<dyn FontSource>>,
     /// Where `\input` reads its files.
     file_source: Option<Box<dyn FileSource>>,
+    /// The open write streams, by number: a `\write` to a stream that is
+    /// open goes to its file, not to the transcript (tex.web:24930).
+    streams: [Option<Stream>; 16],
+    /// Where a closed stream's file goes.
+    sink: Option<Box<dyn FileSink>>,
     /// `\immediate` was seen: the next command is not deferred.
     immediate: bool,
     /// The open alignments, innermost last (tex.web:15306).
@@ -428,6 +458,8 @@ impl Interpreter {
             after_token: None,
             font_source: None,
             file_source: None,
+            streams: Default::default(),
+            sink: None,
             immediate: false,
             levels: vec![Level {
                 mode: Mode::Vertical,
@@ -455,6 +487,11 @@ impl Interpreter {
     /// Give `\input` a place to read its files.
     pub fn set_file_source(&mut self, source: Box<dyn FileSource>) {
         self.file_source = Some(source);
+    }
+
+    /// Where `\openout` writes: the host's file system, or a test's map.
+    pub fn set_file_sink(&mut self, sink: Box<dyn FileSink>) {
+        self.sink = Some(sink);
     }
 
     #[must_use]
@@ -550,6 +587,7 @@ impl Interpreter {
             let Some(token) = self.ex.next_expanded() else {
                 self.absorb();
                 self.stop = Some(Stop::EndOfInput);
+                self.close_streams();
                 return Stop::EndOfInput;
             };
             self.absorb();
@@ -570,6 +608,11 @@ impl Interpreter {
                     // `\dump` ends the run from inside a command, the way
                     // `stop` does in main_control (tex.web:20465).
                     if let Some(stop) = self.stop {
+                        // `\end` and `\dump` close the write streams; an
+                        // unimplemented command leaves them open.
+                        if matches!(stop, Stop::EndOfInput | Stop::Dumped) {
+                            self.close_streams();
+                        }
                         return stop;
                     }
                 }
@@ -935,6 +978,8 @@ impl Interpreter {
             // until those exist.
             Primitive::Immediate => self.immediate = true,
             Primitive::Write => self.do_write(immediate),
+            Primitive::Openout => self.do_openout(immediate),
+            Primitive::Closeout => self.do_closeout(immediate),
             Primitive::Input => self.do_input(),
             // `\end` finishes the run (tex.web:20490).  The page is shipped by
             // whatever the document said before it, as in TeX.
@@ -2482,19 +2527,114 @@ impl Interpreter {
     /// page is shipped, and this engine has no whatsit yet, so it writes now
     /// and says so.
     fn do_write(&mut self, immediate: bool) {
-        let _stream = self.ex.scan_int();
+        let stream = self.ex.scan_int();
         let tokens = self.ex.scan_tokens(true);
         let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens);
         if !immediate {
             self.diag(DiagnosticKind::DeferredWrite);
         }
-        self.write_out(&text);
+        self.write_to(stream, &text);
     }
 
-    /// Send one line to a write stream.  This engine has one output, the
-    /// transcript: `\openout` is not implemented, so every stream is the
-    /// terminal TeX falls back to for a file that is not open
-    /// (tex.web:24856).
+    /// One line to stream `number`.
+    ///
+    /// Streams 0 to 15 are files; a number below zero, and 16 and up, are the
+    /// log and the terminal, which this engine has as one transcript
+    /// (tex.web:24856).  A file that is not open is the terminal, with a
+    /// diagnostic, as TeX's "No file ..." is.
+    fn write_to(&mut self, number: i32, text: &str) {
+        if let Some(at) = stream_index(number) {
+            if let Some(stream) = &mut self.streams[at] {
+                stream.text.push_str(text);
+                stream.text.push('\n');
+                return;
+            }
+            self.diag(DiagnosticKind::StreamNotOpen { number });
+        }
+        self.write_out(text);
+    }
+
+    /// \openout (tex.web:24930): `\openout<number>=<file name>`.
+    fn do_openout(&mut self, immediate: bool) {
+        let number = self.ex.scan_int();
+        let Some(at) = stream_index(number) else {
+            self.diag(DiagnosticKind::BadStream(number));
+            return;
+        };
+        self.skip_optional_equals();
+        let Some(name) = self.scan_file_name() else {
+            self.diag(DiagnosticKind::MissingFileName);
+            return;
+        };
+        // A name with no extension gets `.tex`, as TeX's `open_write_file`
+        // does (tex.web:24930).
+        let name = if name.contains('.') {
+            name
+        } else {
+            format!("{name}.tex")
+        };
+        if self.streams[at].is_some() {
+            self.diag(DiagnosticKind::StreamAlreadyOpen { number });
+            return;
+        }
+        // TeX opens the file when the page ships, through a whatsit.  This
+        // engine has no whatsit, so the file is opened now; nothing is lost,
+        // because the text is held until the stream closes anyway.
+        let _ = immediate;
+        self.streams[at] = Some(Stream {
+            name,
+            text: String::new(),
+        });
+    }
+
+    /// \closeout (tex.web:24956): the stream's file is written and the number
+    /// is free again.
+    fn do_closeout(&mut self, _immediate: bool) {
+        let number = self.ex.scan_int();
+        let Some(at) = stream_index(number) else {
+            self.diag(DiagnosticKind::BadStream(number));
+            return;
+        };
+        match self.streams[at].take() {
+            Some(stream) => self.flush(stream),
+            None => self.diag(DiagnosticKind::StreamNotOpen { number }),
+        }
+    }
+
+    /// Hand one finished stream to the host.
+    fn flush(&mut self, stream: Stream) {
+        let written = match &mut self.sink {
+            Some(sink) => sink.write(&stream.name, &stream.text),
+            // With no sink there is nowhere to put it, and nothing is wrong:
+            // the engine was used as a library and did not ask for files.
+            None => true,
+        };
+        if !written {
+            self.diag(DiagnosticKind::WriteFailed { name: stream.name });
+        }
+    }
+
+    /// Close every open stream, as `close_files` does at `\end`
+    /// (tex.web:20490).
+    fn close_streams(&mut self) {
+        for at in 0..self.streams.len() {
+            if let Some(stream) = self.streams[at].take() {
+                self.flush(stream);
+            }
+        }
+    }
+
+    /// The `=` between a stream number and a file name, if there is one.
+    fn skip_optional_equals(&mut self) {
+        if let Some(token) = self.ex.next_expanded() {
+            if !matches!(token, Token::Char(b'=', _)) {
+                let span = self.ex.lexer().span();
+                self.ex.push_back((token, span));
+            }
+        }
+    }
+
+    /// Send one line to the transcript.
     fn write_out(&mut self, text: &str) {
         if !self.transcript.is_empty() && !self.transcript.ends_with('\n') {
             self.transcript.push('\n');
