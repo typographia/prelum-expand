@@ -1,0 +1,372 @@
+//! The paragraph builder: \par, the indent, the interline glue.
+//!
+//! Test names follow the obligations in spec/par.allium.
+
+use prelum_box::{Dimensions, Node};
+use prelum_expand::{FontSource, Interpreter};
+use prelum_font_tfm::Tfm;
+use prelum_input::{BytesSource, CatcodeTable};
+
+/// cmr10, read from the reference tree, as a font source.
+struct Cmr10;
+
+impl FontSource for Cmr10 {
+    fn read(&mut self, name: &[u8]) -> Option<Vec<u8>> {
+        if name != b"cmr10" {
+            return None;
+        }
+        std::fs::read(tfm_path()).ok()
+    }
+}
+
+fn tfm_path() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../refs/engines/texlive-source/texk/dvipdfm-x/tests/cmr10.tfm")
+}
+
+/// Run with cmr10 available and the font selected as \a.
+fn run_with_cmr10(src: &str) -> Option<Interpreter> {
+    if !tfm_path().exists() {
+        return None;
+    }
+    let mut it = Interpreter::new(CatcodeTable::plain());
+    it.set_font_source(Box::new(Cmr10));
+    it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    it.run();
+    Some(it)
+}
+
+/// Run the body with cmr10 as \a and plain's paragraph parameters in force.
+/// The eqtb starts as INITEX's does, so \hsize and \baselineskip are zero
+/// until they are set.
+fn par(body: &str) -> Option<Interpreter> {
+    run_with_cmr10(&format!(
+        r"\hsize=100pt \parindent=0pt \parfillskip=0pt plus 1fil \baselineskip=12pt \linepenalty=10 \clubpenalty=150 \widowpenalty=150 \font\a=cmr10 \a {body}"
+    ))
+}
+
+/// A character's metrics, straight from the metric file.
+fn metrics(ch: u8) -> Dimensions {
+    let bytes = std::fs::read(tfm_path()).expect("cmr10.tfm");
+    let tfm = Tfm::parse(&bytes).expect("a valid TFM");
+    let info = tfm.char_info(u16::from(ch)).expect("the character exists");
+    Dimensions::new(info.width, info.height, info.depth)
+}
+
+fn list_of(it: &Interpreter, n: u16) -> &[Node] {
+    match it.expander().eqtb().box_register(n).expect("a box") {
+        Node::HList(b) => &b.list,
+        Node::VList(b) => &b.list,
+        other => panic!("register {n} does not hold a box: {other:?}"),
+    }
+}
+
+/// The boxes on a vertical list, in order.
+fn boxes_of(nodes: &[Node]) -> Vec<&[Node]> {
+    nodes
+        .iter()
+        .filter_map(|n| match n {
+            Node::HList(b) => Some(&b.list[..]),
+            Node::VList(b) => Some(&b.list[..]),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The glyphs on a horizontal list, in order.
+fn glyphs(nodes: &[Node]) -> Vec<u8> {
+    nodes
+        .iter()
+        .filter_map(|n| match n {
+            Node::Glyph(g) => Some(g.ch as u8),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A compact \showbox, for failure messages.
+fn dump(it: &Interpreter, n: u16) -> String {
+    let mut out = String::new();
+    show(list_of(it, n), 0, &mut out);
+    out
+}
+
+fn show(nodes: &[Node], depth: usize, out: &mut String) {
+    use std::fmt::Write;
+    let pad = "  ".repeat(depth);
+    for node in nodes {
+        match node {
+            Node::HList(b) => {
+                let _ = writeln!(
+                    out,
+                    "{pad}hbox({}+{})x{}",
+                    b.dims.height, b.dims.depth, b.dims.width
+                );
+                show(&b.list, depth + 1, out);
+            }
+            Node::VList(b) => {
+                let _ = writeln!(
+                    out,
+                    "{pad}vbox({}+{})x{}",
+                    b.dims.height, b.dims.depth, b.dims.width
+                );
+                show(&b.list, depth + 1, out);
+            }
+            Node::Glyph(g) => {
+                let _ = writeln!(out, "{pad}{}", char::from(g.ch as u8));
+            }
+            Node::Glue(g) => {
+                let _ = writeln!(
+                    out,
+                    "{pad}glue {} plus {} minus {}",
+                    g.width, g.stretch, g.shrink
+                );
+            }
+            Node::Kern(w) => {
+                let _ = writeln!(out, "{pad}kern {w}");
+            }
+            Node::Penalty(p) => {
+                let _ = writeln!(out, "{pad}penalty {p}");
+            }
+            Node::Rule(r) => {
+                let _ = writeln!(out, "{pad}rule {}", r.dims.width);
+            }
+            Node::Discretionary(d) => {
+                let _ = writeln!(out, "{pad}discretionary");
+                show(&d.pre, depth + 1, out);
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------
+// AVerticalCharacterStartsAParagraph
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_vertical_character_starts_a_paragraph() {
+    let Some(it) = par(r"\setbox0=\vbox{a}") else {
+        return;
+    };
+    let list = list_of(&it, 0);
+    assert_eq!(list.len(), 1, "{}", dump(&it, 0));
+    match &list[0] {
+        Node::HList(b) => assert_eq!(glyphs(&b.list), vec![b'a'], "{}", dump(&it, 0)),
+        other => panic!("the paragraph is not an hbox: {other:?}"),
+    }
+}
+
+#[test]
+fn rule_failure_a_vertical_character_starts_a_paragraph_1() {
+    // The rule needs vertical mode.  A character in horizontal mode joins the
+    // paragraph that is already open instead of starting another.
+    let Some(it) = par(r"\setbox0=\vbox{a a}") else {
+        return;
+    };
+    let boxes = boxes_of(list_of(&it, 0));
+    assert_eq!(boxes.len(), 1, "{}", dump(&it, 0));
+    assert_eq!(glyphs(boxes[0]), vec![b'a', b'a'], "{}", dump(&it, 0));
+}
+
+// ----------------------------------------------------------------
+// AParagraphEndsAtPar
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_paragraph_ends_at_par() {
+    let Some(it) = par(r"\setbox0=\vbox{a\par b}") else {
+        return;
+    };
+    let boxes = boxes_of(list_of(&it, 0));
+    assert_eq!(boxes.len(), 2, "{}", dump(&it, 0));
+    assert_eq!(glyphs(boxes[0]), vec![b'a'], "{}", dump(&it, 0));
+    assert_eq!(glyphs(boxes[1]), vec![b'b'], "{}", dump(&it, 0));
+}
+
+#[test]
+fn rule_failure_a_paragraph_ends_at_par_1() {
+    // The rule needs horizontal mode.  In vertical mode \par has nothing to
+    // end, so the second one adds no box.
+    let Some(it) = par(r"\setbox0=\vbox{a\par\par}") else {
+        return;
+    };
+    assert_eq!(boxes_of(list_of(&it, 0)).len(), 1, "{}", dump(&it, 0));
+}
+
+// ----------------------------------------------------------------
+// InterlineGlueKeepsTheBaselinesApart
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_interline_glue_keeps_the_baselines_apart() {
+    let Some(it) = par(r"\hsize=20pt \rightskip=0pt plus 1fil \setbox0=\vbox{aa aa aa}") else {
+        return;
+    };
+    let list = list_of(&it, 0);
+    let glue = list
+        .iter()
+        .find_map(|n| match n {
+            Node::Glue(g) => Some(g),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no interline glue: {}", dump(&it, 0)));
+    // append_to_vlist: \baselineskip - prevdepth - height (tex.web:13318).
+    let a = metrics(b'a');
+    assert_eq!(
+        glue.width,
+        12 * 65_536 - a.depth - a.height,
+        "{}",
+        dump(&it, 0)
+    );
+}
+
+#[test]
+fn rule_failure_interline_glue_keeps_the_baselines_apart_1() {
+    // The rule needs a previous depth.  A rule on a vertical list sets
+    // \prevdepth to ignore_depth (tex.web:20519), so the box after it takes
+    // only the \parskip, never the baseline glue.
+    let Some(it) = par(r"\setbox0=\vbox{a\hrule b}") else {
+        return;
+    };
+    let list = list_of(&it, 0);
+    let at = list
+        .iter()
+        .position(|n| matches!(n, Node::Rule(_)))
+        .unwrap_or_else(|| panic!("no rule: {}", dump(&it, 0)));
+    let glues = list[at + 1..]
+        .iter()
+        .filter(|n| matches!(n, Node::Glue(_)))
+        .count();
+    assert_eq!(glues, 1, "the \\parskip and no more: {}", dump(&it, 0));
+}
+
+// ----------------------------------------------------------------
+// Behaviour
+// ----------------------------------------------------------------
+
+#[test]
+fn the_breaks_match_pdftex() {
+    let Some(it) = par(r"\setbox0=\vbox{a b c d e f g h i j k l m n o p q r s t u}") else {
+        return;
+    };
+    let list = list_of(&it, 0);
+    let boxes = boxes_of(list);
+    assert_eq!(boxes.len(), 2, "{}", dump(&it, 0));
+    assert_eq!(glyphs(boxes[0]).len(), 13, "{}", dump(&it, 0));
+    assert_eq!(glyphs(boxes[1]).len(), 8, "{}", dump(&it, 0));
+    // \clubpenalty + \widowpenalty between the two lines (tex.web:17449).
+    assert!(
+        list.iter().any(|n| matches!(n, Node::Penalty(300))),
+        "{}",
+        dump(&it, 0)
+    );
+}
+
+#[test]
+fn an_empty_paragraph_is_dropped() {
+    let Some(it) = par(r"\setbox0=\vbox{\noindent\par}") else {
+        return;
+    };
+    assert!(list_of(&it, 0).is_empty(), "{}", dump(&it, 0));
+}
+
+#[test]
+fn a_noindent_paragraph_has_no_indent_box() {
+    let Some(it) = par(r"\parindent=20pt \setbox0=\vbox{\noindent a}") else {
+        return;
+    };
+    let boxes = boxes_of(list_of(&it, 0));
+    assert_eq!(boxes.len(), 1, "{}", dump(&it, 0));
+    assert_eq!(glyphs(boxes[0]), vec![b'a'], "{}", dump(&it, 0));
+}
+
+#[test]
+fn an_indented_paragraph_starts_with_the_indent() {
+    let Some(it) = par(r"\parindent=20pt \setbox0=\vbox{a}") else {
+        return;
+    };
+    let boxes = boxes_of(list_of(&it, 0));
+    assert_eq!(boxes.len(), 1, "{}", dump(&it, 0));
+    match &boxes[0][0] {
+        Node::HList(b) => assert_eq!(b.dims.width, 20 * 65_536, "{}", dump(&it, 0)),
+        other => panic!("the indent is not an hbox: {other:?}"),
+    }
+}
+
+#[test]
+fn an_hrule_ends_the_paragraph_first() {
+    let Some(it) = par(r"\setbox0=\vbox{a\hrule b}") else {
+        return;
+    };
+    let list = list_of(&it, 0);
+    let at = list
+        .iter()
+        .position(|n| matches!(n, Node::Rule(_)))
+        .unwrap_or_else(|| panic!("no rule: {}", dump(&it, 0)));
+    assert_eq!(boxes_of(&list[..at]).len(), 1, "{}", dump(&it, 0));
+    assert_eq!(boxes_of(&list[at..]).len(), 1, "{}", dump(&it, 0));
+}
+
+#[test]
+fn a_vrule_in_vertical_mode_starts_a_paragraph() {
+    let Some(it) = par(r"\setbox0=\vbox{\vrule width 5pt height 5pt}") else {
+        return;
+    };
+    let boxes = boxes_of(list_of(&it, 0));
+    assert_eq!(boxes.len(), 1, "{}", dump(&it, 0));
+    assert!(
+        boxes[0].iter().any(|n| matches!(n, Node::Rule(_))),
+        "the rule is not in a paragraph: {}",
+        dump(&it, 0)
+    );
+}
+
+#[test]
+fn a_hyphenated_line_ends_with_the_hyphen() {
+    let Some(it) = run_with_cmr10(
+        r"\defaulthyphenchar=45 \patterns{aa1aa} \hsize=60pt \parindent=0pt \parfillskip=0pt plus 1fil \font\a=cmr10 \a \setbox0=\vbox{aaaa aaaa aaaa}",
+    ) else {
+        return;
+    };
+    let boxes = boxes_of(list_of(&it, 0));
+    assert!(
+        boxes.len() >= 2,
+        "the paragraph did not break: {}",
+        dump(&it, 0)
+    );
+    assert_eq!(
+        glyphs(boxes[0]).last().copied(),
+        Some(b'-'),
+        "{}",
+        dump(&it, 0)
+    );
+}
+
+#[test]
+fn a_paragraph_after_another_takes_the_parskip() {
+    // \parskip separates the paragraphs, and it is followed by the baseline
+    // glue, which still knows the depth of the last line (tex.web:21120).
+    let Some(it) = par(r"\parskip=10pt \setbox0=\vbox{a\par b}") else {
+        return;
+    };
+    let list = list_of(&it, 0);
+    assert!(
+        matches!(list.first(), Some(Node::HList(_))),
+        "a \\parskip opened the box: {}",
+        dump(&it, 0)
+    );
+    let glues: Vec<_> = list
+        .iter()
+        .filter_map(|n| match n {
+            Node::Glue(g) => Some(g),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        glues.len(),
+        2,
+        "one \\parskip and one baseline: {}",
+        dump(&it, 0)
+    );
+    assert_eq!(glues[0].width, 10 * 65_536, "{}", dump(&it, 0));
+}

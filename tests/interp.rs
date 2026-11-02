@@ -43,7 +43,7 @@ fn last_non_space(it: &Interpreter) -> Option<&Token> {
 #[test]
 fn enum_comparable_stop_reason() {
     assert_eq!(Stop::EndOfInput, Stop::EndOfInput);
-    let it = run("\\hbox");
+    let it = run("\\valign");
     let stop = it.stop().expect("the run stops");
     assert_ne!(stop, Stop::EndOfInput);
     assert_eq!(stop, it.stop().expect("and stays stopped"));
@@ -500,13 +500,13 @@ fn rule_failure_else_selects_the_other_branch_1() {
 
 #[test]
 fn rule_success_an_unimplemented_primitive_stops_the_run() {
-    // Boxes are L2; the run stops rather than guessing what \hbox consumes.
-    let it = run("\\hbox");
+    // Alignments are the next frontier; the run stops rather than guessing what \valign consumes.
+    let it = run("\\valign");
     match it.stop() {
         Some(Stop::Unsupported(cs)) => {
-            assert_eq!(it.expander().lexer().interner().name(cs), b"hbox");
+            assert_eq!(it.expander().lexer().interner().name(cs), b"valign");
         }
-        other => panic!("expected a stop at \\hbox, got {other:?}"),
+        other => panic!("expected a stop at \\valign, got {other:?}"),
     }
 }
 

@@ -163,6 +163,9 @@ pub enum Primitive {
     // A paragraph break.  The tokenizer owns the control sequence; the meaning
     // exists so that \show and \ifx see it.
     Par,
+    // \indent and \noindent (start_par, tex.web:21096).
+    Indent,
+    Noindent,
     // Conditionals.
     If,
     Ifcat,
@@ -269,6 +272,8 @@ impl Primitive {
         Self::Pageshrink,
         Self::Pagedepth,
         Self::Par,
+        Self::Indent,
+        Self::Noindent,
         Self::If,
         Self::Ifcat,
         Self::Ifx,
@@ -375,6 +380,8 @@ impl Primitive {
             Self::Pageshrink => b"pageshrink",
             Self::Pagedepth => b"pagedepth",
             Self::Par => b"par",
+            Self::Indent => b"indent",
+            Self::Noindent => b"noindent",
             Self::If => b"if",
             Self::Ifcat => b"ifcat",
             Self::Ifx => b"ifx",

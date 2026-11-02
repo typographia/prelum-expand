@@ -52,6 +52,13 @@ fn run(src: &str) -> Interpreter {
     it
 }
 
+/// A font parameter, as \fontdimen i reads it.
+fn fontdimen(i: usize) -> i32 {
+    let bytes = std::fs::read(tfm_path()).expect("cmr10.tfm");
+    let tfm = Tfm::parse(&bytes).expect("a valid TFM");
+    tfm.param(i - 1).expect("the parameter exists")
+}
+
 /// A character's metrics, straight from the metric file.
 fn metrics(ch: u8) -> Dimensions {
     let bytes = std::fs::read(tfm_path()).expect("cmr10.tfm");
@@ -98,16 +105,15 @@ fn rule_success_every_run_starts_in_vertical_mode() {
 
 #[test]
 fn rule_failure_every_run_starts_in_vertical_mode_1() {
-    // A vertical item belongs to the page, and an \hbox command there is the
-    // paragraph frontier: the run stops instead of guessing.
+    // A vertical item belongs to the page.  A character does not: it opens a
+    // paragraph instead, so the page is no longer the list being filled
+    // (tex.web:21104).
     let it = run("\\vskip 3pt");
     assert_eq!(it.list().len(), 1);
-    let it = run("\\hbox{A}");
-    let Some(Stop::Unsupported(cs)) = it.stop() else {
-        panic!("an \\hbox in vertical mode should stop the run");
-    };
-    assert_eq!(it.expander().lexer().interner().name(cs), b"hbox");
     assert_eq!(it.mode(), Mode::Vertical);
+    let it = run("A");
+    assert_eq!(it.mode(), Mode::Horizontal);
+    assert_eq!(it.stop(), Some(Stop::EndOfInput));
 }
 
 #[test]
@@ -131,10 +137,12 @@ fn rule_success_a_character_becomes_a_glyph_in_horizontal_mode() {
 
 #[test]
 fn rule_failure_a_character_becomes_a_glyph_in_horizontal_mode_1() {
-    // The null font has no metrics, so the character is reported and nothing
-    // is appended.
+    // The null font has no metrics, so nothing is appended.  The warning is
+    // printed only when \tracinglostchars is positive (tex.web:11299).
     let it = run("\\setbox0=\\hbox{A}");
     assert!(list_of(&it, 0).is_empty());
+    assert!(diagnostics(&it).is_empty());
+    let it = run("\\tracinglostchars=1 \\setbox0=\\hbox{A}");
     assert_eq!(
         diagnostics(&it),
         ["Missing character: there is no character 65 in the current font"]
@@ -161,10 +169,15 @@ fn rule_success_an_hbox_is_restricted_horizontal() {
 
 #[test]
 fn rule_failure_an_hbox_is_restricted_horizontal_1() {
-    // A box is not a paragraph: \hbox as a command in vertical mode stops the
-    // run, while \setbox builds it in restricted horizontal mode.
-    let it = run("\\hbox{A}");
-    assert!(matches!(it.stop(), Some(Stop::Unsupported(_))));
+    // A box is not a paragraph: \hbox as a command in vertical mode puts a box
+    // on the page, while \setbox builds it in restricted horizontal mode and
+    // leaves the outer mode alone.
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\hbox{A}") else {
+        return;
+    };
+    assert_eq!(it.mode(), Mode::Vertical, "the outer mode is unchanged");
+    assert_eq!(it.list().len(), 1);
+    assert!(matches!(it.list()[0], Node::HList(_)));
     let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\hbox{A}") else {
         return;
     };
@@ -358,29 +371,24 @@ fn rule_failure_a_rule_with_no_dimension_follows_its_box_1() {
 }
 
 #[test]
-fn rule_success_a_rule_belongs_to_one_mode() {
-    // \hrule builds in a vertical list and \vrule in a horizontal one.
-    let it = run("\\setbox0=\\vbox{\\hrule}\\setbox1=\\hbox{\\vrule}");
-    assert!(matches!(list_of(&it, 0)[0], Node::Rule(_)));
-    assert!(matches!(list_of(&it, 1)[0], Node::Rule(_)));
-    assert!(diagnostics(&it).is_empty());
-}
-
-#[test]
-fn rule_failure_a_rule_belongs_to_one_mode_1() {
-    // The other mode reports the command and does not scan its dimensions.
+fn rule_success_a_horizontal_rule_is_refused_in_an_hbox() {
+    // Inside an \hbox there is no vertical list to take an \hrule.
     let it = run("\\setbox0=\\hbox{\\hrule}");
     assert_eq!(
         diagnostics(&it),
         [format!("You can't use {ESC}\\hrule' in horizontal mode")]
     );
     assert!(list_of(&it, 0).is_empty());
-    let it = run("\\vrule");
-    assert_eq!(
-        diagnostics(&it),
-        [format!("You can't use {ESC}\\vrule' in vertical mode")]
-    );
-    assert!(it.list().is_empty());
+}
+
+#[test]
+fn rule_failure_a_horizontal_rule_is_refused_in_an_hbox_1() {
+    // Where a vertical list exists the rule is appended: \hrule in a \vbox,
+    // and \vrule in an \hbox, which is the mode that takes it.
+    let it = run("\\setbox0=\\vbox{\\hrule}\\setbox1=\\hbox{\\vrule}");
+    assert!(matches!(list_of(&it, 0)[0], Node::Rule(_)));
+    assert!(matches!(list_of(&it, 1)[0], Node::Rule(_)));
+    assert!(diagnostics(&it).is_empty());
 }
 
 #[test]
@@ -404,13 +412,8 @@ fn rule_success_a_skip_becomes_glue_in_its_mode() {
 
 #[test]
 fn rule_failure_a_skip_becomes_glue_in_its_mode_1() {
-    // The wrong skip for the mode is reported and not appended.
-    let it = run("\\hskip 3pt");
-    assert!(it.list().is_empty());
-    assert_eq!(
-        diagnostics(&it),
-        [format!("You can't use {ESC}\\hskip' in vertical mode")]
-    );
+    // A \vskip inside an \hbox has no vertical list to join: it is reported
+    // and not scanned.  In a paragraph, \vskip ends the paragraph instead.
     let it = run("\\setbox0=\\hbox{\\vskip}");
     assert!(list_of(&it, 0).is_empty());
     assert_eq!(
@@ -454,8 +457,14 @@ fn a_space_becomes_glue() {
     };
     let list = list_of(&it, 0);
     assert_eq!(list.len(), 3);
+    // A space is fontdimen 2, with fontdimen 3 and 4 for its stretch and
+    // shrink; the space character's own width is not used (tex.web:20330).
     match &list[1] {
-        Node::Glue(g) => assert_eq!(g.width, metrics(b' ').width),
+        Node::Glue(g) => {
+            assert_eq!(g.width, fontdimen(2));
+            assert_eq!(g.stretch, fontdimen(3));
+            assert_eq!(g.shrink, fontdimen(4));
+        }
         other => panic!("expected a space glue, got {other:?}"),
     }
 }

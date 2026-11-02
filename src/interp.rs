@@ -59,7 +59,7 @@ pub enum Mode {
     Vertical,
     /// The inside of a `\vbox` or `\vtop`.
     InternalVertical,
-    /// A paragraph.  The paragraph builder does not exist yet.
+    /// A paragraph: the horizontal list the line breaker will cut.
     Horizontal,
     /// The inside of an `\hbox`.
     RestrictedHorizontal,
@@ -96,6 +96,12 @@ fn box_glue(g: Glue) -> BoxGlue {
         stretch_order: order_of(g.stretch_order),
         shrink_order: order_of(g.shrink_order),
     }
+}
+
+/// `norm_min` (tex.web:21113): \lefthyphenmin and \righthyphenmin are
+/// clamped to 1..=63 before hyphenation sees them.
+fn norm_min(h: i32) -> u8 {
+    h.clamp(1, 63) as u8
 }
 
 fn order_of(o: u8) -> Order {
@@ -147,10 +153,16 @@ impl BoxTarget {
     }
 }
 
+/// The depth TeX records for "nothing here yet" (tex.web:4321).
+const IGNORE_DEPTH: i32 = -65_536_000;
+
 /// One open list, with the mode that says what may be appended to it.
 struct Level {
     mode: Mode,
     list: Vec<Node>,
+    /// "\prevdepth" (tex.web:4335): the depth of the last box in a vertical
+    /// list, which the interline glue is measured from.
+    prevdepth: i32,
 }
 
 /// One open group, in step with the eqtb's save stack.
@@ -338,6 +350,7 @@ impl Interpreter {
             levels: vec![Level {
                 mode: Mode::Vertical,
                 list: Vec::new(),
+                prevdepth: IGNORE_DEPTH,
             }],
             groups: Vec::new(),
             hyphen: Hyphenation::new(),
@@ -676,11 +689,6 @@ impl Interpreter {
             | Primitive::Pagedepth => return false,
             // Lists and boxes.
             Primitive::Hbox => {
-                // In vertical mode TeX turns this into a paragraph; there is
-                // no paragraph builder, so the run stops here.
-                if !self.mode().is_horizontal() {
-                    return false;
-                }
                 self.make_box(
                     BoxKind::Hbox,
                     BoxTarget::Append {
@@ -727,14 +735,28 @@ impl Interpreter {
             Primitive::Hrule => self.append_rule(false),
             Primitive::Vrule => self.append_rule(true),
             Primitive::Hskip => self.append_skip(false),
-            Primitive::Vskip => self.append_skip(true),
+            Primitive::Vskip => {
+                // A \vskip in a paragraph ends it first (tex.web:21157).
+                if self.mode() == Mode::Horizontal {
+                    self.end_graf();
+                }
+                self.append_skip(true);
+            }
             Primitive::Kern => self.append_kern(),
             Primitive::Penalty => self.append_penalty(),
             Primitive::Patterns => self.do_patterns(),
             Primitive::Hyphenation => self.do_hyphenation(),
             Primitive::Char => self.do_char(),
-            // A paragraph break with no paragraph builder: nothing observable.
-            Primitive::Par => {}
+            // A paragraph break: \par (tex.web:21150).
+            Primitive::Par => {
+                if self.mode() == Mode::Horizontal {
+                    self.end_graf();
+                }
+            }
+            // \indent and \noindent start a paragraph in vertical mode and
+            // mean nothing in a paragraph (tex.web:21100).
+            Primitive::Indent => self.start_par(true),
+            Primitive::Noindent => self.start_par(false),
             // A `last_item` used as a command is not an assignment.
             Primitive::Inputlineno => {
                 self.diag(DiagnosticKind::CantUseInVerticalMode {
@@ -787,6 +809,9 @@ impl Interpreter {
             None => self.diag(DiagnosticKind::ExtraBrace),
             Some(Group::Plain) => self.close_group(),
             Some(Group::Box { target, kind }) => {
+                // A paragraph still open when the brace arrives ends here
+                // (tex.web:21157).
+                self.end_graf();
                 // vpackage reads \boxmaxdepth before the level is unsaved, so
                 // an assignment inside the box applies (tex.web:21064).
                 let max_depth = self.ex.eqtb().dimen_par(DimenPar::BoxMaxDepth);
@@ -846,17 +871,34 @@ impl Interpreter {
         }
     }
 
-    /// A token the main loop does not dispatch: in horizontal mode a
-    /// character becomes a node, and every token is still recorded.
+    /// A token the main loop does not dispatch: a character becomes a node,
+    /// starting a paragraph first if there is none, and every token is still
+    /// recorded.
     fn append_token(&mut self, token: Token) {
-        if self.mode().is_horizontal() {
-            match &token {
-                Token::Char(b' ', Catcode::Space) => self.append_space(),
-                Token::Char(c, Catcode::Letter | Catcode::Other) => self.append_char(*c),
-                _ => {}
+        match &token {
+            Token::Char(b' ', Catcode::Space) => {
+                if self.mode().is_horizontal() {
+                    self.append_space();
+                }
             }
+            Token::Char(c, Catcode::Letter | Catcode::Other) => {
+                if !self.mode().is_horizontal() {
+                    // A character in vertical mode starts a paragraph
+                    // (tex.web:21104).
+                    self.new_graf(true);
+                }
+                self.append_char(*c);
+            }
+            _ => {}
         }
         self.tokens.push(token);
+    }
+
+    /// \indent and \noindent: start a paragraph, unless there is one.
+    fn start_par(&mut self, indented: bool) {
+        if !self.mode().is_horizontal() {
+            self.new_graf(indented);
+        }
     }
 
     /// A character in a horizontal list: a glyph with the metrics of the
@@ -873,24 +915,34 @@ impl Interpreter {
             .map(|info| Dimensions::new(info.width, info.height, info.depth));
         match dims {
             Some(dims) => self.push_node(Node::glyph(font, u32::from(ch), dims)),
-            None => self.diag(DiagnosticKind::MissingCharacter(ch)),
+            // \tracinglostchars decides whether the warning is printed at
+            // all (char_warning, tex.web:11299), and it starts at zero.
+            None => {
+                if self.ex.eqtb().int_par(IntPar::TracingLostChars) > 0 {
+                    self.diag(DiagnosticKind::MissingCharacter(ch));
+                }
+            }
         }
     }
 
-    /// A space in a horizontal list: glue as wide as the font's space.
+    /// A space in a horizontal list: glue as wide as the font's space, with
+    /// the font's space stretch and shrink (tex.web:20330).
+    ///
+    /// TeX takes these from \spaceskip when it is nonzero and from fontdimen
+    /// 2, 3 and 4 otherwise (tex.web:20330).
     fn append_space(&mut self) {
-        let font = self.ex.eqtb().cur_font();
-        let width = self
-            .ex
-            .eqtb()
-            .font(font)
-            .metrics
-            .as_ref()
-            .and_then(|tfm| tfm.char_info(u16::from(b' ')))
-            .map(|info| info.width);
-        if let Some(width) = width {
-            self.push_node(Node::glue(BoxGlue::new(width, 0, 0)));
+        let spaceskip = self.ex.eqtb().glue_par(GluePar::SpaceSkip);
+        if spaceskip != Glue::default() {
+            self.push_node(Node::glue(box_glue(spaceskip)));
+            return;
         }
+        // fontdimen 2, 3 and 4 are the space, its stretch and its shrink.
+        let font = self.ex.eqtb().cur_font();
+        let f = self.ex.eqtb().font(font);
+        let width = f.params.get(1).copied().unwrap_or(0);
+        let stretch = f.params.get(2).copied().unwrap_or(0);
+        let shrink = f.params.get(3).copied().unwrap_or(0);
+        self.push_node(Node::glue(BoxGlue::new(width, stretch, shrink)));
     }
 
     fn push_node(&mut self, node: Node) {
@@ -962,6 +1014,7 @@ impl Interpreter {
         self.levels.push(Level {
             mode,
             list: Vec::new(),
+            prevdepth: IGNORE_DEPTH,
         });
         self.ex.begin_group();
         self.groups.push(Group::Box {
@@ -1064,20 +1117,35 @@ impl Interpreter {
     fn append_rule(&mut self, vrule: bool) {
         if let Some(node) = self.checked_rule(vrule) {
             self.push_node(node);
+            // A rule on a vertical list disables the baseline calculation
+            // (tex.web:20519).
+            if !self.mode().is_horizontal() {
+                if let Some(level) = self.levels.last_mut() {
+                    level.prevdepth = IGNORE_DEPTH;
+                }
+            }
         }
     }
 
     /// The mode check `append_rule` shares with `\setbox0=\hrule`.
     fn checked_rule(&mut self, vrule: bool) -> Option<Node> {
-        let horizontal = self.mode().is_horizontal();
-        if vrule != horizontal {
-            let name = if vrule { "vrule" } else { "hrule" };
-            if horizontal {
-                self.diag(DiagnosticKind::CantUseInHorizontalMode { name });
-            } else {
-                self.diag(DiagnosticKind::CantUseInVerticalMode { name });
+        if vrule {
+            // A \vrule in vertical mode starts a paragraph, where it is a
+            // horizontal rule (tex.web:21104).
+            if !self.mode().is_horizontal() {
+                self.new_graf(true);
             }
-            return None;
+        } else {
+            match self.mode() {
+                // A \hrule in a paragraph ends it first (tex.web:21157).
+                Mode::Horizontal => self.end_graf(),
+                // Inside an \hbox there is no paragraph to end.
+                Mode::RestrictedHorizontal => {
+                    self.diag(DiagnosticKind::CantUseInHorizontalMode { name: "hrule" });
+                    return None;
+                }
+                _ => {}
+            }
         }
         Some(self.scan_rule(vrule))
     }
@@ -1110,15 +1178,16 @@ impl Interpreter {
     /// checked before the glue is scanned, as the case dispatch of
     /// `main_control` does (tex.web:20530).
     fn append_skip(&mut self, vskip: bool) {
-        let horizontal = self.mode().is_horizontal();
-        if vskip == horizontal {
-            let name = if vskip { "vskip" } else { "hskip" };
-            if horizontal {
-                self.diag(DiagnosticKind::CantUseInHorizontalMode { name });
-            } else {
-                self.diag(DiagnosticKind::CantUseInVerticalMode { name });
+        if vskip {
+            // Only a \vskip inside an \hbox is out of place; in a paragraph
+            // the caller ended it first.
+            if self.mode() == Mode::RestrictedHorizontal {
+                self.diag(DiagnosticKind::CantUseInHorizontalMode { name: "vskip" });
+                return;
             }
-            return;
+        } else if !self.mode().is_horizontal() {
+            // A \hskip in vertical mode starts a paragraph (tex.web:21104).
+            self.new_graf(true);
         }
         let glue = self.ex.scan_glue();
         self.push_node(Node::glue(box_glue(glue)));
@@ -1137,13 +1206,175 @@ impl Interpreter {
     }
 
     /// `\char`: a character given by number.  In vertical mode TeX starts a
-    /// paragraph; there is no paragraph yet, so the character is dropped.
+    /// paragraph first (tex.web:21104).
     fn do_char(&mut self) {
         let n = self.ex.scan_int();
         let c = self.ex.char_code(n);
-        if self.mode().is_horizontal() {
-            self.append_char(c);
+        if !self.mode().is_horizontal() {
+            self.new_graf(true);
         }
+        self.append_char(c);
+    }
+
+    // ------------------------------------------------------------
+    // Paragraphs
+    // ------------------------------------------------------------
+
+    /// `new_graf` (tex.web:21117): start a paragraph.
+    fn new_graf(&mut self, indented: bool) {
+        // \parskip separates this paragraph from the one before it, except
+        // at the very start of a \vbox (tex.web:21120).
+        if self.mode() == Mode::Vertical || !self.list().is_empty() {
+            let g = self.ex.eqtb().glue_par(GluePar::ParSkip);
+            self.push_node(Node::glue(box_glue(g)));
+        }
+        self.levels.push(Level {
+            mode: Mode::Horizontal,
+            list: Vec::new(),
+            prevdepth: IGNORE_DEPTH,
+        });
+        if indented {
+            // The indent is an empty box, so that it takes part in
+            // justification like any other word (tex.web:21125).
+            let width = self.ex.eqtb().dimen_par(DimenPar::ParIndent);
+            let mut b = HList::default();
+            b.dims.width = width;
+            self.push_node(Node::HList(b));
+        }
+    }
+
+    /// `end_graf` (tex.web:21178): the paragraph ends and its lines join the
+    /// vertical list.  A paragraph with no content is dropped.
+    fn end_graf(&mut self) {
+        if self.mode() != Mode::Horizontal {
+            return;
+        }
+        if self.list().is_empty() {
+            self.levels.pop();
+            return;
+        }
+        self.break_paragraph();
+    }
+
+    /// `line_break` (tex.web:16054) and `post_line_break` (tex.web:17260):
+    /// cut the paragraph into lines and stack them.
+    fn break_paragraph(&mut self) {
+        let level = self
+            .levels
+            .pop()
+            .expect("a paragraph level is always pushed");
+        let list = level.list;
+        let params = self.par_params();
+
+        let mut lccode = [0u8; 256];
+        for k in 0..=255u8 {
+            lccode[usize::from(k)] = self.ex.eqtb().code(Code::Lower, k) as u8;
+        }
+        let hyphenator = self.hyphen_glyph().map(|hyphen| prelum_par::Hyphenator {
+            table: &self.hyphen,
+            lccode: &lccode,
+            language: self.cur_lang(),
+            left: norm_min(self.ex.eqtb().int_par(IntPar::LeftHyphenMin)),
+            right: norm_min(self.ex.eqtb().int_par(IntPar::RightHyphenMin)),
+            hyphen,
+        });
+        let lines = prelum_par::break_lines(&list, &params, hyphenator.as_ref());
+
+        let count = lines.len();
+        for (i, line) in lines.into_iter().enumerate() {
+            let node = Node::HList(HList::packed(line.nodes, Target::To(params.width)));
+            self.append_to_vlist(node);
+            // The penalty between two lines: \interlinepenalty, plus
+            // \clubpenalty on the first line, \widowpenalty before the last
+            // and \brokenpenalty after a hyphen (tex.web:17449).
+            if i + 1 < count {
+                let e = self.ex.eqtb();
+                let mut pen = e.int_par(IntPar::InterLinePenalty);
+                if i == 0 {
+                    pen += e.int_par(IntPar::ClubPenalty);
+                }
+                if i + 2 == count {
+                    pen += e.int_par(IntPar::WidowPenalty);
+                }
+                if line.hyphenated {
+                    pen += e.int_par(IntPar::BrokenPenalty);
+                }
+                if pen != 0 {
+                    self.push_node(Node::penalty(pen));
+                }
+            }
+        }
+    }
+
+    /// The paragraph parameters `line_break` reads.
+    fn par_params(&self) -> prelum_par::Params {
+        let e = self.ex.eqtb();
+        prelum_par::Params {
+            width: e.dimen_par(DimenPar::HSize),
+            par_fillskip: box_glue(e.glue_par(GluePar::ParFillSkip)),
+            left_skip: box_glue(e.glue_par(GluePar::LeftSkip)),
+            right_skip: box_glue(e.glue_par(GluePar::RightSkip)),
+            pretolerance: e.int_par(IntPar::Pretolerance),
+            tolerance: e.int_par(IntPar::Tolerance),
+            line_penalty: e.int_par(IntPar::LinePenalty),
+            hyphen_penalty: e.int_par(IntPar::HyphenPenalty),
+            ex_hyphen_penalty: e.int_par(IntPar::ExHyphenPenalty),
+            adj_demerits: e.int_par(IntPar::AdjDemerits),
+            double_hyphen_demerits: e.int_par(IntPar::DoubleHyphenDemerits),
+            final_hyphen_demerits: e.int_par(IntPar::FinalHyphenDemerits),
+            emergency_stretch: e.dimen_par(DimenPar::EmergencyStretch),
+        }
+    }
+
+    /// The glyph a hyphen break inserts: `\hyphenchar` of the current font,
+    /// or nothing when it is negative or the font has no such character
+    /// (tex.web:17558).
+    fn hyphen_glyph(&self) -> Option<Node> {
+        let e = self.ex.eqtb();
+        let font = e.cur_font();
+        let ch = e.font(font).hyphen_char;
+        if !(0..=255).contains(&ch) {
+            return None;
+        }
+        let info = e
+            .font(font)
+            .metrics
+            .as_ref()?
+            .char_info(u16::from(ch as u8))?;
+        Some(Node::glyph(
+            font,
+            ch as u32,
+            Dimensions::new(info.width, info.height, info.depth),
+        ))
+    }
+
+    /// `append_to_vlist` (tex.web:13310): put a box on a vertical list, with
+    /// the glue that keeps its baseline \baselineskip from the one before.
+    fn append_to_vlist(&mut self, node: Node) {
+        let prev = self
+            .levels
+            .last()
+            .expect("there is always a level")
+            .prevdepth;
+        if prev > IGNORE_DEPTH {
+            let baseline = self.ex.eqtb().glue_par(GluePar::BaselineSkip);
+            let d = baseline.width - prev - node.dims().height;
+            let limit = self.ex.eqtb().dimen_par(DimenPar::LineSkipLimit);
+            let glue = if d < limit {
+                box_glue(self.ex.eqtb().glue_par(GluePar::LineSkip))
+            } else {
+                let mut g = box_glue(baseline);
+                g.width = d;
+                g
+            };
+            self.push_node(Node::glue(glue));
+        }
+        let depth = node.dims().depth;
+        self.levels
+            .last_mut()
+            .expect("there is always a level")
+            .prevdepth = depth;
+        self.push_node(node);
     }
 
     /// The token a character copied by `\let` stands for.  TeX's scanners
