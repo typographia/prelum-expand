@@ -15,7 +15,8 @@
 //! `spec/noexpand.allium`, `spec/aftergroup.allium`,
 //! `spec/afterassignment.allium`, `spec/active.allium`,
 //! `spec/mathfonts.allium`, `spec/interaction.allium`,
-//! `spec/curfont.allium` and `spec/pagedims.allium`.
+//! `spec/curfont.allium`, `spec/pagedims.allium`, `spec/lists.allium`,
+//! `spec/par.allium` and `spec/align.allium`.
 
 pub mod diag;
 pub mod eqtb;

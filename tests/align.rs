@@ -1,0 +1,450 @@
+//! Alignments: `\halign` and `\valign`.
+//!
+//! Test names follow the obligations in spec/align.allium.
+
+use prelum_box::{Dimensions, Node};
+use prelum_expand::{DiagnosticKind, FontSource, Interpreter};
+use prelum_font_tfm::Tfm;
+use prelum_input::{BytesSource, CatcodeTable};
+
+struct Cmr10;
+
+impl FontSource for Cmr10 {
+    fn read(&mut self, name: &[u8]) -> Option<Vec<u8>> {
+        if name != b"cmr10" {
+            return None;
+        }
+        std::fs::read(tfm_path()).ok()
+    }
+}
+
+fn tfm_path() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../refs/engines/texlive-source/texk/dvipdfm-x/tests/cmr10.tfm")
+}
+
+fn run_with_cmr10(src: &str) -> Option<Interpreter> {
+    if !tfm_path().exists() {
+        return None;
+    }
+    let mut it = Interpreter::new(CatcodeTable::plain());
+    it.set_font_source(Box::new(Cmr10));
+    it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    it.run();
+    Some(it)
+}
+
+/// Run with cmr10 as `\a` and the parameters a plain alignment needs.
+fn par(body: &str) -> Option<Interpreter> {
+    run_with_cmr10(&format!(
+        r"\hsize=100pt \parindent=0pt \parfillskip=0pt plus 1fil \baselineskip=12pt \tabskip=0pt \font\a=cmr10 \a {body}"
+    ))
+}
+
+fn metrics(ch: u8) -> Dimensions {
+    let bytes = std::fs::read(tfm_path()).expect("cmr10.tfm");
+    let tfm = Tfm::parse(&bytes).expect("a valid TFM");
+    let info = tfm.char_info(u16::from(ch)).expect("the character exists");
+    Dimensions::new(info.width, info.height, info.depth)
+}
+
+fn list_of(it: &Interpreter, n: u16) -> &[Node] {
+    match it.expander().eqtb().box_register(n).expect("a box") {
+        Node::HList(b) => &b.list,
+        Node::VList(b) => &b.list,
+        other => panic!("register {n} does not hold a box: {other:?}"),
+    }
+}
+
+fn dims_of(it: &Interpreter, n: u16) -> Dimensions {
+    match it.expander().eqtb().box_register(n).expect("a box") {
+        Node::HList(b) => b.dims,
+        Node::VList(b) => b.dims,
+        other => panic!("register {n} does not hold a box: {other:?}"),
+    }
+}
+
+/// The boxes on a list, in order.
+fn boxes_of(nodes: &[Node]) -> Vec<&[Node]> {
+    nodes
+        .iter()
+        .filter_map(|n| match n {
+            Node::HList(b) => Some(&b.list[..]),
+            Node::VList(b) => Some(&b.list[..]),
+            _ => None,
+        })
+        .collect()
+}
+
+fn glyphs(nodes: &[Node]) -> Vec<u8> {
+    nodes
+        .iter()
+        .filter_map(|n| match n {
+            Node::Glyph(g) => Some(g.ch as u8),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The alignment's own list: the box inside the `\vbox` that holds it.
+fn alignment(it: &Interpreter) -> &[Node] {
+    boxes_of(list_of(it, 0))[0]
+}
+
+fn has_diag(it: &Interpreter, want: fn(&DiagnosticKind) -> bool) -> bool {
+    it.diagnostics().iter().any(|d| want(&d.kind))
+}
+
+fn dump(it: &Interpreter, n: u16) -> String {
+    let mut out = String::new();
+    show(list_of(it, n), 0, &mut out);
+    out
+}
+
+fn show(nodes: &[Node], depth: usize, out: &mut String) {
+    use std::fmt::Write;
+    let pad = "  ".repeat(depth);
+    for node in nodes {
+        match node {
+            Node::HList(b) => {
+                let _ = writeln!(
+                    out,
+                    "{pad}hbox({}+{})x{}",
+                    b.dims.height, b.dims.depth, b.dims.width
+                );
+                show(&b.list, depth + 1, out);
+            }
+            Node::VList(b) => {
+                let _ = writeln!(
+                    out,
+                    "{pad}vbox({}+{})x{}",
+                    b.dims.height, b.dims.depth, b.dims.width
+                );
+                show(&b.list, depth + 1, out);
+            }
+            Node::Glyph(g) => {
+                let _ = writeln!(out, "{pad}{}", char::from(g.ch as u8));
+            }
+            Node::Glue(g) => {
+                let _ = writeln!(
+                    out,
+                    "{pad}glue {} plus {} minus {}",
+                    g.width, g.stretch, g.shrink
+                );
+            }
+            Node::Kern(w) => {
+                let _ = writeln!(out, "{pad}kern {w}");
+            }
+            Node::Penalty(p) => {
+                let _ = writeln!(out, "{pad}penalty {p}");
+            }
+            Node::Rule(r) => {
+                let _ = writeln!(out, "{pad}rule {}", r.dims.width);
+            }
+            Node::Discretionary(d) => {
+                let _ = writeln!(out, "{pad}discretionary");
+                show(&d.pre, depth + 1, out);
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------
+// AnAlignmentStartsAtHalignOrValign
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_an_alignment_starts_at_halign_or_valign() {
+    let Some(it) = par(r"\setbox0=\vbox{\halign{#\cr a\cr b\cr}}") else {
+        return;
+    };
+    assert_eq!(boxes_of(alignment(&it)).len(), 2, "{}", dump(&it, 0));
+    let Some(it) = par(r"\setbox0=\hbox{\valign{#\cr a\cr b\cr}}") else {
+        return;
+    };
+    assert_eq!(boxes_of(alignment(&it)).len(), 2, "{}", dump(&it, 0));
+}
+
+// ----------------------------------------------------------------
+// ThePreambleIsScannedIntoColumns
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_the_preamble_is_scanned_into_columns() {
+    // The u template goes before the entry and the v template after it.
+    let Some(it) = par(r"\setbox0=\vbox{\halign{a#b\cr c\cr}}") else {
+        return;
+    };
+    let rows = boxes_of(alignment(&it));
+    assert_eq!(rows.len(), 1, "{}", dump(&it, 0));
+    let entry = boxes_of(rows[0]);
+    assert_eq!(glyphs(entry[0]), vec![b'a', b'c', b'b'], "{}", dump(&it, 0));
+}
+
+#[test]
+fn rule_failure_the_preamble_is_scanned_into_columns_1() {
+    // With no alignment open, a # is not a template marker.
+    let Some(it) = par(r"\setbox0=\vbox{a#b}") else {
+        return;
+    };
+    let rows = boxes_of(list_of(&it, 0));
+    assert_eq!(rows.len(), 1, "{}", dump(&it, 0));
+    assert_eq!(glyphs(rows[0]), vec![b'a', b'b'], "{}", dump(&it, 0));
+}
+
+// ----------------------------------------------------------------
+// ATabMarkEndsAColumn
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_tab_mark_ends_a_column() {
+    let Some(it) = par(r"\setbox0=\vbox{\halign{#& #\cr a&b\cr}}") else {
+        return;
+    };
+    let rows = boxes_of(alignment(&it));
+    assert_eq!(boxes_of(rows[0]).len(), 2, "{}", dump(&it, 0));
+}
+
+#[test]
+fn rule_failure_a_tab_mark_ends_a_column_1() {
+    // Outside an alignment a tab mark is misplaced, and is not a column.
+    let Some(it) = par(r"\setbox0=\vbox{a&b}") else {
+        return;
+    };
+    assert!(
+        has_diag(&it, |d| matches!(d, DiagnosticKind::MisplacedAlignmentTab)),
+        "no diagnostic: {}",
+        dump(&it, 0)
+    );
+    let rows = boxes_of(list_of(&it, 0));
+    assert_eq!(glyphs(rows[0]), vec![b'a', b'b'], "{}", dump(&it, 0));
+}
+
+// ----------------------------------------------------------------
+// ACarriageReturnEndsARow
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_carriage_return_ends_a_row() {
+    let Some(it) = par(r"\setbox0=\vbox{\halign{#\cr a\cr b\cr}}") else {
+        return;
+    };
+    let rows = boxes_of(alignment(&it));
+    assert_eq!(rows.len(), 2, "{}", dump(&it, 0));
+    assert_eq!(glyphs(boxes_of(rows[0])[0]), vec![b'a'], "{}", dump(&it, 0));
+    assert_eq!(glyphs(boxes_of(rows[1])[0]), vec![b'b'], "{}", dump(&it, 0));
+}
+
+#[test]
+fn rule_failure_a_carriage_return_ends_a_row_1() {
+    let Some(it) = par(r"\setbox0=\vbox{a\cr b}") else {
+        return;
+    };
+    assert!(
+        has_diag(&it, |d| matches!(d, DiagnosticKind::MisplacedAlignCommand)),
+        "no diagnostic: {}",
+        dump(&it, 0)
+    );
+}
+
+// ----------------------------------------------------------------
+// AnOmittedEntryUsesNoTemplate
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_an_omitted_entry_uses_no_template() {
+    let Some(it) = par(r"\setbox0=\vbox{\halign{x#y& #\cr \omit a&b\cr}}") else {
+        return;
+    };
+    let rows = boxes_of(alignment(&it));
+    let entry = boxes_of(rows[0]);
+    // The `\omit` drops both `x` and `y`.
+    assert_eq!(glyphs(entry[0]), vec![b'a'], "{}", dump(&it, 0));
+    assert_eq!(glyphs(entry[1]), vec![b'b'], "{}", dump(&it, 0));
+}
+
+// ----------------------------------------------------------------
+// ASpanMergesColumns
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_span_merges_columns() {
+    let Some(it) = par(r"\setbox0=\vbox{\halign{#& #\cr a&b\cr \span a&b\cr}}") else {
+        return;
+    };
+    let rows = boxes_of(alignment(&it));
+    // The spanned row has a blank box where the second column would be.
+    let entry = boxes_of(rows[1]);
+    assert_eq!(entry.len(), 2, "{}", dump(&it, 0));
+    assert!(entry[1].is_empty(), "{}", dump(&it, 0));
+    assert_eq!(
+        dims_of_box(rows[1], 1),
+        metrics(b'b').width,
+        "{}",
+        dump(&it, 0)
+    );
+}
+
+/// The width of the `i`-th box on a list.
+fn dims_of_box(nodes: &[Node], i: usize) -> i32 {
+    nodes
+        .iter()
+        .filter_map(|n| match n {
+            Node::HList(b) => Some(b.dims.width),
+            Node::VList(b) => Some(b.dims.height),
+            _ => None,
+        })
+        .nth(i)
+        .expect("the box exists")
+}
+
+// ----------------------------------------------------------------
+// ANoalignLeavesTheRow
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_noalign_leaves_the_row() {
+    let Some(it) = par(r"\setbox0=\vbox{\halign{#\cr a\cr \noalign{\hrule} b\cr}}") else {
+        return;
+    };
+    let list = alignment(&it);
+    assert!(
+        list.iter().any(|n| matches!(n, Node::Rule(_))),
+        "{}",
+        dump(&it, 0)
+    );
+    // The rule comes between the two rows.
+    let at = list
+        .iter()
+        .position(|n| matches!(n, Node::Rule(_)))
+        .unwrap();
+    assert_eq!(boxes_of(&list[..at]).len(), 1, "{}", dump(&it, 0));
+    assert_eq!(boxes_of(&list[at..]).len(), 1, "{}", dump(&it, 0));
+}
+
+// ----------------------------------------------------------------
+// TheColumnsAreAsWideAsTheirWidestEntry
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_the_columns_are_as_wide_as_their_widest_entry() {
+    let Some(it) = par(r"\setbox0=\vbox{\halign{#\cr a\cr cc\cr}}") else {
+        return;
+    };
+    let rows = boxes_of(alignment(&it));
+    let wide = 2 * metrics(b'c').width;
+    // Both entries are as wide as the wider of them.
+    assert_eq!(dims_of_box(rows[0], 0), wide, "{}", dump(&it, 0));
+    assert_eq!(dims_of_box(rows[1], 0), wide, "{}", dump(&it, 0));
+}
+
+// ----------------------------------------------------------------
+// ASpannedEntrySetsItsColumns
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_spanned_entry_sets_its_columns() {
+    let Some(it) = par(r"\setbox0=\vbox{\halign{#& #\cr a&b\cr \span a&b\cr}}") else {
+        return;
+    };
+    let rows = boxes_of(alignment(&it));
+    // The spanned entry's box is as wide as the column it starts in; the
+    // blank box after it accounts for the column it covers.
+    assert_eq!(
+        dims_of_box(rows[1], 0),
+        dims_of_box(rows[0], 0),
+        "{}",
+        dump(&it, 0)
+    );
+    let total: i32 = alignment(&it)
+        .iter()
+        .filter_map(|n| match n {
+            Node::HList(b) => Some(b.dims.width),
+            _ => None,
+        })
+        .max()
+        .expect("a row");
+    // Both columns are as wide as the wider entry, `b`.
+    assert_eq!(total, 2 * metrics(b'b').width, "{}", dump(&it, 0));
+}
+
+#[test]
+fn rule_failure_a_spanned_entry_sets_its_columns_1() {
+    // Without `\span`, an entry is only as wide as its own column.
+    let Some(it) = par(r"\setbox0=\vbox{\halign{#&#\cr a&b\cr}}") else {
+        return;
+    };
+    let rows = boxes_of(alignment(&it));
+    assert_eq!(
+        dims_of_box(rows[0], 0),
+        metrics(b'a').width,
+        "{}",
+        dump(&it, 0)
+    );
+}
+
+// ----------------------------------------------------------------
+// ARunningRuleSpansTheAlignment
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_running_rule_spans_the_alignment() {
+    let Some(it) = par(r"\setbox0=\vbox{\halign{#\cr a\cr \noalign{\hrule} b\cr}}") else {
+        return;
+    };
+    let list = alignment(&it);
+    let rule = list
+        .iter()
+        .find_map(|n| match n {
+            Node::Rule(r) => Some(r.dims.width),
+            _ => None,
+        })
+        .expect("a rule");
+    assert_eq!(rule, metrics(b'b').width, "{}", dump(&it, 0));
+}
+
+#[test]
+fn rule_failure_a_running_rule_spans_the_alignment_1() {
+    // A rule with an explicit width keeps it.
+    let Some(it) = par(r"\setbox0=\vbox{\halign{#\cr a\cr \noalign{\hrule width 5pt} b\cr}}")
+    else {
+        return;
+    };
+    let list = alignment(&it);
+    let rule = list
+        .iter()
+        .find_map(|n| match n {
+            Node::Rule(r) => Some(r.dims.width),
+            _ => None,
+        })
+        .expect("a rule");
+    assert_eq!(rule, 5 * 65_536, "{}", dump(&it, 0));
+}
+
+// ----------------------------------------------------------------
+// TheAlignmentEndsAtTheClosingBrace
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_the_alignment_ends_at_the_closing_brace() {
+    let Some(it) = par(r"\setbox0=\vbox{\halign{#\cr a\cr}}") else {
+        return;
+    };
+    let dims = dims_of(&it, 0);
+    assert_eq!(dims.width, metrics(b'a').width, "{}", dump(&it, 0));
+    assert_eq!(boxes_of(alignment(&it)).len(), 1, "{}", dump(&it, 0));
+}
+
+#[test]
+fn rule_failure_the_alignment_ends_at_the_closing_brace_1() {
+    // A closing brace with no alignment open is an extra brace, and the
+    // material before it is untouched.
+    let Some(it) = par(r"\setbox0=\vbox{a} }") else {
+        return;
+    };
+    assert!(
+        has_diag(&it, |d| matches!(d, DiagnosticKind::ExtraBrace)),
+        "no diagnostic: {}",
+        dump(&it, 0)
+    );
+}

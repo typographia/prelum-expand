@@ -204,6 +204,17 @@ impl Expander {
         &self.lexer
     }
 
+    /// `align_state`: braces counted relative to the alignment
+    /// (tex.web:15322).
+    #[must_use]
+    pub fn align_state(&self) -> i32 {
+        self.lexer.align_state()
+    }
+
+    pub fn set_align_state(&mut self, value: i32) {
+        self.lexer.set_align_state(value);
+    }
+
     pub fn lexer_mut(&mut self) -> &mut Lexer {
         &mut self.lexer
     }

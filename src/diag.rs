@@ -71,6 +71,21 @@ pub enum DiagnosticKind {
     FontNotLoadable { name: String, found: bool },
     /// `\font` was given no file name at all.
     MissingFileName,
+    /// "Missing # inserted in alignment preamble": a column's template has
+    /// no `#` (tex.web:15468).
+    MissingSharpInPreamble,
+    /// "Only one # is allowed per tab": the part after `#` has another
+    /// (tex.web:15488).
+    OnlyOneSharp,
+    /// "Extra alignment tab has been changed to \cr" (tex.web:15618).
+    ExtraAlignmentTab,
+    /// "Misplaced \cr", "Misplaced \span", "Misplaced \omit" or
+    /// "Misplaced \noalign": an alignment command with no alignment to act
+    /// on (tex.web:21604).
+    MisplacedAlignCommand,
+    /// "Misplaced alignment tab character &": a tab mark with no alignment
+    /// open (tex.web:21600).
+    MisplacedAlignmentTab,
     /// "Improper `at' size": TeX uses 10pt.
     ImproperAtSize,
     /// "Illegal magnification has been changed to 1000".
@@ -173,6 +188,17 @@ impl std::fmt::Display for DiagnosticKind {
                 }
             }
             Self::MissingFileName => write!(f, "Missing file name"),
+            Self::MissingSharpInPreamble => {
+                write!(f, "Missing # inserted in alignment preamble")
+            }
+            Self::OnlyOneSharp => write!(f, "Only one # is allowed per tab"),
+            Self::ExtraAlignmentTab => {
+                write!(f, "Extra alignment tab has been changed to \\cr")
+            }
+            Self::MisplacedAlignCommand => write!(f, "Misplaced alignment command"),
+            Self::MisplacedAlignmentTab => {
+                write!(f, "Misplaced alignment tab character &")
+            }
             Self::ImproperAtSize => {
                 write!(f, "Improper `at' size, replaced by 10pt")
             }

@@ -1,0 +1,793 @@
+//! Alignments: \halign and \valign.
+//!
+//! Reference: init_align (tex.web:15327), align_peek (tex.web:15510),
+//! init_row (tex.web:15532), init_col (tex.web:15560), fin_col
+//! (tex.web:15587), fin_row (tex.web:15719) and fin_align (tex.web:15743).
+//!
+//! TeX threads the alignment through a save stack and seven globals.  This
+//! engine keeps the same quantities in an `Alignment`, one per open alignment,
+//! and builds the rows as data: an entry is packed when its column ends, and
+//! the column widths are known only at `fin_align`, which is why the rows are
+//! not boxes until then.
+
+use super::{box_glue, Interpreter, Level, Mode, IGNORE_DEPTH};
+use crate::eqtb::{GluePar, Meaning, Primitive};
+use prelum_box::{is_running, Dimensions, Glue as BoxGlue, HList, Node, Target, VList};
+use prelum_input::{Catcode, SourceSpan, Spanned, Token};
+
+/// What ended a column: the token that fired the `v` template.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColumnEnd {
+    /// An alignment tab, `&`.
+    Tab,
+    /// `\span`: the entry continues into the next column.
+    Span,
+    /// `\cr` or `\crcr`.
+    Cr,
+}
+
+/// One column of the preamble: the template before `#`, the template after it,
+/// and the tabskip glue that precedes it.
+struct AlignRecord {
+    u: Vec<Token>,
+    v: Vec<Token>,
+    tab_skip: BoxGlue,
+    /// The natural width of the widest entry in this column, or `None` for
+    /// TeX's `-infinity`.
+    width: Option<i32>,
+    /// `(j - i, w)`: an entry starting here and covering `j - i + 1` columns
+    /// was `w` wide.
+    spans: Vec<(usize, i32)>,
+}
+
+/// One entry of a row, already packed to its natural size.
+struct Entry {
+    list: Vec<Node>,
+    /// How many columns the entry covers; 1 unless `\span` merged them.
+    span: usize,
+}
+
+/// A row, as the boxes and glue between them.
+struct Row {
+    /// `tab_skips[i]` precedes `entries[i]`; there is one more than entries.
+    tab_skips: Vec<BoxGlue>,
+    entries: Vec<Entry>,
+}
+
+/// One item of the alignment: a row, or material `\noalign` contributed.
+enum AlignItem {
+    Row(Row),
+    Node(Node),
+}
+
+/// The state of one open alignment.
+pub(super) struct Alignment {
+    /// `InternalVertical` for `\halign`, `RestrictedHorizontal` for `\valign`.
+    mode: Mode,
+    /// The `to` or `spread` of the whole alignment.
+    spec: Target,
+    preamble: Vec<AlignRecord>,
+    /// The tabskip after the last column; the preamble list ends with it.
+    trailing: BoxGlue,
+    cur_align: usize,
+    cur_span: usize,
+    /// Where the periodic part of the preamble starts, if it has one.
+    cur_loop: Option<usize>,
+    items: Vec<AlignItem>,
+    row: Row,
+    end: ColumnEnd,
+    /// Whether the current column is `\omit`ted.
+    omit: bool,
+}
+
+impl Alignment {
+    fn vertical(&self) -> bool {
+        self.mode == Mode::InternalVertical
+    }
+
+    /// The natural size an entry is measured by: its width for `\halign`, its
+    /// height for `\valign`.
+    fn measure(&self, dims: Dimensions) -> i32 {
+        if self.vertical() {
+            dims.width
+        } else {
+            dims.height
+        }
+    }
+}
+
+impl Interpreter {
+    /// `init_align` (tex.web:15327).
+    pub(super) fn init_align(&mut self, halign: bool) {
+        let mode = if halign {
+            Mode::InternalVertical
+        } else {
+            Mode::RestrictedHorizontal
+        };
+        let spec = self.scan_box_spec();
+        if !self.scan_left_brace() {
+            return;
+        }
+        self.ex.begin_group();
+        self.groups.push(super::Group::Align);
+        self.ex.set_align_state(-1_000_000);
+        let preamble = self.scan_preamble();
+        let trailing = box_glue(self.ex.eqtb().glue_par(GluePar::TabSkip));
+        self.aligns.push(Alignment {
+            mode,
+            spec,
+            preamble,
+            trailing,
+            cur_align: 0,
+            cur_span: 0,
+            cur_loop: None,
+            items: Vec::new(),
+            row: Row {
+                tab_skips: Vec::new(),
+                entries: Vec::new(),
+            },
+            end: ColumnEnd::Cr,
+            omit: false,
+        });
+        // The alignment's own level: the rows are appended to it in the
+        // alignment's mode, and it is packed when the closing brace arrives.
+        self.levels.push(Level {
+            mode,
+            list: Vec::new(),
+            prevdepth: IGNORE_DEPTH,
+        });
+        self.push_every_cr();
+        self.align_peek();
+    }
+
+    /// `\everycr`, inserted after each `\cr` (tex.web:15733).
+    fn push_every_cr(&mut self) {
+        let tokens = self
+            .ex
+            .eqtb()
+            .toks_par(crate::eqtb::ToksPar::EveryCr)
+            .to_vec();
+        if !tokens.is_empty() {
+            self.ex.push_tokens(tokens);
+        }
+    }
+
+    /// A template, as the input tokens that will run it.
+    fn spanned(&self, tokens: Vec<Token>) -> Vec<Spanned> {
+        tokens
+            .into_iter()
+            .map(|t| (t, SourceSpan::SYNTHETIC))
+            .collect()
+    }
+
+    /// `Scan the preamble and record it in the preamble list` (tex.web:15361).
+    fn scan_preamble(&mut self) -> Vec<AlignRecord> {
+        let mut preamble: Vec<AlignRecord> = Vec::new();
+        let mut loop_at: Option<usize> = None;
+        let Some(mut token) = self.get_preamble_token() else {
+            return preamble;
+        };
+        loop {
+            if self.is_cr(&token) {
+                break;
+            }
+            // The tabskip in force when the column starts.
+            let tab_skip = box_glue(self.ex.eqtb().glue_par(GluePar::TabSkip));
+            let column = preamble.len();
+            let (u, _after_u) = self.scan_template_u(token, column, &mut loop_at);
+            let (v, after_v) = self.scan_template_v();
+            preamble.push(AlignRecord {
+                u,
+                v,
+                tab_skip,
+                width: None,
+                spans: Vec::new(),
+            });
+            token = after_v;
+            if self.is_cr(&token) {
+                break;
+            }
+            // A tab mark ended the `v` template: the next column starts.
+            match self.get_preamble_token() {
+                Some(next) => token = next,
+                None => break,
+            }
+        }
+        if let Some(a) = self.aligns.last_mut() {
+            a.cur_loop = loop_at;
+        }
+        preamble
+    }
+
+    /// The `u` template: everything before `#` (tex.web:15461).
+    fn scan_template_u(
+        &mut self,
+        first: Token,
+        column: usize,
+        loop_at: &mut Option<usize>,
+    ) -> (Vec<Token>, Token) {
+        let mut out = Vec::new();
+        let mut token = first;
+        loop {
+            if self.is_param(&token) {
+                return (out, token);
+            }
+            if self.is_tab(&token) || self.is_cr(&token) {
+                // `Missing # inserted in alignment preamble`.
+                if out.is_empty() && loop_at.is_none() && self.is_tab(&token) {
+                    *loop_at = Some(column);
+                } else {
+                    self.diag(crate::diag::DiagnosticKind::MissingSharpInPreamble);
+                }
+                return (out, token);
+            }
+            // A space at the very start of a template is dropped.
+            if !self.is_space(&token) || !out.is_empty() {
+                out.push(token);
+            }
+            match self.get_preamble_token() {
+                Some(next) => token = next,
+                None => return (out, token),
+            }
+        }
+    }
+
+    /// The `v` template: everything after `#` up to the tab mark or `\cr`
+    /// (tex.web:15481).
+    fn scan_template_v(&mut self) -> (Vec<Token>, Token) {
+        let mut out = Vec::new();
+        loop {
+            let Some(token) = self.get_preamble_token() else {
+                return (out, Token::Char(b'}', Catcode::EndGroup));
+            };
+            if self.is_tab(&token) || self.is_cr(&token) {
+                out.push(self.end_template());
+                return (out, token);
+            }
+            if self.is_param(&token) {
+                // `Only one # is allowed per tab`.
+                self.diag(crate::diag::DiagnosticKind::OnlyOneSharp);
+                continue;
+            }
+            out.push(token);
+        }
+    }
+
+    /// `get_preamble_token` (tex.web:15422): `\tabskip` changes are scanned
+    /// rather than copied, and `\span` is transparent.
+    fn get_preamble_token(&mut self) -> Option<Token> {
+        loop {
+            let mut token = self.ex.next_token()?;
+            while self.is_span(&token) {
+                token = self.ex.next_expanded()?;
+            }
+            if let Some(glue) = self.tabskip_assignment(&token) {
+                self.ex
+                    .eqtb_mut()
+                    .set_glue_par(GluePar::TabSkip, glue, false);
+                continue;
+            }
+            return Some(token);
+        }
+    }
+
+    /// If the token assigns `\tabskip`, scan the value and return it.
+    fn tabskip_assignment(&mut self, token: &Token) -> Option<crate::eqtb::Glue> {
+        let Token::Cs(cs) = token else { return None };
+        if !matches!(self.ex.eqtb().get(*cs), Meaning::GluePar(GluePar::TabSkip)) {
+            return None;
+        }
+        self.ex.scan_keyword(b"=");
+        Some(self.ex.scan_glue())
+    }
+
+    /// `align_peek` (tex.web:15510): after a `\cr`, decide between `\noalign`,
+    /// the end of the alignment, and a new row.
+    fn align_peek(&mut self) {
+        loop {
+            self.ex.set_align_state(1_000_000);
+            let Some((token, span)) = self.ex.next_expanded_nonspace() else {
+                return;
+            };
+            if self.is_cr_cr(&token) {
+                // `\crcr` directly after a `\cr` is ignored.
+                continue;
+            }
+            if self.is_noalign(&token) {
+                if !self.scan_left_brace() {
+                    return;
+                }
+                let mode = self.aligns.last().map_or(Mode::Vertical, |a| a.mode);
+                self.levels.push(Level {
+                    mode,
+                    list: Vec::new(),
+                    prevdepth: IGNORE_DEPTH,
+                });
+                self.groups.push(super::Group::AlignNoAlign);
+                self.ex.begin_group();
+                return;
+            }
+            if self.is_align_end(&token) {
+                self.fin_align();
+                return;
+            }
+            self.init_row();
+            self.init_col(token, span);
+            return;
+        }
+    }
+
+    /// `init_row` (tex.web:15532).
+    fn init_row(&mut self) {
+        let Some(align) = self.aligns.last_mut() else {
+            return;
+        };
+        align.row = Row {
+            tab_skips: vec![align.preamble.first().map_or(BoxGlue::ZERO, |r| r.tab_skip)],
+            entries: Vec::new(),
+        };
+        align.cur_align = 0;
+        align.cur_span = 0;
+        align.end = ColumnEnd::Cr;
+        align.omit = false;
+        // `init_span` (tex.web:15542): the entry gets a level of its own.
+        self.levels.push(Level {
+            mode: if align.vertical() {
+                Mode::RestrictedHorizontal
+            } else {
+                Mode::InternalVertical
+            },
+            list: Vec::new(),
+            prevdepth: IGNORE_DEPTH,
+        });
+    }
+
+    /// `init_col` (tex.web:15560): start the current column's `u` template.
+    fn init_col(&mut self, token: Token, span: prelum_input::SourceSpan) {
+        let omit = self.is_omit(&token);
+        if omit {
+            self.ex.set_align_state(0);
+        } else {
+            self.ex.push_back((token, span));
+        }
+        let Some(align) = self.aligns.last() else {
+            return;
+        };
+        let u = if omit {
+            Vec::new()
+        } else {
+            align.preamble[align.cur_align].u.clone()
+        };
+        self.aligns.last_mut().expect("checked").omit = omit;
+        let mut tokens = u;
+        tokens.push(self.end_u_template());
+        let spanned = self.spanned(tokens);
+        self.ex.push_tokens(spanned);
+    }
+
+    /// `fin_col` (tex.web:15587): package the entry and start the next column,
+    /// or end the row.
+    fn fin_col(&mut self) {
+        let Some(align) = self.aligns.last_mut() else {
+            return;
+        };
+        let q = align.cur_align;
+        let p = q + 1;
+        let end = align.end;
+        let mut extra_tab = false;
+        if p >= align.preamble.len() && end != ColumnEnd::Cr {
+            if let Some(start) = align.cur_loop {
+                // `Lengthen the preamble periodically` (tex.web:15625): the
+                // columns of the periodic part repeat.
+                let record = AlignRecord {
+                    u: align.preamble[start].u.clone(),
+                    v: align.preamble[start].v.clone(),
+                    tab_skip: align.preamble[start].tab_skip,
+                    width: None,
+                    spans: Vec::new(),
+                };
+                align.preamble.push(record);
+            } else {
+                // `Extra alignment tab has been changed to \cr`.
+                align.end = ColumnEnd::Cr;
+                extra_tab = true;
+            }
+        }
+        if extra_tab {
+            self.diag(crate::diag::DiagnosticKind::ExtraAlignmentTab);
+        }
+        let vertical = self.aligns.last().is_some_and(|a| a.vertical());
+        let end = match self.aligns.last() {
+            Some(a) => a.end,
+            None => return,
+        };
+        if end != ColumnEnd::Span {
+            // A `\valign` entry is vertical material, so a character in it
+            // opens a paragraph; it ends here.
+            if self.mode() == Mode::Horizontal {
+                self.end_graf();
+            }
+            // Package the entry into an unset box.
+            let level = self.levels.pop().expect("an entry level is open");
+            let dims = if vertical {
+                HList::natural(&level.list)
+            } else {
+                VList::natural(&level.list, 0)
+            };
+            let Some(align) = self.aligns.last_mut() else {
+                return;
+            };
+            let span = align.cur_align + 1 - align.cur_span;
+            let entry = Entry {
+                list: level.list,
+                span,
+            };
+            let w = align.measure(dims);
+            // Record the width for the column, or for the span.
+            if span == 1 {
+                let slot = &mut align.preamble[align.cur_align].width;
+                *slot = Some(slot.map_or(w, |old: i32| old.max(w)));
+            } else {
+                let record = &mut align.preamble[align.cur_span];
+                let n = span - 1;
+                match record.spans.iter_mut().find(|(k, _)| *k == n) {
+                    Some(slot) => {
+                        if w > slot.1 {
+                            slot.1 = w;
+                        }
+                    }
+                    None => {
+                        record.spans.push((n, w));
+                        record.spans.sort_by_key(|(k, _)| *k);
+                    }
+                }
+            }
+            align.row.entries.push(entry);
+            let after = align
+                .preamble
+                .get(align.cur_align + 1)
+                .map_or(align.trailing, |r| r.tab_skip);
+            align.row.tab_skips.push(after);
+            if end == ColumnEnd::Cr {
+                self.fin_row();
+                return;
+            }
+        }
+        // The next column: `&` or `\span` moves to it.
+        let Some(align) = self.aligns.last_mut() else {
+            return;
+        };
+        let p = align.cur_align + 1;
+        align.cur_align = p.min(align.preamble.len() - 1);
+        align.cur_span = if end == ColumnEnd::Span {
+            align.cur_span
+        } else {
+            align.cur_align
+        };
+        align.end = ColumnEnd::Cr;
+        self.ex.set_align_state(1_000_000);
+        // `init_span` pushes a level for the new column, but `\span` keeps
+        // the one the entry is already in (tex.web:15612).
+        if end != ColumnEnd::Span {
+            self.levels.push(Level {
+                mode: if align.vertical() {
+                    Mode::RestrictedHorizontal
+                } else {
+                    Mode::InternalVertical
+                },
+                list: Vec::new(),
+                prevdepth: IGNORE_DEPTH,
+            });
+        }
+        // `Get the next non-blank non-call token`, then start the template.
+        let Some((token, span)) = self.ex.next_expanded_nonspace() else {
+            return;
+        };
+        self.init_col(token, span);
+    }
+
+    /// `fin_row` (tex.web:15719).
+    fn fin_row(&mut self) {
+        let Some(align) = self.aligns.last_mut() else {
+            return;
+        };
+        let row = std::mem::replace(
+            &mut align.row,
+            Row {
+                tab_skips: Vec::new(),
+                entries: Vec::new(),
+            },
+        );
+        align.items.push(AlignItem::Row(row));
+        self.push_every_cr();
+        self.align_peek();
+    }
+
+    /// `fin_align` (tex.web:15743): compute the column widths, set every entry
+    /// and append the alignment to the enclosing list.
+    fn fin_align(&mut self) {
+        let Some(mut align) = self.aligns.pop() else {
+            return;
+        };
+        let widths = column_widths(&align.preamble);
+        let prototype = self.prototype(&align, &widths);
+        let vertical = align.vertical();
+        let spec = align.spec;
+        let items = std::mem::take(&mut align.items);
+        // The rows go back onto the alignment's own level, so that
+        // `append_to_vlist` spaces them the way it spaces any two boxes.
+        for item in items {
+            match item {
+                AlignItem::Node(node) => self.push_node(node),
+                AlignItem::Row(row) => {
+                    let node = self.set_row(&align, &row, &widths, &prototype);
+                    if vertical {
+                        self.append_to_vlist(node);
+                    } else {
+                        self.push_node(node);
+                    }
+                }
+            }
+        }
+        let mut level = self.levels.pop().expect("the alignment level is open");
+        // A rule with a running dimension extends to the boundaries of the
+        // alignment (tex.web:15845).
+        for node in &mut level.list {
+            if let Node::Rule(r) = node {
+                if is_running(r.dims.width) {
+                    r.dims.width = prototype.width;
+                }
+                if is_running(r.dims.height) {
+                    r.dims.height = prototype.height;
+                }
+                if is_running(r.dims.depth) {
+                    r.dims.depth = prototype.depth;
+                }
+            }
+        }
+        let boxed = if vertical {
+            Node::VList(VList::packed(level.list, spec, 0))
+        } else {
+            Node::HList(HList::packed(level.list, spec))
+        };
+        let _ = self.groups.pop();
+        self.close_group();
+        if vertical {
+            self.append_to_vlist(boxed);
+        } else {
+            self.push_node(boxed);
+        }
+    }
+
+    /// The prototype box: one empty box per column, at its final width,
+    /// separated by the tabskip glue (tex.web:15814).
+    fn prototype(&self, align: &Alignment, widths: &[i32]) -> Dimensions {
+        let mut list = Vec::new();
+        for (i, w) in widths.iter().enumerate() {
+            let mut b = HList::default();
+            if align.vertical() {
+                b.dims.width = *w;
+            } else {
+                b.dims.height = *w;
+            }
+            list.push(Node::HList(b));
+            if i + 1 < widths.len() {
+                list.push(Node::glue(align.preamble[i + 1].tab_skip));
+            }
+        }
+        list.push(Node::glue(align.trailing));
+        if align.vertical() {
+            HList::packed(list, align.spec).dims
+        } else {
+            VList::packed(list, align.spec, 0).dims
+        }
+    }
+
+    /// Set one row: every entry to its column's width, the tabskips as the
+    /// prototype set them (tex.web:15880).
+    fn set_row(
+        &self,
+        align: &Alignment,
+        row: &Row,
+        widths: &[i32],
+        prototype: &Dimensions,
+    ) -> Node {
+        let mut list: Vec<Node> = Vec::new();
+        let mut column = 0;
+        for (i, entry) in row.entries.iter().enumerate() {
+            list.push(Node::glue(row.tab_skips[i]));
+            let span = entry.span.min(widths.len() - column);
+            let first = widths[column];
+            let mut target = first;
+            for k in 1..span {
+                target += align.preamble[column + k].tab_skip.width + widths[column + k];
+            }
+            if align.vertical() {
+                // A `\halign` entry is an hbox as wide as its column.
+                let mut b = HList::packed(entry.list.clone(), Target::To(target));
+                b.dims.width = first;
+                list.push(Node::HList(b));
+            } else {
+                let mut b = VList::packed(entry.list.clone(), Target::To(target), 0);
+                b.dims.height = first;
+                list.push(Node::VList(b));
+            }
+            // Blank boxes keep the columns that the entry spans in step.
+            for k in 1..span {
+                list.push(Node::glue(align.preamble[column + k].tab_skip));
+                let mut b = HList::default();
+                if align.vertical() {
+                    b.dims.width = widths[column + k];
+                } else {
+                    b.dims.height = widths[column + k];
+                }
+                list.push(Node::HList(b));
+            }
+            column += span;
+        }
+        list.push(Node::glue(
+            row.tab_skips.last().copied().unwrap_or(align.trailing),
+        ));
+        if align.vertical() {
+            // The height and depth come from the entries, as in `hpack`.
+            Node::HList(HList::packed(list, Target::To(prototype.width)))
+        } else {
+            Node::VList(VList::packed(list, Target::To(prototype.height), 0))
+        }
+    }
+
+    /// The end of a `\noalign` group: its material joins the alignment
+    /// between two rows, and `align_peek` looks for what follows
+    /// (tex.web:15514).
+    pub(super) fn finish_noalign(&mut self, nodes: Vec<Node>) {
+        if let Some(align) = self.aligns.last_mut() {
+            for node in nodes {
+                align.items.push(AlignItem::Node(node));
+            }
+        }
+        self.align_peek();
+    }
+
+    // ------------------------------------------------------------
+    // The token tests the alignment dispatch needs
+    // ------------------------------------------------------------
+
+    fn meaning(&self, token: &Token) -> Option<Primitive> {
+        match token {
+            Token::Cs(cs) => match self.ex.eqtb().get(*cs) {
+                Meaning::Primitive(p) => Some(p),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn is_cr(&self, token: &Token) -> bool {
+        matches!(self.meaning(token), Some(Primitive::Cr | Primitive::Crcr))
+    }
+
+    fn is_cr_cr(&self, token: &Token) -> bool {
+        matches!(self.meaning(token), Some(Primitive::Crcr))
+    }
+
+    fn is_tab(&self, token: &Token) -> bool {
+        matches!(token, Token::Char(_, Catcode::AlignTab))
+    }
+
+    fn is_param(&self, token: &Token) -> bool {
+        matches!(token, Token::Char(_, Catcode::Parameter))
+    }
+
+    fn is_space(&self, token: &Token) -> bool {
+        matches!(token, Token::Char(_, Catcode::Space))
+    }
+
+    fn is_span(&self, token: &Token) -> bool {
+        matches!(self.meaning(token), Some(Primitive::Span))
+    }
+
+    fn is_omit(&self, token: &Token) -> bool {
+        matches!(self.meaning(token), Some(Primitive::Omit))
+    }
+
+    fn is_noalign(&self, token: &Token) -> bool {
+        matches!(self.meaning(token), Some(Primitive::Noalign))
+    }
+
+    fn is_align_end(&self, token: &Token) -> bool {
+        matches!(token, Token::Char(_, Catcode::EndGroup))
+    }
+
+    /// `\endtemplate`: the end of a `v` template (tex.web:15436).
+    fn end_template(&self) -> Token {
+        Token::Cs(self.end_template_cs)
+    }
+
+    /// The end of a `u` template, which sets `align_state` to zero.
+    fn end_u_template(&self) -> Token {
+        Token::Cs(self.end_u_template_cs)
+    }
+
+    /// The scanner's alignment hook: a tab mark, `\span` or `\cr` at
+    /// `align_state` zero fires the `v` template (tex.web:15460).
+    pub(super) fn align_intercept(&mut self, token: &Token) -> bool {
+        let Some(align) = self.aligns.last() else {
+            return false;
+        };
+        match self.meaning(token) {
+            Some(Primitive::EndUTemplate) => {
+                self.ex.set_align_state(0);
+                true
+            }
+            Some(Primitive::EndTemplate) => {
+                self.fin_col();
+                true
+            }
+            Some(Primitive::Cr) if self.ex.align_state() == 0 => {
+                self.fire_v(ColumnEnd::Cr);
+                true
+            }
+            Some(Primitive::Crcr) if self.ex.align_state() == 0 => {
+                self.fire_v(ColumnEnd::Cr);
+                true
+            }
+            Some(Primitive::Span) if self.ex.align_state() == 0 => {
+                self.fire_v(ColumnEnd::Span);
+                true
+            }
+            _ if self.ex.align_state() == 0 && self.is_tab(token) => {
+                self.fire_v(ColumnEnd::Tab);
+                true
+            }
+            _ => {
+                let _ = align;
+                false
+            }
+        }
+    }
+
+    /// Insert the `v` template, or `\omit`'s empty one (tex.web:15570).
+    fn fire_v(&mut self, end: ColumnEnd) {
+        self.ex.set_align_state(1_000_000);
+        let Some(align) = self.aligns.last_mut() else {
+            return;
+        };
+        align.end = end;
+        let tokens = if align.omit {
+            vec![self.end_template()]
+        } else {
+            align.preamble[align.cur_align].v.clone()
+        };
+        let spanned = self.spanned(tokens);
+        self.ex.push_tokens(spanned);
+    }
+}
+
+/// `Compute the width of column j` (tex.web:15789): the widest entry that
+/// starts at or before `j`, less the columns and tabskips in between.
+fn column_widths(preamble: &[AlignRecord]) -> Vec<i32> {
+    let n = preamble.len();
+    let mut widths = vec![0; n];
+    for j in 0..n {
+        let mut best: Option<i32> = None;
+        for i in 0..=j {
+            let w = if i == j {
+                preamble[i].width
+            } else {
+                preamble[i]
+                    .spans
+                    .iter()
+                    .find(|(k, _)| i + k == j)
+                    .map(|(_, w)| *w)
+            };
+            let Some(w) = w else { continue };
+            let mut value = w;
+            for k in i..j {
+                value -= preamble[k + 1].tab_skip.width + widths[k];
+            }
+            best = Some(best.map_or(value, |old: i32| old.max(value)));
+        }
+        widths[j] = best.unwrap_or(0);
+    }
+    widths
+}

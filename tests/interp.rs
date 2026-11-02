@@ -43,7 +43,7 @@ fn last_non_space(it: &Interpreter) -> Option<&Token> {
 #[test]
 fn enum_comparable_stop_reason() {
     assert_eq!(Stop::EndOfInput, Stop::EndOfInput);
-    let it = run("\\valign");
+    let it = run("\\unhbox");
     let stop = it.stop().expect("the run stops");
     assert_ne!(stop, Stop::EndOfInput);
     assert_eq!(stop, it.stop().expect("and stays stopped"));
@@ -500,13 +500,13 @@ fn rule_failure_else_selects_the_other_branch_1() {
 
 #[test]
 fn rule_success_an_unimplemented_primitive_stops_the_run() {
-    // Alignments are the next frontier; the run stops rather than guessing what \valign consumes.
-    let it = run("\\valign");
+    // Unboxing is the next frontier; the run stops rather than guessing what \unhbox consumes.
+    let it = run("\\unhbox");
     match it.stop() {
         Some(Stop::Unsupported(cs)) => {
-            assert_eq!(it.expander().lexer().interner().name(cs), b"valign");
+            assert_eq!(it.expander().lexer().interner().name(cs), b"unhbox");
         }
-        other => panic!("expected a stop at \\valign, got {other:?}"),
+        other => panic!("expected a stop at \\unhbox, got {other:?}"),
     }
 }
 
@@ -609,7 +609,7 @@ fn trip_path() -> Option<std::path::PathBuf> {
 }
 
 #[test]
-fn trip_reaches_the_alignment_wall() {
+fn trip_reaches_the_unboxing_wall() {
     let Some(path) = trip_path() else {
         eprintln!("skipping: refs/ is not checked out");
         return;
@@ -626,12 +626,13 @@ fn trip_reaches_the_alignment_wall() {
     ));
     let stop = it.run();
 
-    // Lines 22-75 run, so the first unimplemented primitive is \valign on
-    // line 76: from there on trip.tex needs alignment.
+    // Lines 22-76 run, so the first unimplemented primitive is \unhbox on
+    // line 77: the \valign on line 76 is built, and the box it makes is
+    // what trip.tex unpacks next.
     let Stop::Unsupported(cs) = stop else {
         panic!("trip.tex ran to the end, which cannot be right yet");
     };
-    assert_eq!(it.expander().lexer().interner().name(cs), b"valign");
+    assert_eq!(it.expander().lexer().interner().name(cs), b"unhbox");
 
     let lexer = it.expander().lexer();
     let cat = |c: u8| lexer.catcodes().get(c);

@@ -27,6 +27,8 @@ use prelum_box::{Dimensions, Glue as BoxGlue, HList, Node, Order, Target, VList,
 use prelum_hyphen::{Hyphenation, MAX_PATTERN};
 use prelum_input::{Catcode, CatcodeTable, Cs, Source, SourceSpan, Spanned, Token};
 
+mod align;
+
 /// Where `\font` finds a metric file.
 ///
 /// The engine does no I/O of its own: the host supplies the bytes, so the same
@@ -174,6 +176,10 @@ enum Group {
     Plain,
     /// The body of a box command.
     Box { target: BoxTarget, kind: BoxKind },
+    /// The material `\noalign` contributes between two rows (tex.web:15514).
+    AlignNoAlign,
+    /// The body of `\halign` or `\valign` (tex.web:15345).
+    Align,
 }
 
 /// Which register command is running.
@@ -330,6 +336,11 @@ pub struct Interpreter {
     hyphen: Hyphenation,
     /// Where `\font` reads metric files.
     font_source: Option<Box<dyn FontSource>>,
+    /// The open alignments, innermost last (tex.web:15306).
+    aligns: Vec<align::Alignment>,
+    /// `\endtemplate` and the end of a `u` template, interned once.
+    end_template_cs: Cs,
+    end_u_template_cs: Cs,
 }
 
 impl Interpreter {
@@ -339,6 +350,8 @@ impl Interpreter {
         // \nullfont exists before any \font runs (tex.web:10784).
         let nullfont = ex.lexer_mut().interner_mut().intern_multi(b"nullfont");
         ex.eqtb_mut().set(nullfont, Meaning::Font(0), true);
+        let ex_end_template = ex.lexer_mut().interner_mut().intern_multi(b"endtemplate");
+        let ex_end_u_template = ex.lexer_mut().interner_mut().intern_multi(b"endutemplate");
         Self {
             ex,
             tokens: Vec::new(),
@@ -354,6 +367,9 @@ impl Interpreter {
             }],
             groups: Vec::new(),
             hyphen: Hyphenation::new(),
+            aligns: Vec::new(),
+            end_template_cs: ex_end_template,
+            end_u_template_cs: ex_end_u_template,
         }
     }
 
@@ -444,6 +460,12 @@ impl Interpreter {
                 return Stop::EndOfInput;
             };
             self.absorb();
+            // A tab mark, `\span` or `\cr` at `align_state` zero is consumed
+            // by the alignment before it can be executed (tex.web:15460).
+            if self.align_intercept(&token) {
+                self.absorb();
+                continue;
+            }
             match token {
                 Token::Cs(cs) => {
                     if !self.execute(cs) {
@@ -744,6 +766,27 @@ impl Interpreter {
             }
             Primitive::Kern => self.append_kern(),
             Primitive::Penalty => self.append_penalty(),
+            // Alignments.  `\halign` needs vertical mode and `\valign`
+            // horizontal mode (tex.web:21624); the other combinations are
+            // misplaced and are ignored.
+            Primitive::Halign => {
+                if self.mode() == Mode::Vertical || self.mode() == Mode::InternalVertical {
+                    self.init_align(true);
+                }
+            }
+            Primitive::Setlanguage => self.do_int_par_assign(IntPar::Language),
+            Primitive::Valign => {
+                if self.mode().is_horizontal() {
+                    self.init_align(false);
+                }
+            }
+            // These are intercepted by the scanner while an alignment is
+            // open (tex.web:15460); anywhere else they are misplaced.
+            Primitive::Cr | Primitive::Crcr | Primitive::Span | Primitive::Omit => {
+                self.diag(DiagnosticKind::MisplacedAlignCommand);
+            }
+            Primitive::Noalign => self.diag(DiagnosticKind::MisplacedAlignCommand),
+            Primitive::EndTemplate | Primitive::EndUTemplate => {}
             Primitive::Patterns => self.do_patterns(),
             Primitive::Hyphenation => self.do_hyphenation(),
             Primitive::Char => self.do_char(),
@@ -808,6 +851,15 @@ impl Interpreter {
         match self.groups.pop() {
             None => self.diag(DiagnosticKind::ExtraBrace),
             Some(Group::Plain) => self.close_group(),
+            Some(Group::Align) => self.close_group(),
+            Some(Group::AlignNoAlign) => {
+                let level = self
+                    .levels
+                    .pop()
+                    .expect("a \\noalign level is always pushed");
+                self.close_group();
+                self.finish_noalign(level.list);
+            }
             Some(Group::Box { target, kind }) => {
                 // A paragraph still open when the brace arrives ends here
                 // (tex.web:21157).
@@ -880,6 +932,12 @@ impl Interpreter {
                 if self.mode().is_horizontal() {
                     self.append_space();
                 }
+            }
+            // A tab mark outside an alignment is misplaced (tex.web:21600);
+            // inside one it never reaches here, because the scanner fires the
+            // column's template first.
+            Token::Char(_, Catcode::AlignTab) => {
+                self.diag(DiagnosticKind::MisplacedAlignmentTab);
             }
             Token::Char(c, Catcode::Letter | Catcode::Other) => {
                 if !self.mode().is_horizontal() {
