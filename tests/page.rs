@@ -1,10 +1,11 @@
-//! The page builder's measurements: contributions, \topskip, the waiting
-//! glue and \maxdepth.
+//! The page builder: contributions, \topskip, the waiting glue,
+//! \maxdepth, the break and the \output routine.
 //!
 //! Test names follow the obligations in spec/page.allium.  The expected
 //! transcripts are pdftex's, from the same input.
 
 use prelum_box::{Node, VList};
+use prelum_expand::DiagnosticKind;
 use prelum_expand::Interpreter;
 use prelum_input::{BytesSource, CatcodeTable};
 
@@ -224,4 +225,142 @@ fn rule_success_the_remainder_starts_the_next_page() {
     assert_eq!(it.pages().len(), 2);
     assert_eq!(kinds(&page_box(&it, 0).list), ["glue", "hbox"]);
     assert_eq!(kinds(&page_box(&it, 1).list), ["glue", "hbox"]);
+}
+
+// ----------------------------------------------------------------
+// rule-success.AFiredPageGoesToBox255
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_fired_page_goes_to_box255() {
+    // The routine sees the packed page in \box255; after \shipout the
+    // register is void again and the page is on the shipped list.
+    let it = run(&page(
+        r"\vsize=30pt \output={\showbox255 \shipout\box255 \showbox255}
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0 \penalty-10000",
+    ));
+    assert_eq!(
+        it.transcript(),
+        "> \\box255=\n\\vbox(30.0+0.0)x1.0 []\n\n> \\box255=void\n"
+    );
+    assert_eq!(it.pages().len(), 1);
+}
+
+// ----------------------------------------------------------------
+// rule-success.TheOutputPenaltySaysWhyThePageFired
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_the_output_penalty_says_why_the_page_fired() {
+    // An eject penalty is reported as itself.
+    let it = run(&page(
+        r"\output={\showthe\outputpenalty \shipout\box255}
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0 \penalty-10000",
+    ));
+    assert_eq!(it.transcript(), "> -10000.\n");
+
+    // A break at a glue has no penalty of its own, and TeX reports 10000.
+    // The routine raises \vsize so the second page does not fire as well.
+    let it = run(&page(
+        r"\vsize=10pt \output={\showthe\outputpenalty \shipout\box255
+                                \global\vsize=100pt}
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0
+          \setbox1=\hbox{\vrule height 6pt width 1pt}\box1 \penalty 0",
+    ));
+    assert_eq!(it.transcript(), "> 10000.\n");
+}
+
+// ----------------------------------------------------------------
+// rule-success.TheOutputRoutineRunsInAGroup
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_the_output_routine_runs_in_a_group() {
+    // The plain assignment dies with the routine; the \global one stays.
+    let it = run(&page(
+        r"\output={\count0=7 \global\count1=9 \shipout\box255}
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0 \penalty-10000
+          \showthe\count0 \showthe\count1",
+    ));
+    assert_eq!(it.transcript(), "> 0.\n> 9.\n");
+}
+
+// ----------------------------------------------------------------
+// rule-success.ADeadCycleIsCounted
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_dead_cycle_is_counted() {
+    // The count is raised before the routine runs, so it reads 1, then 2.
+    let it = run(&page(
+        r"\output={\showthe\deadcycles}
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0 \penalty-10000
+          \setbox1=\hbox{\vrule height 6pt width 1pt}\box1 \penalty-10000",
+    ));
+    assert_eq!(it.transcript(), "> 1.\n> 2.\n");
+    assert!(it.pages().is_empty());
+}
+
+// ----------------------------------------------------------------
+// rule-success.AShippedPageClearsTheDeadCycles
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_shipped_page_clears_the_dead_cycles() {
+    let it = run(&page(
+        r"\output={\showthe\deadcycles \shipout\box255 \showthe\deadcycles}
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0 \penalty-10000",
+    ));
+    assert_eq!(it.transcript(), "> 1.\n> 0.\n");
+}
+
+// ----------------------------------------------------------------
+// rule-success.TooManyDeadCyclesShipThePage
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_too_many_dead_cycles_ship_the_page() {
+    // The second fire finds \deadcycles at \maxdeadcycles: TeX reports the
+    // loop, does not run the routine, and ships the page itself.
+    let it = run(&page(
+        r"\maxdeadcycles=1 \output={\relax}
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0 \penalty-10000
+          \setbox1=\hbox{\vrule height 6pt width 1pt}\box1 \penalty-10000
+          \showthe\deadcycles",
+    ));
+    assert_eq!(it.pages().len(), 1);
+    assert!(it
+        .diagnostics()
+        .iter()
+        .any(|d| matches!(d.kind, DiagnosticKind::OutputLoop { cycles: 1 })));
+    assert_eq!(it.transcript(), "> 0.\n");
+}
+
+// ----------------------------------------------------------------
+// rule-success.TheRemainderWaitsForTheRoutine
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_the_remainder_waits_for_the_routine() {
+    // The page overflows at the second box, so the interline glue and that
+    // box are the remainder.  The routine ships the page and contributes a
+    // 2pt box; the remainder follows that box, not the other way round.
+    let it = run(&page(
+        r"\vsize=10pt
+          \output={\shipout\box255 \vsize=40pt
+                   \setbox5=\hbox{\vrule height 2pt width 1pt}\box5}
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0
+          \setbox1=\hbox{\vrule height 6pt width 1pt}\box1
+          \penalty 0 \penalty-10000",
+    ));
+    assert_eq!(it.pages().len(), 2);
+    let second = page_box(&it, 1);
+    // The \penalty 0 is before the break, so it is on the page; the break
+    // node itself is not.
+    assert_eq!(
+        kinds(&second.list),
+        ["glue", "hbox", "glue", "hbox", "penalty"]
+    );
+    assert_eq!(second.list[1].dims().height, 2 * 65_536);
+    assert_eq!(second.list[3].dims().height, 6 * 65_536);
 }

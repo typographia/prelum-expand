@@ -14,6 +14,8 @@
 //! skipped.  Skipping would mean guessing its arity, and a wrong guess corrupts
 //! the stream silently; stopping makes the frontier a fact instead of a guess.
 
+use std::collections::VecDeque;
+
 use crate::diag::{Diagnostic, DiagnosticKind};
 use crate::eqtb::{
     Code, DimenPar, Eqtb, Font, Glue, GluePar, IntPar, Interaction, MathSize, Meaning, Primitive,
@@ -140,12 +142,16 @@ enum BoxTarget {
         global: bool,
         spec: Target,
     },
+    /// Ship it out: it becomes a page (tex.web:1275).
+    Ship { spec: Target },
 }
 
 impl BoxTarget {
     fn spec(self) -> Target {
         match self {
-            BoxTarget::Append { spec } | BoxTarget::Register { spec, .. } => spec,
+            BoxTarget::Append { spec }
+            | BoxTarget::Register { spec, .. }
+            | BoxTarget::Ship { spec } => spec,
         }
     }
 
@@ -157,6 +163,7 @@ impl BoxTarget {
                 global,
                 spec,
             },
+            BoxTarget::Ship { .. } => BoxTarget::Ship { spec },
         }
     }
 }
@@ -343,6 +350,14 @@ pub struct Interpreter {
     page_pending: Vec<Node>,
     /// The pages that have been fired, oldest first.
     pages: Vec<Node>,
+    /// An `\output` routine is running: the page builder waits (tex.web:1009).
+    output_active: bool,
+    /// What the page builder has still to contribute when the routine ends:
+    /// the remainder of a fired page, ahead of anything an earlier fire left
+    /// (tex.web:19937).
+    resume: VecDeque<Node>,
+    /// The `\prelum@endoutput` sentinel that ends an output routine.
+    end_output: Cs,
     /// The one token saved by `\afterassignment` (tex.web:23464).  It is a
     /// single halfword, not a list, so a second `\afterassignment` replaces it.
     after_token: Option<Spanned>,
@@ -371,6 +386,10 @@ impl Interpreter {
         ex.eqtb_mut().set(nullfont, Meaning::Font(0), true);
         let ex_end_template = ex.lexer_mut().interner_mut().intern_multi(b"endtemplate");
         let ex_end_u_template = ex.lexer_mut().interner_mut().intern_multi(b"endutemplate");
+        let end_output = ex
+            .lexer_mut()
+            .interner_mut()
+            .intern_multi(b"prelum@endoutput");
         Self {
             ex,
             tokens: Vec::new(),
@@ -380,6 +399,9 @@ impl Interpreter {
             cancel_boundary: false,
             page_pending: Vec::new(),
             pages: Vec::new(),
+            output_active: false,
+            resume: VecDeque::new(),
+            end_output,
             after_token: None,
             font_source: None,
             levels: vec![Level {
@@ -784,6 +806,14 @@ impl Interpreter {
                 );
             }
             Primitive::Setbox => self.do_setbox(),
+            Primitive::Shipout => self.scan_box(BoxTarget::Ship {
+                spec: Target::Natural,
+            }),
+            // The end of an output routine: the page builder resumes.
+            Primitive::EndOutput => {
+                self.output_active = false;
+                self.resume_page_builder();
+            }
             Primitive::Box => {
                 self.insert_box(
                     BoxTarget::Append {
@@ -1075,6 +1105,16 @@ impl Interpreter {
                 self.ex
                     .eqtb_mut()
                     .set_box_register(index, Some(node), global);
+            }
+            // `\shipout` puts the box on the shipped list and says the output
+            // routine did its work (tex.web:1283).  A page is a box: a rule is
+            // the one other node that reaches here, and it has no list that
+            // could become one.
+            BoxTarget::Ship { .. } => {
+                if matches!(node, Node::HList(_) | Node::VList(_)) {
+                    self.pages.push(node);
+                    self.ex.eqtb_mut().set_int_par(IntPar::DeadCycles, 0, true);
+                }
             }
         }
     }

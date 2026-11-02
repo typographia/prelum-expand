@@ -110,6 +110,12 @@ pub enum DiagnosticKind {
     /// "You can't dump inside a group": `\\dump` with the save stack
     /// non-empty (tex.web:23821).
     CantDumpInGroup,
+    /// "Output loop---N consecutive dead cycles": the output routine ran and
+    /// shipped nothing, too many times in a row (tex.web:1014).
+    OutputLoop {
+        /// How many cycles in a row shipped nothing.
+        cycles: u32,
+    },
     /// "Missing character: There is no character in the current font": a
     /// character the font has no metrics for.
     MissingCharacter(u8),
@@ -221,6 +227,9 @@ impl std::fmt::Display for DiagnosticKind {
             Self::BoxExpected => write!(f, "A <box> was supposed to be here"),
             Self::IncompatibleList => write!(f, "Incompatible list can't be unboxed"),
             Self::CantDumpInGroup => write!(f, "You can't dump inside a group"),
+            Self::OutputLoop { cycles } => {
+                write!(f, "Output loop---{cycles} consecutive dead cycles")
+            }
             Self::MissingCharacter(n) => write!(
                 f,
                 "Missing character: there is no character {n} in the current font"

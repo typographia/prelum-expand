@@ -143,6 +143,9 @@ pub enum Primitive {
     /// The end of a `u` template, which sets `align_state` to zero.
     EndUTemplate,
     Setbox,
+    Shipout,
+    /// The end of an output routine, inserted after `\output`'s tokens.
+    EndOutput,
     Box,
     Copy,
     // Unboxing: the box's list joins the current list (unpackage,
@@ -286,6 +289,8 @@ impl Primitive {
         Self::EndTemplate,
         Self::EndUTemplate,
         Self::Setbox,
+        Self::Shipout,
+        Self::EndOutput,
         Self::Box,
         Self::Copy,
         Self::Unhbox,
@@ -425,6 +430,10 @@ impl Primitive {
             Self::EndTemplate => b"endtemplate",
             Self::EndUTemplate => b"endutemplate",
             Self::Setbox => b"setbox",
+            Self::Shipout => b"shipout",
+            // The end of an output routine, which only this engine can write:
+            // the name has an `@`, so no document can type it.
+            Self::EndOutput => b"prelum@endoutput",
             Self::Box => b"box",
             Self::Copy => b"copy",
             Self::Unhbox => b"unhbox",
@@ -692,6 +701,11 @@ pub enum IntPar {
     UCHyph,
     OutputPenalty,
     MaxDeadCycles,
+    /// `\deadcycles`: output routines that have run without a `\shipout`
+    /// since the last one that shipped.  TeX keeps it outside the eqtb
+    /// (`tex.web:1014`); here it is an ordinary integer parameter, which is
+    /// what makes it readable and assignable.
+    DeadCycles,
     HangAfter,
     FloatingPenalty,
     GlobalDefs,
@@ -755,6 +769,7 @@ impl IntPar {
         Self::UCHyph,
         Self::OutputPenalty,
         Self::MaxDeadCycles,
+        Self::DeadCycles,
         Self::HangAfter,
         Self::FloatingPenalty,
         Self::GlobalDefs,
@@ -842,6 +857,7 @@ impl IntPar {
             Self::UCHyph => b"uchyph",
             Self::OutputPenalty => b"outputpenalty",
             Self::MaxDeadCycles => b"maxdeadcycles",
+            Self::DeadCycles => b"deadcycles",
             Self::HangAfter => b"hangafter",
             Self::FloatingPenalty => b"floatingpenalty",
             Self::GlobalDefs => b"globaldefs",
@@ -860,8 +876,9 @@ impl IntPar {
     }
 }
 
-/// How many integer parameters exist: the 54 of `tex.web` plus `\badness`.
-pub const INT_PARS: usize = 55;
+/// How many integer parameters exist: the 54 of `tex.web`, plus `\badness`
+/// (a `last_item` there) and `\deadcycles` (a page integer there).
+pub const INT_PARS: usize = 56;
 
 /// A dimension parameter: the `dimen_par` region (`tex.web:5323`), in the
 /// order of `dimen_base+code`.

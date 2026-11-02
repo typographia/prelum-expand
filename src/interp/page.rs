@@ -6,17 +6,22 @@
 //! material up to the break into a \vbox at \pagegoal and starts a new page
 //! with the rest.
 //!
-//! There is no \output yet: a fired page goes to the host-visible list
-//! Interpreter::pages, which is where an output routine would find it in
-//! \box255.
+//! A fired page goes to `\box255` and the `\output` routine runs; without an
+//! `\output` it goes straight to the host-visible list `Interpreter::pages`,
+//! which is what iniTeX does.
 //!
 //! A node reaches this module only when it is appended to the outermost
 //! vertical list, which is the page.  A box inside a \vbox is packed by
 //! prelum-box and never contributes on its own.
 
-use prelum_box::{is_running, Glue, Node, Target, VList};
+use std::collections::VecDeque;
 
-use crate::eqtb::{DimenPar, GluePar};
+use prelum_box::{is_running, Glue, Node, Target, VList};
+use prelum_input::SourceSpan;
+
+use crate::diag::DiagnosticKind;
+use crate::eqtb::{DimenPar, GluePar, IntPar, ToksPar};
+use prelum_input::Token;
 
 use super::Interpreter;
 
@@ -26,6 +31,8 @@ const AWFUL_BAD: i32 = 1_073_741_823;
 const INF_BAD: i32 = 10_000;
 /// \pagebreak's penalty (eject_penalty).
 const EJECT_PENALTY: i32 = -10_000;
+/// The penalty TeX reports when the break was at a glue (inf_penalty).
+const INF_PENALTY: i32 = 10_000;
 /// The cost of a break whose badness is infinite (deplorable).
 const DEPLORABLE: i32 = 100_000;
 
@@ -175,23 +182,86 @@ impl Interpreter {
 
     /// Ship the page up to the best break, and start a new page with what is
     /// left (tex.web:19630).
+    ///
+    /// The break's own penalty becomes `\outputpenalty`; a break at a glue
+    /// has no penalty, and TeX reports `\outputpenalty=10000` for it
+    /// (tex.web:19737).
     fn fire_up(&mut self) {
+        // A page cannot fire while the routine that handles the last one is
+        // still running (tex.web:1009).
+        if self.output_active {
+            return;
+        }
         let page = *self.ex.eqtb().page();
         let Some(cut) = page.best_break else {
             return;
         };
-        let rest = self.levels[0].list.split_off(cut);
+        let output_penalty = match self.levels[0].list.get(cut) {
+            Some(Node::Penalty(p)) => *p,
+            _ => INF_PENALTY,
+        };
+        let mut rest: VecDeque<Node> = self.levels[0].list.split_off(cut).into();
+        // The break node heads the remainder, and a penalty there cannot fire
+        // the next page again (tex.web:19740).
+        if let Some(Node::Penalty(p)) = rest.front_mut() {
+            *p = INF_PENALTY;
+        }
         let body = std::mem::take(&mut self.levels[0].list);
         let packed = VList::packed(body, Target::To(page.goal), page.max_depth);
-        self.pages.push(Node::VList(packed));
         *self.ex.eqtb_mut().page_mut() = crate::eqtb::PageSoFar::default();
         self.page_pending.clear();
-        // The break node heads the remainder; at the top of the new page a
-        // glue or a penalty is discarded, which is what TeX does with it.
-        // Re-contributing can fire again, and each fire consumes at least the
-        // break node, so the recursion is bounded by the number of nodes.
-        for node in rest {
+        // The remainder is contributed again after the routine, ahead of
+        // anything an earlier fire left waiting (tex.web:19937).
+        rest.append(&mut self.resume);
+        self.resume = rest;
+
+        // The routine is handed the page in `\box255` and the penalty that
+        // fired it in `\outputpenalty`, and it runs in a group: the list was
+        // stored with braces around it (tex.web:1013).
+        let routine = self.ex.eqtb().toks_par(ToksPar::Output).to_vec();
+        if routine.is_empty() {
+            // The default output routine: ship it and carry on (tex.web:19906).
+            self.pages.push(Node::VList(packed));
+            self.resume_page_builder();
+            return;
+        }
+        let cycles = self.ex.eqtb().int_par(IntPar::DeadCycles);
+        let limit = self.ex.eqtb().int_par(IntPar::MaxDeadCycles);
+        if cycles >= limit {
+            // The routine never shipped, and TeX has run out of patience: it
+            // ships `\box255` itself (tex.web:19915).
+            self.diag(DiagnosticKind::OutputLoop {
+                cycles: u32::try_from(cycles).unwrap_or(0),
+            });
+            self.pages.push(Node::VList(packed));
+            self.ex.eqtb_mut().set_int_par(IntPar::DeadCycles, 0, true);
+            self.resume_page_builder();
+            return;
+        }
+        self.ex
+            .eqtb_mut()
+            .set_box_register(255, Some(Node::VList(packed)), true);
+        self.ex
+            .eqtb_mut()
+            .set_int_par(IntPar::OutputPenalty, output_penalty, true);
+        self.ex
+            .eqtb_mut()
+            .set_int_par(IntPar::DeadCycles, cycles + 1, true);
+        self.output_active = true;
+        let mut tokens = routine;
+        tokens.push((Token::Cs(self.end_output), SourceSpan::SYNTHETIC));
+        self.ex.push_tokens(tokens);
+    }
+
+    /// Contribute what the last fire left over, once the routine has ended.
+    /// A contribution that fires another page stops the walk, and the rest
+    /// waits for that routine (tex.web:19937).
+    pub(super) fn resume_page_builder(&mut self) {
+        while let Some(node) = self.resume.pop_front() {
             self.contribute(node);
+            if self.output_active {
+                break;
+            }
         }
     }
 }
