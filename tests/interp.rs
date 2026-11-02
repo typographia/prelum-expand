@@ -43,7 +43,7 @@ fn last_non_space(it: &Interpreter) -> Option<&Token> {
 #[test]
 fn enum_comparable_stop_reason() {
     assert_eq!(Stop::EndOfInput, Stop::EndOfInput);
-    let it = run("\\unhbox");
+    let it = run("\\openout");
     let stop = it.stop().expect("the run stops");
     assert_ne!(stop, Stop::EndOfInput);
     assert_eq!(stop, it.stop().expect("and stays stopped"));
@@ -500,13 +500,14 @@ fn rule_failure_else_selects_the_other_branch_1() {
 
 #[test]
 fn rule_success_an_unimplemented_primitive_stops_the_run() {
-    // Unboxing is the next frontier; the run stops rather than guessing what \unhbox consumes.
-    let it = run("\\unhbox");
+    // Writing a file is the next frontier; the run stops rather than guessing
+    // what \unhbox consumes.
+    let it = run("\\openout");
     match it.stop() {
         Some(Stop::Unsupported(cs)) => {
-            assert_eq!(it.expander().lexer().interner().name(cs), b"unhbox");
+            assert_eq!(it.expander().lexer().interner().name(cs), b"openout");
         }
-        other => panic!("expected a stop at \\unhbox, got {other:?}"),
+        other => panic!("expected a stop at \\openout, got {other:?}"),
     }
 }
 
@@ -609,7 +610,7 @@ fn trip_path() -> Option<std::path::PathBuf> {
 }
 
 #[test]
-fn trip_reaches_the_unboxing_wall() {
+fn trip_reaches_the_boundary_wall() {
     let Some(path) = trip_path() else {
         eprintln!("skipping: refs/ is not checked out");
         return;
@@ -626,13 +627,13 @@ fn trip_reaches_the_unboxing_wall() {
     ));
     let stop = it.run();
 
-    // Lines 22-76 run, so the first unimplemented primitive is \unhbox on
-    // line 77: the \valign on line 76 is built, and the box it makes is
-    // what trip.tex unpacks next.
+    // Lines 22-77 run, so the first unimplemented primitive is \noboundary
+    // at the end of line 77: the \valign on line 76 is built, its entry
+    // is set, and \unhbox0 splices the box trip.tex stored on line 76.
     let Stop::Unsupported(cs) = stop else {
         panic!("trip.tex ran to the end, which cannot be right yet");
     };
-    assert_eq!(it.expander().lexer().interner().name(cs), b"unhbox");
+    assert_eq!(it.expander().lexer().interner().name(cs), b"noboundary");
 
     let lexer = it.expander().lexer();
     let cat = |c: u8| lexer.catcodes().get(c);

@@ -743,6 +743,10 @@ impl Interpreter {
                     false,
                 );
             }
+            Primitive::Unhbox => self.unbox(BoxKind::Hbox, false),
+            Primitive::Unhcopy => self.unbox(BoxKind::Hbox, true),
+            Primitive::Unvbox => self.unbox(BoxKind::Vbox, false),
+            Primitive::Unvcopy => self.unbox(BoxKind::Vbox, true),
             Primitive::Copy => {
                 self.insert_box(
                     BoxTarget::Append {
@@ -1014,6 +1018,11 @@ impl Interpreter {
     /// Put a finished box where its context asked for it.
     fn box_end(&mut self, target: BoxTarget, node: Node) {
         match target {
+            // On a vertical list a box takes the interline glue box_end asks
+            // for with append_to_vlist (tex.web:20889).
+            BoxTarget::Append { .. } if !self.mode().is_horizontal() => {
+                self.append_to_vlist(node);
+            }
             BoxTarget::Append { .. } => self.push_node(node),
             BoxTarget::Register { index, global, .. } => {
                 self.ex
@@ -1138,6 +1147,59 @@ impl Interpreter {
             self.ex.eqtb_mut().take_box_register(n);
         }
         self.box_end(target, node);
+    }
+
+    /// `\unhbox`, `\unhcopy`, `\unvbox` and `\unvcopy`: splice a box's
+    /// list into the current one (unpackage, tex.web:21333).
+    fn unbox(&mut self, kind: BoxKind, copy: bool) {
+        let n = self.ex.scan_register();
+        // The mode decides which list the box lands in.  `\unhbox` in vertical
+        // mode starts a paragraph (tex.web:21105); `\unvbox` in horizontal mode
+        // ends one (tex.web:21160), and inside an `\hbox` there is no paragraph
+        // to end, so the command is refused there.
+        match (kind, self.mode()) {
+            (BoxKind::Hbox, Mode::Vertical | Mode::InternalVertical) => self.new_graf(true),
+            (BoxKind::Vbox, Mode::Horizontal) => self.end_graf(),
+            (BoxKind::Vbox, Mode::RestrictedHorizontal) => {
+                self.diag(DiagnosticKind::CantUseInHorizontalMode { name: "unvbox" });
+                return;
+            }
+            _ => {}
+        }
+        let Some(boxed) = self.ex.eqtb().box_register(n) else {
+            // A void register: the number is scanned and nothing else happens
+            // (tex.web:21336).
+            return;
+        };
+        // An `\hbox` cannot join a vertical list, nor a `\vbox` a horizontal
+        // one, and a rule is neither kind of list (tex.web:21338).
+        let fits = match boxed {
+            Node::HList(_) => self.mode().is_horizontal(),
+            Node::VList(_) => !self.mode().is_horizontal(),
+            _ => false,
+        };
+        if !fits {
+            self.diag(DiagnosticKind::IncompatibleList);
+            return;
+        }
+        let node = if copy {
+            self.ex.eqtb().box_register(n).cloned()
+        } else {
+            self.ex.eqtb_mut().take_box_register(n)
+        };
+        let Some(node) = node else {
+            return;
+        };
+        let list = match node {
+            Node::HList(b) => b.list,
+            Node::VList(b) => b.list,
+            _ => return,
+        };
+        // Splicing is not appending: no interline glue is added and
+        // `\prevdepth` keeps the value the previous box set.
+        for node in list {
+            self.push_node(node);
+        }
     }
 
     /// `\wd`, `\ht`, `\dp`: write one dimension of a box in a register.  A

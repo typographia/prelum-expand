@@ -104,6 +104,9 @@ pub enum DiagnosticKind {
     /// "A <box> was supposed to be here": `\\setbox0=` or `\\box` was
     /// followed by something that is not a box.
     BoxExpected,
+    /// "Incompatible list can't be unboxed": an `\\hbox` unboxed into a
+    /// vertical list, or a `\\vbox` into a horizontal one (tex.web:21341).
+    IncompatibleList,
     /// "Missing character: There is no character in the current font": a
     /// character the font has no metrics for.
     MissingCharacter(u8),
@@ -213,6 +216,7 @@ impl std::fmt::Display for DiagnosticKind {
                 write!(f, "You can't use `\\{name}' in horizontal mode")
             }
             Self::BoxExpected => write!(f, "A <box> was supposed to be here"),
+            Self::IncompatibleList => write!(f, "Incompatible list can't be unboxed"),
             Self::MissingCharacter(n) => write!(
                 f,
                 "Missing character: there is no character {n} in the current font"

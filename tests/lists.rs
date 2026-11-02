@@ -299,6 +299,26 @@ fn rule_success_box_moves_the_register_and_copy_does_not() {
 }
 
 #[test]
+fn rule_success_a_box_on_a_vertical_list_takes_interline_glue() {
+    // box_end hands a box to append_to_vlist when |mode| is vmode, so the
+    // second box on the list is preceded by \baselineskip - depth - height
+    // (tex.web:20889).
+    let Some(it) = run_with_cmr10(
+        r"\font\a=cmr10 \a \baselineskip=12pt \setbox1=\hbox{A}\setbox2=\vbox{\copy1\box1}",
+    ) else {
+        return;
+    };
+    let list = list_of(&it, 2);
+    assert_eq!(list.len(), 3, "box, glue, box");
+    assert!(matches!(list[0], Node::HList(_)));
+    match &list[1] {
+        Node::Glue(g) => assert_eq!(g.width, 12 * 65_536 - metrics(b'A').height),
+        other => panic!("expected the baseline glue, got {other:?}"),
+    }
+    assert!(matches!(list[2], Node::HList(_)));
+}
+
+#[test]
 fn rule_failure_box_moves_the_register_and_copy_does_not_1() {
     // \box empties the register at the same level: a group does not put the
     // box back, which is what pdftex does too.
