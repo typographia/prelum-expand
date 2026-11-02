@@ -410,6 +410,13 @@ impl Interpreter {
         &self.ex
     }
 
+    /// The names the run has interned, so a caller holding a `Cs` can print
+    /// it: `Stop::Unsupported` hands one back.
+    #[must_use]
+    pub fn interner(&self) -> &prelum_input::Interner {
+        self.ex.lexer().interner()
+    }
+
     pub fn expander_mut(&mut self) -> &mut Expander {
         &mut self.ex
     }
