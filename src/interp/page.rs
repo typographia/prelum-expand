@@ -16,14 +16,29 @@
 
 use std::collections::VecDeque;
 
-use prelum_box::{is_running, Glue, Node, Target, VList};
+use prelum_box::{is_running, Glue, Node, Target, VList, MAX_DIMEN};
 use prelum_input::SourceSpan;
 
 use crate::diag::DiagnosticKind;
-use crate::eqtb::{DimenPar, GluePar, IntPar, ToksPar};
+use crate::eqtb::{DimenPar, GluePar, IntPar, PageContents, ToksPar};
 use prelum_input::Token;
 
 use super::Interpreter;
+
+/// What the page has taken of one insertion class (tex.web:19199).
+pub(super) struct PageInsert {
+    /// The class, 0 to 254.
+    pub class: u8,
+    /// The height plus depth of the material taken so far.
+    pub height: i32,
+    /// The class overflowed: the material of a later insertion floats to the
+    /// next page and pays `\floatingpenalty` (tex.web:19590).
+    pub split: bool,
+    /// The index in the page list of the last insertion this class accepted.
+    /// TeX keeps the same fact as `best_ins_ptr` (tex.web:19611); a node
+    /// after it is held over.
+    pub last: Option<usize>,
+}
 
 /// The cost of a break that cannot be taken (awful_bad).
 const AWFUL_BAD: i32 = 1_073_741_823;
@@ -42,8 +57,8 @@ impl Interpreter {
         match node {
             // Glue and kerns at the top of a page are discarded: there is
             // nothing for them to separate (tex.web:19495).
-            Node::Glue(_) | Node::Kern(_) | Node::Penalty(_) if !self.ex.eqtb().page().contents => {
-            }
+            Node::Glue(_) | Node::Kern(_) | Node::Penalty(_)
+                if self.ex.eqtb().page().contents.is_empty() => {}
             // A glue after a box is a legal breakpoint with no penalty, and
             // it is not measured until the next box shows where the page
             // would break (tex.web:19496).
@@ -69,6 +84,14 @@ impl Interpreter {
                 self.measure_box(&node);
                 self.page_list().push(node);
             }
+            // An insertion is measured against the goal, and its own list
+            // never joins the page: it goes to \box<n> when the page fires
+            // (tex.web:19601).
+            Node::Ins(ins) => {
+                let at = self.page_list().len();
+                self.append_insertion(&ins, at);
+                self.page_list().push(Node::Ins(ins));
+            }
             other => self.page_list().push(other),
         }
     }
@@ -78,11 +101,37 @@ impl Interpreter {
         &mut self.levels[0].list
     }
 
+    /// freeze_page_specs (tex.web:19310): the page's goal and maximum depth
+    /// are read from \vsize and \maxdepth once, when the first node that
+    /// counts arrives, and the totals start again from zero.
+    fn freeze_page_specs(&mut self, contents: PageContents) {
+        let vsize = self.ex.eqtb().dimen_par(DimenPar::VSize);
+        let max_depth = self.ex.eqtb().dimen_par(DimenPar::MaxDepth);
+        let page = self.ex.eqtb_mut().page_mut();
+        page.contents = contents;
+        page.goal = vsize;
+        page.max_depth = max_depth;
+        page.depth = 0;
+        page.total = 0;
+        page.stretch = [0; 4];
+        page.shrink = 0;
+        page.least_cost = AWFUL_BAD;
+        page.best_break = None;
+    }
+
     /// Start the page: freeze the goal and the maximum depth, and put the
     /// \topskip glue before the first box (tex.web:19509).
     fn start_page(&mut self, node: &Node) {
-        if self.ex.eqtb().page().contents {
+        let contents = self.ex.eqtb().page().contents;
+        if contents.is_box_there() {
             return;
+        }
+        if contents.is_empty() {
+            self.freeze_page_specs(PageContents::BoxThere);
+        } else {
+            // Insertions may already have opened the page; the first box
+            // only moves it on from inserts_only (tex.web:19511).
+            self.ex.eqtb_mut().page_mut().contents = PageContents::BoxThere;
         }
         let (height, _) = box_dims(node);
         let topskip = super::box_glue(self.ex.eqtb().glue_par(GluePar::TopSkip));
@@ -96,13 +145,140 @@ impl Interpreter {
             ..topskip
         };
         self.page_list().push(Node::glue(glue));
-        let vsize = self.ex.eqtb().dimen_par(DimenPar::VSize);
-        let max_depth = self.ex.eqtb().dimen_par(DimenPar::MaxDepth);
-        let page = self.ex.eqtb_mut().page_mut();
-        page.contents = true;
-        page.goal = vsize;
-        page.max_depth = max_depth;
-        page.total += width;
+        self.ex.eqtb_mut().page_mut().total += width;
+    }
+
+    /// Append an insertion to the page (tex.web:19601).
+    ///
+    /// The first insertion of a class on a page reads \count<n>, \dimen<n>
+    /// and \skip<n> and reserves room for what \box<n> already holds; the
+    /// class's total is capped by \dimen<n> and by the room left on the page.
+    /// Once a class overflows, TeX splits the insertion and the remainder
+    /// floats; this engine holds the whole node over instead, so a class that
+    /// has overflowed contributes nothing more to the page.
+    fn append_insertion(&mut self, ins: &prelum_box::Ins, at: usize) {
+        if self.ex.eqtb().page().contents.is_empty() {
+            self.freeze_page_specs(PageContents::InsertsOnly);
+        }
+        let class = ins.class;
+        let n = u16::from(class);
+        let at_entry = match self.page_inserts.binary_search_by_key(&class, |i| i.class) {
+            Ok(i) => i,
+            Err(i) => {
+                let existing = self.ex.eqtb().box_register(n).map_or(0, |node| {
+                    let (height, depth) = box_dims(node);
+                    height + depth
+                });
+                let count = self.ex.eqtb().count(n);
+                let skip = self.ex.eqtb().skip(n);
+                let h = scale(existing, count);
+                let page = self.ex.eqtb_mut().page_mut();
+                page.goal -= h + skip.width;
+                let order = usize::from(skip.stretch_order);
+                page.stretch[order] += skip.stretch;
+                page.shrink += skip.shrink;
+                self.page_inserts.insert(
+                    i,
+                    PageInsert {
+                        class,
+                        height: existing,
+                        split: false,
+                        last: None,
+                    },
+                );
+                i
+            }
+        };
+        if self.page_inserts[at_entry].split {
+            // A class that has already overflowed pays \floatingpenalty for
+            // every later insertion, and takes none of it (tex.web:19610).
+            let cost = self.ex.eqtb().int_par(IntPar::InsertPenalties);
+            self.ex
+                .eqtb_mut()
+                .set_int_par(IntPar::InsertPenalties, cost + ins.float_cost, true);
+            return;
+        }
+        let page = *self.ex.eqtb().page();
+        // This much room is left if the page shrinks as far as it may.
+        let delta = page.goal - page.total - page.depth + page.shrink;
+        let count = self.ex.eqtb().count(n);
+        let h = scale(ins.height, count);
+        let dimen = self.ex.eqtb().dimen(n);
+        if (h <= 0 || h <= delta) && ins.height + self.page_inserts[at_entry].height <= dimen {
+            let entry = &mut self.page_inserts[at_entry];
+            entry.height += ins.height;
+            entry.last = Some(at);
+            self.ex.eqtb_mut().page_mut().goal -= h;
+        } else {
+            self.page_inserts[at_entry].split = true;
+        }
+    }
+
+    /// Move the insertions on the page into their boxes, and return the ones
+    /// that are held over for the next page (tex.web:19750).
+    ///
+    /// A node is held over when its class never accepted it: either the class
+    /// has no room left, or an earlier insertion overflowed and this one came
+    /// after the last that fitted.
+    fn take_insertions(&mut self) -> Vec<Node> {
+        self.ex
+            .eqtb_mut()
+            .set_int_par(IntPar::InsertPenalties, 0, true);
+        let mut taken: Vec<(Box<prelum_box::Ins>, bool)> = Vec::new();
+        for (at, node) in self.levels[0].list.iter().enumerate() {
+            let Node::Ins(ins) = node else {
+                continue;
+            };
+            let entry = self.page_inserts.iter().find(|e| e.class == ins.class);
+            let fits = match entry {
+                Some(e) => !e.split && matches!(e.last, Some(last) if at <= last),
+                None => false,
+            };
+            taken.push((ins.clone(), !fits));
+        }
+        let mut held = Vec::new();
+        for (ins, hold) in taken {
+            if hold {
+                let count = self.ex.eqtb().int_par(IntPar::InsertPenalties);
+                self.ex
+                    .eqtb_mut()
+                    .set_int_par(IntPar::InsertPenalties, count + 1, true);
+                held.push(Node::Ins(ins));
+            } else {
+                self.append_to_insertion_box(ins.class, ins.list);
+            }
+        }
+        self.page_inserts.clear();
+        held
+    }
+
+    /// Append material to `\box<n>`, the box an insertion of class n fills
+    /// (tex.web:19840).
+    ///
+    /// TeX appends the vlist of each insertion to whatever the box holds and
+    /// packs it naturally at the end; packing after each append gives the
+    /// same dimensions.
+    fn append_to_insertion_box(&mut self, class: u8, material: Vec<Node>) {
+        let n = u16::from(class);
+        let existing = match self.ex.eqtb().box_register(n) {
+            None => Ok(Vec::new()),
+            Some(Node::VList(b)) => Ok(b.list.clone()),
+            Some(_) => Err(()),
+        };
+        let mut list = match existing {
+            Ok(list) => list,
+            // ensure_vbox (tex.web:19320): an insertion can only extend a
+            // vbox; an hbox in the register is reported and discarded.
+            Err(()) => {
+                self.diag(DiagnosticKind::InsertionNotVbox { class });
+                Vec::new()
+            }
+        };
+        list.extend(material);
+        let packed = VList::packed(list, Target::Natural, MAX_DIMEN);
+        self.ex
+            .eqtb_mut()
+            .set_box_register(n, Some(Node::VList(packed)), true);
     }
 
     /// Measure the glue and kerns that were waiting for this box
@@ -159,20 +335,28 @@ impl Interpreter {
         } else {
             badness(page.total - page.goal, page.shrink)
         };
-        let cost = if badness < AWFUL_BAD {
+        let held = self.ex.eqtb().int_par(IntPar::InsertPenalties);
+        let mut cost = if badness < AWFUL_BAD {
             if penalty <= EJECT_PENALTY {
                 penalty
             } else if badness < INF_BAD {
-                badness + penalty
+                // Held-over insertions make every break on this page worse
+                // (tex.web:19558).
+                badness + penalty + held
             } else {
                 DEPLORABLE
             }
         } else {
             badness
         };
+        // Enough held-over material makes any break awful (tex.web:19561).
+        if held >= INF_BAD {
+            cost = AWFUL_BAD;
+        }
         if cost <= page.least_cost {
             let page = self.ex.eqtb_mut().page_mut();
             page.best_break = Some(at);
+            page.best_size = page.goal;
             page.least_cost = cost;
         }
         if cost == AWFUL_BAD || penalty <= EJECT_PENALTY {
@@ -206,13 +390,22 @@ impl Interpreter {
         if let Some(Node::Penalty(p)) = rest.front_mut() {
             *p = INF_PENALTY;
         }
-        let body = std::mem::take(&mut self.levels[0].list);
-        let packed = VList::packed(body, Target::To(page.goal), page.max_depth);
+        let held = self.take_insertions();
+        // The insertions leave the page; the ones that did not fit head the
+        // contribution list so that they are seen again first (tex.web:19766).
+        let body = std::mem::take(&mut self.levels[0].list)
+            .into_iter()
+            .filter(|node| !matches!(node, Node::Ins(_)))
+            .collect();
+        let packed = VList::packed(body, Target::To(page.best_size), page.max_depth);
         *self.ex.eqtb_mut().page_mut() = crate::eqtb::PageSoFar::default();
         self.page_pending.clear();
         // The remainder is contributed again after the routine, ahead of
         // anything an earlier fire left waiting (tex.web:19937).
         rest.append(&mut self.resume);
+        for node in held.into_iter().rev() {
+            rest.push_front(node);
+        }
         self.resume = rest;
 
         // The routine is handed the page in `\box255` and the penalty that
@@ -264,6 +457,17 @@ impl Interpreter {
             }
         }
     }
+}
+
+/// The room an insertion of class n takes: its height weighted by
+/// `\count<n>` over 1000 (tex.web:19614).  TeX lets the product overflow;
+/// this clamps instead, so that a silly `\count` cannot panic the engine.
+fn scale(height: i32, count: i32) -> i32 {
+    if count == 1000 {
+        return height;
+    }
+    let scaled = i64::from(height / 1000) * i64::from(count);
+    scaled.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 /// badness (tex.web:2337): how bad it is to stretch or shrink by t when s is

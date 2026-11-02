@@ -188,6 +188,8 @@ pub enum Primitive {
     Immediate,
     /// `\write`: the expanded tokens go to a stream (tex.web:24847).
     Write,
+    /// `\insert`: vertical material for a page class (tex.web:21191).
+    Insert,
     /// `\openout`: a stream number becomes a file (tex.web:24930).
     Openout,
     /// `\closeout`: the file is written and the stream is free again
@@ -354,6 +356,7 @@ impl Primitive {
         Self::Noboundary,
         Self::Immediate,
         Self::Write,
+        Self::Insert,
         Self::Openout,
         Self::Closeout,
         Self::Input,
@@ -517,6 +520,7 @@ impl Primitive {
             Self::Noboundary => b"noboundary",
             Self::Immediate => b"immediate",
             Self::Write => b"write",
+            Self::Insert => b"insert",
             Self::Openout => b"openout",
             Self::Closeout => b"closeout",
             Self::Input => b"input",
@@ -1337,7 +1341,36 @@ pub struct Glue {
     pub shrink_order: u8,
 }
 
-/// The meanings, the save stack, and the macro arena.
+/// How much the page builder has seen (`page_contents`, tex.web:19199).
+///
+/// The three values are ordered in the original so that `>= box_there`
+/// asks whether a box has been contributed; `inserts_only` is the state a
+/// page is in when its first contribution was an insertion.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub enum PageContents {
+    /// `empty`: nothing has been contributed.
+    #[default]
+    Empty,
+    /// `inserts_only`: only insertions have been contributed.
+    InsertsOnly,
+    /// `box_there`: a box or rule has been contributed.
+    BoxThere,
+}
+
+impl PageContents {
+    /// Whether nothing has been contributed yet.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        matches!(self, PageContents::Empty)
+    }
+
+    /// Whether a box or rule has been contributed.
+    #[must_use]
+    pub const fn is_box_there(self) -> bool {
+        matches!(self, PageContents::BoxThere)
+    }
+}
+
 /// The page builder's measurements (`page_so_far`, tex.web:986).
 ///
 /// The eight quantities are \pagegoal, \pagetotal, the four stretches,
@@ -1356,14 +1389,18 @@ pub struct PageSoFar {
     pub stretch: [i32; 4],
     /// `page_shrink`.
     pub shrink: i32,
-    /// `page_contents >= box_there`: a box has been contributed.
-    pub contents: bool,
+    /// `page_contents`: how far the page has been built.
+    pub contents: PageContents,
     /// `page_max_depth`: \maxdepth, frozen when the page started.
     pub max_depth: i32,
     /// `least_page_cost`: the cheapest break cost seen on this page.
     pub least_cost: i32,
     /// `best_page_break`: the index in the page list of that break.
     pub best_break: Option<usize>,
+    /// `best_size`: `page_goal` at the cheapest break.  Insertions shrink
+    /// the goal as they arrive, so the page is packed at the goal that was in
+    /// force when the break was chosen (tex.web:19564).
+    pub best_size: i32,
 }
 
 impl Default for PageSoFar {
@@ -1374,10 +1411,11 @@ impl Default for PageSoFar {
             depth: 0,
             stretch: [0; 4],
             shrink: 0,
-            contents: false,
+            contents: PageContents::Empty,
             max_depth: 0,
             least_cost: 1_073_741_823,
             best_break: None,
+            best_size: 0,
         }
     }
 }
@@ -1387,7 +1425,7 @@ impl PageSoFar {
     /// gives it (tex.web:19258).
     #[must_use]
     pub fn value(&self, which: usize) -> i32 {
-        if !self.contents {
+        if self.contents.is_empty() {
             return if which == 0 { MAX_DIMEN } else { 0 };
         }
         match which {

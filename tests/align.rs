@@ -153,6 +153,10 @@ fn show(nodes: &[Node], depth: usize, out: &mut String) {
                 let _ = writeln!(out, "{pad}discretionary");
                 show(&d.pre, depth + 1, out);
             }
+            Node::Ins(ins) => {
+                let _ = writeln!(out, "{pad}insert {}", ins.class);
+                show(&ins.list, depth + 1, out);
+            }
         }
     }
 }

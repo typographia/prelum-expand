@@ -34,6 +34,8 @@ mod align;
 mod lig;
 mod page;
 
+use page::PageInsert;
+
 /// Where `\font` finds a metric file.
 ///
 /// The engine does no I/O of its own: the host supplies the bytes, so the same
@@ -178,6 +180,9 @@ enum BoxTarget {
     },
     /// Ship it out: it becomes a page (tex.web:1275).
     Ship { spec: Target },
+    /// The material of an `\insert`: it becomes an insertion node for this
+    /// class rather than a box (tex.web:21220).
+    Insert { class: u8, spec: Target },
 }
 
 impl BoxTarget {
@@ -185,7 +190,8 @@ impl BoxTarget {
         match self {
             BoxTarget::Append { spec }
             | BoxTarget::Register { spec, .. }
-            | BoxTarget::Ship { spec } => spec,
+            | BoxTarget::Ship { spec }
+            | BoxTarget::Insert { spec, .. } => spec,
         }
     }
 
@@ -198,6 +204,7 @@ impl BoxTarget {
                 spec,
             },
             BoxTarget::Ship { .. } => BoxTarget::Ship { spec },
+            BoxTarget::Insert { class, .. } => BoxTarget::Insert { class, spec },
         }
     }
 }
@@ -416,6 +423,13 @@ pub struct Interpreter {
     /// The shift a `\moveleft`, `\moveright`, `\raise` or `\lower`
     /// asked for, waiting for the next box (tex.web:21035).
     shift: i32,
+    /// Insertions made inside a paragraph: they belong to the page, not to
+    /// the line, so they wait here until the paragraph is broken
+    /// (tex.web:21220, where hpack moves them out of the box).
+    pending_inserts: Vec<Node>,
+    /// The insertion classes the current page has taken, and how full each
+    /// one is (tex.web:19199).
+    page_inserts: Vec<PageInsert>,
     /// The open alignments, innermost last (tex.web:15306).
     aligns: Vec<align::Alignment>,
     /// `\endtemplate` and the end of a `u` template, interned once.
@@ -465,6 +479,8 @@ impl Interpreter {
             sink: None,
             immediate: false,
             shift: 0,
+            pending_inserts: Vec::new(),
+            page_inserts: Vec::new(),
             levels: vec![Level {
                 mode: Mode::Vertical,
                 list: Vec::new(),
@@ -892,6 +908,11 @@ impl Interpreter {
             // The end of an output routine: the page builder resumes.
             Primitive::EndOutput => {
                 self.output_active = false;
+                // The held-over insertions belonged to the page the routine
+                // just handled (tex.web:19930).
+                self.ex
+                    .eqtb_mut()
+                    .set_int_par(crate::eqtb::IntPar::InsertPenalties, 0, true);
                 self.resume_page_builder();
             }
             Primitive::Box => {
@@ -986,6 +1007,7 @@ impl Interpreter {
             // until those exist.
             Primitive::Immediate => self.immediate = true,
             Primitive::Write => self.do_write(immediate),
+            Primitive::Insert => self.do_insert(),
             Primitive::Openout => self.do_openout(immediate),
             Primitive::Closeout => self.do_closeout(immediate),
             Primitive::Input => self.do_input(),
@@ -1240,6 +1262,34 @@ impl Interpreter {
             // routine did its work (tex.web:1283).  A page is a box: a rule is
             // the one other node that reaches here, and it has no list that
             // could become one.
+            // The material of an \insert is packed naturally and becomes an
+            // insertion node, with the three parameters the page will need
+            // read now, after the group has been closed (tex.web:21220).
+            BoxTarget::Insert { class, .. } => {
+                let height = match &node {
+                    Node::VList(v) => v.dims.height.saturating_add(v.dims.depth),
+                    other => other.dims().height,
+                };
+                let list = match node {
+                    Node::VList(v) => v.list,
+                    other => vec![other],
+                };
+                let ins = Node::ins(prelum_box::Ins::new(
+                    class,
+                    list,
+                    height,
+                    box_glue(self.ex.eqtb().glue_par(GluePar::SplitTopSkip)),
+                    self.ex.eqtb().dimen_par(DimenPar::SplitMaxDepth),
+                    self.ex.eqtb().int_par(IntPar::FloatingPenalty),
+                ));
+                if self.mode().is_horizontal() {
+                    // The insertion belongs to the page, not to the line: it
+                    // waits until the paragraph is broken.
+                    self.pending_inserts.push(ins);
+                } else {
+                    self.push_node(ins);
+                }
+            }
             BoxTarget::Ship { .. } => {
                 self.apply_shift(&mut node);
                 if matches!(node, Node::HList(_) | Node::VList(_)) {
@@ -1680,9 +1730,14 @@ impl Interpreter {
         }
         if self.list().is_empty() {
             let _ = self.pop_level();
-            return;
+        } else {
+            self.break_paragraph();
         }
-        self.break_paragraph();
+        // The insertions the paragraph made join the enclosing list now, as
+        // hpack would have moved them out of the line (tex.web:21220).
+        for node in std::mem::take(&mut self.pending_inserts) {
+            self.push_node(node);
+        }
     }
 
     /// `line_break` (tex.web:16054) and `post_line_break` (tex.web:17260):
@@ -2628,6 +2683,37 @@ impl Interpreter {
         self.streams[at] = Some(Stream {
             name,
             text: String::new(),
+        });
+    }
+
+    /// \insert<n>{<vertical material>} (tex.web:21191): the material becomes
+    /// an insertion of class n, which shrinks the page's goal by its height
+    /// instead of joining the page.
+    fn do_insert(&mut self) {
+        let number = self.ex.scan_int();
+        let class = match u8::try_from(number) {
+            Ok(class) if class < 255 => class,
+            Ok(_) => {
+                // Box 255 is the page itself, so TeX changes it to 0.
+                self.diag(DiagnosticKind::Insert255);
+                0
+            }
+            Err(_) => {
+                self.diag(DiagnosticKind::BadRegisterCode(number));
+                return;
+            }
+        };
+        if !self.scan_left_brace() {
+            return;
+        }
+        self.push_level(Mode::InternalVertical, self.ex.lexer().line() as i32);
+        self.ex.begin_group();
+        self.groups.push(Group::Box {
+            target: BoxTarget::Insert {
+                class,
+                spec: Target::Natural,
+            },
+            kind: BoxKind::Vbox,
         });
     }
 

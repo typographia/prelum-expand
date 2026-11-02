@@ -121,6 +121,13 @@ pub enum DiagnosticKind {
     /// A `\write` without `\immediate`: TeX keeps the token list in a whatsit
     /// until the page is shipped, and this engine has no whatsit yet.
     DeferredWrite,
+    /// `\insert255`: box 255 is the page, so TeX changes it to `\insert0`
+    /// (tex.web:21195).
+    Insert255,
+    /// An insertion of class n found an `\hbox` in `\box<n>`; TeX
+    /// discards it, because insertions are appended to a vbox
+    /// (tex.web:19320).
+    InsertionNotVbox { class: u8 },
     /// `\openout` or `\closeout` with a number that is not a stream
     /// (tex.web:24930).
     BadStream(i32),
@@ -249,6 +256,14 @@ impl std::fmt::Display for DiagnosticKind {
             Self::DeferredWrite => write!(
                 f,
                 "Deferred \\write is not implemented; the text is written now"
+            ),
+            Self::Insert255 => write!(
+                f,
+                "You can't \\insert255; I'm changing to \\insert0, because box 255 is special"
+            ),
+            Self::InsertionNotVbox { class } => write!(
+                f,
+                "Insertions can only be added to a vbox; \\box{class} is an \\hbox"
             ),
             Self::BadStream(n) => write!(f, "Bad stream number ({n})"),
             Self::StreamAlreadyOpen { number } => {

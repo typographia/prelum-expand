@@ -176,6 +176,20 @@ impl<'a> Printer<'a> {
                 self.out.push('|');
                 self.list(&d.post, level + 1);
             }
+            Node::Ins(ins) => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("insert");
+                self.out.push_str(&ins.class.to_string());
+                self.out.push_str(", natural size ");
+                self.out.push_str(&print_scaled(ins.height));
+                self.out.push_str("; split(");
+                self.out.push_str(&spec(&ins.split_top));
+                self.out.push(',');
+                self.out.push_str(&print_scaled(ins.split_depth));
+                self.out.push_str("); float cost ");
+                self.out.push_str(&ins.float_cost.to_string());
+                self.list(&ins.list, level + 1);
+            }
         }
     }
 
