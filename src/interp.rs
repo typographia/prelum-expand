@@ -2354,7 +2354,7 @@ impl Interpreter {
         let text = match self.ex.the_toks() {
             Some(Value::Int(v)) => print::print_int(v),
             Some(Value::Dimen(v)) => {
-                let mut s = print::print_scaled(v);
+                let mut s = prelum_box::print_scaled(v);
                 s.push_str("pt");
                 s
             }

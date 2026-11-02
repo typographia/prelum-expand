@@ -14,7 +14,8 @@ use crate::eqtb::{
     Code, DimenPar, Eqtb, Glue, GluePar, IntPar, Macro, MacroId, Meaning, Primitive, ToksPar, Undo,
     MATH_FAMILIES, REGISTERS,
 };
-use crate::print::{print_glue, print_int, print_mu_glue, print_roman_int, print_scaled};
+use crate::print::{print_glue, print_int, print_mu_glue, print_roman_int};
+use prelum_box::print_scaled;
 use prelum_input::{Catcode, CatcodeTable, Cs, Lexer, Source, SourceSpan, Spanned, Token};
 
 /// Which of the four definition commands was read.

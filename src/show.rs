@@ -5,7 +5,7 @@
 //! numbers are \print_scaled, so 6.83331 is a scaled point count divided by
 //! 65536; glue prints its parameter name when the node remembers one.
 
-use prelum_box::{is_running, Glue, GlueSetting, Node, Order, Scaled, Sign};
+use prelum_box::{is_running, print_scaled, Glue, GlueSetting, Node, Order, Scaled, Sign};
 
 /// One point, in scaled points.
 const UNITY: i32 = 65_536;
@@ -88,7 +88,7 @@ impl<'a> Printer<'a> {
                     self.out.push_str("prevdepth ignored");
                 } else {
                     self.out.push_str("prevdepth ");
-                    self.out.push_str(&print::print_scaled(level.prevdepth));
+                    self.out.push_str(&print_scaled(level.prevdepth));
                 }
                 self.out.push('\n');
             }
@@ -145,7 +145,7 @@ impl<'a> Printer<'a> {
                 // (tex.web:3813).
                 self.out.push_str(&print::escape(self.eqtb));
                 self.out.push_str("kern ");
-                self.out.push_str(&print::print_scaled(*w));
+                self.out.push_str(&print_scaled(*w));
             }
             Node::Penalty(p) => {
                 self.out.push_str(&print::escape(self.eqtb));
@@ -173,18 +173,18 @@ impl<'a> Printer<'a> {
         self.out.push_str(&print::escape(self.eqtb));
         self.out.push_str(kind);
         self.out.push_str("box(");
-        self.out.push_str(&print::print_scaled(dims.height));
+        self.out.push_str(&print_scaled(dims.height));
         self.out.push('+');
-        self.out.push_str(&print::print_scaled(dims.depth));
+        self.out.push_str(&print_scaled(dims.depth));
         self.out.push_str(")x");
-        self.out.push_str(&print::print_scaled(dims.width));
+        self.out.push_str(&print_scaled(dims.width));
         if setting.sign != Sign::Normal {
             self.out.push_str(", glue set ");
             if setting.sign == Sign::Shrinking {
                 self.out.push_str("- ");
             }
             let value = setting.ratio.apply(UNITY);
-            self.out.push_str(&print::print_scaled(value));
+            self.out.push_str(&print_scaled(value));
             match setting.order {
                 Order::Normal => {}
                 Order::Fil => self.out.push_str("fil"),
@@ -194,7 +194,7 @@ impl<'a> Printer<'a> {
         }
         if shift != 0 {
             self.out.push_str(", shifted ");
-            self.out.push_str(&print::print_scaled(shift));
+            self.out.push_str(&print_scaled(shift));
         }
     }
 
@@ -202,7 +202,7 @@ impl<'a> Printer<'a> {
         if is_running(d) {
             self.out.push('*');
         } else {
-            self.out.push_str(&print::print_scaled(d));
+            self.out.push_str(&print_scaled(d));
         }
     }
 
@@ -237,7 +237,7 @@ impl<'a> Printer<'a> {
 /// print_spec with an empty unit (tex.web:2300): the width, then "plus" and
 /// "minus" only when they are non-zero.
 fn spec(g: &Glue) -> String {
-    let mut s = print::print_scaled(g.width);
+    let mut s = print_scaled(g.width);
     for (amount, order, word) in [
         (g.stretch, g.stretch_order, " plus "),
         (g.shrink, g.shrink_order, " minus "),
@@ -246,7 +246,7 @@ fn spec(g: &Glue) -> String {
             continue;
         }
         s.push_str(word);
-        s.push_str(&print::print_scaled(amount));
+        s.push_str(&print_scaled(amount));
         match order {
             Order::Normal => {}
             Order::Fil => s.push_str("fil"),

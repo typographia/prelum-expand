@@ -1,6 +1,7 @@
 //! Printing: the inverse of the scanners.
 //!
-//! `print_scaled` (`tex.web:2211`), `print_cs` (`tex.web:5598`), `sprint_cs`
+//! `print_scaled` lives in `prelum_box` because the SVG writer needs it too;
+//! this module re-uses it.  `print_cs` (`tex.web:5598`), `sprint_cs`
 //! (`tex.web:5623`), `show_token_list` (`tex.web:6261`) and the parts of
 //! `print_cmd_chr` (`tex.web:6355`) that `\show` needs.
 //!
@@ -8,10 +9,8 @@
 //! consumer is the transcript, and a `String` is what a test can compare.
 
 use crate::eqtb::{Eqtb, Glue, IntPar, Meaning};
+use prelum_box::print_scaled;
 use prelum_input::{Catcode, Cs, Lexer, Spanned, Token};
-
-/// 2^16 scaled points per point (`unity`, `tex.web:2177`).
-const UNITY: i32 = 65_536;
 
 /// The decimal form of an integer.
 #[must_use]
@@ -48,39 +47,6 @@ pub fn print_roman_int(mut n: i32) -> String {
     }
     out
 }
-/// `print_scaled` (`tex.web:2211`): a dimension in points, to five decimal
-/// places, rounded — so 1.5pt prints as `1.5pt` (the unit is the caller's) and
-/// one scaled point prints as `0.00002`.
-///
-/// # Panics
-///
-/// Never for a dimension: callers pass `|s| <= max_dimen` (2^30-1).
-#[must_use]
-pub fn print_scaled(s: i32) -> String {
-    let mut s = s;
-    let mut out = String::new();
-    if s < 0 {
-        out.push('-');
-        s = -s;
-    }
-    out.push_str(&(s / UNITY).to_string());
-    out.push('.');
-    s = 10 * (s % UNITY) + 5;
-    let mut delta = 10;
-    loop {
-        if delta > UNITY {
-            // Round the last digit: `s:=s+@'100000-50000`.
-            s += 32_768 - 50_000;
-        }
-        out.push(char::from(b'0' + (s / UNITY) as u8));
-        s = 10 * (s % UNITY);
-        delta *= 10;
-        if s <= delta {
-            return out;
-        }
-    }
-}
-
 /// `print_hex` (`tex.web:2273`): hexadecimal, upper case, no leading zeros.
 ///
 /// This is how `\show` prints a `\chardef` and a `\mathchardef`, so
