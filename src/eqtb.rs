@@ -8,7 +8,7 @@
 //! Spec §7.3: slots are dense and numeric, never a name-keyed map, because the
 //! hot path must not hash.
 
-use prelum_box::Node;
+use prelum_box::{Node, MAX_DIMEN};
 use prelum_input::{Catcode, Cs, Spanned, Token};
 
 /// What a control sequence means.
@@ -1221,6 +1221,65 @@ pub struct Glue {
 }
 
 /// The meanings, the save stack, and the macro arena.
+/// The page builder's measurements (`page_so_far`, tex.web:986).
+///
+/// The eight quantities are \pagegoal, \pagetotal, the four stretches,
+/// \pageshrink and \pagedepth, in that order.  While the page is empty the
+/// goal reads max_dimen and everything else reads zero (tex.web:8497).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PageSoFar {
+    /// `page_goal`: \vsize, frozen when the page started.
+    pub goal: i32,
+    /// `page_total`: the height of what has been contributed.
+    pub total: i32,
+    /// `page_depth`: the depth of the last box, clamped to \maxdepth.
+    pub depth: i32,
+    /// `page_stretch`, `page_filstretch`, `page_fillstretch` and
+    /// `page_filllstretch`, by order of infinity.
+    pub stretch: [i32; 4],
+    /// `page_shrink`.
+    pub shrink: i32,
+    /// `page_contents >= box_there`: a box has been contributed.
+    pub contents: bool,
+    /// `page_max_depth`: \maxdepth, frozen when the page started.
+    pub max_depth: i32,
+}
+
+impl Default for PageSoFar {
+    fn default() -> Self {
+        Self {
+            goal: MAX_DIMEN,
+            total: 0,
+            depth: 0,
+            stretch: [0; 4],
+            shrink: 0,
+            contents: false,
+            max_depth: 0,
+        }
+    }
+}
+
+impl PageSoFar {
+    /// One of the eight quantities, by the index `Primitive::page_dimen`
+    /// gives it (tex.web:19258).
+    #[must_use]
+    pub fn value(&self, which: usize) -> i32 {
+        if !self.contents {
+            return if which == 0 { MAX_DIMEN } else { 0 };
+        }
+        match which {
+            0 => self.goal,
+            1 => self.total,
+            2 => self.stretch[0],
+            3 => self.stretch[1],
+            4 => self.stretch[2],
+            5 => self.stretch[3],
+            6 => self.shrink,
+            _ => self.depth,
+        }
+    }
+}
+
 pub struct Eqtb {
     meanings: Vec<Meaning>,
     save: Vec<Save>,
@@ -1246,6 +1305,8 @@ pub struct Eqtb {
     /// The box registers (`box_base`, `tex.web:4782`).  A register is void
     /// when it holds nothing, which is how `\box0` empties it.
     boxes: Vec<Option<Node>>,
+    /// The page builder's running totals.
+    page: PageSoFar,
 }
 
 /// The initial code tables (`tex.web:4838`): every character maps to itself,
@@ -1318,6 +1379,7 @@ impl Eqtb {
             cur_font: 0,
             // Every box register starts void (tex.web:4831).
             boxes: vec![None; REGISTERS],
+            page: PageSoFar::default(),
         }
     }
 
@@ -1530,6 +1592,17 @@ impl Eqtb {
     #[must_use]
     pub fn glue_par(&self, p: GluePar) -> Glue {
         self.glue_pars[p.index()]
+    }
+
+    /// The page builder's running totals.
+    #[must_use]
+    pub fn page(&self) -> &PageSoFar {
+        &self.page
+    }
+
+    /// The page builder's running totals, for a contribution to update.
+    pub fn page_mut(&mut self) -> &mut PageSoFar {
+        &mut self.page
     }
 
     /// Assign a glue parameter.

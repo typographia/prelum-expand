@@ -166,7 +166,8 @@ fn rule_success_showlists_prints_every_level() {
         lines(&text),
         [
             r"### vertical mode entered at line 0",
-            r"\glue(\parskip) 0.0",
+            // The \parskip before the first paragraph is discarded by the
+            // page builder, so pdftex prints no glue here either.
             r"prevdepth ignored",
             r"### horizontal mode entered at line 1",
             r"\hbox(0.0+0.0)x0.0",

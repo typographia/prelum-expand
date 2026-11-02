@@ -1716,11 +1716,11 @@ impl Expander {
                 }
                 Value::Tokens(self.eqtb.toks(i).to_vec())
             }
-            // set_page_dimen (tex.web:8497): on an empty page the goal is
-            // max_dimen and every other page quantity is zero.
+            // set_page_dimen (tex.web:8497): the page builder's totals.  On
+            // an empty page the goal is max_dimen and the rest are zero.
             Meaning::Primitive(p) if p.page_dimen().is_some() => {
                 let which = p.page_dimen().expect("the guard checked");
-                let v = if which == 0 { MAX_DIMEN } else { 0 };
+                let v = self.eqtb.page().value(which);
                 if level == Level::Int {
                     Value::Int(v)
                 } else {

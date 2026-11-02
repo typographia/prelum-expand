@@ -107,9 +107,10 @@ fn rule_success_every_run_starts_in_vertical_mode() {
 fn rule_failure_every_run_starts_in_vertical_mode_1() {
     // A vertical item belongs to the page.  A character does not: it opens a
     // paragraph instead, so the page is no longer the list being filled
-    // (tex.web:21104).
+    // (tex.web:21104).  A \\vskip on an empty page is discarded, because
+    // there is nothing above it to separate (tex.web:19495).
     let it = run("\\vskip 3pt");
-    assert_eq!(it.list().len(), 1);
+    assert!(it.list().is_empty());
     assert_eq!(it.mode(), Mode::Vertical);
     let it = run("A");
     assert_eq!(it.mode(), Mode::Horizontal);
@@ -176,8 +177,9 @@ fn rule_failure_an_hbox_is_restricted_horizontal_1() {
         return;
     };
     assert_eq!(it.mode(), Mode::Vertical, "the outer mode is unchanged");
-    assert_eq!(it.list().len(), 1);
-    assert!(matches!(it.list()[0], Node::HList(_)));
+    // The page starts with \topskip glue, then the box (tex.web:19509).
+    assert_eq!(it.list().len(), 2);
+    assert!(matches!(it.list()[1], Node::HList(_)));
     let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\hbox{A}") else {
         return;
     };

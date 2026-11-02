@@ -30,6 +30,7 @@ use prelum_input::{Catcode, CatcodeTable, Cs, Source, SourceSpan, Spanned, Token
 
 mod align;
 mod lig;
+mod page;
 
 /// Where `\font` finds a metric file.
 ///
@@ -337,6 +338,9 @@ pub struct Interpreter {
     /// `\noboundary` saw a character: the next character appended ignores
     /// the font's left-boundary program (tex.web:20049).
     cancel_boundary: bool,
+    /// Glue and kerns on the page that wait for the next box before they are
+    /// measured (tex.web:19496).
+    page_pending: Vec<Node>,
     /// The one token saved by `\afterassignment` (tex.web:23464).  It is a
     /// single halfword, not a list, so a second `\afterassignment` replaces it.
     after_token: Option<Spanned>,
@@ -372,6 +376,7 @@ impl Interpreter {
             transcript: String::new(),
             stop: None,
             cancel_boundary: false,
+            page_pending: Vec::new(),
             after_token: None,
             font_source: None,
             levels: vec![Level {
@@ -1027,6 +1032,12 @@ impl Interpreter {
     }
 
     fn push_node(&mut self, node: Node) {
+        // The outermost vertical list is the page, so what is appended to it
+        // is also a contribution the page builder measures (tex.web:19460).
+        if self.levels.len() == 1 {
+            self.contribute(node);
+            return;
+        }
         self.levels
             .last_mut()
             .expect("there is always a level")
