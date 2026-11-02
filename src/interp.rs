@@ -794,6 +794,7 @@ impl Interpreter {
             Primitive::Patterns => self.do_patterns(),
             Primitive::Hyphenation => self.do_hyphenation(),
             Primitive::Char => self.do_char(),
+            Primitive::Noboundary => self.do_noboundary(),
             // A paragraph break: \par (tex.web:21150).
             Primitive::Par => {
                 if self.mode() == Mode::Horizontal {
@@ -1323,6 +1324,17 @@ impl Interpreter {
     fn append_penalty(&mut self) {
         let value = self.ex.scan_int();
         self.push_node(Node::penalty(value));
+    }
+
+    /// `\noboundary` (tex.web:20047): the next character is set without the
+    /// font's left boundary ligature.  Prelum does not read the boundary
+    /// character out of the TFM header, so no font it loads declares one and
+    /// there is nothing to cancel; the token the command reads is put back,
+    /// which is what TeX's `reswitch` does with it.
+    fn do_noboundary(&mut self) {
+        if let Some(token) = self.ex.next_expanded() {
+            self.ex.push_back((token, SourceSpan::SYNTHETIC));
+        }
     }
 
     /// `\char`: a character given by number.  In vertical mode TeX starts a

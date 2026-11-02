@@ -512,6 +512,15 @@ fn rule_success_an_unimplemented_primitive_stops_the_run() {
 }
 
 #[test]
+fn rule_success_an_unboundary_keeps_the_next_token() {
+    // \noboundary reads the token after it and gives it back, so the x that
+    // follows is still executed (tex.web:20047).
+    let it = run("\\noboundary x");
+    assert_eq!(it.stop(), Some(Stop::EndOfInput));
+    assert_eq!(text(&it).trim(), "x");
+}
+
+#[test]
 fn rule_failure_an_unimplemented_primitive_stops_the_run_1() {
     // An implemented primitive does not stop anything.
     let it = run("\\relax x");
@@ -610,7 +619,7 @@ fn trip_path() -> Option<std::path::PathBuf> {
 }
 
 #[test]
-fn trip_reaches_the_boundary_wall() {
+fn trip_reaches_the_printer_wall() {
     let Some(path) = trip_path() else {
         eprintln!("skipping: refs/ is not checked out");
         return;
@@ -627,13 +636,13 @@ fn trip_reaches_the_boundary_wall() {
     ));
     let stop = it.run();
 
-    // Lines 22-77 run, so the first unimplemented primitive is \noboundary
-    // at the end of line 77: the \valign on line 76 is built, its entry
-    // is set, and \unhbox0 splices the box trip.tex stored on line 76.
+    // Lines 22-77 run, so the first unimplemented primitive is \showlists
+    // on line 78: the \valign on line 76 is built, its entry is set, and
+    // \unhbox0 splices the box trip.tex stored on line 76 into it.
     let Stop::Unsupported(cs) = stop else {
         panic!("trip.tex ran to the end, which cannot be right yet");
     };
-    assert_eq!(it.expander().lexer().interner().name(cs), b"noboundary");
+    assert_eq!(it.expander().lexer().interner().name(cs), b"showlists");
 
     let lexer = it.expander().lexer();
     let cat = |c: u8| lexer.catcodes().get(c);

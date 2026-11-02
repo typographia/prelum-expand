@@ -163,6 +163,9 @@ pub enum Primitive {
     Patterns,
     Hyphenation,
     Char,
+    /// `\noboundary`: the next character takes no left boundary ligature
+    /// (tex.web:20047).
+    Noboundary,
     Immediate,
     // Case shifting: a token list rewritten in place and put back.
     Uppercase,
@@ -294,6 +297,7 @@ impl Primitive {
         Self::Patterns,
         Self::Hyphenation,
         Self::Char,
+        Self::Noboundary,
         Self::Immediate,
         Self::Uppercase,
         Self::Lowercase,
@@ -416,6 +420,7 @@ impl Primitive {
             Self::Patterns => b"patterns",
             Self::Hyphenation => b"hyphenation",
             Self::Char => b"char",
+            Self::Noboundary => b"noboundary",
             Self::Immediate => b"immediate",
             Self::Uppercase => b"uppercase",
             Self::Lowercase => b"lowercase",
