@@ -29,6 +29,7 @@ use prelum_hyphen::{Hyphenation, MAX_PATTERN};
 use prelum_input::{Catcode, CatcodeTable, Cs, Source, SourceSpan, Spanned, Token};
 
 mod align;
+mod lig;
 
 /// Where `\font` finds a metric file.
 ///
@@ -333,6 +334,9 @@ pub struct Interpreter {
     /// the only thing a test can check.
     transcript: String,
     stop: Option<Stop>,
+    /// `\noboundary` saw a character: the next character appended ignores
+    /// the font's left-boundary program (tex.web:20049).
+    cancel_boundary: bool,
     /// The one token saved by `\afterassignment` (tex.web:23464).  It is a
     /// single halfword, not a list, so a second `\afterassignment` replaces it.
     after_token: Option<Spanned>,
@@ -367,6 +371,7 @@ impl Interpreter {
             diags: Vec::new(),
             transcript: String::new(),
             stop: None,
+            cancel_boundary: false,
             after_token: None,
             font_source: None,
             levels: vec![Level {
@@ -986,27 +991,18 @@ impl Interpreter {
         }
     }
 
-    /// A character in a horizontal list: a glyph with the metrics of the
-    /// current font, resolved now so that packing never reads a font.
+    /// A character in a horizontal list.  The ligature loop owns the run of
+    /// characters that follows it, so this appends a word, not a glyph.
     fn append_char(&mut self, ch: u8) {
-        let font = self.ex.eqtb().cur_font();
-        let dims = self
-            .ex
-            .eqtb()
-            .font(font)
-            .metrics
-            .as_ref()
-            .and_then(|tfm| tfm.char_info(u16::from(ch)))
-            .map(|info| Dimensions::new(info.width, info.height, info.depth));
-        match dims {
-            Some(dims) => self.push_node(Node::glyph(font, u32::from(ch), dims)),
-            // \tracinglostchars decides whether the warning is printed at
-            // all (char_warning, tex.web:11299), and it starts at zero.
-            None => {
-                if self.ex.eqtb().int_par(IntPar::TracingLostChars) > 0 {
-                    self.diag(DiagnosticKind::MissingCharacter(ch));
-                }
-            }
+        self.ligature(ch);
+    }
+
+    /// A character the font has no metrics for.  \tracinglostchars decides
+    /// whether the warning is printed at all (char_warning, tex.web:11299),
+    /// and it starts at zero.
+    fn missing_character(&mut self, ch: u8) {
+        if self.ex.eqtb().int_par(IntPar::TracingLostChars) > 0 {
+            self.diag(DiagnosticKind::MissingCharacter(ch));
         }
     }
 
@@ -1350,14 +1346,28 @@ impl Interpreter {
     }
 
     /// `\noboundary` (tex.web:20047): the next character is set without the
-    /// font's left boundary ligature.  Prelum does not read the boundary
-    /// character out of the TFM header, so no font it loads declares one and
-    /// there is nothing to cancel; the token the command reads is put back,
-    /// which is what TeX's `reswitch` does with it.
+    /// font's left boundary program.  The command reads the token after it,
+    /// sets the flag when that token is a character, and puts it back so the
+    /// main loop executes it, which is what TeX's `reswitch` does.
     fn do_noboundary(&mut self) {
-        if let Some(token) = self.ex.next_expanded() {
-            self.ex.push_back((token, SourceSpan::SYNTHETIC));
+        let Some(token) = self.ex.next_expanded() else {
+            return;
+        };
+        // A character after \noboundary loses the font's left boundary, and
+        // the token is then executed as it would have been (tex.web:20046).
+        let character = match token {
+            Token::Char(c, Catcode::Letter | Catcode::Other) => Some(c),
+            Token::Cs(cs) => match self.ex.eqtb().get(cs) {
+                Meaning::Char(c) => Some(c),
+                Meaning::Primitive(Primitive::Char) => Some(0),
+                _ => None,
+            },
+            _ => None,
+        };
+        if character.is_some() {
+            self.cancel_boundary = true;
         }
+        self.ex.push_back((token, SourceSpan::SYNTHETIC));
     }
 
     /// `\char`: a character given by number.  In vertical mode TeX starts a

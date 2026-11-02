@@ -17,7 +17,7 @@
 //! `spec/mathfonts.allium`, `spec/interaction.allium`,
 //! `spec/curfont.allium`, `spec/pagedims.allium`, `spec/lists.allium`,
 //! `spec/par.allium`, `spec/align.allium`, `spec/unbox.allium`,
-//! `spec/showbox.allium` and `spec/format.allium`.
+//! `spec/showbox.allium`, `spec/format.allium` and `spec/ligature.allium`.
 
 pub mod diag;
 pub mod eqtb;

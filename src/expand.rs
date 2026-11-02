@@ -331,7 +331,18 @@ impl Expander {
         Some((token, self.lexer.span()))
     }
 
+    /// Put a token back, as back_input does (tex.web:3244).
+    ///
+    /// A brace is counted when it is read from a token list, so putting one
+    /// back has to undo the count it will make again: otherwise an ampersand
+    /// inside an alignment sees a state that is one brace off.
     pub fn push_back(&mut self, token: Spanned) {
+        let state = self.lexer.align_state();
+        match token.0 {
+            Token::Char(b'{', Catcode::BeginGroup) => self.lexer.set_align_state(state - 1),
+            Token::Char(b'}', Catcode::EndGroup) => self.lexer.set_align_state(state + 1),
+            _ => {}
+        }
         self.lexer.push_tokens(vec![token]);
     }
 
