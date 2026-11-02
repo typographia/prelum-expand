@@ -161,6 +161,16 @@ pub enum Primitive {
     Vrule,
     Hskip,
     Vskip,
+    // The infinite shorthands (append_glue, tex.web:20596): a fixed glue, not
+    // a scanned one.
+    Hfil,
+    Hfill,
+    Hss,
+    Hfilneg,
+    Vfil,
+    Vfill,
+    Vss,
+    Vfilneg,
     Kern,
     Penalty,
     Patterns,
@@ -170,6 +180,12 @@ pub enum Primitive {
     /// (tex.web:20047).
     Noboundary,
     Immediate,
+    /// `\write`: the expanded tokens go to a stream (tex.web:24847).
+    Write,
+    /// `\input`: read a file and run it (tex.web:10260).
+    Input,
+    /// `\end`: finish the run (tex.web:20490).
+    End,
     // Case shifting: a token list rewritten in place and put back.
     Uppercase,
     Lowercase,
@@ -199,6 +215,9 @@ pub enum Primitive {
     Ifx,
     Ifnum,
     Ifdim,
+    Ifvoid,
+    Ifhbox,
+    Ifvbox,
     Ifodd,
     Ifcase,
     Iftrue,
@@ -304,6 +323,14 @@ impl Primitive {
         Self::Vrule,
         Self::Hskip,
         Self::Vskip,
+        Self::Hfil,
+        Self::Hfill,
+        Self::Hss,
+        Self::Hfilneg,
+        Self::Vfil,
+        Self::Vfill,
+        Self::Vss,
+        Self::Vfilneg,
         Self::Kern,
         Self::Penalty,
         Self::Patterns,
@@ -311,6 +338,9 @@ impl Primitive {
         Self::Char,
         Self::Noboundary,
         Self::Immediate,
+        Self::Write,
+        Self::Input,
+        Self::End,
         Self::Uppercase,
         Self::Lowercase,
         Self::Inputlineno,
@@ -330,6 +360,9 @@ impl Primitive {
         Self::Ifx,
         Self::Ifnum,
         Self::Ifdim,
+        Self::Ifvoid,
+        Self::Ifhbox,
+        Self::Ifvbox,
         Self::Ifodd,
         Self::Ifcase,
         Self::Iftrue,
@@ -447,6 +480,14 @@ impl Primitive {
             Self::Vrule => b"vrule",
             Self::Hskip => b"hskip",
             Self::Vskip => b"vskip",
+            Self::Hfil => b"hfil",
+            Self::Hfill => b"hfill",
+            Self::Hss => b"hss",
+            Self::Hfilneg => b"hfilneg",
+            Self::Vfil => b"vfil",
+            Self::Vfill => b"vfill",
+            Self::Vss => b"vss",
+            Self::Vfilneg => b"vfilneg",
             Self::Kern => b"kern",
             Self::Penalty => b"penalty",
             Self::Patterns => b"patterns",
@@ -454,6 +495,9 @@ impl Primitive {
             Self::Char => b"char",
             Self::Noboundary => b"noboundary",
             Self::Immediate => b"immediate",
+            Self::Write => b"write",
+            Self::Input => b"input",
+            Self::End => b"end",
             Self::Uppercase => b"uppercase",
             Self::Lowercase => b"lowercase",
             Self::Inputlineno => b"inputlineno",
@@ -473,6 +517,9 @@ impl Primitive {
             Self::Ifx => b"ifx",
             Self::Ifnum => b"ifnum",
             Self::Ifdim => b"ifdim",
+            Self::Ifvoid => b"ifvoid",
+            Self::Ifhbox => b"ifhbox",
+            Self::Ifvbox => b"ifvbox",
             Self::Ifodd => b"ifodd",
             Self::Ifcase => b"ifcase",
             Self::Iftrue => b"iftrue",
@@ -706,6 +753,14 @@ pub enum IntPar {
     /// (`tex.web:1014`); here it is an ordinary integer parameter, which is
     /// what makes it readable and assignable.
     DeadCycles,
+    /// `\spacefactor`: the punctuation state of the last character, 1000 in
+    /// the ordinary case.  TeX keeps it in the nest (`set_aux`); here it is
+    /// an integer parameter, so a group restores it and a format carries it.
+    SpaceFactor,
+    /// `\insertpenalties`: insertions held over from the last page.  The page
+    /// builder does not place insertions yet, so it stays zero
+    /// (tex.web:1004).
+    InsertPenalties,
     HangAfter,
     FloatingPenalty,
     GlobalDefs,
@@ -770,6 +825,8 @@ impl IntPar {
         Self::OutputPenalty,
         Self::MaxDeadCycles,
         Self::DeadCycles,
+        Self::SpaceFactor,
+        Self::InsertPenalties,
         Self::HangAfter,
         Self::FloatingPenalty,
         Self::GlobalDefs,
@@ -803,6 +860,7 @@ impl IntPar {
             Self::Mag => 1000,
             Self::HangAfter => 1,
             Self::MaxDeadCycles => 25,
+            Self::SpaceFactor => 1000,
             Self::EscapeChar => 92,
             Self::Time => 720,
             Self::Day => 4,
@@ -858,6 +916,8 @@ impl IntPar {
             Self::OutputPenalty => b"outputpenalty",
             Self::MaxDeadCycles => b"maxdeadcycles",
             Self::DeadCycles => b"deadcycles",
+            Self::SpaceFactor => b"spacefactor",
+            Self::InsertPenalties => b"insertpenalties",
             Self::HangAfter => b"hangafter",
             Self::FloatingPenalty => b"floatingpenalty",
             Self::GlobalDefs => b"globaldefs",
@@ -878,7 +938,7 @@ impl IntPar {
 
 /// How many integer parameters exist: the 54 of `tex.web`, plus `\badness`
 /// (a `last_item` there) and `\deadcycles` (a page integer there).
-pub const INT_PARS: usize = 56;
+pub const INT_PARS: usize = 58;
 
 /// A dimension parameter: the `dimen_par` region (`tex.web:5323`), in the
 /// order of `dimen_base+code`.
@@ -905,6 +965,11 @@ pub enum DimenPar {
     HOffset,
     VOffset,
     EmergencyStretch,
+    /// `\prevdepth`: the depth of the last box in the current vertical list.
+    /// TeX keeps it in the nest (`push_nest`, tex.web:4335); here it is a
+    /// dimension parameter, and the interpreter saves it when it pushes a
+    /// list and restores it when it pops one.
+    Prevdepth,
 }
 
 impl DimenPar {
@@ -931,6 +996,7 @@ impl DimenPar {
         Self::HOffset,
         Self::VOffset,
         Self::EmergencyStretch,
+        Self::Prevdepth,
     ];
 
     /// The slot in the parameter array.
@@ -964,12 +1030,23 @@ impl DimenPar {
             Self::HOffset => b"hoffset",
             Self::VOffset => b"voffset",
             Self::EmergencyStretch => b"emergencystretch",
+            Self::Prevdepth => b"prevdepth",
+        }
+    }
+
+    /// The value iniTeX gives the parameter.  Every one is zero except
+    /// `\prevdepth`, which is "nothing here yet" (tex.web:4832).
+    #[must_use]
+    pub const fn initial(self) -> i32 {
+        match self {
+            Self::Prevdepth => crate::interp::IGNORE_DEPTH,
+            _ => 0,
         }
     }
 }
 
 /// How many dimension parameters exist (`dimen_pars`, `tex.web:5323`).
-pub const DIMEN_PARS: usize = 21;
+pub const DIMEN_PARS: usize = 22;
 
 /// A glue parameter: the `glue_par` region (`tex.web:4600`), in the order of
 /// `glue_base+code`.  The last three hold muglue, whose numbers are in mu
@@ -1376,6 +1453,10 @@ impl Eqtb {
         for &p in IntPar::ALL {
             int_pars[p.index()] = p.initial();
         }
+        let mut dimen_pars = [0i32; DIMEN_PARS];
+        for &p in DimenPar::ALL {
+            dimen_pars[p.index()] = p.initial();
+        }
         Self {
             meanings: Vec::new(),
             save: Vec::new(),
@@ -1384,7 +1465,7 @@ impl Eqtb {
             counts: [0; REGISTERS],
             dimens: [0; REGISTERS],
             int_pars,
-            dimen_pars: [0; DIMEN_PARS],
+            dimen_pars,
             glue_pars: [Glue::default(); GLUE_PARS],
             toks_pars: vec![Vec::new(); TOKS_PARS],
             codes: initial_codes(),

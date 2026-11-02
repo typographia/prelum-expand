@@ -28,7 +28,7 @@ use crate::print;
 use crate::show;
 use prelum_box::{Dimensions, Glue as BoxGlue, HList, Node, Order, Target, VList, NULL_DIMEN};
 use prelum_hyphen::{Hyphenation, MAX_PATTERN};
-use prelum_input::{Catcode, CatcodeTable, Cs, Source, SourceSpan, Spanned, Token};
+use prelum_input::{BytesSource, Catcode, CatcodeTable, Cs, Source, SourceSpan, Spanned, Token};
 
 mod align;
 mod lig;
@@ -41,6 +41,15 @@ mod page;
 pub trait FontSource {
     /// The bytes of a TFM file, or `None` when there is no such file.
     fn read(&mut self, name: &[u8]) -> Option<Vec<u8>>;
+}
+
+/// Where `\input` finds a file.
+///
+/// The host resolves the name: this engine adds no extension and does no I/O
+/// of its own, so a browser can answer from a virtual file system.
+pub trait FileSource {
+    /// The bytes of `name`, or `None` when there is no such file.
+    fn read(&mut self, name: &str) -> Option<Vec<u8>>;
 }
 
 /// The size a `\font` command asked for, before the design size is known.
@@ -177,9 +186,9 @@ struct Level {
     list: Vec<Node>,
     /// The input line the level was entered on, which `\showlists` prints.
     line: i32,
-    /// "\prevdepth" (tex.web:4335): the depth of the last box in a vertical
-    /// list, which the interline glue is measured from.
-    prevdepth: i32,
+    /// The `\prevdepth` of the enclosing list, which comes back when this
+    /// one is popped (`push_nest`, tex.web:4335).
+    saved_prevdepth: i32,
 }
 
 /// One open group, in step with the eqtb's save stack.
@@ -370,6 +379,10 @@ pub struct Interpreter {
     hyphen: Hyphenation,
     /// Where `\font` reads metric files.
     font_source: Option<Box<dyn FontSource>>,
+    /// Where `\input` reads its files.
+    file_source: Option<Box<dyn FileSource>>,
+    /// `\immediate` was seen: the next command is not deferred.
+    immediate: bool,
     /// The open alignments, innermost last (tex.web:15306).
     aligns: Vec<align::Alignment>,
     /// `\endtemplate` and the end of a `u` template, interned once.
@@ -404,11 +417,13 @@ impl Interpreter {
             end_output,
             after_token: None,
             font_source: None,
+            file_source: None,
+            immediate: false,
             levels: vec![Level {
                 mode: Mode::Vertical,
                 list: Vec::new(),
                 line: 0,
-                prevdepth: IGNORE_DEPTH,
+                saved_prevdepth: IGNORE_DEPTH,
             }],
             groups: Vec::new(),
             hyphen: Hyphenation::new(),
@@ -425,6 +440,11 @@ impl Interpreter {
     /// Give `\font` a place to read metric files.
     pub fn set_font_source(&mut self, source: Box<dyn FontSource>) {
         self.font_source = Some(source);
+    }
+
+    /// Give `\input` a place to read its files.
+    pub fn set_file_source(&mut self, source: Box<dyn FileSource>) {
+        self.file_source = Some(source);
     }
 
     #[must_use]
@@ -636,6 +656,9 @@ impl Interpreter {
     }
 
     fn dispatch(&mut self, cs: Cs) -> bool {
+        // `\immediate` applies to the command that follows it, and only to
+        // that one (tex.web:24600).
+        let immediate = std::mem::take(&mut self.immediate);
         // A meaning set by \let, \countdef or \font takes precedence over a
         // primitive of the same name: \let\count=\relax has to silence it.
         match self.ex.eqtb().get(cs) {
@@ -703,7 +726,7 @@ impl Interpreter {
                 self.do_glue_par_assign(p);
                 true
             }
-            Meaning::Primitive(p) => self.primitive(p),
+            Meaning::Primitive(p) => self.primitive(p, immediate),
             // A macro arrives here only through `\noexpand`, which hands the
             // call to the main loop unexpanded (tex.web:7510).  Everything
             // else is performed by the expander.
@@ -715,7 +738,7 @@ impl Interpreter {
         }
     }
 
-    fn primitive(&mut self, p: Primitive) -> bool {
+    fn primitive(&mut self, p: Primitive, immediate: bool) -> bool {
         match p {
             Primitive::Count => self.do_count(),
             Primitive::Dimen => self.do_dimen(),
@@ -840,6 +863,14 @@ impl Interpreter {
             Primitive::Hrule => self.append_rule(false),
             Primitive::Vrule => self.append_rule(true),
             Primitive::Hskip => self.append_skip(false),
+            Primitive::Hfil
+            | Primitive::Hfill
+            | Primitive::Hss
+            | Primitive::Hfilneg
+            | Primitive::Vfil
+            | Primitive::Vfill
+            | Primitive::Vss
+            | Primitive::Vfilneg => self.append_infinite_glue(p),
             Primitive::Vskip => {
                 // A \vskip in a paragraph ends it first (tex.web:21157).
                 if self.mode() == Mode::Horizontal {
@@ -892,7 +923,12 @@ impl Interpreter {
             }
             // \immediate modifies \write and \special; there is nothing to do
             // until those exist.
-            Primitive::Immediate => {}
+            Primitive::Immediate => self.immediate = true,
+            Primitive::Write => self.do_write(immediate),
+            Primitive::Input => self.do_input(),
+            // `\end` finishes the run (tex.web:20490).  The page is shipped by
+            // whatever the document said before it, as in TeX.
+            Primitive::End => self.stop = Some(Stop::EndOfInput),
             // The expandable primitives are consumed by `next_expanded`, and a
             // \let alias of one is expandable too, so these cannot arrive.
             Primitive::Expandafter
@@ -908,6 +944,9 @@ impl Interpreter {
             | Primitive::Ifx
             | Primitive::Ifnum
             | Primitive::Ifdim
+            | Primitive::Ifvoid
+            | Primitive::Ifhbox
+            | Primitive::Ifvbox
             | Primitive::Ifodd
             | Primitive::Ifcase
             | Primitive::Or
@@ -951,7 +990,7 @@ impl Interpreter {
                 // vpackage reads \boxmaxdepth before the level is unsaved, so
                 // an assignment inside the box applies (tex.web:21064).
                 let max_depth = self.ex.eqtb().dimen_par(DimenPar::BoxMaxDepth);
-                let level = self.levels.pop().expect("a box level is always pushed");
+                let level = self.pop_level().expect("a box level is always pushed");
                 self.close_group();
                 let mut node = match level.mode {
                     Mode::InternalVertical => {
@@ -1078,6 +1117,30 @@ impl Interpreter {
         self.push_node(Node::glue(BoxGlue::new(width, stretch, shrink)));
     }
 
+    /// `push_nest` (tex.web:4320): a new list starts with `\prevdepth`
+    /// ignored, and the enclosing value comes back when the list is popped.
+    fn push_level(&mut self, mode: Mode, line: i32) {
+        let saved = self.ex.eqtb().dimen_par(DimenPar::Prevdepth);
+        self.levels.push(Level {
+            mode,
+            list: Vec::new(),
+            line,
+            saved_prevdepth: saved,
+        });
+        self.ex
+            .eqtb_mut()
+            .set_dimen_par(DimenPar::Prevdepth, IGNORE_DEPTH, true);
+    }
+
+    /// `pop_nest` (tex.web:4340): the enclosing list's `\prevdepth` returns.
+    fn pop_level(&mut self) -> Option<Level> {
+        let level = self.levels.pop()?;
+        self.ex
+            .eqtb_mut()
+            .set_dimen_par(DimenPar::Prevdepth, level.saved_prevdepth, true);
+        Some(level)
+    }
+
     fn push_node(&mut self, node: Node) {
         // The outermost vertical list is the page, so what is appended to it
         // is also a contribution the page builder measures (tex.web:19460).
@@ -1165,12 +1228,7 @@ impl Interpreter {
             BoxKind::Hbox => Mode::RestrictedHorizontal,
             BoxKind::Vbox | BoxKind::Vtop => Mode::InternalVertical,
         };
-        self.levels.push(Level {
-            mode,
-            list: Vec::new(),
-            line: self.ex.lexer().line() as i32,
-            prevdepth: IGNORE_DEPTH,
-        });
+        self.push_level(mode, self.ex.lexer().line() as i32);
         self.ex.begin_group();
         self.groups.push(Group::Box {
             target: target.with_spec(spec),
@@ -1328,9 +1386,9 @@ impl Interpreter {
             // A rule on a vertical list disables the baseline calculation
             // (tex.web:20519).
             if !self.mode().is_horizontal() {
-                if let Some(level) = self.levels.last_mut() {
-                    level.prevdepth = IGNORE_DEPTH;
-                }
+                self.ex
+                    .eqtb_mut()
+                    .set_dimen_par(DimenPar::Prevdepth, IGNORE_DEPTH, true);
             }
         }
     }
@@ -1401,6 +1459,49 @@ impl Interpreter {
         self.push_node(Node::glue(box_glue(glue)));
     }
 
+    /// `append_glue` for the infinite shorthands (tex.web:20596): the
+    /// specification is fixed, so nothing is scanned.
+    fn append_infinite_glue(&mut self, p: Primitive) {
+        // `unity` is 1pt, so `1fil` is one point of stretch of that order
+        // (tex.web:3359).
+        const UNITY: i32 = 65_536;
+        let (vskip, stretch, order, shrink) = match p {
+            Primitive::Hfil => (false, UNITY, Order::Fil, 0),
+            Primitive::Hfill => (false, UNITY, Order::Fill, 0),
+            Primitive::Hss => (false, UNITY, Order::Fil, UNITY),
+            Primitive::Hfilneg => (false, -UNITY, Order::Fil, 0),
+            Primitive::Vfil => (true, UNITY, Order::Fil, 0),
+            Primitive::Vfill => (true, UNITY, Order::Fill, 0),
+            Primitive::Vss => (true, UNITY, Order::Fil, UNITY),
+            // \vfilneg, the only one left.
+            _ => (true, -UNITY, Order::Fil, 0),
+        };
+        // The mode rules are \vskip's and \hskip's.
+        if vskip && self.mode() == Mode::Horizontal {
+            self.end_graf();
+        }
+        if vskip && self.mode() == Mode::RestrictedHorizontal {
+            let name = std::str::from_utf8(p.name()).unwrap_or("vskip");
+            self.diag(DiagnosticKind::CantUseInHorizontalMode { name });
+            return;
+        }
+        if !vskip && !self.mode().is_horizontal() {
+            self.new_graf(true);
+        }
+        self.push_node(Node::glue(BoxGlue {
+            width: 0,
+            stretch,
+            shrink,
+            stretch_order: order,
+            shrink_order: if shrink == 0 {
+                Order::Normal
+            } else {
+                Order::Fil
+            },
+            name: None,
+        }));
+    }
+
     /// `\kern`: a width with no stretch and no shrink, in either mode.
     fn append_kern(&mut self) {
         let width = self.ex.scan_dimen();
@@ -1461,12 +1562,7 @@ impl Interpreter {
             let g = self.ex.eqtb().glue_par(GluePar::ParSkip);
             self.push_node(Node::glue(box_glue(g).named(b"parskip")));
         }
-        self.levels.push(Level {
-            mode: Mode::Horizontal,
-            list: Vec::new(),
-            line: self.ex.lexer().line() as i32,
-            prevdepth: IGNORE_DEPTH,
-        });
+        self.push_level(Mode::Horizontal, self.ex.lexer().line() as i32);
         if indented {
             // The indent is an empty box, so that it takes part in
             // justification like any other word (tex.web:21125).
@@ -1484,7 +1580,7 @@ impl Interpreter {
             return;
         }
         if self.list().is_empty() {
-            self.levels.pop();
+            let _ = self.pop_level();
             return;
         }
         self.break_paragraph();
@@ -1494,8 +1590,7 @@ impl Interpreter {
     /// cut the paragraph into lines and stack them.
     fn break_paragraph(&mut self) {
         let level = self
-            .levels
-            .pop()
+            .pop_level()
             .expect("a paragraph level is always pushed");
         let list = level.list;
         let params = self.par_params();
@@ -1585,11 +1680,7 @@ impl Interpreter {
     /// `append_to_vlist` (tex.web:13310): put a box on a vertical list, with
     /// the glue that keeps its baseline \baselineskip from the one before.
     fn append_to_vlist(&mut self, node: Node) {
-        let prev = self
-            .levels
-            .last()
-            .expect("there is always a level")
-            .prevdepth;
+        let prev = self.ex.eqtb().dimen_par(DimenPar::Prevdepth);
         if prev > IGNORE_DEPTH {
             let baseline = self.ex.eqtb().glue_par(GluePar::BaselineSkip);
             let d = baseline.width - prev - node.dims().height;
@@ -1604,10 +1695,9 @@ impl Interpreter {
             self.push_node(Node::glue(glue));
         }
         let depth = node.dims().depth;
-        self.levels
-            .last_mut()
-            .expect("there is always a level")
-            .prevdepth = depth;
+        self.ex
+            .eqtb_mut()
+            .set_dimen_par(DimenPar::Prevdepth, depth, true);
         self.push_node(node);
     }
 
@@ -2373,6 +2463,70 @@ impl Interpreter {
         self.transcript.push_str(&text);
     }
 
+    /// `\write` (tex.web:24847): a stream number, then the token list.
+    ///
+    /// The list is expanded as it is scanned, which is what `\immediate`
+    /// writes.  A deferred `\write` keeps its tokens in a whatsit until the
+    /// page is shipped, and this engine has no whatsit yet, so it writes now
+    /// and says so.
+    fn do_write(&mut self, immediate: bool) {
+        let _stream = self.ex.scan_int();
+        let tokens = self.ex.scan_tokens(true);
+        let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens);
+        if !immediate {
+            self.diag(DiagnosticKind::DeferredWrite);
+        }
+        self.write_out(&text);
+    }
+
+    /// Send one line to a write stream.  This engine has one output, the
+    /// transcript: `\openout` is not implemented, so every stream is the
+    /// terminal TeX falls back to for a file that is not open
+    /// (tex.web:24856).
+    fn write_out(&mut self, text: &str) {
+        if !self.transcript.is_empty() && !self.transcript.ends_with('\n') {
+            self.transcript.push('\n');
+        }
+        self.transcript.push_str(text);
+        self.transcript.push('\n');
+    }
+
+    /// `\input` (tex.web:10260): read a file name and push that file.
+    fn do_input(&mut self) {
+        let Some(name) = self.scan_file_name() else {
+            self.diag(DiagnosticKind::MissingFileName);
+            return;
+        };
+        let Some(bytes) = self.file_source.as_mut().and_then(|s| s.read(&name)) else {
+            self.diag(DiagnosticKind::FileNotFound { name });
+            return;
+        };
+        self.push_source(Box::new(BytesSource::new(name, bytes)));
+    }
+
+    /// `scan_file_name` (tex.web:10260): the name is the characters up to a
+    /// space, and the first token that is not a character is backed up.
+    fn scan_file_name(&mut self) -> Option<String> {
+        let mut name = String::new();
+        while let Some(token) = self.ex.next_expanded() {
+            match token {
+                Token::Char(c, Catcode::Letter | Catcode::Other) => name.push(char::from(c)),
+                // A space ends the name; leading spaces are skipped.
+                Token::Char(b' ', _) => {
+                    if !name.is_empty() {
+                        break;
+                    }
+                }
+                other => {
+                    let span = self.ex.lexer().span();
+                    self.ex.push_back((other, span));
+                    break;
+                }
+            }
+        }
+        (!name.is_empty()).then_some(name)
+    }
+
     /// \show<token> (\show_whatever\, tex.web:23664): the meaning of a token.
     fn do_show(&mut self) {
         let Some((token, _)) = self.ex.next_nonspace() else {
@@ -2437,13 +2591,22 @@ impl Interpreter {
 
     /// `\showlists` (show_activities, tex.web:4394): every level of the nest.
     fn do_showlists(&mut self) {
+        // `\prevdepth` is one value, kept where `\prevdepth` can read it;
+        // the enclosing lists show the value they had when they were pushed.
+        let current = self.ex.eqtb().dimen_par(DimenPar::Prevdepth);
+        let last = self.levels.len().saturating_sub(1);
         let views: Vec<show::LevelView<'_>> = self
             .levels
             .iter()
-            .map(|level| show::LevelView {
+            .enumerate()
+            .map(|(i, level)| show::LevelView {
                 mode: level.mode,
                 line: level.line,
-                prevdepth: level.prevdepth,
+                prevdepth: if i == last {
+                    current
+                } else {
+                    level.saved_prevdepth
+                },
                 list: &level.list,
             })
             .collect();

@@ -10,7 +10,7 @@
 //! the column widths are known only at `fin_align`, which is why the rows are
 //! not boxes until then.
 
-use super::{box_glue, Interpreter, Level, Mode, IGNORE_DEPTH};
+use super::{box_glue, Interpreter, Mode};
 use crate::eqtb::{GluePar, Meaning, Primitive};
 use prelum_box::{is_running, Dimensions, Glue as BoxGlue, HList, Node, Target, VList};
 use prelum_input::{Catcode, SourceSpan, Spanned, Token};
@@ -131,12 +131,7 @@ impl Interpreter {
         });
         // The alignment's own level: the rows are appended to it in the
         // alignment's mode, and it is packed when the closing brace arrives.
-        self.levels.push(Level {
-            mode,
-            list: Vec::new(),
-            line: self.ex.lexer().line() as i32,
-            prevdepth: IGNORE_DEPTH,
-        });
+        self.push_level(mode, self.ex.lexer().line() as i32);
         self.push_every_cr();
         self.align_peek();
     }
@@ -299,12 +294,7 @@ impl Interpreter {
                     return;
                 }
                 let mode = self.aligns.last().map_or(Mode::Vertical, |a| a.mode);
-                self.levels.push(Level {
-                    mode,
-                    list: Vec::new(),
-                    line: self.ex.lexer().line() as i32,
-                    prevdepth: IGNORE_DEPTH,
-                });
+                self.push_level(mode, self.ex.lexer().line() as i32);
                 self.groups.push(super::Group::AlignNoAlign);
                 self.ex.begin_group();
                 return;
@@ -332,17 +322,13 @@ impl Interpreter {
         align.cur_span = 0;
         align.end = ColumnEnd::Cr;
         align.omit = false;
+        let mode = if align.vertical() {
+            Mode::RestrictedHorizontal
+        } else {
+            Mode::InternalVertical
+        };
         // `init_span` (tex.web:15542): the entry gets a level of its own.
-        self.levels.push(Level {
-            mode: if align.vertical() {
-                Mode::RestrictedHorizontal
-            } else {
-                Mode::InternalVertical
-            },
-            list: Vec::new(),
-            line: self.ex.lexer().line() as i32,
-            prevdepth: IGNORE_DEPTH,
-        });
+        self.push_level(mode, self.ex.lexer().line() as i32);
     }
 
     /// `init_col` (tex.web:15560): start the current column's `u` template.
@@ -411,7 +397,7 @@ impl Interpreter {
                 self.end_graf();
             }
             // Package the entry into an unset box.
-            let level = self.levels.pop().expect("an entry level is open");
+            let level = self.pop_level().expect("an entry level is open");
             let dims = if vertical {
                 HList::natural(&level.list)
             } else {
@@ -468,20 +454,16 @@ impl Interpreter {
             align.cur_align
         };
         align.end = ColumnEnd::Cr;
+        let mode = if align.vertical() {
+            Mode::RestrictedHorizontal
+        } else {
+            Mode::InternalVertical
+        };
         self.ex.set_align_state(1_000_000);
         // `init_span` pushes a level for the new column, but `\span` keeps
         // the one the entry is already in (tex.web:15612).
         if end != ColumnEnd::Span {
-            self.levels.push(Level {
-                mode: if align.vertical() {
-                    Mode::RestrictedHorizontal
-                } else {
-                    Mode::InternalVertical
-                },
-                list: Vec::new(),
-                line: self.ex.lexer().line() as i32,
-                prevdepth: IGNORE_DEPTH,
-            });
+            self.push_level(mode, self.ex.lexer().line() as i32);
         }
         // `Get the next non-blank non-call token`, then start the template.
         let Some((token, span)) = self.ex.next_expanded_nonspace() else {
@@ -533,7 +515,7 @@ impl Interpreter {
                 }
             }
         }
-        let mut level = self.levels.pop().expect("the alignment level is open");
+        let mut level = self.pop_level().expect("the alignment level is open");
         // A rule with a running dimension extends to the boundaries of the
         // alignment (tex.web:15845).
         for node in &mut level.list {

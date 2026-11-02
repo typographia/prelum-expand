@@ -2,6 +2,7 @@
 //!
 //! Test names follow the obligations in spec/registers.allium.
 
+use prelum_box::Node;
 use prelum_expand::{DiagnosticKind, Interpreter};
 use prelum_input::{BytesSource, CatcodeTable};
 
@@ -21,6 +22,17 @@ fn count(it: &Interpreter, i: u16) -> i32 {
 
 fn dimen(it: &Interpreter, i: u16) -> i32 {
     it.expander().eqtb().dimen(i)
+}
+
+/// The width of the first node of a box register, which must be glue.
+fn glue_width(it: &Interpreter, n: u16) -> i32 {
+    match it.expander().eqtb().box_register(n).expect("a box") {
+        Node::VList(b) => match &b.list[0] {
+            Node::Glue(g) => g.width,
+            other => panic!("expected glue, got {other:?}"),
+        },
+        other => panic!("register {n} does not hold a vbox: {other:?}"),
+    }
 }
 
 // ----------------------------------------------------------------
@@ -234,4 +246,21 @@ fn rule_failure_a_count_is_read_as_points_1() {
     let it = run("\\count0=1 \\dimen0=\\count0 pt");
     assert_eq!(dimen(&it, 0), 65_536);
     assert_eq!(it.diagnostics().len(), 0);
+}
+
+#[test]
+fn rule_success_a_dimension_unit_may_be_an_internal() {
+    // A dimension internal is the unit, so 2\dimen0 with \dimen0=2pt is 4pt.
+    let it = run("\\dimen0=2pt \\setbox0=\\vbox{\\vskip 2\\dimen0}");
+    assert_eq!(glue_width(&it, 0), 4 * 65_536);
+    // An integer internal is that many points: 2\count0 with \count0=3 is 6pt.
+    let it = run("\\count0=3 \\setbox0=\\vbox{\\vskip 2\\count0}");
+    assert_eq!(glue_width(&it, 0), 6 * 65_536);
+}
+
+#[test]
+fn rule_failure_a_dimension_unit_may_be_an_internal_1() {
+    // The fraction is nx_plus_y, so 0.5\dimen0 with 3pt is 1.5pt.
+    let it = run("\\dimen0=3pt \\setbox0=\\vbox{\\vskip 0.5\\dimen0}");
+    assert_eq!(glue_width(&it, 0), 98_304);
 }

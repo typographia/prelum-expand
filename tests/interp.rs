@@ -833,3 +833,21 @@ fn rule_failure_a_conditional_is_executed_while_scanning_1() {
     let it = run("\\message{\\ifnum 1<2 y\\else z\\fi}");
     assert_eq!(it.transcript(), "y");
 }
+
+#[test]
+fn rule_success_a_box_conditional_tests_the_register() {
+    let it = run(
+        "\\setbox0=\\hbox{A}\\setbox1=\\vbox{A}\\message{[\\ifvoid0 y\\else n\\fi][\\ifhbox0 y\\else n\\fi][\\ifvbox1 y\\else n\\fi][\\ifvoid2 y\\else n\\fi]}",
+    );
+    assert_eq!(it.transcript(), "[n][y][y][y]");
+}
+
+#[test]
+fn rule_failure_a_box_conditional_tests_the_register_1() {
+    // Each test is false for the other kinds: an \hbox is not a \vbox and a
+    // filled register is not void.
+    let it = run(
+        "\\setbox0=\\hbox{A}\\setbox1=\\vbox{A}\\message{[\\ifvbox0 y\\else n\\fi][\\ifhbox1 y\\else n\\fi]}",
+    );
+    assert_eq!(it.transcript(), "[n][n]");
+}

@@ -15,7 +15,7 @@ use crate::eqtb::{
     MATH_FAMILIES, REGISTERS,
 };
 use crate::print::{print_glue, print_int, print_mu_glue, print_roman_int};
-use prelum_box::print_scaled;
+use prelum_box::{print_scaled, Node};
 use prelum_input::{Catcode, CatcodeTable, Cs, Lexer, Source, SourceSpan, Spanned, Token};
 
 /// Which of the four definition commands was read.
@@ -71,6 +71,9 @@ enum Unit {
     /// `fil`, `fill` or `filll`: a unit of infinite stretch, with its order
     /// (1, 2 or 3).  Only glue stretch and shrink may use it.
     Fil(u8),
+    /// An internal quantity used as the unit (`\vskip 2\p@`): so many scaled
+    /// points per unit (tex.web:8963).
+    Internal(i64),
 }
 
 /// Which branch of a conditional we are in.
@@ -303,6 +306,9 @@ impl Expander {
                     | Primitive::Ifx
                     | Primitive::Ifnum
                     | Primitive::Ifdim
+                    | Primitive::Ifvoid
+                    | Primitive::Ifhbox
+                    | Primitive::Ifvbox
                     | Primitive::Ifodd
                     | Primitive::Ifcase
                     | Primitive::Iftrue
@@ -988,24 +994,25 @@ impl Expander {
         // Units.  pt needs no conversion, sp discards the fraction, and fil
         // is pt with an order.
         let unit = self.scan_unit(infinity, mu);
-        let mut order = 0u8;
-        let (num, denom) = match unit {
-            Unit::Sp => (1, 1),
-            Unit::Ratio(n, d) => (n, d),
-            Unit::Fil(o) => {
-                order = o;
-                (1, 1)
-            }
+        let (num, denom, order) = match unit {
+            Unit::Fil(o) => (1, 1, o),
+            Unit::Ratio(n, d) => (n, d, 0),
+            // sp and an internal unit are not ratios.
+            Unit::Sp | Unit::Internal(_) => (0, 0, 0),
         };
-        let v = if matches!(unit, Unit::Sp) {
-            cur_val
-        } else {
-            let (q, r) = xn_over_d(cur_val, num, denom);
-            cur_val = q;
-            f = (num * f + UNITY * r) / denom;
-            cur_val += f / UNITY;
-            f %= UNITY;
-            cur_val * UNITY + f
+        let v = match unit {
+            Unit::Sp => cur_val,
+            // nx_plus_y: the number of units plus the fraction of one
+            // (tex.web:8977).
+            Unit::Internal(u) => cur_val * u + (u * f + UNITY / 2) / UNITY,
+            Unit::Ratio(..) | Unit::Fil(_) => {
+                let (q, r) = xn_over_d(cur_val, num, denom);
+                cur_val = q;
+                f = (num * f + UNITY * r) / denom;
+                cur_val += f / UNITY;
+                f %= UNITY;
+                cur_val * UNITY + f
+            }
         };
         // @<Scan an optional space@> after the units (tex.web:8864): the
         // space that ends `1pt` is not a token of the text.
@@ -1140,6 +1147,29 @@ impl Expander {
                 }
             }
             return Unit::Fil(order);
+        }
+        // `@<Scan for units that are internal dimensions@>` (tex.web:8963):
+        // any internal quantity is a unit, so `\vskip 2\p@` is twice the
+        // value of `\p@` and `\vskip 2\count0` is twice `\count0` points.
+        if let Some((token, span)) = self.next_expanded_nonspace() {
+            let internal = match token {
+                Token::Cs(cs) => self.is_internal(cs),
+                _ => false,
+            };
+            if internal {
+                let level = if mu { Level::Mu } else { Level::Dimen };
+                if let Some(value) = self.internal_of(token, span, level) {
+                    let unit = match value {
+                        Value::Dimen(v) => i64::from(v),
+                        Value::Int(v) => i64::from(v) * UNITY,
+                        Value::Glue(g) | Value::MuGlue(g) => i64::from(g.width),
+                        Value::Ident(_) | Value::Tokens(_) => 0,
+                    };
+                    return Unit::Internal(unit);
+                }
+            } else {
+                self.push_back((token, span));
+            }
         }
         // `@<Scan for mu units@>` (tex.web:8969): only a muglue scan knows
         // the unit, and one mu is stored as one unit of 65536, which is what
@@ -1353,6 +1383,19 @@ impl Expander {
             Primitive::Ifdim => {
                 self.cond.push(Cond::Pending);
                 self.do_ifdim();
+            }
+            // \ifvoid, \ifhbox and \ifvbox read a box number and test what
+            // is in the register (tex.web:10036).
+            Primitive::Ifvoid | Primitive::Ifhbox | Primitive::Ifvbox => {
+                self.cond.push(Cond::Pending);
+                let n = self.scan_register();
+                let ok = match self.eqtb.box_register(n) {
+                    None => matches!(p, Primitive::Ifvoid),
+                    Some(Node::HList(_)) => matches!(p, Primitive::Ifhbox),
+                    Some(Node::VList(_)) => matches!(p, Primitive::Ifvbox),
+                    Some(_) => false,
+                };
+                self.condition(ok);
             }
             // The parity of the low bit, so -1 is odd as well as 1.
             Primitive::Ifodd => {
@@ -1593,6 +1636,9 @@ impl Expander {
                     | Primitive::Ifx
                     | Primitive::Ifnum
                     | Primitive::Ifdim
+                    | Primitive::Ifvoid
+                    | Primitive::Ifhbox
+                    | Primitive::Ifvbox
                     | Primitive::Ifodd
                     | Primitive::Ifcase
                     | Primitive::Iftrue
@@ -1634,6 +1680,52 @@ impl Expander {
                     Value::Glue(g)
                 }
             }
+        }
+    }
+
+    /// Whether a control sequence is an internal quantity in TeX's sense
+    /// (`min_internal` to `max_internal`, tex.web:8288): something
+    /// `scan_something_internal` can read, and so something that can be a
+    /// unit.
+    fn is_internal(&self, cs: Cs) -> bool {
+        match self.eqtb.get(cs) {
+            Meaning::Count(_)
+            | Meaning::Dimen(_)
+            | Meaning::Skip(_)
+            | Meaning::MuSkip(_)
+            | Meaning::IntPar(_)
+            | Meaning::DimenPar(_)
+            | Meaning::GluePar(_) => true,
+            Meaning::Primitive(p) => matches!(
+                p,
+                Primitive::Count
+                    | Primitive::Dimen
+                    | Primitive::Skip
+                    | Primitive::Muskip
+                    | Primitive::Fontdimen
+                    | Primitive::Wd
+                    | Primitive::Ht
+                    | Primitive::Dp
+                    | Primitive::Inputlineno
+                    | Primitive::Pagegoal
+                    | Primitive::Pagetotal
+                    | Primitive::Pagestretch
+                    | Primitive::Pagefilstretch
+                    | Primitive::Pagefillstretch
+                    | Primitive::Pagefilllstretch
+                    | Primitive::Pageshrink
+                    | Primitive::Pagedepth
+                    | Primitive::Hyphenchar
+                    | Primitive::Skewchar
+                    | Primitive::Lccode
+                    | Primitive::Uccode
+                    | Primitive::Sfcode
+                    | Primitive::Mathcode
+                    | Primitive::Delcode
+                    | Primitive::Catcode
+                    | Primitive::Endlinechar
+            ),
+            _ => false,
         }
     }
 
@@ -1825,6 +1917,24 @@ impl Expander {
             Primitive::Sfcode => self.code_value(Code::SpaceFactor),
             Primitive::Mathcode => self.code_value(Code::Math),
             Primitive::Delcode => self.code_value(Code::Delimiter),
+            // `@<Fetch a box dimension@>` (tex.web:8553): a void box is
+            // zero, and the number is a dimension at every level below.
+            Primitive::Wd | Primitive::Ht | Primitive::Dp => {
+                let i = self.scan_register();
+                let v = self.eqtb.box_register(i).map_or(0, |node| {
+                    let dims = node.dims();
+                    match p {
+                        Primitive::Wd => dims.width,
+                        Primitive::Ht => dims.height,
+                        _ => dims.depth,
+                    }
+                });
+                if level == Level::Int {
+                    Value::Int(v)
+                } else {
+                    Value::Dimen(v)
+                }
+            }
             // `last_item` (`tex.web:8431`): `\inputlineno` is the line the
             // innermost file has read, so it is 1 on the first line.
             Primitive::Inputlineno => Value::Int(self.lexer.line() as i32),

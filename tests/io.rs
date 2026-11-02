@@ -1,0 +1,211 @@
+//! `\write`, `\input` and `\end`: the commands that reach outside the
+//! token stream.
+//!
+//! Test names follow the obligations in spec/io.allium.
+
+use std::collections::HashMap;
+
+use prelum_expand::{DiagnosticKind, FileSource, Interpreter, Stop};
+use prelum_input::{BytesSource, CatcodeTable};
+
+/// A run with an empty file system.
+fn run(src: &str) -> Interpreter {
+    run_with(src, &[])
+}
+
+/// A run whose `\input` finds the given files.
+fn run_with(src: &str, files: &[(&str, &str)]) -> Interpreter {
+    let mut it = Interpreter::new(CatcodeTable::plain());
+    let mut map = HashMap::new();
+    for (name, text) in files {
+        map.insert((*name).to_string(), text.as_bytes().to_vec());
+    }
+    it.set_file_source(Box::new(Files(map)));
+    it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    it.run();
+    it
+}
+
+struct Files(HashMap<String, Vec<u8>>);
+
+impl FileSource for Files {
+    fn read(&mut self, name: &str) -> Option<Vec<u8>> {
+        self.0.get(name).cloned()
+    }
+}
+
+// ----------------------------------------------------------------
+// rule-success.AWritePrintsALine
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_write_prints_a_line() {
+    // The line stands alone, even after a message that did not end one.
+    let it = run(r"\message{one}\immediate\write16{two}");
+    assert_eq!(it.transcript(), "one\ntwo\n");
+}
+
+// ----------------------------------------------------------------
+// rule-success.AWriteExpandsItsTokens
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_write_expands_its_tokens() {
+    let it = run(r"\def\x{world}\immediate\write16{hello \x}");
+    assert_eq!(it.transcript(), "hello world\n");
+}
+
+// ----------------------------------------------------------------
+// rule-success.AWriteWithoutImmediateIsDeferred
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_write_without_immediate_is_deferred() {
+    // TeX keeps the tokens in a whatsit until the page ships; this engine
+    // writes them now and reports that it could not defer.
+    let it = run(r"\write16{hello}");
+    assert_eq!(it.transcript(), "hello\n");
+    assert_eq!(it.diagnostics().len(), 1);
+    assert_eq!(it.diagnostics()[0].kind, DiagnosticKind::DeferredWrite);
+}
+
+// ----------------------------------------------------------------
+// rule-success.InputRunsAFile
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_input_runs_a_file() {
+    let it = run_with(r"\input a", &[("a", r"\message{in}")]);
+    assert_eq!(it.transcript(), "in");
+    assert!(it.diagnostics().is_empty());
+}
+
+// ----------------------------------------------------------------
+// rule-success.InputReadsTheNameUpToASpace
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_input_reads_the_name_up_to_a_space() {
+    // The space ends the name and is not part of it, so the rest of the line
+    // runs after the file.
+    let it = run_with(r"\input a \message{after}", &[("a", r"\message{in}")]);
+    assert_eq!(it.transcript(), "in after");
+}
+
+// ----------------------------------------------------------------
+// rule-success.AMissingFileIsReported
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_missing_file_is_reported() {
+    let it = run(r"\input nope");
+    assert_eq!(it.diagnostics().len(), 1);
+    assert_eq!(
+        it.diagnostics()[0].kind,
+        DiagnosticKind::FileNotFound {
+            name: "nope".to_string()
+        }
+    );
+}
+
+// ----------------------------------------------------------------
+// rule-success.EndStopsTheRun
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_end_stops_the_run() {
+    let mut it = Interpreter::new(CatcodeTable::plain());
+    it.push_source(Box::new(BytesSource::new(
+        "test",
+        br"\message{one}\end\message{two}".to_vec(),
+    )));
+    assert_eq!(it.run(), Stop::EndOfInput);
+    assert_eq!(it.transcript(), "one");
+}
+
+// ----------------------------------------------------------------
+// rule-failure.AWritePrintsALine.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_failure_a_write_prints_a_line_1() {
+    // Only \write ends the line: two messages stay on one line, separated by
+    // the space print_char puts before a message that does not start one.
+    let it = run(r"\message{one}\message{two}");
+    assert_eq!(it.transcript(), "one two");
+}
+
+// ----------------------------------------------------------------
+// rule-failure.AWriteExpandsItsTokens.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_failure_a_write_expands_its_tokens_1() {
+    // A list with no macro in it is written as it stands: characters are not
+    // expanded, and a backslash stays a backslash.
+    let it = run(r"\immediate\write16{1+1}");
+    assert_eq!(it.transcript(), "1+1\n");
+}
+
+// ----------------------------------------------------------------
+// rule-failure.AWriteWithoutImmediateIsDeferred.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_failure_a_write_without_immediate_is_deferred_1() {
+    // \immediate is the absence of the report, and it applies to one command
+    // only: the next write is deferred again.
+    let it = run(r"\immediate\write16{a}\write16{b}");
+    assert_eq!(it.transcript(), "a\nb\n");
+    assert_eq!(it.diagnostics().len(), 1);
+    assert_eq!(it.diagnostics()[0].kind, DiagnosticKind::DeferredWrite);
+}
+
+// ----------------------------------------------------------------
+// rule-failure.InputRunsAFile.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_failure_input_runs_a_file_1() {
+    // An empty file is still a file: it runs, contributes nothing, and the
+    // rest of the source follows.
+    let it = run_with(r"\input a \message{after}", &[("a", "")]);
+    assert_eq!(it.transcript(), "after");
+    assert!(it.diagnostics().is_empty());
+}
+
+// ----------------------------------------------------------------
+// rule-failure.InputReadsTheNameUpToASpace.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_failure_input_reads_the_name_up_to_a_space_1() {
+    // Everything before the space is one name, so ab is not a followed by b.
+    let it = run_with(r"\input ab \message{after}", &[("ab", r"\message{in}")]);
+    assert_eq!(it.transcript(), "in after");
+    assert!(it.diagnostics().is_empty());
+}
+
+// ----------------------------------------------------------------
+// rule-failure.AMissingFileIsReported.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_failure_a_missing_file_is_reported_1() {
+    // A file that is found is not reported, and neither is a run with no
+    // \input at all.
+    let it = run_with(r"\input a", &[("a", "")]);
+    assert!(it.diagnostics().is_empty());
+    assert!(run(r"\message{x}").diagnostics().is_empty());
+}
+
+// ----------------------------------------------------------------
+// rule-failure.EndStopsTheRun.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_failure_end_stops_the_run_1() {
+    // Without \end the run reads to the end of the source.
+    let it = run(r"\message{one}\message{two}");
+    assert_eq!(it.transcript(), "one two");
+}

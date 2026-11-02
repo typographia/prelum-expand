@@ -116,6 +116,11 @@ pub enum DiagnosticKind {
         /// How many cycles in a row shipped nothing.
         cycles: u32,
     },
+    /// `\input` could not open a file.
+    FileNotFound { name: String },
+    /// A `\write` without `\immediate`: TeX keeps the token list in a whatsit
+    /// until the page is shipped, and this engine has no whatsit yet.
+    DeferredWrite,
     /// "Missing character: There is no character in the current font": a
     /// character the font has no metrics for.
     MissingCharacter(u8),
@@ -230,6 +235,11 @@ impl std::fmt::Display for DiagnosticKind {
             Self::OutputLoop { cycles } => {
                 write!(f, "Output loop---{cycles} consecutive dead cycles")
             }
+            Self::FileNotFound { name } => write!(f, "I can't find file `{name}'"),
+            Self::DeferredWrite => write!(
+                f,
+                "Deferred \\write is not implemented; the text is written now"
+            ),
             Self::MissingCharacter(n) => write!(
                 f,
                 "Missing character: there is no character {n} in the current font"

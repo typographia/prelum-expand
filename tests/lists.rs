@@ -531,3 +531,42 @@ fn let_of_a_character_copies_the_token() {
     let it = run("\\count0=5 \\let\\y={\\y\\count0=2}\\showthe\\count0");
     assert_eq!(it.expander().eqtb().count(0), 5);
 }
+
+#[test]
+fn rule_success_an_infinite_shorthand_is_a_fil_glue() {
+    let it = run(
+        "\\setbox0=\\hbox{\\hfil}\\setbox1=\\hbox{\\hss}\\setbox2=\\hbox{\\hfilneg}\\setbox3=\\vbox{\\vfill}\\setbox4=\\vbox{\\vss}",
+    );
+    let glue = |n: u16| match &list_of(&it, n)[0] {
+        Node::Glue(g) => (
+            g.width,
+            g.stretch,
+            g.stretch_order,
+            g.shrink,
+            g.shrink_order,
+        ),
+        other => panic!("expected glue in box {n}, got {other:?}"),
+    };
+    // \hfil: no width, 1pt of fil stretch.
+    assert_eq!(glue(0), (0, 65_536, Order::Fil, 0, Order::Normal));
+    // \hss adds 1fil of shrink.
+    assert_eq!(glue(1), (0, 65_536, Order::Fil, 65_536, Order::Fil));
+    // \hfilneg is minus 1fil.
+    assert_eq!(glue(2), (0, -65_536, Order::Fil, 0, Order::Normal));
+    // \vfill is the vertical fill, and \vss its shrink.
+    assert_eq!(glue(3), (0, 65_536, Order::Fill, 0, Order::Normal));
+    assert_eq!(glue(4), (0, 65_536, Order::Fil, 65_536, Order::Fil));
+    assert!(it.diagnostics().is_empty());
+}
+
+#[test]
+fn rule_failure_an_infinite_shorthand_is_a_fil_glue_1() {
+    // The vertical four follow \vskip's mode rules: inside an \hbox there is
+    // no vertical list, so \vfil is refused and nothing is appended.
+    let it = run("\\setbox0=\\hbox{\\vfil}");
+    assert!(list_of(&it, 0).is_empty());
+    assert_eq!(
+        diagnostics(&it),
+        [format!("You can't use {ESC}\\vfil' in horizontal mode")]
+    );
+}
