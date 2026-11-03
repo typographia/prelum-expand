@@ -177,6 +177,64 @@ fn rule_success_showlists_prints_every_level() {
 }
 
 // ----------------------------------------------------------------
+// rule-success.ShowlistsPrintsThePageTotals
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_showlists_prints_the_page_totals() {
+    // A 6pt box on a 10pt \topskip page: pdftex prints the running total and
+    // the goal after the list, and what the insertion class adds to it.
+    let Some(text) = show(
+        r"\vsize=100pt \topskip=10pt \maxdepth=5pt \baselineskip=0pt
+          \lineskip=0pt \lineskiplimit=0pt
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0 \showlists",
+    ) else {
+        return;
+    };
+    let printed = lines(&text);
+    let at = printed
+        .iter()
+        .position(|line| *line == "### current page:")
+        .expect("the page header is printed");
+    assert_eq!(
+        &printed[at..],
+        [
+            r"### current page:",
+            r"\glue(\topskip) 4.0",
+            r"\hbox(6.0+0.0)x1.0",
+            r".\rule(6.0+*)x1.0",
+            r"total height 10.0",
+            r" goal height 100.0",
+            r"prevdepth 0.0",
+        ]
+    );
+
+    let Some(text) = show(
+        r"\vsize=100pt \topskip=10pt \maxdepth=5pt \baselineskip=0pt
+          \lineskip=0pt \lineskiplimit=0pt
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0
+          \count1=500 \dimen1=100pt \skip1=0pt plus 2pt
+          \insert1{\vskip 20pt}\showlists",
+    ) else {
+        return;
+    };
+    let printed = lines(&text);
+    let at = printed
+        .iter()
+        .position(|line| *line == "total height 10.0 plus 2.0")
+        .expect("the page total carries the correction glue's stretch");
+    assert_eq!(
+        &printed[at..],
+        [
+            r"total height 10.0 plus 2.0",
+            r" goal height 90.0055",
+            r"\insert1 adds 9.9945",
+            r"prevdepth 0.0",
+        ]
+    );
+}
+
+// ----------------------------------------------------------------
 // rule-success.ALigaturePrintsItsComponents
 // ----------------------------------------------------------------
 

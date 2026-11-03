@@ -47,6 +47,22 @@ fn rule_success_an_insertion_is_its_own_kind_of_node() {
 }
 
 #[test]
+fn rule_success_an_insertion_reads_its_parameters_at_the_closing_brace() {
+    // \floatingpenalty, \splitmaxdepth and \splittopskip are read before
+    // the group is unsaved, so an assignment inside the material applies:
+    // pdftex prints split(4.0,7.0); float cost 3 for this input.
+    let line = shown(
+        r"\splittopskip=2pt \splitmaxdepth=5pt \floatingpenalty=100
+          \setbox2=\vbox{\insert0{\vskip 3pt\floatingpenalty=3
+            \splitmaxdepth=7pt\splittopskip=4pt}}\showbox2",
+    );
+    assert!(
+        line.contains("\\insert0, natural size 3.0; split(4.0,7.0); float cost 3"),
+        "{line}"
+    );
+}
+
+#[test]
 fn rule_success_an_insertion_shrinks_the_page_goal() {
     // \count0=500, so a 20pt insertion takes 10pt; \skip0 adds its 5pt.
     let it = run(&page(

@@ -25,6 +25,27 @@ pub struct LevelView<'a> {
     pub prevdepth: i32,
     /// The list itself.
     pub list: &'a [Node],
+    /// The page's running totals, for the outermost level (tex.web:19290).
+    pub page: Option<PageView>,
+}
+
+/// What show_activities says about the page after its list.
+#[derive(Clone)]
+pub struct PageView {
+    /// `output_active`: the page is waiting for the routine of the last fire.
+    pub held_over: bool,
+    /// `page_total`.
+    pub total: i32,
+    /// `page_so_far[2..6]`, by order of infinity.
+    pub stretch: [i32; 4],
+    /// `page_shrink`.
+    pub shrink: i32,
+    /// `page_goal`.
+    pub goal: i32,
+    /// One entry per insertion class: the class, the height it adds (already
+    /// weighted by `\count<n>`), and, when the class overflowed, how many
+    /// insertions of it are on the page before the split.
+    pub inserts: Vec<(u8, i32, Option<usize>)>,
 }
 
 /// The printer.  It borrows the tables because a glyph prints its font's
@@ -81,7 +102,16 @@ impl<'a> Printer<'a> {
             self.out.push_str(mode_name(level.mode));
             self.out.push_str(" entered at line ");
             self.out.push_str(&level.line.to_string());
+            if let Some(page) = &level.page {
+                self.out.push_str("\n### current page:");
+                if page.held_over {
+                    self.out.push_str(" (held over for next output)");
+                }
+            }
             self.list(level.list, 0);
+            if let Some(page) = &level.page {
+                self.totals(page);
+            }
             self.out.push('\n');
             if !level.mode.is_horizontal() {
                 if level.prevdepth == crate::interp::IGNORE_DEPTH {
@@ -94,6 +124,36 @@ impl<'a> Printer<'a> {
             }
         }
         self.out
+    }
+
+    /// The totals and the insertion classes of a page (tex.web:19273).
+    fn totals(&mut self, page: &PageView) {
+        self.out.push_str("\ntotal height ");
+        self.out.push_str(&print_scaled(page.total));
+        for (order, unit) in ["", "fil", "fill", "filll"].into_iter().enumerate() {
+            if page.stretch[order] != 0 {
+                self.out.push_str(" plus ");
+                self.out.push_str(&print_scaled(page.stretch[order]));
+                self.out.push_str(unit);
+            }
+        }
+        if page.shrink != 0 {
+            self.out.push_str(" minus ");
+            self.out.push_str(&print_scaled(page.shrink));
+        }
+        self.out.push_str("\n goal height ");
+        self.out.push_str(&print_scaled(page.goal));
+        for (class, adds, split_after) in &page.inserts {
+            self.out.push_str("\n\\insert");
+            self.out.push_str(&class.to_string());
+            self.out.push_str(" adds ");
+            self.out.push_str(&print_scaled(*adds));
+            if let Some(k) = split_after {
+                self.out.push_str(", #");
+                self.out.push_str(&k.to_string());
+                self.out.push_str(" might split");
+            }
+        }
     }
 
     /// node_list_display: the prefix of periods, then the nodes.

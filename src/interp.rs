@@ -183,8 +183,17 @@ enum BoxTarget {
     /// Ship it out: it becomes a page (tex.web:1275).
     Ship { spec: Target },
     /// The material of an `\insert`: it becomes an insertion node for this
-    /// class rather than a box (tex.web:21220).
-    Insert { class: u8, spec: Target },
+    /// class rather than a box (tex.web:21220).  The three parameters the
+    /// node carries are read at the closing brace, before the group is
+    /// unsaved, so an assignment inside the material applies
+    /// (tex.web:21214).
+    Insert {
+        class: u8,
+        spec: Target,
+        split_top: prelum_box::Glue,
+        split_depth: i32,
+        float_cost: i32,
+    },
     /// The box a `\leaders` repeats: it waits for the skip that says how
     /// much room it fills (tex.web:20915).
     Leader { kind: LeaderKind, spec: Target },
@@ -214,7 +223,19 @@ impl BoxTarget {
                 spec,
             },
             BoxTarget::Ship { .. } => BoxTarget::Ship { spec },
-            BoxTarget::Insert { class, .. } => BoxTarget::Insert { class, spec },
+            BoxTarget::Insert {
+                class,
+                split_top,
+                split_depth,
+                float_cost,
+                ..
+            } => BoxTarget::Insert {
+                class,
+                spec,
+                split_top,
+                split_depth,
+                float_cost,
+            },
             BoxTarget::Leader { kind, .. } => BoxTarget::Leader { kind, spec },
             BoxTarget::Vadjust { .. } => BoxTarget::Vadjust { spec },
         }
@@ -1182,13 +1203,27 @@ impl Interpreter {
                 self.close_group();
                 self.finish_noalign(level.list);
             }
-            Some(Group::Box { target, kind }) => {
+            Some(Group::Box { mut target, kind }) => {
                 // A paragraph still open when the brace arrives ends here
                 // (tex.web:21157).
                 self.end_graf();
                 // vpackage reads \boxmaxdepth before the level is unsaved, so
                 // an assignment inside the box applies (tex.web:21064).
                 let max_depth = self.ex.eqtb().dimen_par(DimenPar::BoxMaxDepth);
+                // An insertion reads its three parameters at the same point,
+                // so `\insert0{\floatingpenalty=3}` pays 3, not the value
+                // outside the braces (tex.web:21214).
+                if let BoxTarget::Insert {
+                    split_top,
+                    split_depth,
+                    float_cost,
+                    ..
+                } = &mut target
+                {
+                    *split_top = box_glue(self.ex.eqtb().glue_par(GluePar::SplitTopSkip));
+                    *split_depth = self.ex.eqtb().dimen_par(DimenPar::SplitMaxDepth);
+                    *float_cost = self.ex.eqtb().int_par(IntPar::FloatingPenalty);
+                }
                 let level = self.pop_level().expect("a box level is always pushed");
                 self.close_group();
                 let mut node = match level.mode {
@@ -1377,9 +1412,15 @@ impl Interpreter {
             // the one other node that reaches here, and it has no list that
             // could become one.
             // The material of an \insert is packed naturally and becomes an
-            // insertion node, with the three parameters the page will need
-            // read now, after the group has been closed (tex.web:21220).
-            BoxTarget::Insert { class, .. } => {
+            // insertion node; the three parameters it carries were read at
+            // the closing brace (tex.web:21220).
+            BoxTarget::Insert {
+                class,
+                split_top,
+                split_depth,
+                float_cost,
+                ..
+            } => {
                 let height = match &node {
                     Node::VList(v) => v.dims.height.saturating_add(v.dims.depth),
                     other => other.dims().height,
@@ -1392,9 +1433,9 @@ impl Interpreter {
                     class,
                     list,
                     height,
-                    box_glue(self.ex.eqtb().glue_par(GluePar::SplitTopSkip)),
-                    self.ex.eqtb().dimen_par(DimenPar::SplitMaxDepth),
-                    self.ex.eqtb().int_par(IntPar::FloatingPenalty),
+                    split_top,
+                    split_depth,
+                    float_cost,
                 ));
                 if self.mode().is_horizontal() {
                     // The insertion belongs to the page, not to the line: it
@@ -3031,6 +3072,9 @@ impl Interpreter {
             target: BoxTarget::Insert {
                 class,
                 spec: Target::Natural,
+                split_top: box_glue(self.ex.eqtb().glue_par(GluePar::SplitTopSkip)),
+                split_depth: self.ex.eqtb().dimen_par(DimenPar::SplitMaxDepth),
+                float_cost: self.ex.eqtb().int_par(IntPar::FloatingPenalty),
             },
             kind: BoxKind::Vbox,
         });
@@ -3196,6 +3240,35 @@ impl Interpreter {
         // the enclosing lists show the value they had when they were pushed.
         let current = self.ex.eqtb().dimen_par(DimenPar::Prevdepth);
         let last = self.levels.len().saturating_sub(1);
+        // The page's totals, and one line for each insertion class it has
+        // taken (tex.web:19290).
+        let mut inserts = Vec::new();
+        for entry in &self.page_inserts {
+            let count = self.ex.eqtb().count(u16::from(entry.class));
+            let adds = page::scale(entry.height, count);
+            let split_after = entry.broken.map(|(at, _)| {
+                self.levels[0].list[..at]
+                    .iter()
+                    .filter(|node| matches!(node, Node::Ins(ins) if ins.class == entry.class))
+                    .count()
+            });
+            inserts.push((entry.class, adds, split_after));
+        }
+        let page = {
+            let page = self.ex.eqtb().page();
+            if page.contents.is_empty() {
+                None
+            } else {
+                Some(show::PageView {
+                    held_over: self.output_active,
+                    total: page.total,
+                    stretch: page.stretch,
+                    shrink: page.shrink,
+                    goal: page.goal,
+                    inserts,
+                })
+            }
+        };
         let views: Vec<show::LevelView<'_>> = self
             .levels
             .iter()
@@ -3209,6 +3282,7 @@ impl Interpreter {
                     level.saved_prevdepth
                 },
                 list: &level.list,
+                page: if i == 0 { page.clone() } else { None },
             })
             .collect();
         let text = show::Printer::new(self.ex.lexer(), self.ex.eqtb()).show_lists(&views);

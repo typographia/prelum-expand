@@ -626,7 +626,7 @@ impl Interpreter {
 /// The room an insertion of class n takes: its height weighted by
 /// `\count<n>` over 1000 (tex.web:19614).  TeX lets the product overflow;
 /// this clamps instead, so that a silly `\count` cannot panic the engine.
-fn scale(height: i32, count: i32) -> i32 {
+pub(super) fn scale(height: i32, count: i32) -> i32 {
     if count == 1000 {
         return height;
     }
