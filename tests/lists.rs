@@ -461,6 +461,54 @@ fn rule_failure_a_kern_and_a_penalty_are_nodes_1() {
 }
 
 // ----------------------------------------------------------------
+// rule-success.AControlSpaceIsAnInterwordSpace
+// rule-failure.AControlSpaceIsAnInterwordSpace.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_control_space_is_an_interword_space() {
+    // \  is the font's space, exactly as a space token makes it: cmr10's
+    // space is 3.33333pt plus 1.66666 minus 1.11111 (tex.web:20330).
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\hbox{x\\ y}") else {
+        return;
+    };
+    let list = list_of(&it, 0);
+    assert_eq!(list.len(), 3, "{list:?}");
+    assert_eq!(
+        list[1],
+        Node::glue(prelum_box::Glue::new(218_453, 109_226, 72_818))
+    );
+}
+
+#[test]
+fn rule_failure_a_control_space_is_an_interword_space_1() {
+    // In vertical mode a space is ignored, so it does not start a paragraph.
+    let it = run("\\setbox0=\\vbox{\\ }");
+    assert_eq!(list_of(&it, 0), []);
+}
+
+// ----------------------------------------------------------------
+// rule-success.AControlSpaceInVerticalModeIsIgnored
+// rule-failure.AControlSpaceInVerticalModeIsIgnored.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_control_space_in_vertical_mode_is_ignored() {
+    // Nothing joins the list, so the box is empty and there is no paragraph.
+    let it = run("\\setbox0=\\vbox{\\ }");
+    assert_eq!(list_of(&it, 0), []);
+}
+
+#[test]
+fn rule_failure_a_control_space_in_vertical_mode_is_ignored_1() {
+    // In horizontal mode the same command appends a space.
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\hbox{\\ }") else {
+        return;
+    };
+    assert_eq!(list_of(&it, 0).len(), 1);
+}
+
+// ----------------------------------------------------------------
 // Packing, as the builder calls it
 // ----------------------------------------------------------------
 

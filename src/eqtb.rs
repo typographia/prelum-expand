@@ -145,6 +145,8 @@ pub enum Primitive {
     Unkern,
     /// `\\lastkern`: the width of the tail kern (tex.web:8431).
     Lastkern,
+    /// `\\ ` (the control space, tex.web:5657): a normal inter-word space.
+    ExSpace,
     /// `\\special{...}`: a whatsit for the output driver
     /// (tex.web:13500).
     Special,
@@ -340,6 +342,7 @@ impl Primitive {
         Self::Discretionary,
         Self::Unkern,
         Self::Lastkern,
+        Self::ExSpace,
         Self::Special,
         Self::Halign,
         Self::Setlanguage,
@@ -512,6 +515,7 @@ impl Primitive {
             Self::Discretionary => b"discretionary",
             Self::Unkern => b"unkern",
             Self::Lastkern => b"lastkern",
+            Self::ExSpace => b" ",
             Self::Special => b"special",
             Self::Halign => b"halign",
             Self::Setlanguage => b"setlanguage",

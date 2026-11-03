@@ -150,7 +150,9 @@ impl Expander {
         // (`primitive`, `tex.web:12480`), so `\let` copies behaviour rather
         // than a name.
         for &primitive in Primitive::ALL {
-            let cs = lexer.interner_mut().intern_multi(primitive.name());
+            // `\ ` is a control symbol, so the name goes to the single-character
+            // namespace; every other primitive name is longer.
+            let cs = lexer.interner_mut().intern(primitive.name());
             eqtb.set(cs, Meaning::Primitive(primitive), true);
         }
         // The parameters are meanings too, one per named slot, so that \let

@@ -1099,6 +1099,7 @@ impl Interpreter {
             Primitive::Mark => self.do_mark(),
             Primitive::Vadjust => self.do_vadjust(),
             Primitive::Discretionary => self.do_discretionary(),
+            Primitive::ExSpace => self.do_control_space(),
             Primitive::Unkern => self.do_unkern(),
             Primitive::Lastkern => {
                 self.diag(DiagnosticKind::CantUseInVerticalMode { name: "lastkern" });
@@ -2007,6 +2008,16 @@ impl Interpreter {
             },
             kind: BoxKind::Vbox,
         });
+    }
+
+    /// `\ ` (ex_space, tex.web:5657): a normal inter-word space, whatever
+    /// the space factor.  In vertical mode TeX ignores it, as it ignores any
+    /// space, so it does not start a paragraph (append_normal_space,
+    /// tex.web:20330).
+    fn do_control_space(&mut self) {
+        if self.mode().is_horizontal() {
+            self.append_space();
+        }
     }
 
     /// `\discretionary{pre}{post}{no}` (tex.web:21388): a place a line may
