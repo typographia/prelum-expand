@@ -15,7 +15,7 @@ fn run(src: &str) -> Interpreter {
 
 /// A run whose `\input` finds the given files.
 fn run_with(src: &str, files: &[(&str, &str)]) -> Interpreter {
-    let mut it = Interpreter::new(CatcodeTable::plain());
+    let mut it = Interpreter::plain(CatcodeTable::plain());
     let mut map = HashMap::new();
     for (name, text) in files {
         map.insert((*name).to_string(), text.as_bytes().to_vec());
@@ -114,7 +114,7 @@ fn rule_success_a_missing_file_is_reported() {
 
 #[test]
 fn rule_success_end_stops_the_run() {
-    let mut it = Interpreter::new(CatcodeTable::plain());
+    let mut it = Interpreter::plain(CatcodeTable::plain());
     it.push_source(Box::new(BytesSource::new(
         "test",
         br"\message{one}\end\message{two}".to_vec(),
@@ -229,7 +229,7 @@ impl prelum_expand::FileSink for Sink {
 
 /// A run with a sink, and the files it wrote.
 fn run_to_files(src: &str) -> (Interpreter, HashMap<String, String>) {
-    let mut it = Interpreter::new(CatcodeTable::plain());
+    let mut it = Interpreter::plain(CatcodeTable::plain());
     let sink = Sink::default();
     it.set_file_sink(Box::new(sink.clone()));
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));

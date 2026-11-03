@@ -8,7 +8,7 @@ use prelum_expand::{DiagnosticKind, Interpreter};
 use prelum_input::{BytesSource, CatcodeTable};
 
 fn run(src: &str) -> Interpreter {
-    let mut it = Interpreter::new(CatcodeTable::plain());
+    let mut it = Interpreter::plain(CatcodeTable::plain());
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     it.run();
     it
@@ -243,22 +243,43 @@ fn rule_failure_multiply_and_divide_scale_a_parameter_1() {
 
 #[test]
 fn rule_success_parameters_start_at_their_initial_values() {
-    // tex.web:5235: every parameter starts at zero except these eight.
-    let it = run("\\message{\\the\\tolerance,\\the\\mag,\\the\\hangafter,\\the\\maxdeadcycles,\\the\\escapechar,\\the\\day,\\the\\month,\\the\\year,\\the\\time}");
+    // iniTeX zeroes every parameter and then sets eight of the integers
+    // (tex.web:5235); the date is fixed at noon on 4 July 1776.
+    let mut it = Interpreter::new(CatcodeTable::plain());
+    it.push_source(Box::new(BytesSource::new(
+        "test",
+        b"\\message{\\the\\tolerance,\\the\\mag,\\the\\hangafter,\\the\\maxdeadcycles,\\the\\escapechar,\\the\\day,\\the\\month,\\the\\year,\\the\\time}".to_vec(),
+    )));
+    it.run();
     assert_eq!(it.transcript(), "10000,1000,1,25,92,4,7,1776,720");
 
-    // tex.web:2321: the glue parameters have their own initial values.
-    let it = run("\\showthe\\parskip");
-    assert_eq!(it.transcript(), "> 0.0pt plus 1.0pt.\n");
+    // A dimension and a glue parameter start at zero: the values a document
+    // expects are plain.tex's, not iniTeX's.
+    let mut it = Interpreter::new(CatcodeTable::plain());
+    it.push_source(Box::new(BytesSource::new(
+        "test",
+        b"\\showthe\\baselineskip \\showthe\\parskip \\showthe\\parfillskip \\showthe\\parindent"
+            .to_vec(),
+    )));
+    it.run();
+    assert_eq!(it.transcript(), "> 0.0pt.\n> 0.0pt.\n> 0.0pt.\n> 0.0pt.\n");
+}
 
-    let it = run("\\showthe\\baselineskip");
-    assert_eq!(it.transcript(), "> 12.0pt.\n");
-
-    let it = run("\\showthe\\parfillskip");
-    assert_eq!(it.transcript(), "> 0.0pt plus 1.0fil.\n");
-
-    let it = run("\\showthe\\parindent");
-    assert_eq!(it.transcript(), "> 0.0pt.\n");
+#[test]
+fn plain_starts_where_plain_tex_leaves_it() {
+    // Until a format can be loaded, Interpreter::plain stands in for
+    // plain.tex: it is iniTeX plus the parameters plain.tex assigns.
+    let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.push_source(Box::new(BytesSource::new(
+        "test",
+        b"\\showthe\\baselineskip \\showthe\\parskip \\showthe\\parfillskip \\showthe\\maxdepth"
+            .to_vec(),
+    )));
+    it.run();
+    assert_eq!(
+        it.transcript(),
+        "> 12.0pt.\n> 0.0pt plus 1.0pt.\n> 0.0pt plus 1.0fil.\n> 4.0pt.\n"
+    );
 }
 
 #[test]

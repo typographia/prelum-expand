@@ -1108,20 +1108,14 @@ impl DimenPar {
 
     /// The value iniTeX gives the parameter.  Every one is zero except
     /// `\prevdepth`, which is "nothing here yet" (tex.web:4832).
+    ///
+    /// iniTeX fills the tables and stops: the values a document expects —
+    /// `\maxdepth` 4pt, `\delimitershortfall` 5pt — are plain.tex's, and
+    /// [`Interpreter::plain`](crate::Interpreter::plain) is where they are.
     #[must_use]
     pub const fn initial(self) -> i32 {
-        /// One point, in scaled points.
-        const UNITY: i32 = 65_536;
         match self {
             Self::Prevdepth => crate::interp::IGNORE_DEPTH,
-            // tex.web:2320: \maxdepth is 4pt, and the two split depths are
-            // unbounded until the user says otherwise.
-            Self::MaxDepth => 4 * UNITY,
-            Self::SplitMaxDepth | Self::BoxMaxDepth => prelum_box::MAX_DIMEN,
-            Self::DelimiterShortfall => 5 * UNITY,
-            // 1.2pt, which is 12/10 of a point.
-            Self::NullDelimiterSpace => 12 * UNITY / 10,
-            Self::ScriptSpace => UNITY / 2,
             _ => 0,
         }
     }
@@ -1202,36 +1196,15 @@ impl GluePar {
         matches!(self, Self::ThinMuSkip | Self::MedMuSkip | Self::ThickMuSkip)
     }
 
-    /// The value the parameter starts with (tex.web:2321).
+    /// The value iniTeX gives the parameter, which is zero.
     ///
-    /// \baselineskip is 12pt and \parskip is 0pt plus 1pt, so a plain
-    /// document has lines 12pt apart and paragraphs set off from each other;
-    /// \topskip and \splittopskip are 10pt, and \parfillskip is 0pt plus
-    /// 1fil, which is what pushes the last line of a paragraph left.
+    /// A document that has not loaded a format has no \baselineskip, no
+    /// \parfillskip and no \topskip; plain.tex is what gives them their
+    /// values, and [`Interpreter::plain`](crate::Interpreter::plain) stands
+    /// in for it until there is a format to load.
     #[must_use]
     pub const fn initial(self) -> Glue {
-        /// One point, in scaled points.
-        const UNITY: i32 = 65_536;
-        match self {
-            Self::BaselineSkip => normal_glue(12 * UNITY, 0, 0),
-            Self::ParSkip => normal_glue(0, UNITY, 0),
-            Self::AboveDisplaySkip | Self::BelowDisplaySkip => {
-                normal_glue(10 * UNITY, 2 * UNITY, 5 * UNITY)
-            }
-            Self::AboveDisplayShortSkip | Self::BelowDisplayShortSkip => {
-                normal_glue(7 * UNITY, 2 * UNITY, 4 * UNITY)
-            }
-            Self::TopSkip | Self::SplitTopSkip => normal_glue(10 * UNITY, 0, 0),
-            // 0pt plus 1fil: the stretch is one unit of the highest order.
-            Self::ParFillSkip => Glue {
-                width: 0,
-                stretch: UNITY,
-                shrink: 0,
-                stretch_order: 1,
-                shrink_order: 0,
-            },
-            _ => normal_glue(0, 0, 0),
-        }
+        normal_glue(0, 0, 0)
     }
 
     /// The name the primitive is bound to.

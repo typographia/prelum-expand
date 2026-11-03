@@ -29,7 +29,7 @@ fn run_with_cmr10(src: &str) -> Option<Interpreter> {
     if !refs_are_checked_out() {
         return None;
     }
-    let mut it = Interpreter::new(CatcodeTable::plain());
+    let mut it = Interpreter::plain(CatcodeTable::plain());
     it.set_font_source(Box::new(Cmr10));
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     it.run();
@@ -58,7 +58,7 @@ fn slot(it: &Interpreter, size: MathSize, family: u8) -> u16 {
 
 #[test]
 fn rule_success_every_math_font_starts_as_the_null_font() {
-    let it = Interpreter::new(CatcodeTable::plain());
+    let it = Interpreter::plain(CatcodeTable::plain());
     for size in MathSize::ALL {
         for family in 0..16 {
             assert_eq!(slot(&it, size, family), 0, "{size:?} family {family}");
@@ -98,7 +98,7 @@ fn rule_failure_math_font_assigns_a_font_to_a_family_1() {
     // The operand is not a font: the slot is still written, with the null
     // font, and the token is put back.
     let it = {
-        let mut it = Interpreter::new(CatcodeTable::plain());
+        let mut it = Interpreter::plain(CatcodeTable::plain());
         it.push_source(Box::new(BytesSource::new(
             "test",
             b"\\textfont2=42".to_vec(),
@@ -248,7 +248,7 @@ fn rule_failure_math_font_reads_back_as_its_identifier_1() {
 #[test]
 fn rule_success_an_empty_math_font_reads_back_as_nullfont() {
     let it = {
-        let mut it = Interpreter::new(CatcodeTable::plain());
+        let mut it = Interpreter::plain(CatcodeTable::plain());
         it.push_source(Box::new(BytesSource::new(
             "test",
             b"\\showthe\\scriptfont2".to_vec(),
@@ -289,7 +289,7 @@ fn rule_success_a_font_dimen_can_name_a_math_font() {
 fn rule_failure_a_font_dimen_can_name_a_math_font_1() {
     // An empty slot names the null font, so the write lands there.
     let it = {
-        let mut it = Interpreter::new(CatcodeTable::plain());
+        let mut it = Interpreter::plain(CatcodeTable::plain());
         it.push_source(Box::new(BytesSource::new(
             "test",
             b"\\fontdimen2\\textfont2=5pt".to_vec(),

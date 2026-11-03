@@ -26,7 +26,7 @@ fn show(src: &str) -> Option<String> {
     if !tfm_path().exists() {
         return None;
     }
-    let mut it = Interpreter::new(CatcodeTable::plain());
+    let mut it = Interpreter::plain(CatcodeTable::plain());
     it.set_font_source(Box::new(Cmr10));
     let text = format!(
         r"\font\a=cmr10 \a \baselineskip=12pt \showboxdepth=9999 \showboxbreadth=9999 {src}"

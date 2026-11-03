@@ -11,7 +11,7 @@ use prelum_expand::{DiagnosticKind, Interpreter, Stop};
 use prelum_input::{BytesSource, CatcodeTable, Token};
 
 fn run(src: &str) -> Interpreter {
-    let mut it = Interpreter::new(CatcodeTable::plain());
+    let mut it = Interpreter::plain(CatcodeTable::plain());
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     it.run();
     it

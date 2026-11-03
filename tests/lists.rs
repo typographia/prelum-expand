@@ -37,7 +37,7 @@ fn run_with_cmr10(src: &str) -> Option<Interpreter> {
     if !refs_are_checked_out() {
         return None;
     }
-    let mut it = Interpreter::new(CatcodeTable::plain());
+    let mut it = Interpreter::plain(CatcodeTable::plain());
     it.set_font_source(Box::new(Cmr10));
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     it.run();
@@ -46,7 +46,7 @@ fn run_with_cmr10(src: &str) -> Option<Interpreter> {
 
 /// Run with no font source: every font is the null font.
 fn run(src: &str) -> Interpreter {
-    let mut it = Interpreter::new(CatcodeTable::plain());
+    let mut it = Interpreter::plain(CatcodeTable::plain());
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     it.run();
     it
@@ -97,7 +97,7 @@ fn diagnostics(it: &Interpreter) -> Vec<String> {
 
 #[test]
 fn rule_success_every_run_starts_in_vertical_mode() {
-    let it = Interpreter::new(CatcodeTable::plain());
+    let it = Interpreter::plain(CatcodeTable::plain());
     assert_eq!(it.mode(), Mode::Vertical);
     assert!(it.list().is_empty());
     assert_eq!(it.box_depth(), 0);
@@ -247,7 +247,7 @@ fn rule_failure_setbox_stores_the_box_in_the_register_1() {
 
 #[test]
 fn rule_success_every_box_register_starts_void() {
-    let it = Interpreter::new(CatcodeTable::plain());
+    let it = Interpreter::plain(CatcodeTable::plain());
     for n in 0..256 {
         assert!(
             it.expander().eqtb().box_register(n).is_none(),

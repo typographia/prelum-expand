@@ -25,7 +25,7 @@ fn run_with_cmr10(src: &str) -> Option<Interpreter> {
     if !path.exists() {
         return None;
     }
-    let mut it = Interpreter::new(CatcodeTable::plain());
+    let mut it = Interpreter::plain(CatcodeTable::plain());
     it.set_font_source(Box::new(Cmr10));
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     it.run();
@@ -33,7 +33,7 @@ fn run_with_cmr10(src: &str) -> Option<Interpreter> {
 }
 
 fn run(src: &str) -> Interpreter {
-    let mut it = Interpreter::new(CatcodeTable::plain());
+    let mut it = Interpreter::plain(CatcodeTable::plain());
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     it.run();
     it

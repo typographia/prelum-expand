@@ -43,7 +43,7 @@ fn set(font: &str, body: &str) -> Option<Vec<Node>> {
     if !references() {
         return None;
     }
-    let mut it = Interpreter::new(CatcodeTable::plain());
+    let mut it = Interpreter::plain(CatcodeTable::plain());
     it.set_font_source(Box::new(Reference));
     let src = format!(r"\font\a={font} \a \setbox0=\hbox{{{body}}}");
     it.push_source(Box::new(BytesSource::new("test", src.into_bytes())));
@@ -295,7 +295,7 @@ impl FontSource for Loop {
 
 #[test]
 fn rule_success_a_ligature_program_is_bounded() {
-    let mut it = Interpreter::new(CatcodeTable::plain());
+    let mut it = Interpreter::plain(CatcodeTable::plain());
     it.set_font_source(Box::new(Loop));
     it.push_source(Box::new(BytesSource::new(
         "test",

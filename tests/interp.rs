@@ -12,7 +12,7 @@ use prelum_expand::{DiagnosticKind, FontSource, Interpreter, MathSize, Meaning, 
 use prelum_input::{BytesSource, Catcode, CatcodeTable, Token};
 
 fn run(src: &str) -> Interpreter {
-    let mut it = Interpreter::new(CatcodeTable::plain());
+    let mut it = Interpreter::plain(CatcodeTable::plain());
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     it.run();
     it
@@ -789,7 +789,7 @@ fn trip_dol_body_holds_an_active_dollar() {
         eprintln!("skipping: refs/ is not checked out");
         return;
     };
-    let mut it = Interpreter::new(CatcodeTable::plain());
+    let mut it = Interpreter::plain(CatcodeTable::plain());
     it.push_source(Box::new(
         BytesSource::from_path(&path).expect("trip.tex is readable"),
     ));

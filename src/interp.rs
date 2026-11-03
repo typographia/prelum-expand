@@ -559,6 +559,81 @@ impl Interpreter {
         }
     }
 
+    /// An engine in the state plain.tex leaves it in.
+    ///
+    /// iniTeX starts with every parameter at zero: it fills the tables and
+    /// nothing else.  The values a document expects — `\baselineskip` 12pt,
+    /// `\parfillskip` 0pt plus 1fil, `\maxdepth` 4pt — are plain.tex's.
+    /// Until there is a format to load, this constructor stands in for it:
+    /// [`Interpreter::new`] plus the parameters plain.tex assigns.
+    ///
+    /// The values are the ones the engine has always started with, not yet
+    /// all of plain.tex's: `\abovedisplayskip` and its three relatives, and
+    /// the three `mu` skips, still start at zero.
+    #[must_use]
+    pub fn plain(catcodes: CatcodeTable) -> Self {
+        /// One point, in scaled points.
+        const UNITY: i32 = 65_536;
+        let mut it = Self::new(catcodes);
+        {
+            let eqtb = it.ex.eqtb_mut();
+            for (parameter, value) in [
+                (DimenPar::MaxDepth, 4 * UNITY),
+                (DimenPar::SplitMaxDepth, prelum_box::MAX_DIMEN),
+                (DimenPar::BoxMaxDepth, prelum_box::MAX_DIMEN),
+                (DimenPar::DelimiterShortfall, 5 * UNITY),
+                // 1.2pt, which is 12/10 of a point.
+                (DimenPar::NullDelimiterSpace, 12 * UNITY / 10),
+                (DimenPar::ScriptSpace, UNITY / 2),
+            ] {
+                eqtb.set_dimen_par(parameter, value, true);
+            }
+            let normal = |width: i32, stretch: i32, shrink: i32| Glue {
+                width,
+                stretch,
+                shrink,
+                stretch_order: 0,
+                shrink_order: 0,
+            };
+            for (parameter, glue) in [
+                (GluePar::BaselineSkip, normal(12 * UNITY, 0, 0)),
+                (GluePar::ParSkip, normal(0, UNITY, 0)),
+                (
+                    GluePar::AboveDisplaySkip,
+                    normal(10 * UNITY, 2 * UNITY, 5 * UNITY),
+                ),
+                (
+                    GluePar::BelowDisplaySkip,
+                    normal(10 * UNITY, 2 * UNITY, 5 * UNITY),
+                ),
+                (
+                    GluePar::AboveDisplayShortSkip,
+                    normal(7 * UNITY, 2 * UNITY, 4 * UNITY),
+                ),
+                (
+                    GluePar::BelowDisplayShortSkip,
+                    normal(7 * UNITY, 2 * UNITY, 4 * UNITY),
+                ),
+                (GluePar::TopSkip, normal(10 * UNITY, 0, 0)),
+                (GluePar::SplitTopSkip, normal(10 * UNITY, 0, 0)),
+                // 0pt plus 1fil: what pushes the last line of a paragraph.
+                (
+                    GluePar::ParFillSkip,
+                    Glue {
+                        width: 0,
+                        stretch: UNITY,
+                        shrink: 0,
+                        stretch_order: Order::Fil as u8,
+                        shrink_order: 0,
+                    },
+                ),
+            ] {
+                eqtb.set_glue_par(parameter, glue, true);
+            }
+        }
+        it
+    }
+
     pub fn push_source(&mut self, source: Box<dyn Source>) {
         self.ex.push_source(source);
     }
