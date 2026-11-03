@@ -191,6 +191,48 @@ fn rule_failure_a_vertical_character_starts_a_paragraph_1() {
 }
 
 // ----------------------------------------------------------------
+// AParagraphStartsWithItsEverypar
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_paragraph_starts_with_its_everypar() {
+    // \everypar is expanded before the character that opened the paragraph,
+    // so the line reads AB and not BA.
+    let Some(it) = par(r"\everypar{A}\setbox0=\vbox{B}") else {
+        return;
+    };
+    let boxes = boxes_of(list_of(&it, 0));
+    assert_eq!(boxes.len(), 1, "{}", dump(&it, 0));
+    assert_eq!(glyphs(boxes[0]), vec![b'A', b'B'], "{}", dump(&it, 0));
+}
+
+#[test]
+fn rule_failure_a_paragraph_starts_with_its_everypar_1() {
+    // The rule needs a non-empty \everypar: with none the paragraph is what
+    // was written and nothing else.
+    let Some(it) = par(r"\everypar{}\setbox0=\vbox{B}") else {
+        return;
+    };
+    let boxes = boxes_of(list_of(&it, 0));
+    assert_eq!(boxes.len(), 1, "{}", dump(&it, 0));
+    assert_eq!(glyphs(boxes[0]), vec![b'B'], "{}", dump(&it, 0));
+}
+
+#[test]
+fn an_everypar_that_ends_the_paragraph_drops_its_character() {
+    // The starting character follows the \everypar, so an \everypar that
+    // ends the paragraph drops it: "BC" makes two paragraphs, and neither
+    // holds a B or a C (pdftex's transcript).
+    let Some(it) = par(r"\def\gobble#1{}\everypar{A\par\gobble}\setbox0=\vbox{BC}") else {
+        return;
+    };
+    let boxes = boxes_of(list_of(&it, 0));
+    assert_eq!(boxes.len(), 2, "{}", dump(&it, 0));
+    assert_eq!(glyphs(boxes[0]), vec![b'A'], "{}", dump(&it, 0));
+    assert_eq!(glyphs(boxes[1]), vec![b'A'], "{}", dump(&it, 0));
+}
+
+// ----------------------------------------------------------------
 // AParagraphEndsAtPar
 // ----------------------------------------------------------------
 

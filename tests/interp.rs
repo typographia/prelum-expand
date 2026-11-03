@@ -772,6 +772,11 @@ fn trip_dumps_at_line_92() {
             // "01p", which TeX's scan_keyword backtracks out of before the
             // scan ends; Prelum reads the p as a unit and reports it.
             "Illegal unit of measure (pt inserted)",
+            // A second divergence of the same kind: line 73's
+            // {\parindent\\\looseness-1} only runs once \everypar is
+            // expanded, and it reports one more illegal unit.  TeX reports
+            // nothing for either, so the pair is Prelum's own.
+            "Illegal unit of measure (pt inserted)",
         ]
     );
 }

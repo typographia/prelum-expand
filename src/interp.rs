@@ -1298,9 +1298,15 @@ impl Interpreter {
             }
             Token::Char(c, Catcode::Letter | Catcode::Other) => {
                 if !self.mode().is_horizontal() {
-                    // A character in vertical mode starts a paragraph
-                    // (tex.web:21104).
+                    // A character in vertical mode starts a paragraph.  TeX
+                    // backs the character up first, starts the paragraph and
+                    // reads it again, so that \everypar is expanded before
+                    // the character joins the line (tex.web:21104).
+                    // The character is backed up first, so that the
+                    // \everypar list pushed by new_graf is read before it.
+                    self.ex.push_back((token, SourceSpan::SYNTHETIC));
                     self.new_graf(true);
+                    return;
                 }
                 self.append_char(*c);
             }
@@ -2061,6 +2067,15 @@ impl Interpreter {
             let mut b = HList::default();
             b.dims.width = width;
             self.push_node(Node::HList(b));
+        }
+        // \everypar is read once the paragraph is under way, and its tokens
+        // are expanded as if they had been written where the paragraph
+        // starts (tex.web:21131).  A paragraph that \everypar starts gets
+        // its own copy, which is why a list that begins another paragraph
+        // runs again.
+        let every_par = self.ex.eqtb().toks_par(ToksPar::EveryPar).to_vec();
+        if !every_par.is_empty() {
+            self.ex.push_tokens(every_par);
         }
     }
 
