@@ -440,6 +440,9 @@ pub struct Interpreter {
     /// The box a `\leaders` repeats, waiting for the skip that follows it
     /// (tex.web:20915).
     pending_leader: Option<(LeaderKind, Node)>,
+    /// The marks a paragraph made.  They join the enclosing list after the
+    /// lines, not inside them (tex.web:21245).
+    pending_marks: Vec<Node>,
     /// The open alignments, innermost last (tex.web:15306).
     aligns: Vec<align::Alignment>,
     /// `\endtemplate` and the end of a `u` template, interned once.
@@ -491,6 +494,7 @@ impl Interpreter {
             shift: 0,
             pending_inserts: Vec::new(),
             pending_leader: None,
+            pending_marks: Vec::new(),
             page_inserts: Vec::new(),
             levels: vec![Level {
                 mode: Mode::Vertical,
@@ -1043,6 +1047,7 @@ impl Interpreter {
             Primitive::Dp => self.do_box_dimen(BoxDim::Depth),
             Primitive::Hrule => self.append_rule(false),
             Primitive::Vrule => self.append_rule(true),
+            Primitive::Mark => self.do_mark(),
             Primitive::Leaders => self.leader_ship(LeaderKind::Normal),
             Primitive::Cleaders => self.leader_ship(LeaderKind::Centered),
             Primitive::Xleaders => self.leader_ship(LeaderKind::Expanded),
@@ -1554,6 +1559,9 @@ impl Interpreter {
         let split = prelum_box::vert_break(&v.list, height, split_depth);
         let mut list = v.list;
         let at = split.at.min(list.len());
+        // The marks of the head become \splitfirstmark and \splitbotmark
+        // (tex.web:19090).
+        self.remember_split_marks(&list[..at]);
         let rest = prelum_box::prune_page_top(list.split_off(at), split_top);
         // The remainder replaces the register; a box that was entirely
         // extracted leaves it void.
@@ -1572,6 +1580,36 @@ impl Interpreter {
             Target::To(height),
             split_depth,
         )))
+    }
+
+    /// \splitfirstmark and \splitbotmark: the first and last mark in the
+    /// part a \vsplit took (tex.web:19090).
+    fn remember_split_marks(&mut self, head: &[Node]) {
+        let marks: Vec<&prelum_box::Mark> = head
+            .iter()
+            .filter_map(|node| match node {
+                Node::Mark(m) => Some(&**m),
+                _ => None,
+            })
+            .collect();
+        // A head with no marks leaves both empty: they describe the part
+        // that was cut off, not the box it came from (tex.web:19090).
+        let spanned = |text: &[Token]| -> Vec<Spanned> {
+            text.iter()
+                .map(|token| (*token, SourceSpan::SYNTHETIC))
+                .collect()
+        };
+        let first = marks.first().map(|m| spanned(&m.text)).unwrap_or_default();
+        let last = marks
+            .last()
+            .map(|m| spanned(&m.text))
+            .unwrap_or_else(|| first.clone());
+        self.ex
+            .eqtb_mut()
+            .set_toks_par(ToksPar::SplitFirstMark, first, true);
+        self.ex
+            .eqtb_mut()
+            .set_toks_par(ToksPar::SplitBotMark, last, true);
     }
 
     /// `\setbox<n>=`: the box is stored when its closing brace arrives.
@@ -1783,6 +1821,24 @@ impl Interpreter {
         });
     }
 
+    /// `\mark{...}` (tex.web:21245): the text is scanned with expansion and
+    /// travels with the page instead of being set.  In a paragraph it waits
+    /// for `\par`, because a mark is not part of a line.
+    fn do_mark(&mut self) {
+        let text = self
+            .ex
+            .scan_tokens(true)
+            .into_iter()
+            .map(|(token, _)| token)
+            .collect();
+        let node = Node::mark(text);
+        if self.mode() == Mode::Horizontal {
+            self.pending_marks.push(node);
+        } else {
+            self.push_node(node);
+        }
+    }
+
     /// `append_glue` for the infinite shorthands (tex.web:20596): the
     /// specification is fixed, so nothing is scanned.
     fn append_infinite_glue(&mut self, p: Primitive) {
@@ -1912,8 +1968,12 @@ impl Interpreter {
             self.break_paragraph();
         }
         // The insertions the paragraph made join the enclosing list now, as
-        // hpack would have moved them out of the line (tex.web:21220).
+        // hpack would have moved them out of the line (tex.web:21220), and
+        // the marks follow the lines they belong to (tex.web:21245).
         for node in std::mem::take(&mut self.pending_inserts) {
+            self.push_node(node);
+        }
+        for node in std::mem::take(&mut self.pending_marks) {
             self.push_node(node);
         }
     }

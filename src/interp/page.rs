@@ -17,7 +17,7 @@
 use std::collections::VecDeque;
 
 use prelum_box::{is_running, Glue, Node, Target, VList, MAX_DIMEN};
-use prelum_input::SourceSpan;
+use prelum_input::{SourceSpan, Spanned};
 
 use crate::diag::DiagnosticKind;
 use crate::eqtb::{DimenPar, GluePar, IntPar, PageContents, ToksPar};
@@ -109,6 +109,21 @@ impl Interpreter {
                 let at = self.page_list().len();
                 self.append_insertion(&ins, at);
                 self.page_list().push(Node::Ins(ins));
+            }
+            // A mark takes no room, but the page remembers the first and the
+            // last of them (tex.web:19212).
+            Node::Mark(mark) => {
+                let spanned: Vec<Spanned> = mark
+                    .text
+                    .iter()
+                    .map(|token| (*token, SourceSpan::SYNTHETIC))
+                    .collect();
+                let page = self.ex.eqtb_mut().page_mut();
+                if page.first_mark.is_none() {
+                    page.first_mark = Some(spanned.clone());
+                }
+                page.bot_mark = Some(spanned);
+                self.page_list().push(Node::Mark(mark));
             }
             other => self.page_list().push(other),
         }
@@ -218,7 +233,7 @@ impl Interpreter {
                 .set_int_par(IntPar::InsertPenalties, cost + ins.float_cost, true);
             return;
         }
-        let page = *self.ex.eqtb().page();
+        let page = self.ex.eqtb().page().clone();
         // This much room is left if the page shrinks as far as it may.
         let delta = page.goal - page.total - page.depth + page.shrink;
         let count = self.ex.eqtb().count(n);
@@ -246,7 +261,7 @@ impl Interpreter {
     fn split_insertion(&mut self, at_entry: usize, ins: &prelum_box::Ins, at: usize) {
         let class = ins.class;
         let n = u16::from(class);
-        let page = *self.ex.eqtb().page();
+        let page = self.ex.eqtb().page().clone();
         let count = self.ex.eqtb().count(n);
         let dimen = self.ex.eqtb().dimen(n);
         let mut room = if count <= 0 {
@@ -429,7 +444,7 @@ impl Interpreter {
     /// A legal breakpoint: cost the break, remember it if it is the cheapest,
     /// and fire the page when it is awful or ejects (tex.web:19552).
     fn break_at(&mut self, at: usize, penalty: i32) {
-        let page = *self.ex.eqtb().page();
+        let page = self.ex.eqtb().page().clone();
         let badness = if page.total < page.goal {
             // Any infinite stretch makes the page as good as it can be.
             if page.stretch[1] != 0 || page.stretch[2] != 0 || page.stretch[3] != 0 {
@@ -491,7 +506,7 @@ impl Interpreter {
         if self.output_active {
             return;
         }
-        let page = *self.ex.eqtb().page();
+        let page = self.ex.eqtb().page().clone();
         let Some(cut) = page.best_break else {
             return;
         };
@@ -513,6 +528,28 @@ impl Interpreter {
             .filter(|node| !matches!(node, Node::Ins(_)))
             .collect();
         let packed = VList::packed(body, Target::To(page.best_size), page.max_depth);
+        // \topmark is the mark that was in force when this page began,
+        // which is the \botmark the last fire left (tex.web:19730).
+        self.remember_top_mark();
+        // The marks of the page become \firstmark and \botmark while the
+        // routine runs; a page without marks keeps the last fire's.
+        if let Some(text) = page.first_mark.clone() {
+            self.ex
+                .eqtb_mut()
+                .set_toks_par(ToksPar::FirstMark, text, true);
+        }
+        if let Some(text) = page.bot_mark.clone() {
+            self.ex
+                .eqtb_mut()
+                .set_toks_par(ToksPar::BotMark, text, true);
+        } else {
+            // A page with no marks of its own has the marks of the page
+            // before it: \firstmark follows \botmark (tex.web:19730).
+            let bot = self.ex.eqtb().toks_par(ToksPar::BotMark).to_vec();
+            self.ex
+                .eqtb_mut()
+                .set_toks_par(ToksPar::FirstMark, bot, true);
+        }
         *self.ex.eqtb_mut().page_mut() = crate::eqtb::PageSoFar::default();
         self.page_pending.clear();
         // The remainder is contributed again after the routine, ahead of
@@ -559,6 +596,13 @@ impl Interpreter {
         let mut tokens = routine;
         tokens.push((Token::Cs(self.end_output), SourceSpan::SYNTHETIC));
         self.ex.push_tokens(tokens);
+    }
+
+    /// \topmark is the mark that was in force at the top of the page, which
+    /// is the \botmark the last fire left (tex.web:1013).
+    pub(super) fn remember_top_mark(&mut self) {
+        let bot = self.ex.eqtb().toks_par(ToksPar::BotMark).to_vec();
+        self.ex.eqtb_mut().set_toks_par(ToksPar::TopMark, bot, true);
     }
 
     /// Contribute what the last fire left over, once the routine has ended.

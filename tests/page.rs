@@ -130,6 +130,7 @@ fn kinds(list: &[Node]) -> Vec<&'static str> {
             Node::Discretionary(_) => "disc",
             Node::Ins(_) => "insert",
             Node::Leaders(_) => "leaders",
+            Node::Mark(_) => "mark",
         })
         .collect()
 }

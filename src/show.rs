@@ -157,6 +157,20 @@ impl<'a> Printer<'a> {
                 self.rule_dimen(r.dims.width);
             }
             Node::Glue(g) => self.glue(g),
+            // print_mark (tex.web:3793): the class is not printed, because
+            // plain TeX has only class 0.
+            Node::Mark(m) => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("mark{");
+                let spanned: Vec<prelum_input::Spanned> = m
+                    .text
+                    .iter()
+                    .map(|token| (*token, prelum_input::SourceSpan::SYNTHETIC))
+                    .collect();
+                self.out
+                    .push_str(&print::show_tokens(self.lexer, self.eqtb, &spanned));
+                self.out.push('}');
+            }
             // A leader is a glue node that knows what to repeat
             // (tex.web:22070).
             Node::Leaders(l) => {

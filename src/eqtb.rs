@@ -133,6 +133,8 @@ pub enum Primitive {
     Leaders,
     Cleaders,
     Xleaders,
+    /// `\mark{...}` (tex.web:21245).
+    Mark,
     // Alignments.
     Halign,
     /// `\setlanguage`: sets `\language` (tex.web:18257).
@@ -320,6 +322,7 @@ impl Primitive {
         Self::Leaders,
         Self::Cleaders,
         Self::Xleaders,
+        Self::Mark,
         Self::Halign,
         Self::Setlanguage,
         Self::Valign,
@@ -486,6 +489,7 @@ impl Primitive {
             Self::Leaders => b"leaders",
             Self::Cleaders => b"cleaders",
             Self::Xleaders => b"xleaders",
+            Self::Mark => b"mark",
             Self::Halign => b"halign",
             Self::Setlanguage => b"setlanguage",
             Self::Valign => b"valign",
@@ -1247,6 +1251,16 @@ pub enum ToksPar {
     EveryJob,
     EveryCr,
     ErrHelp,
+    /// `\topmark`: the last mark on the page before this one (tex.web:1232).
+    TopMark,
+    /// `\firstmark`: the first mark on the page being shipped.
+    FirstMark,
+    /// `\botmark`: the last mark on the page being shipped.
+    BotMark,
+    /// `\splitfirstmark`: the first mark of the last `\vsplit`.
+    SplitFirstMark,
+    /// `\splitbotmark`: the last mark of the last `\vsplit`.
+    SplitBotMark,
 }
 
 impl ToksPar {
@@ -1261,6 +1275,11 @@ impl ToksPar {
         Self::EveryJob,
         Self::EveryCr,
         Self::ErrHelp,
+        Self::TopMark,
+        Self::FirstMark,
+        Self::BotMark,
+        Self::SplitFirstMark,
+        Self::SplitBotMark,
     ];
 
     /// The slot in the parameter array.
@@ -1282,12 +1301,17 @@ impl ToksPar {
             Self::EveryJob => b"everyjob",
             Self::EveryCr => b"everycr",
             Self::ErrHelp => b"errhelp",
+            Self::TopMark => b"topmark",
+            Self::FirstMark => b"firstmark",
+            Self::BotMark => b"botmark",
+            Self::SplitFirstMark => b"splitfirstmark",
+            Self::SplitBotMark => b"splitbotmark",
         }
     }
 }
 
 /// How many token parameters exist (`every_cr_loc-local_base+1`, `tex.web:4727`).
-pub const TOKS_PARS: usize = 9;
+pub const TOKS_PARS: usize = 14;
 
 /// How many math families each of the three tables holds (`tex.web:4745`).
 pub const MATH_FAMILIES: usize = 16;
@@ -1443,7 +1467,7 @@ impl PageContents {
 /// The eight quantities are \pagegoal, \pagetotal, the four stretches,
 /// \pageshrink and \pagedepth, in that order.  While the page is empty the
 /// goal reads max_dimen and everything else reads zero (tex.web:8497).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PageSoFar {
     /// `page_goal`: \vsize, frozen when the page started.
     pub goal: i32,
@@ -1468,6 +1492,10 @@ pub struct PageSoFar {
     /// the goal as they arrive, so the page is packed at the goal that was in
     /// force when the break was chosen (tex.web:19564).
     pub best_size: i32,
+    /// `first_mark`: the first mark contributed to this page (tex.web:19212).
+    pub first_mark: Option<Vec<Spanned>>,
+    /// `bot_mark`: the last mark contributed to this page.
+    pub bot_mark: Option<Vec<Spanned>>,
 }
 
 impl Default for PageSoFar {
@@ -1483,6 +1511,8 @@ impl Default for PageSoFar {
             least_cost: 1_073_741_823,
             best_break: None,
             best_size: 0,
+            first_mark: None,
+            bot_mark: None,
         }
     }
 }
