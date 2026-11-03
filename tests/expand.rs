@@ -282,6 +282,26 @@ fn rule_failure_delimited_argument_stops_at_the_delimiter_1() {
 }
 
 // ----------------------------------------------------------------
+// rule-success.DelimiterMatchBacktracks
+// rule-failure.DelimiterMatchBacktracks.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_delimiter_match_backtracks() {
+    // The delimiter is aab and the input aaab: the third token breaks the
+    // match, so the first a goes to the argument and the match resumes on the
+    // remaining aa (tex.web:8109).
+    assert_eq!(run("\\def\\a#1aab{[#1]}\\a aaab").out, ["[", "a", "]", SP]);
+}
+
+#[test]
+fn rule_failure_delimiter_match_backtracks_1() {
+    // The same delimiter, met without a break, is consumed whole: the argument
+    // is empty.
+    assert_eq!(run("\\def\\a#1aab{[#1]}\\a aab").out, ["[", "]", SP]);
+}
+
+// ----------------------------------------------------------------
 // rule-success.DoubleHashIsALiteralHash
 // rule-failure.DoubleHashIsALiteralHash.1
 // ----------------------------------------------------------------
@@ -296,6 +316,29 @@ fn rule_success_double_hash_is_literal_hash() {
 fn rule_failure_double_hash_is_literal_hash_1() {
     // A single `#` in an argument is just a character.
     assert_eq!(run("\\def\\a#1{#1}\\a{#}").out, ["#", SP]);
+}
+
+// ----------------------------------------------------------------
+// rule-success.HashBraceEndsTheParameterText
+// rule-failure.HashBraceEndsTheParameterText.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_hash_brace_ends_the_parameter_text() {
+    // The brace after the hash joins the parameter text, so it is part of the
+    // delimiter and the body ends with the same brace: the call has to spell
+    // 01001{ and gets back a brace of its own (tex.web:9338).
+    assert_eq!(
+        run("\\def\\b#101001#{[#1]}\\b001001{Y}").out,
+        ["[", "0", "]", "{", "Y", "}", SP]
+    );
+}
+
+#[test]
+fn rule_failure_hash_brace_ends_the_parameter_text_1() {
+    // Without the brace the hash is an ordinary parameter number: one token is
+    // taken and no brace is added to the body.
+    assert_eq!(run("\\def\\b#1{[#1]}\\b0").out, ["[", "0", "]", SP]);
 }
 
 // ----------------------------------------------------------------

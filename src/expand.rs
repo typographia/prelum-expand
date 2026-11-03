@@ -578,19 +578,26 @@ impl Expander {
     }
 
     /// Everything up to the delimiter, at brace depth zero.
+    ///
+    /// TeX matches the delimiter token by token and, when a partial match
+    /// fails, keeps the longest suffix of what it has matched that is still
+    /// a prefix of the delimiter, contributing the rest to the parameter
+    /// (tex.web:8109).  That is what makes a delimiter such as `01001{`
+    /// find the second `01001` rather than giving up on the first.
     fn scan_delimited(&mut self, delim: &[Token], long: bool) -> Vec<Spanned> {
         let Some(first) = self.next_nonspace() else {
             self.diag(DiagnosticKind::MissingBrace);
             return Vec::new();
         };
-        if matches!(first.0, Token::Char(_, Catcode::BeginGroup)) {
+        if matches!(first.0, Token::Char(_, Catcode::BeginGroup)) && first.0 != delim[0] {
             let arg = self.scan_group(long);
             self.match_delimiter(delim);
             return arg;
         }
 
         let mut arg = Vec::new();
-        let mut depth = 0i32;
+        // The tokens matched against the delimiter so far, oldest first.
+        let mut matched: Vec<Spanned> = Vec::new();
         let mut pending = Some(first);
         loop {
             let next = match pending.take() {
@@ -601,44 +608,56 @@ impl Expander {
                 self.diag(DiagnosticKind::DelimiterNotFound);
                 return arg;
             };
+            if token == delim[matched.len()] {
+                matched.push((token, span));
+                if matched.len() == delim.len() {
+                    return arg;
+                }
+                continue;
+            }
+            // The match failed here.  Contribute the tokens matched so far,
+            // resuming as soon as a suffix of them is a prefix of the
+            // delimiter and this token continues it.
+            if !matched.is_empty() {
+                let mut t = 0;
+                let mut resumed = false;
+                while t < matched.len() {
+                    arg.push(matched[t]);
+                    let suffix = matched.len() - t - 1;
+                    let is_prefix = (0..suffix).all(|k| matched[t + 1 + k].0 == matched[k].0);
+                    if is_prefix && token == matched[suffix].0 {
+                        matched.drain(..=t);
+                        matched.push((token, span));
+                        resumed = true;
+                        break;
+                    }
+                    t += 1;
+                }
+                if resumed {
+                    if matched.len() == delim.len() {
+                        return arg;
+                    }
+                    continue;
+                }
+                matched.clear();
+            }
             match token {
+                // A left brace that is not the delimiter contributes its
+                // whole group, so a delimiter never sees tokens inside one
+                // (tex.web:8054).
                 Token::Char(_, Catcode::BeginGroup) => {
-                    depth += 1;
+                    let group = self.scan_group(long);
                     arg.push((token, span));
+                    arg.extend(group);
+                    arg.push((Token::Char(b'}', Catcode::EndGroup), SourceSpan::SYNTHETIC));
                 }
                 Token::Char(_, Catcode::EndGroup) => {
-                    depth -= 1;
-                    if depth < 0 {
-                        self.diag_at(DiagnosticKind::ExtraBrace, span);
-                    }
-                    arg.push((token, span));
+                    self.diag_at(DiagnosticKind::ExtraBrace, span);
                 }
                 Token::Cs(cs) if cs == self.lexer.par_cs() && !long => {
                     self.diag_at(DiagnosticKind::ParagraphEnded, span);
                     self.push_back((token, span));
                     return arg;
-                }
-                _ if depth == 0 && token == delim[0] => {
-                    let mut read = vec![(token, span)];
-                    let mut matched = true;
-                    for &d in &delim[1..] {
-                        match self.next_spanned() {
-                            Some(x) if x.0 == d => read.push(x),
-                            Some(x) => {
-                                read.push(x);
-                                matched = false;
-                                break;
-                            }
-                            None => {
-                                matched = false;
-                                break;
-                            }
-                        }
-                    }
-                    if matched {
-                        return arg;
-                    }
-                    arg.extend(read);
                 }
                 _ => arg.push((token, span)),
             }
@@ -1003,8 +1022,9 @@ impl Expander {
         let v = match unit {
             Unit::Sp => cur_val,
             // nx_plus_y: the number of units plus the fraction of one
-            // (tex.web:8977).
-            Unit::Internal(u) => cur_val * u + (u * f + UNITY / 2) / UNITY,
+            // (tex.web:8977).  The fraction's share is xn_over_d, which
+            // truncates, so 0.01001 of a 1.001pt unit is 656sp and not 657.
+            Unit::Internal(u) => cur_val * u + (u * f) / UNITY,
             Unit::Ratio(..) | Unit::Fil(_) => {
                 let (q, r) = xn_over_d(cur_val, num, denom);
                 cur_val = q;
@@ -2184,6 +2204,13 @@ impl Expander {
 
         let mut param_text = Vec::new();
         let mut next_parameter = 1u8;
+        // A hash followed by a left brace is not a parameter number: TeX
+        // stores the brace as the last token of the parameter text, so it
+        // becomes part of the last delimiter, and puts the same brace at the
+        // end of the body (tex.web:9338).  That is what makes
+        // \def\t12#101001#{...} a one-parameter macro whose call has to
+        // spell 01001{.
+        let mut hash_brace = false;
         loop {
             let Some((token, span)) = self.next_spanned() else {
                 self.diag(DiagnosticKind::MissingBrace);
@@ -2199,13 +2226,24 @@ impl Expander {
                         next_parameter = d - b'0' + 1;
                         param_text.push(Token::Param(d - b'0'));
                     }
+                    Some((Token::Char(_, Catcode::BeginGroup), _)) => {
+                        param_text.push(Token::Char(b'{', Catcode::BeginGroup));
+                        hash_brace = true;
+                        break;
+                    }
                     _ => self.diag_at(DiagnosticKind::IllegalParameter, span),
                 },
                 other => param_text.push(other),
             }
         }
 
-        let body = self.scan_body(expand);
+        let mut body = self.scan_body(expand);
+        if hash_brace {
+            body.push((
+                Token::Char(b'{', Catcode::BeginGroup),
+                SourceSpan::SYNTHETIC,
+            ));
+        }
         let id = self.eqtb.add_macro(Macro {
             param_text,
             body,

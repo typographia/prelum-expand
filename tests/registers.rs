@@ -258,6 +258,27 @@ fn rule_success_a_dimension_unit_may_be_an_internal() {
     assert_eq!(glue_width(&it, 0), 6 * 65_536);
 }
 
+// ----------------------------------------------------------------
+// rule-success.AnInternalUnitTruncatesTheFraction
+// rule-failure.AnInternalUnitTruncatesTheFraction.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_an_internal_unit_truncates_the_fraction() {
+    // 0.01001 of a 1.001pt unit is 656.7sp, and xn_over_d truncates, so the
+    // register holds 656 and prints 0.01001pt (tex.web:8977, pdftex agrees).
+    let it = run("\\dimen0=1.001pt \\dimen1=0.01001\\dimen0");
+    assert_eq!(dimen(&it, 1), 656);
+}
+
+#[test]
+fn rule_failure_an_internal_unit_truncates_the_fraction_1() {
+    // A whole number of units is nx_plus_y with no fraction, so nothing is
+    // truncated: three units of 1.001pt are 3.003pt.
+    let it = run("\\dimen0=1.001pt \\dimen1=3\\dimen0");
+    assert_eq!(dimen(&it, 1), 196_806);
+}
+
 #[test]
 fn rule_failure_a_dimension_unit_may_be_an_internal_1() {
     // The fraction is nx_plus_y, so 0.5\dimen0 with 3pt is 1.5pt.
