@@ -1382,7 +1382,11 @@ impl Interpreter {
                     Mode::InternalVertical => {
                         Node::VList(VList::packed(level.list, target.spec(), max_depth))
                     }
-                    _ => Node::HList(HList::packed(level.list, target.spec())),
+                    _ => Node::HList(HList::packed_with(
+                        level.list,
+                        target.spec(),
+                        self.overfull(),
+                    )),
                 };
                 if kind == BoxKind::Vtop {
                     if let Node::VList(v) = &mut node {
@@ -2332,6 +2336,16 @@ impl Interpreter {
     }
 
     /// `line_break` (tex.web:16054) and `post_line_break` (tex.web:17260):
+    /// The two dimensions hpack needs to mark an overfull box: the
+    /// `\overfullrule` width and the `\hfuzz` that hides a small excess
+    /// (tex.web:13132).
+    fn overfull(&self) -> prelum_box::Overfull {
+        prelum_box::Overfull {
+            rule: self.ex.eqtb().dimen_par(DimenPar::OverfullRule),
+            fuzz: self.ex.eqtb().dimen_par(DimenPar::HFuzz),
+        }
+    }
+
     /// cut the paragraph into lines and stack them.
     fn break_paragraph(&mut self) {
         let level = self
@@ -2358,7 +2372,11 @@ impl Interpreter {
 
         let count = lines.len();
         for (i, line) in lines.into_iter().enumerate() {
-            let node = Node::HList(HList::packed(line.nodes, Target::To(params.width)));
+            let node = Node::HList(HList::packed_with(
+                line.nodes,
+                Target::To(params.width),
+                self.overfull(),
+            ));
             self.append_to_vlist(node);
             // The penalty between two lines: \interlinepenalty, plus
             // \clubpenalty on the first line, \widowpenalty before the last
@@ -3242,7 +3260,7 @@ impl Interpreter {
     /// page is shipped, and this engine has no whatsit yet, so it writes now
     /// and says so.
     fn do_write(&mut self, immediate: bool) {
-        let stream = self.ex.scan_int();
+        let stream = self.scan_write_stream();
         let tokens = self.ex.scan_tokens(true);
         let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens);
         if !immediate {
@@ -3269,13 +3287,40 @@ impl Interpreter {
         self.write_out(text);
     }
 
+    /// The stream number of `\openout` and `\openin`: `scan_four_bit_int`
+    /// (tex.web:8643).  A number that is not one is reported and becomes
+    /// zero, and the name after it is still read — which is why
+    /// `\openout-'78terminal` opens stream 0 on `8terminal` rather than
+    /// leaving the word to be typeset.
+    fn scan_stream_number(&mut self) -> i32 {
+        let number = self.ex.scan_int();
+        if (0..=15).contains(&number) {
+            number
+        } else {
+            self.diag(DiagnosticKind::BadStream(number));
+            0
+        }
+    }
+
+    /// The stream number of `\write`, `\closeout` and `\closein`:
+    /// below zero is 17 and above 15 is 16, the two pseudo-streams that
+    /// stand for the log and the terminal, and no number is ever wrong
+    /// (tex.web:24685).
+    fn scan_write_stream(&mut self) -> i32 {
+        let number = self.ex.scan_int();
+        if number < 0 {
+            17
+        } else if number > 15 {
+            16
+        } else {
+            number
+        }
+    }
+
     /// \openout (tex.web:24930): `\openout<number>=<file name>`.
     fn do_openout(&mut self, immediate: bool) {
-        let number = self.ex.scan_int();
-        let Some(at) = stream_index(number) else {
-            self.diag(DiagnosticKind::BadStream(number));
-            return;
-        };
+        let number = self.scan_stream_number();
+        let at = stream_index(number).expect("a stream number is 0 to 15");
         self.skip_optional_equals();
         let Some(name) = self.scan_file_name() else {
             self.diag(DiagnosticKind::MissingFileName);
@@ -3339,9 +3384,10 @@ impl Interpreter {
     /// \closeout (tex.web:24956): the stream's file is written and the number
     /// is free again.
     fn do_closeout(&mut self, _immediate: bool) {
-        let number = self.ex.scan_int();
+        let number = self.scan_write_stream();
+        // 16 and 17 are the log and the terminal, which this engine has as
+        // one transcript that is never closed, so there is nothing to do.
         let Some(at) = stream_index(number) else {
-            self.diag(DiagnosticKind::BadStream(number));
             return;
         };
         match self.streams[at].take() {

@@ -271,17 +271,50 @@ fn rule_success_a_closed_stream_is_a_file_no_more() {
 
 #[test]
 fn rule_success_a_stream_number_must_be_a_stream() {
-    let (it, files) = run_to_files(r"\openout16=log \openout-1=x");
+    // A number that is not 0 to 15 is reported and becomes zero, so the bad
+    // number names stream 0 and the write that follows reaches its file.
+    let (it, files) = run_to_files(r"\openout16=log \write0{one}\closeout0");
+    assert_eq!(files["log.tex"], "one\n");
     assert!(
-        files.is_empty(),
-        "no file is written for a stream that is not one"
-    );
-    assert_eq!(
         it.diagnostics()
             .iter()
-            .filter(|d| matches!(d.kind, DiagnosticKind::BadStream(_)))
-            .count(),
-        2,
+            .any(|d| d.kind == DiagnosticKind::BadStream(16)),
+        "{:?}",
+        it.diagnostics()
+    );
+
+    // The name after the bad number is still read.  \openout-'78terminal
+    // stops at the 8, which is not an octal digit, so the name is "8terminal"
+    // and the word is not left behind to be typeset.
+    let (it, files) = run_to_files(r"\openout-'78terminal \closeout0");
+    assert_eq!(files.len(), 1, "{:?}", files.keys().collect::<Vec<_>>());
+    assert!(
+        files.contains_key("8terminal.tex"),
+        "{:?}",
+        files.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        it.transcript().is_empty(),
+        "the rest of the name is not typeset: {:?}",
+        it.transcript()
+    );
+}
+
+// ----------------------------------------------------------------
+// rule-success.AWriteStreamNumberIsNeverWrong
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_write_stream_number_is_never_wrong() {
+    // \write has no bad number: below zero is 17 and above 15 is 16, and
+    // both are the transcript, without a word of complaint.
+    let (it, files) = run_to_files(r"\immediate\write-1{low}\immediate\write99{high}");
+    assert!(files.is_empty());
+    assert_eq!(it.transcript(), "low\nhigh\n");
+    assert!(
+        !it.diagnostics()
+            .iter()
+            .any(|d| matches!(d.kind, DiagnosticKind::BadStream(_))),
         "{:?}",
         it.diagnostics()
     );
@@ -334,6 +367,26 @@ fn rule_failure_a_write_goes_to_its_stream_1() {
 fn rule_failure_a_stream_number_must_be_a_stream_1() {
     // A number that is a stream is not reported.
     let (it, _) = run_to_files(r"\openout15=x \closeout15");
+    assert!(
+        !it.diagnostics()
+            .iter()
+            .any(|d| matches!(d.kind, DiagnosticKind::BadStream(_))),
+        "{:?}",
+        it.diagnostics()
+    );
+}
+
+// ----------------------------------------------------------------
+// rule-failure.AWriteStreamNumberIsNeverWrong.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_failure_a_write_stream_number_is_never_wrong_1() {
+    // A number that is a stream is a file, not a pseudo-stream: the text
+    // reaches the file and the transcript stays empty.
+    let (it, files) = run_to_files(r"\openout3=aux \immediate\write3{one}\closeout3");
+    assert_eq!(files["aux.tex"], "one\n");
+    assert_eq!(it.transcript(), "");
     assert!(
         !it.diagnostics()
             .iter()
