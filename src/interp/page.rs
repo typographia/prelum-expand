@@ -406,7 +406,7 @@ impl Interpreter {
     /// Measure the glue and kerns that were waiting for this box
     /// (tex.web:19531).  Their width is added after the previous depth, and
     /// they reset the depth to zero.
-    fn flush_page_pending(&mut self) {
+    pub(super) fn flush_page_pending(&mut self) {
         for node in std::mem::take(&mut self.page_pending) {
             match node {
                 Node::Glue(g) => {

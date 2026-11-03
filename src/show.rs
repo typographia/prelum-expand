@@ -171,6 +171,13 @@ impl<'a> Printer<'a> {
                     .push_str(&print::show_tokens(self.lexer, self.eqtb, &spanned));
                 self.out.push('}');
             }
+            // print_spec (tex.web:13520): the bytes the driver will read.
+            Node::Special(s) => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("special{");
+                self.out.push_str(&String::from_utf8_lossy(&s.text));
+                self.out.push('}');
+            }
             // A leader is a glue node that knows what to repeat
             // (tex.web:22070).
             Node::Leaders(l) => {

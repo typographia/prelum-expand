@@ -154,6 +154,9 @@ fn show(nodes: &[Node], depth: usize, out: &mut String) {
             Node::Mark(_) => {
                 let _ = writeln!(out, "{pad}mark");
             }
+            Node::Special(_) => {
+                let _ = writeln!(out, "{pad}special");
+            }
         }
     }
 }

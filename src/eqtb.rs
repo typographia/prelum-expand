@@ -135,6 +135,12 @@ pub enum Primitive {
     Xleaders,
     /// `\mark{...}` (tex.web:21245).
     Mark,
+    /// `\\vadjust{...}`: vertical material for the page, written
+    /// in a line (tex.web:21191).
+    Vadjust,
+    /// `\\special{...}`: a whatsit for the output driver
+    /// (tex.web:13500).
+    Special,
     // Alignments.
     Halign,
     /// `\setlanguage`: sets `\language` (tex.web:18257).
@@ -323,6 +329,8 @@ impl Primitive {
         Self::Cleaders,
         Self::Xleaders,
         Self::Mark,
+        Self::Vadjust,
+        Self::Special,
         Self::Halign,
         Self::Setlanguage,
         Self::Valign,
@@ -490,6 +498,8 @@ impl Primitive {
             Self::Cleaders => b"cleaders",
             Self::Xleaders => b"xleaders",
             Self::Mark => b"mark",
+            Self::Vadjust => b"vadjust",
+            Self::Special => b"special",
             Self::Halign => b"halign",
             Self::Setlanguage => b"setlanguage",
             Self::Valign => b"valign",

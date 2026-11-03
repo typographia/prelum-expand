@@ -188,6 +188,9 @@ enum BoxTarget {
     /// The box a `\leaders` repeats: it waits for the skip that says how
     /// much room it fills (tex.web:20915).
     Leader { kind: LeaderKind, spec: Target },
+    /// The material of a `\vadjust`: vertical material that joins the
+    /// list after the line it was written in (tex.web:21191).
+    Vadjust { spec: Target },
 }
 
 impl BoxTarget {
@@ -197,7 +200,8 @@ impl BoxTarget {
             | BoxTarget::Register { spec, .. }
             | BoxTarget::Ship { spec }
             | BoxTarget::Insert { spec, .. }
-            | BoxTarget::Leader { spec, .. } => spec,
+            | BoxTarget::Leader { spec, .. }
+            | BoxTarget::Vadjust { spec } => spec,
         }
     }
 
@@ -212,6 +216,7 @@ impl BoxTarget {
             BoxTarget::Ship { .. } => BoxTarget::Ship { spec },
             BoxTarget::Insert { class, .. } => BoxTarget::Insert { class, spec },
             BoxTarget::Leader { kind, .. } => BoxTarget::Leader { kind, spec },
+            BoxTarget::Vadjust { .. } => BoxTarget::Vadjust { spec },
         }
     }
 }
@@ -433,7 +438,7 @@ pub struct Interpreter {
     /// Insertions made inside a paragraph: they belong to the page, not to
     /// the line, so they wait here until the paragraph is broken
     /// (tex.web:21220, where hpack moves them out of the box).
-    pending_inserts: Vec<Node>,
+    pending_vertical: Vec<Node>,
     /// The insertion classes the current page has taken, and how full each
     /// one is (tex.web:19199).
     page_inserts: Vec<PageInsert>,
@@ -492,7 +497,7 @@ impl Interpreter {
             sink: None,
             immediate: false,
             shift: 0,
-            pending_inserts: Vec::new(),
+            pending_vertical: Vec::new(),
             pending_leader: None,
             pending_marks: Vec::new(),
             page_inserts: Vec::new(),
@@ -1048,6 +1053,8 @@ impl Interpreter {
             Primitive::Hrule => self.append_rule(false),
             Primitive::Vrule => self.append_rule(true),
             Primitive::Mark => self.do_mark(),
+            Primitive::Vadjust => self.do_vadjust(),
+            Primitive::Special => self.do_special(),
             Primitive::Leaders => self.leader_ship(LeaderKind::Normal),
             Primitive::Cleaders => self.leader_ship(LeaderKind::Centered),
             Primitive::Xleaders => self.leader_ship(LeaderKind::Expanded),
@@ -1392,7 +1399,7 @@ impl Interpreter {
                 if self.mode().is_horizontal() {
                     // The insertion belongs to the page, not to the line: it
                     // waits until the paragraph is broken.
-                    self.pending_inserts.push(ins);
+                    self.pending_vertical.push(ins);
                 } else {
                     self.push_node(ins);
                 }
@@ -1401,6 +1408,16 @@ impl Interpreter {
             // follows turns it into a leader node (tex.web:20902).
             BoxTarget::Leader { kind, .. } => {
                 self.pending_leader = Some((kind, node));
+            }
+            // The material of a \vadjust is spliced into the enclosing
+            // vertical list where the line ends (tex.web:21245); it is not
+            // an insertion, so it never reaches \box<n>.
+            BoxTarget::Vadjust { .. } => {
+                let list = match node {
+                    Node::VList(v) => v.list,
+                    other => vec![other],
+                };
+                self.pending_vertical.extend(list);
             }
             BoxTarget::Ship { .. } => {
                 self.apply_shift(&mut node);
@@ -1821,6 +1838,43 @@ impl Interpreter {
         });
     }
 
+    /// `\vadjust{...}` (tex.web:21191): vertical material written in a line.
+    /// The group is set in internal vertical mode like a `\vbox`, and what
+    /// it holds is spliced into the enclosing list when the line ends.
+    fn do_vadjust(&mut self) {
+        // Only a paragraph has a line to hang the material on: a restricted
+        // horizontal list is an \hbox, which is already a box (tex.web:21191).
+        if self.mode() != Mode::Horizontal {
+            let name = "vadjust";
+            if matches!(self.mode(), Mode::Vertical | Mode::InternalVertical) {
+                self.diag(DiagnosticKind::CantUseInVerticalMode { name });
+            } else {
+                self.diag(DiagnosticKind::CantUseInHorizontalMode { name });
+            }
+            return;
+        }
+        if !self.scan_left_brace() {
+            return;
+        }
+        self.push_level(Mode::InternalVertical, self.ex.lexer().line() as i32);
+        self.ex.begin_group();
+        self.groups.push(Group::Box {
+            target: BoxTarget::Vadjust {
+                spec: Target::Natural,
+            },
+            kind: BoxKind::Vbox,
+        });
+    }
+
+    /// `\special{...}` (tex.web:13500): a whatsit for whatever reads the
+    /// output.  The text is expanded now and rendered to the bytes the DVI
+    /// writer puts in an `xxx` opcode.
+    fn do_special(&mut self) {
+        let tokens = self.ex.scan_tokens(true);
+        let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens).into_bytes();
+        self.push_node(Node::special(text));
+    }
+
     /// `\mark{...}` (tex.web:21245): the text is scanned with expansion and
     /// travels with the page instead of being set.  In a paragraph it waits
     /// for `\par`, because a mark is not part of a line.
@@ -1967,11 +2021,26 @@ impl Interpreter {
         } else {
             self.break_paragraph();
         }
-        // The insertions the paragraph made join the enclosing list now, as
-        // hpack would have moved them out of the line (tex.web:21220), and
-        // the marks follow the lines they belong to (tex.web:21245).
-        for node in std::mem::take(&mut self.pending_inserts) {
-            self.push_node(node);
+        // What the paragraph queued joins the enclosing list now: the
+        // insertions, as hpack would have moved them out of the line
+        // (tex.web:21220), and the material of a \vadjust, spliced in where
+        // the line ends (tex.web:21245).
+        let mut spliced = false;
+        for node in std::mem::take(&mut self.pending_vertical) {
+            match node {
+                // A box in the spliced material takes interline glue like
+                // any other box on the list.
+                Node::HList(_) | Node::VList(_) | Node::Rule(_) => self.append_to_vlist(node),
+                other => {
+                    spliced = true;
+                    self.push_node(other);
+                }
+            }
+        }
+        // The material of a \vadjust is counted on the page at once, not
+        // when the next box shows where a break would fall (tex.web:19630).
+        if spliced {
+            self.flush_page_pending();
         }
         for node in std::mem::take(&mut self.pending_marks) {
             self.push_node(node);
