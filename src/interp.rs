@@ -1577,13 +1577,26 @@ impl Interpreter {
             }
             Meaning::Primitive(Primitive::Box) => self.insert_box(target, false),
             Meaning::Primitive(Primitive::Copy) => self.insert_box(target, true),
+            // A rule after \leaders is scanned where it stands, with no mode
+            // check: `\hbox{\leaders\hrule\hskip10pt}` is legal even though
+            // `\hrule` is not in restricted horizontal mode (tex.web:21039).
             Meaning::Primitive(Primitive::Hrule) => {
-                if let Some(node) = self.checked_rule(false) {
+                let node = if matches!(target, BoxTarget::Leader { .. }) {
+                    Some(self.scan_rule(false))
+                } else {
+                    self.checked_rule(false)
+                };
+                if let Some(node) = node {
                     self.box_end(target, node);
                 }
             }
             Meaning::Primitive(Primitive::Vrule) => {
-                if let Some(node) = self.checked_rule(true) {
+                let node = if matches!(target, BoxTarget::Leader { .. }) {
+                    Some(self.scan_rule(true))
+                } else {
+                    self.checked_rule(true)
+                };
+                if let Some(node) = node {
                     self.box_end(target, node);
                 }
             }

@@ -32,6 +32,33 @@ fn rule_success_a_leader_is_a_glue_node() {
 }
 
 #[test]
+fn rule_success_the_pattern_sizes_the_box() {
+    // \hbox{\leaders\hrule\hskip10pt}: the rule is 0.4pt high, so the box
+    // is too, though the glue it fills is 10pt wide.  In a \vbox the
+    // pattern's width is what the box is wide.
+    let line = shown(r"\setbox0=\hbox{\leaders\hrule\hskip10pt}\showbox0");
+    assert!(line.contains("\\hbox(0.4+0.0)x10.0"), "{line}");
+    let line = shown(r"\setbox0=\vbox{\leaders\hbox to 4pt{}\vskip 10pt}\showbox0");
+    assert!(line.contains("\\vbox(10.0+0.0)x4.0"), "{line}");
+}
+
+#[test]
+fn rule_success_a_pattern_rule_needs_no_mode_check() {
+    // Inside an \hbox the mode is restricted horizontal, where \hrule is
+    // illegal; after \leaders it is scanned where it stands, as pdftex does.
+    let it = run(r"\showboxdepth=3 \showboxbreadth=9
+          \setbox0=\hbox{\leaders\hrule width 5pt height 2pt depth 1pt\hskip 10pt}\showbox0");
+    assert!(
+        !it.diagnostics()
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::CantUseInHorizontalMode { name: "hrule" }),
+        "{:?}",
+        it.diagnostics()
+    );
+    assert!(it.transcript().contains("\\hbox(2.0+1.0)x10.0"));
+}
+
+#[test]
 fn rule_success_a_cleaders_is_marked_as_one() {
     let line = shown(r"\setbox0=\hbox{\cleaders\hbox to 4pt{}\hskip 12pt}\showbox0");
     assert!(line.contains("\\cleaders 12.0"), "{line}");
