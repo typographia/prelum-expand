@@ -701,7 +701,9 @@ fn trip_dumps_at_line_92() {
     // its \message.
     let transcript = it.transcript();
     assert!(transcript.starts_with(
-        "\n> \\errorstopmode=\\errorstopmode.\n> \\trip .\n> 0.0pt.\n> 16383.99998pt.\n\
+        // Line 27 loads the same file at the same size, so the record is
+        // reused and renamed: the current font now prints as \rip.
+        "\n> \\errorstopmode=\\errorstopmode.\n> \\rip .\n> 0.0pt.\n> 16383.99998pt.\n\
          \\one \\csname on line 60"
     ));
     // Line 78's \showlists prints the nest the alignment left behind, and

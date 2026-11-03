@@ -3067,6 +3067,19 @@ impl Interpreter {
                 design
             }
         };
+        // @<If this font has already been loaded@> (tex.web:23408): a record
+        // is identified by its file and the size it is used at, so a second
+        // \font with the same name and size reuses the first one.  The
+        // identifier is still replaced, because common_ending runs on both
+        // paths (tex.web:23372) -- which is why \font\rip=trip makes the
+        // record that \trip made answer to \rip.
+        if let Some(existing) = self.ex.eqtb().font_loaded(&name, at) {
+            self.ex.eqtb_mut().font_mut(existing).id = Some(target);
+            self.ex
+                .eqtb_mut()
+                .set(target, Meaning::Font(existing), global);
+            return;
+        }
         let metrics = if at == design { tfm } else { tfm.at(at) };
         let font = Font {
             id: Some(target),

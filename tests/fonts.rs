@@ -162,6 +162,57 @@ fn rule_failure_a_failed_load_leaves_the_null_font_1() {
     ));
 }
 
+// ----------------------------------------------------------------
+// reusing a record
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_font_already_loaded_is_reused() {
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\font\\b=cmr10 \\b \\showthe\\font") else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    // The null font and one record for cmr10, not two.
+    assert_eq!(it.expander().eqtb().font_count(), 2);
+    // common_ending still runs, so the shared record answers to \b now.
+    // (TeX prints a space after a control word here, as `\showthe\font`
+    // does: `> \b .`.)
+    assert_eq!(it.transcript(), "> \\b .\n");
+}
+
+#[test]
+fn rule_failure_a_font_already_loaded_is_reused_1() {
+    // A second size is not a reuse.
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\font\\b=cmr10 at 12pt") else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    assert_eq!(it.expander().eqtb().font_count(), 3);
+}
+
+#[test]
+fn rule_success_a_font_at_another_size_is_a_second_record() {
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\font\\b=cmr10 at 12pt") else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    assert_eq!(font(&it, 1).size, 10 * 65_536);
+    assert_eq!(font(&it, 2).size, 12 * 65_536);
+    // Two records, so two sets of parameters: the space of cmr10 at 12pt is
+    // larger than at 10pt.
+    assert_ne!(font(&it, 1).params[1], font(&it, 2).params[1]);
+}
+
+#[test]
+fn rule_failure_a_font_at_another_size_is_a_second_record_1() {
+    // The same size finds the first record instead of making another.
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\font\\b=cmr10") else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    assert_eq!(it.expander().eqtb().font_count(), 2);
+}
+
 #[test]
 fn rule_success_font_is_local_to_its_group() {
     let Some(it) = run_with_cmr10("{\\font\\a=cmr10}\\show\\a") else {

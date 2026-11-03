@@ -106,7 +106,11 @@ fn rule_failure_the_current_font_is_a_font_where_a_font_is_expected_1() {
 
 #[test]
 fn rule_success_a_group_restores_the_current_font() {
-    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\font\\b=cmr10 \\a{\\b}\\showthe\\font") else {
+    // Two sizes, because two identifiers for one file at one size share a
+    // record and the second one renames it: \\a would then print as \\b.
+    let Some(it) =
+        run_with_cmr10("\\font\\a=cmr10 \\font\\b=cmr10 at 12pt \\a{\\b}\\showthe\\font")
+    else {
         eprintln!("skipping: refs/ is not checked out");
         return;
     };

@@ -116,7 +116,11 @@ fn rule_failure_math_font_assigns_a_font_to_a_family_1() {
 #[test]
 fn rule_success_the_sizes_are_separate_tables() {
     let Some(mut it) =
-        run_with_cmr10("\\font\\a=cmr10 \\font\\b=cmr10 \\scriptfont2=\\a \\textfont2=\\b")
+        // A different size, because two identifiers for one file at one size
+        // share a record.
+        run_with_cmr10(
+            "\\font\\a=cmr10 \\font\\b=cmr10 at 12pt \\scriptfont2=\\a \\textfont2=\\b",
+        )
     else {
         eprintln!("skipping: refs/ is not checked out");
         return;

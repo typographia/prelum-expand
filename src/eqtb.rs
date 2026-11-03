@@ -2054,6 +2054,19 @@ impl Eqtb {
         self.fonts.len()
     }
 
+    /// The font loaded from `name` at `size`, if there is one.
+    ///
+    /// The comparison is on the file name and the size, never on the
+    /// identifier: `\font\rip=trip` after `\font\trip=trip` finds the
+    /// first record and renames it (tex.web:23408).
+    #[must_use]
+    pub fn font_loaded(&self, name: &[u8], size: i32) -> Option<u16> {
+        self.fonts
+            .iter()
+            .position(|font| font.size == size && &*font.name == name)
+            .and_then(|i| u16::try_from(i).ok())
+    }
+
     /// Add a font and return its number.
     pub fn add_font(&mut self, font: Font) -> u16 {
         let id = u16::try_from(self.fonts.len()).expect("font table overflow");
