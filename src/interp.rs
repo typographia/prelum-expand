@@ -962,8 +962,8 @@ impl Interpreter {
             Primitive::Showthe => self.do_showthe(),
             Primitive::Uppercase => self.ex.shift_case(true),
             Primitive::Lowercase => self.ex.shift_case(false),
-            // The page quantities are reads here; assigning one is page
-            // builder state, so using one as a command stops the run.
+            // The eight page quantities are read-only in \the but writable as
+            // commands (alter_page_so_far, tex.web:23249).
             Primitive::Pagegoal
             | Primitive::Pagetotal
             | Primitive::Pagestretch
@@ -971,7 +971,7 @@ impl Interpreter {
             | Primitive::Pagefillstretch
             | Primitive::Pagefilllstretch
             | Primitive::Pageshrink
-            | Primitive::Pagedepth => return false,
+            | Primitive::Pagedepth => self.do_page_dimen(p),
             // Lists and boxes.
             Primitive::Hbox => {
                 self.make_box(
@@ -2503,6 +2503,18 @@ impl Interpreter {
         let v = self.ex.scan_int();
         let global = self.ex.take_global();
         self.ex.eqtb_mut().set_int_par(p, v, global);
+    }
+
+    /// Assign one of the eight page quantities: alter_page_so_far
+    /// (tex.web:23249).  The store goes straight into page_so_far, so a group
+    /// does not undo it and \global has nothing to do; the prefix still has to
+    /// be consumed.
+    fn do_page_dimen(&mut self, p: Primitive) {
+        let which = p.page_dimen().expect("the arm checked");
+        self.maybe_equals();
+        let v = self.ex.scan_dimen();
+        self.ex.take_global();
+        self.ex.eqtb_mut().page_mut().set(which, v);
     }
 
     /// Assign one dimension parameter.

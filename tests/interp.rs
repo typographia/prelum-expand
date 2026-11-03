@@ -43,7 +43,7 @@ fn last_non_space(it: &Interpreter) -> Option<&Token> {
 #[test]
 fn enum_comparable_stop_reason() {
     assert_eq!(Stop::EndOfInput, Stop::EndOfInput);
-    let it = run("\\pagetotal");
+    let it = run("\\vcenter");
     let stop = it.stop().expect("the run stops");
     assert_ne!(stop, Stop::EndOfInput);
     assert_eq!(stop, it.stop().expect("and stays stopped"));
@@ -500,14 +500,14 @@ fn rule_failure_else_selects_the_other_branch_1() {
 
 #[test]
 fn rule_success_an_unimplemented_primitive_stops_the_run() {
-    // A page quantity used as a command is not implemented as one: the run
-    // stops rather than guessing what it would do.
-    let it = run("\\pagetotal");
+    // A command the engine has no case for stops the run rather than
+    // guessing what it would do.
+    let it = run("\\vcenter");
     match it.stop() {
         Some(Stop::Unsupported(cs)) => {
-            assert_eq!(it.expander().lexer().interner().name(cs), b"pagetotal");
+            assert_eq!(it.expander().lexer().interner().name(cs), b"vcenter");
         }
-        other => panic!("expected a stop at \\pagetotal, got {other:?}"),
+        other => panic!("expected a stop at \\vcenter, got {other:?}"),
     }
 }
 

@@ -1546,6 +1546,22 @@ impl PageSoFar {
             _ => self.depth,
         }
     }
+
+    /// Store one of the eight quantities, by the same index (alter_page_so_far,
+    /// tex.web:23249).  The store is unconditional: page_so_far is not a
+    /// parameter, so a group does not restore it and \global changes nothing.
+    pub fn set(&mut self, which: usize, value: i32) {
+        match which {
+            0 => self.goal = value,
+            1 => self.total = value,
+            2 => self.stretch[0] = value,
+            3 => self.stretch[1] = value,
+            4 => self.stretch[2] = value,
+            5 => self.stretch[3] = value,
+            6 => self.shrink = value,
+            _ => self.depth = value,
+        }
+    }
 }
 
 pub struct Eqtb {

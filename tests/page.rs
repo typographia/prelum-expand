@@ -164,6 +164,39 @@ fn rule_success_a_page_fires_at_an_eject_penalty() {
 }
 
 // ----------------------------------------------------------------
+// rule-success.APenaltyOfInfinityInhibitsTheBreak
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_penalty_of_infinity_inhibits_the_break() {
+    // The same overfull page as the rule above.  A penalty of at least
+    // inf_penalty is not a breakpoint at all, so the page does not fire and
+    // \pagetotal keeps growing; pdftex prints 16.0pt here.
+    let it = run(&page(
+        r"\vsize=10pt
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0
+          \setbox1=\hbox{\vrule height 6pt width 1pt}\box1
+          \penalty 99999999 \showthe\pagetotal",
+    ));
+    assert!(it.pages().is_empty());
+    assert_eq!(it.transcript(), "> 16.0pt.\n");
+}
+
+#[test]
+fn rule_failure_a_penalty_of_infinity_inhibits_the_break_1() {
+    // One below the limit is an ordinary breakpoint, so the page fires and
+    // \pagetotal starts again from the box the break left behind.
+    let it = run(&page(
+        r"\vsize=10pt
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0
+          \setbox1=\hbox{\vrule height 6pt width 1pt}\box1
+          \penalty 9999 \showthe\pagetotal",
+    ));
+    assert_eq!(it.pages().len(), 1);
+    assert_eq!(it.transcript(), "> 10.0pt.\n");
+}
+
+// ----------------------------------------------------------------
 // rule-success.AnOverfullPageFiresUp
 // ----------------------------------------------------------------
 

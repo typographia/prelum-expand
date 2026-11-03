@@ -90,11 +90,16 @@ impl Interpreter {
                 self.page_pending.push(node.clone());
                 self.levels[0].list.push(node);
             }
-            // A penalty is a breakpoint and has no size.
+            // A penalty is a breakpoint and has no size.  A penalty of at
+            // least inf_penalty inhibits the break entirely: the node stays in
+            // the list, but it is never costed and never fires the page
+            // (tex.web:19552).
             Node::Penalty(value) => {
                 let at = self.levels[0].list.len();
                 self.levels[0].list.push(node);
-                self.break_at(at, value);
+                if value < INF_PENALTY {
+                    self.break_at(at, value);
+                }
             }
             Node::HList(_) | Node::VList(_) | Node::Rule(_) => {
                 self.start_page(&node);
