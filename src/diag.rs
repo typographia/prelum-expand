@@ -117,6 +117,10 @@ pub enum DiagnosticKind {
     /// "You can't dump inside a group": `\\dump` with the save stack
     /// non-empty (tex.web:23821).
     CantDumpInGroup,
+    /// "Improper discretionary list": a discretionary sublist held something
+    /// that is not a box, rule, kern, character or ligature, so TeX deleted
+    /// the list from that node on (tex.web:21465).
+    ImproperDiscretionaryList,
     /// "Output loop---N consecutive dead cycles": the output routine ran and
     /// shipped nothing, too many times in a row (tex.web:1014).
     OutputLoop {
@@ -257,6 +261,7 @@ impl std::fmt::Display for DiagnosticKind {
                 write!(f, "You can't use `\\{name}' in horizontal mode")
             }
             Self::BoxExpected => write!(f, "A <box> was supposed to be here"),
+            Self::ImproperDiscretionaryList => write!(f, "Improper discretionary list"),
             Self::IncompatibleList => write!(f, "Incompatible list can't be unboxed"),
             Self::CantDumpInGroup => write!(f, "You can't dump inside a group"),
             Self::OutputLoop { cycles } => {

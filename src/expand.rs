@@ -1727,6 +1727,7 @@ impl Expander {
                     | Primitive::Ht
                     | Primitive::Dp
                     | Primitive::Inputlineno
+                    | Primitive::Lastkern
                     | Primitive::Pagegoal
                     | Primitive::Pagetotal
                     | Primitive::Pagestretch
@@ -1958,6 +1959,17 @@ impl Expander {
             // `last_item` (`tex.web:8431`): `\inputlineno` is the line the
             // innermost file has read, so it is 1 on the first line.
             Primitive::Inputlineno => Value::Int(self.lexer.line() as i32),
+            // `\lastkern` is a `last_item` with dimen_val: the width of the
+            // kern node at the tail, or zero when the tail is something else
+            // (tex.web:8543).
+            Primitive::Lastkern => {
+                let v = self.eqtb.last_kern();
+                if level == Level::Int {
+                    Value::Int(v)
+                } else {
+                    Value::Dimen(v)
+                }
+            }
             // `@<Fetch a font integer@>` (`tex.web:8575`).
             Primitive::Hyphenchar => {
                 let f = self.scan_font_ident();

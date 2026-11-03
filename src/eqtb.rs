@@ -138,6 +138,13 @@ pub enum Primitive {
     /// `\\vadjust{...}`: vertical material for the page, written
     /// in a line (tex.web:21191).
     Vadjust,
+    /// `\\discretionary{pre}{post}{no}`: where a line may break
+    /// (tex.web:21388).
+    Discretionary,
+    /// `\\unkern`: the tail kern is removed (remove_item, tex.web:21256).
+    Unkern,
+    /// `\\lastkern`: the width of the tail kern (tex.web:8431).
+    Lastkern,
     /// `\\special{...}`: a whatsit for the output driver
     /// (tex.web:13500).
     Special,
@@ -330,6 +337,9 @@ impl Primitive {
         Self::Xleaders,
         Self::Mark,
         Self::Vadjust,
+        Self::Discretionary,
+        Self::Unkern,
+        Self::Lastkern,
         Self::Special,
         Self::Halign,
         Self::Setlanguage,
@@ -499,6 +509,9 @@ impl Primitive {
             Self::Xleaders => b"xleaders",
             Self::Mark => b"mark",
             Self::Vadjust => b"vadjust",
+            Self::Discretionary => b"discretionary",
+            Self::Unkern => b"unkern",
+            Self::Lastkern => b"lastkern",
             Self::Special => b"special",
             Self::Halign => b"halign",
             Self::Setlanguage => b"setlanguage",
@@ -1591,6 +1604,12 @@ pub struct Eqtb {
     boxes: Vec<Option<Node>>,
     /// The page builder's running totals.
     page: PageSoFar,
+    /// `last_kern` (tex.web:19235): the width of the kern node that was
+    /// appended last, or zero.  The interpreter keeps it up to date as nodes
+    /// join the current list, which is what `\lastkern` reads
+    /// (tex.web:8543).  It is not part of the format: `\dump` needs an empty
+    /// list, so there is never a kern to remember.
+    last_kern: i32,
 }
 
 /// The initial code tables (`tex.web:4838`): every character maps to itself,
@@ -1656,6 +1675,7 @@ impl Eqtb {
             dimen_pars,
             glue_pars,
             toks_pars: vec![Vec::new(); TOKS_PARS],
+            last_kern: 0,
             codes: initial_codes(),
             // 256 token registers, all undefined: an undefined list and an
             // empty one read the same, which is why one Vec is enough.
@@ -1895,6 +1915,16 @@ impl Eqtb {
     /// The page builder's running totals, for a contribution to update.
     pub fn page_mut(&mut self) -> &mut PageSoFar {
         &mut self.page
+    }
+
+    /// The width of the kern node appended last (`\lastkern`).
+    pub fn last_kern(&self) -> i32 {
+        self.last_kern
+    }
+
+    /// Remember the tail kern, or forget it when something else is appended.
+    pub fn set_last_kern(&mut self, value: i32) {
+        self.last_kern = value;
     }
 
     /// Assign a glue parameter.

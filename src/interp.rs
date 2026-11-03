@@ -152,6 +152,21 @@ fn norm_min(h: i32) -> u8 {
     h.clamp(1, 63) as u8
 }
 
+/// Whether a node may stand in a discretionary list (tex.web:21465): boxes,
+/// rules, kerns, characters and ligatures, and nothing else.  Glue and
+/// penalties are refused.
+fn discretionary_item(node: &Node) -> bool {
+    matches!(
+        node,
+        Node::HList(_)
+            | Node::VList(_)
+            | Node::Rule(_)
+            | Node::Glyph(_)
+            | Node::Ligature(_)
+            | Node::Kern(_)
+    )
+}
+
 fn order_of(o: u8) -> Order {
     match o {
         0 => Order::Normal,
@@ -267,6 +282,14 @@ enum Group {
     Box { target: BoxTarget, kind: BoxKind },
     /// The material `\noalign` contributes between two rows (tex.web:15514).
     AlignNoAlign,
+    /// One of the three lists of a `\discretionary` (disc_group,
+    /// tex.web:21388).  `which` says which one this group is building; the
+    /// two already finished lists wait here until the third closes.
+    Disc {
+        which: u8,
+        pre: Vec<Node>,
+        post: Vec<Node>,
+    },
     /// The body of `\halign` or `\valign` (tex.web:15345).
     Align,
 }
@@ -1075,6 +1098,11 @@ impl Interpreter {
             Primitive::Vrule => self.append_rule(true),
             Primitive::Mark => self.do_mark(),
             Primitive::Vadjust => self.do_vadjust(),
+            Primitive::Discretionary => self.do_discretionary(),
+            Primitive::Unkern => self.do_unkern(),
+            Primitive::Lastkern => {
+                self.diag(DiagnosticKind::CantUseInVerticalMode { name: "lastkern" });
+            }
             Primitive::Special => self.do_special(),
             Primitive::Leaders => self.leader_ship(LeaderKind::Normal),
             Primitive::Cleaders => self.leader_ship(LeaderKind::Centered),
@@ -1195,6 +1223,54 @@ impl Interpreter {
             None => self.diag(DiagnosticKind::ExtraBrace),
             Some(Group::Plain) => self.close_group(),
             Some(Group::Align) => self.close_group(),
+            Some(Group::Disc {
+                which,
+                mut pre,
+                mut post,
+            }) => {
+                // Only boxes, rules, kerns, characters and ligatures may stand
+                // in a discretionary list; TeX deletes the list from the
+                // first offender on (tex.web:21465).
+                let level = self
+                    .pop_level()
+                    .expect("a discretionary level is always pushed");
+                let mut list = level.list;
+                if let Some(at) = list.iter().position(|n| !discretionary_item(n)) {
+                    self.diag(DiagnosticKind::ImproperDiscretionaryList);
+                    list.truncate(at);
+                }
+                self.close_group();
+                match which {
+                    0 => pre = list,
+                    1 => post = list,
+                    // The third list is what stands in place of the break when
+                    // no break is taken, so the node can be appended now
+                    // (tex.web:21442).  TeX splices that list into the outer
+                    // list after the discretionary, so the tail — and what
+                    // `\lastkern` reads — is its last node.
+                    _ => {
+                        let kern = match list.last() {
+                            Some(Node::Kern(w)) => *w,
+                            _ => 0,
+                        };
+                        self.push_node(Node::disc(pre, post, list));
+                        self.ex.eqtb_mut().set_last_kern(kern);
+                        return;
+                    }
+                }
+                // The closing brace of one list is the opening brace of the
+                // next (tex.web:21430).
+                if !self.scan_left_brace() {
+                    return;
+                }
+                self.push_level(Mode::RestrictedHorizontal, self.ex.lexer().line() as i32);
+                self.ex.begin_group();
+                self.groups.push(Group::Disc {
+                    which: which + 1,
+                    pre,
+                    post,
+                });
+            }
             Some(Group::AlignNoAlign) => {
                 let level = self
                     .levels
@@ -1382,6 +1458,13 @@ impl Interpreter {
     }
 
     fn push_node(&mut self, node: Node) {
+        // `\lastkern` reads the tail, so it is kept here, where every node
+        // joins its list (tex.web:19235).
+        let kern = match &node {
+            Node::Kern(w) => *w,
+            _ => 0,
+        };
+        self.ex.eqtb_mut().set_last_kern(kern);
         // The outermost vertical list is the page, so what is appended to it
         // is also a contribution the page builder measures (tex.web:19460).
         if self.levels.len() == 1 {
@@ -1924,6 +2007,52 @@ impl Interpreter {
             },
             kind: BoxKind::Vbox,
         });
+    }
+
+    /// `\discretionary{pre}{post}{no}` (tex.web:21388): a place a line may
+    /// break, with what goes before the break, what goes after it, and what
+    /// stands in its place when no break is taken.
+    ///
+    /// The three groups are set in restricted horizontal mode, one at a time;
+    /// the closing brace of one is the opening brace of the next, and the
+    /// third appends the node (build_discretionary, tex.web:21412).
+    fn do_discretionary(&mut self) {
+        // A discretionary is horizontal material, so in vertical mode it
+        // starts a paragraph first, as a character does.
+        if !self.mode().is_horizontal() {
+            self.new_graf(true);
+        }
+        if !self.scan_left_brace() {
+            return;
+        }
+        self.push_level(Mode::RestrictedHorizontal, self.ex.lexer().line() as i32);
+        self.ex.begin_group();
+        self.groups.push(Group::Disc {
+            which: 0,
+            pre: Vec::new(),
+            post: Vec::new(),
+        });
+    }
+
+    /// `\unkern` (remove_item, tex.web:21256): the tail node goes if it is a
+    /// kern.  TeX also refuses when the tail is one of the nodes a
+    /// discretionary put after itself; here those nodes are inside the
+    /// discretionary, so the discretionary itself is the tail and is not a
+    /// kern.
+    fn do_unkern(&mut self) {
+        let Some(level) = self.levels.last_mut() else {
+            return;
+        };
+        if !matches!(level.list.last(), Some(Node::Kern(_))) {
+            return;
+        }
+        level.list.pop();
+        // `\lastkern` describes whatever the tail is now.
+        let width = match level.list.last() {
+            Some(Node::Kern(w)) => *w,
+            _ => 0,
+        };
+        self.ex.eqtb_mut().set_last_kern(width);
     }
 
     /// `\special{...}` (tex.web:13500): a whatsit for whatever reads the
