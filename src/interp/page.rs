@@ -607,9 +607,16 @@ impl Interpreter {
             Some(Node::Penalty(p)) => *p,
             _ => INF_PENALTY,
         };
+        let total = self.levels[0].list.len();
         let mut rest: VecDeque<Node> = self.levels[0].list.split_off(cut).into();
-        // The break node heads the remainder, and a penalty there cannot fire
-        // the next page again (tex.web:19740).
+        // The node that fired the page may be the one that was just
+        // contributed: it is not linked in yet, so it belongs to neither the
+        // page nor the remainder (tex.web:19734).
+        if cut + 1 == total {
+            rest.pop_front();
+        }
+        // Otherwise the break node heads the remainder, and a penalty there
+        // cannot fire the next page again (tex.web:19740).
         if let Some(Node::Penalty(p)) = rest.front_mut() {
             *p = INF_PENALTY;
         }

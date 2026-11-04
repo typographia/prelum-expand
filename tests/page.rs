@@ -318,6 +318,27 @@ fn rule_success_the_remainder_starts_the_next_page() {
 }
 
 // ----------------------------------------------------------------
+// rule-success.TheFiringNodeIsNotHeldOver
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_the_firing_node_is_not_held_over() {
+    // The \penalty-10000 is the break the page fires at, and it was not
+    // linked into the page yet, so it belongs to neither the page nor the
+    // remainder: \end finds nothing left to eject and ships one page
+    // (tex.web:19734).
+    let it = run(&page(
+        r"\mark{alpha}\setbox0=\hbox{\vrule height 6pt width 1pt}\box0
+          \mark{beta}\penalty-10000\end",
+    ));
+    assert_eq!(it.pages().len(), 1);
+    assert_eq!(
+        kinds(&page_box(&it, 0).list),
+        ["mark", "glue", "hbox", "mark"]
+    );
+}
+
+// ----------------------------------------------------------------
 // rule-success.AFiredPageGoesToBox255
 // ----------------------------------------------------------------
 
