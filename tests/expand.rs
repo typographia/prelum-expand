@@ -695,3 +695,26 @@ fn rule_failure_expanded_expands_its_text_1() {
     let r = run("\\def\\a{AAA}\\edef\\x{\\expanded{\\noexpand\\a}}\\x");
     assert_eq!(&r.out[..3], ["A", "A", "A"]);
 }
+
+// ----------------------------------------------------------------
+// rule.ASelfExpandingMacroStops
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_self_expanding_macro_stops() {
+    // \def\a{\a} would expand for ever.  The budget ends the scan and the
+    // diagnostic says why; the tokens the scan would have produced are not
+    // handed back.
+    let r = run(r"\def\a{\a}\a");
+    assert_eq!(r.diags, [DiagnosticKind::ExpansionLimit]);
+    assert!(r.out.is_empty(), "{:?}", r.out);
+}
+
+#[test]
+fn rule_failure_a_self_expanding_macro_stops_1() {
+    // A macro that ends does not touch the budget: its body is read and the
+    // run goes on.
+    let r = run(r"\def\a{x}\a");
+    assert!(r.diags.is_empty(), "{:?}", r.diags);
+    assert_eq!(r.out, ["x"]);
+}

@@ -1010,21 +1010,46 @@ fn expandafter_expands_its_second_token_once() {
 #[test]
 fn rule_success_a_conditional_keeps_its_place() {
     // \ifnum expands its operands, and \a begins a conditional that is still
-    // open when the scan ends.  The comparison is true, so the branch runs,
-    // and the \fi closes \ifnum because the \iftrue went with it.
+    // open when the scan ends.  The comparison is true, so the branch runs;
+    // the \else met next belongs to the inner \iftrue, so the \fi closes
+    // that one and \ifnum is left open.  pdftex 1.40.28 prints "y" and
+    // "(\end occurred when \ifnum on line 2 was incomplete)".
     let it = run(r"\def\a{\iftrue}\ifnum\a1=1 y\else n\fi ");
     assert_eq!(text(&it).trim(), "y");
-    assert_eq!(it.conditional_depth(), 0);
+    assert_eq!(it.conditional_depth(), 1);
     assert!(it.diagnostics().is_empty());
 }
 
 #[test]
 fn rule_failure_a_conditional_keeps_its_place_1() {
-    // A false comparison: the \else that is honoured must be the one that
-    // belongs to \ifnum, and the conditional after it must still work.
+    // A false comparison: the skip looks for the \fi of \ifnum, so the
+    // \else branch is not taken and the \iftrue ... \fi after it is skipped
+    // whole.  pdftex 1.40.28 stops with "Incomplete \ifnum; all text was
+    // ignored after line 2", the same place the skip runs out of input.
     let it = run(r"\def\a{\iftrue}\ifnum\a1=2 y\else n\fi \iftrue t\fi ");
-    // The space after \fi is swallowed with the control word, as always.
-    assert_eq!(text(&it).trim(), "nt");
-    assert_eq!(it.conditional_depth(), 0);
-    assert!(it.diagnostics().is_empty());
+    assert_eq!(text(&it).trim(), "");
+    assert!(it
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == DiagnosticKind::UnbalancedConditional));
+}
+
+#[test]
+fn nested_conditionals_in_an_operand_scan_stay_balanced() {
+    // The shape of expl3's \__cs_generate_variant_loop_base:N: the second
+    // operand of \if expands to nine nested conditionals, each with its own
+    // \else: and \fi:.  A \fi met while skipping belongs to the innermost
+    // conditional, not to the one being skipped, so the skip has to pop one
+    // entry per \fi.  pdftex 1.40.28 prints "Tnn Fvn FNn Fxn Tnn DONE" and
+    // reports no error.
+    let it = run(concat!(
+        r"\def\scan_stop:{\relax}",
+        r"\def\base#1{\if c#1N\else\if o#1n\else\if V#1n\else\if v#1n\else",
+        r"\if f#1n\else\if e#1n\else\if x#1n\else\if n#1n\else\if N#1N\else",
+        r"\scan_stop:\fi\fi\fi\fi\fi\fi\fi\fi\fi}",
+        r"\def\t#1#2{\if#1\base{#2}\message{T#1#2}\else\message{F#1#2}\fi}",
+        r"\t nn\t vn\t Nn\t xn\t nn\message{DONE}",
+    ));
+    assert_eq!(it.transcript(), "Tnn Fvn FNn Fxn Tnn DONE");
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
 }

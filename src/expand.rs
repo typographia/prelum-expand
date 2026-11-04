@@ -134,6 +134,9 @@ pub struct Expander {
     /// limit — it runs until memory is exhausted — but a self-reproducing macro
     /// must not hang the process.
     budget: u32,
+    /// Set when the budget ran out: the run is over, the way TeX's
+    /// overflow ends it (tex.web:1183).
+    limit_hit: bool,
     /// The conditionals that are open, innermost last.
     cond: Vec<Cond>,
     /// The tokens saved by `\aftergroup`, and where each open group's run
@@ -223,6 +226,7 @@ impl Expander {
             int_ended_on_space: false,
             radix: 10,
             budget: EXPANSION_BUDGET,
+            limit_hit: false,
             cond: Vec::new(),
             after_tokens: Vec::new(),
             after_marks: Vec::new(),
@@ -305,6 +309,7 @@ impl Expander {
     /// The next token after expansion: macro calls are performed, `\csname` is
     /// resolved, and the first token that cannot expand is returned.
     pub fn next_expanded(&mut self) -> Option<Token> {
+        self.budget = EXPANSION_BUDGET;
         loop {
             let (token, _, frozen) = self.next_raw()?;
             if frozen {
@@ -323,10 +328,20 @@ impl Expander {
                     kind: DiagnosticKind::ExpansionLimit,
                     span,
                 });
+                self.limit_hit = true;
                 return None;
             }
             self.budget -= 1;
         }
+    }
+
+    /// Whether the last scan stopped because the expansion budget ran out.
+    /// The interpreter ends the run on it: TeX's overflow is fatal
+    /// (tex.web:1183), and a scan that gave up half way has no tokens to
+    /// hand back.
+    #[must_use]
+    pub fn hit_expansion_limit(&self) -> bool {
+        self.limit_hit
     }
 
     /// An active character is a control sequence with a character's name.  TeX
@@ -2320,11 +2335,11 @@ impl Expander {
 
     /// Record the value of the condition at `at`.
     ///
-    /// A conditional left open above `at` by the operand scan is dropped:
-    /// the stack has to stay well nested, or every later `\else` and `\fi`
-    /// lands on the wrong entry.  TeX cannot match those up either — its
-    /// `change_if_limit` walks down to `save_cond_ptr` and gives up on the
-    /// ones above (tex.web:9699) — and it reports the input as an error.
+    /// A conditional the operand scan left open above `at` stays on the
+    /// stack: TeX keeps it too, and `skip_branch` pops one entry per `\fi`
+    /// met until the skip is back at this level (tex.web:9731).  Writing to
+    /// `at` rather than to the top is what `change_if_limit` does with
+    /// `save_cond_ptr` (tex.web:9699).
     fn condition(&mut self, at: usize, taken: bool) {
         let taken = taken != std::mem::take(&mut self.unless_next);
         // The entry can be gone: the guard in `insert_relax` drops a
@@ -2333,7 +2348,10 @@ impl Expander {
         if at >= self.cond.len() {
             return;
         }
-        self.cond.truncate(at + 1);
+        // A conditional the operand scan left open above `at` stays: its own
+        // `\fi` closes it, and `skip_branch` pops one per `\fi` until it is
+        // back at this level (tex.web:9731).  TeX keeps the same entries --
+        // `save_cond_ptr` is the address, not a truncated stack.
         self.cond[at] = if taken { Cond::True } else { Cond::Skipping };
         if !taken {
             self.skip_branch(at);
@@ -2350,26 +2368,34 @@ impl Expander {
     /// `\if:w #4 \__cs_generate_variant_loop_base:N #2 \else:` works with
     /// the nine `\fi:` the second operand leaves behind.
     fn skip_branch(&mut self, at: usize) {
-        let mut depth = 1;
-        while let Some((token, _)) = self.next_spanned() {
-            if let Token::Cs(cs) = token {
-                if self.is(cs, Primitive::Fi) {
-                    depth -= 1;
-                    if depth == 0 {
-                        self.cond.truncate(at);
-                        return;
-                    }
-                } else if self.is(cs, Primitive::Else) && depth == 1 {
-                    self.cond.truncate(at + 1);
+        loop {
+            let Some(delim) = self.pass_text() else {
+                self.cond.truncate(at);
+                self.diag(DiagnosticKind::UnbalancedConditional);
+                return;
+            };
+            // An entry above `at` belongs to a conditional the operand scan
+            // left open: the `\fi` met now closes that one and the skip goes
+            // on (tex.web:9731).
+            if self.cond.len() > at + 1 {
+                if delim == Delim::Fi {
+                    self.cond.pop();
+                }
+                continue;
+            }
+            match delim {
+                Delim::Else => {
                     self.cond[at] = Cond::True;
                     return;
-                } else if self.is_if(cs) {
-                    depth += 1;
                 }
+                Delim::Fi => {
+                    self.cond.pop();
+                    return;
+                }
+                // TeX prints "Extra \or" and keeps looking (tex.web:9737).
+                Delim::Or => self.diag(DiagnosticKind::UnbalancedConditional),
             }
         }
-        self.cond.truncate(at);
-        self.diag(DiagnosticKind::UnbalancedConditional);
     }
 
     fn do_else(&mut self, token: Token, span: SourceSpan) {
@@ -2425,22 +2451,29 @@ impl Expander {
         self.push_back_all(vec![(Token::Cs(self.relax), span), (token, span)]);
     }
 
+    /// Skip the branch that just ended, to its `\fi` (`@<Terminate the
+    /// current conditional and skip to \.{\fi}@>`, tex.web:9901):
+    /// `pass_text` until a `\fi`, then pop one entry.
+    ///
+    /// One entry, not necessarily the conditional this `\else` belongs to.
+    /// A conditional the operand scan left open sits above it, and the first
+    /// `\fi` met closes that one; the next `\fi` closes the next, and the
+    /// last closes this conditional.  Popping the wrong one here made
+    /// `\if n\base{n}...` run its `\else` branch as well.
     fn skip_to_fi(&mut self) {
-        let mut depth = 1;
-        while let Some((token, _)) = self.next_spanned() {
-            if let Token::Cs(cs) = token {
-                if self.is(cs, Primitive::Fi) {
-                    depth -= 1;
-                    if depth == 0 {
-                        self.cond.pop();
-                        return;
-                    }
-                } else if self.is_if(cs) {
-                    depth += 1;
+        loop {
+            match self.pass_text() {
+                Some(Delim::Fi) => {
+                    self.cond.pop();
+                    return;
+                }
+                Some(_) => {}
+                None => {
+                    self.diag(DiagnosticKind::UnbalancedConditional);
+                    return;
                 }
             }
         }
-        self.diag(DiagnosticKind::UnbalancedConditional);
     }
 
     fn is(&self, cs: Cs, p: Primitive) -> bool {
@@ -3151,6 +3184,16 @@ impl Expander {
                     if !self.expand_one(cs) {
                         return Some(vec![(token, span)]);
                     }
+                    // The same budget as next_expanded: a scan of \expanded
+                    // or \edef that runs away -- a macro that expands to
+                    // itself -- has to stop somewhere, and TeX's limit is
+                    // main memory (tex.web:1180).
+                    if self.budget == 0 {
+                        self.diag(DiagnosticKind::ExpansionLimit);
+                        self.limit_hit = true;
+                        return None;
+                    }
+                    self.budget -= 1;
                 }
             }
         }

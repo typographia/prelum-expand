@@ -765,9 +765,17 @@ impl Interpreter {
         loop {
             let Some(token) = self.ex.next_expanded() else {
                 self.absorb();
-                self.stop = Some(Stop::EndOfInput);
+                // A scan that ran out of expansion budget gave up half way
+                // through its input; TeX's overflow is fatal too
+                // (tex.web:1183).
+                let stop = if self.ex.hit_expansion_limit() {
+                    Stop::Fatal
+                } else {
+                    Stop::EndOfInput
+                };
+                self.stop = Some(stop);
                 self.close_streams();
-                return Stop::EndOfInput;
+                return stop;
             };
             self.absorb();
             // A tab mark, `\span` or `\cr` at `align_state` zero is consumed
