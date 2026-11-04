@@ -498,8 +498,6 @@ pub struct Interpreter {
     hyphen: Hyphenation,
     /// Where `\font` reads metric files.
     font_source: Option<Box<dyn FontSource>>,
-    /// Where `\input` reads its files.
-    file_source: Option<Box<dyn FileSource>>,
     /// The open write streams, by number: a `\write` to a stream that is
     /// open goes to its file, not to the transcript (tex.web:24930).
     streams: [Option<Stream>; 16],
@@ -560,7 +558,6 @@ impl Interpreter {
             end_output,
             after_token: None,
             font_source: None,
-            file_source: None,
             streams: Default::default(),
             sink: None,
             immediate: false,
@@ -668,7 +665,7 @@ impl Interpreter {
 
     /// Give `\input` a place to read its files.
     pub fn set_file_source(&mut self, source: Box<dyn FileSource>) {
-        self.file_source = Some(source);
+        self.ex.set_file_source(source);
     }
 
     /// Where `\openout` writes: the host's file system, or a test's map.
@@ -1288,6 +1285,16 @@ impl Interpreter {
             // `\end` finishes the run (tex.web:20490).  The page is shipped by
             // whatever the document said before it, as in TeX.
             Primitive::End => self.stop = Some(Stop::EndOfInput),
+            // `\numexpr` and `\pdftexversion` are `last_item`s: they are
+            // read as values, so using one as a command is an error in every
+            // mode and reads nothing (`tex.web:20430`).
+            Primitive::Numexpr => self.cant_use_last_item("numexpr"),
+            Primitive::Dimexpr => self.cant_use_last_item("dimexpr"),
+            Primitive::Glueexpr => self.cant_use_last_item("glueexpr"),
+            Primitive::Muexpr => self.cant_use_last_item("muexpr"),
+            Primitive::Pdftexversion => self.cant_use_last_item("pdftexversion"),
+            // `\endcsname` outside a name (tex.web:7873).
+            Primitive::Endcsname => self.diag(DiagnosticKind::ExtraEndcsname),
             // The expandable primitives are consumed by `next_expanded`, and a
             // \let alias of one is expandable too, so these cannot arrive.
             Primitive::Expandafter
@@ -1296,11 +1303,11 @@ impl Interpreter {
             | Primitive::Csname
             | Primitive::The
             | Primitive::Unexpanded
+            | Primitive::Expanded
             | Primitive::Detokenize
-            | Primitive::Numexpr
-            | Primitive::Dimexpr
-            | Primitive::Glueexpr
-            | Primitive::Muexpr
+            | Primitive::Pdftexrevision
+            | Primitive::Pdfstrcmp
+            | Primitive::Pdffilesize
             | Primitive::Number
             | Primitive::String
             | Primitive::Meaning
@@ -3344,7 +3351,7 @@ impl Interpreter {
             self.diag(DiagnosticKind::MissingFileName);
             return;
         };
-        match self.file_source.as_mut().and_then(|s| s.read(&name)) {
+        match self.ex.file_source_mut().and_then(|s| s.read(&name)) {
             Some(bytes) => self.ex.open_read(at, &bytes),
             None => self.ex.close_read(at),
         }
@@ -3625,7 +3632,7 @@ impl Interpreter {
             self.diag(DiagnosticKind::MissingFileName);
             return;
         };
-        let Some(bytes) = self.file_source.as_mut().and_then(|s| s.read(&name)) else {
+        let Some(bytes) = self.ex.file_source_mut().and_then(|s| s.read(&name)) else {
             self.diag(DiagnosticKind::FileNotFound { name });
             return;
         };
@@ -3634,17 +3641,40 @@ impl Interpreter {
 
     /// `scan_file_name` (tex.web:10260): the name is the characters up to a
     /// space, and the first token that is not a character is backed up.
+    /// `scan_file_name` (tex.web:10206), with the two additions TeX Live
+    /// makes: a `{` begins a token list whose text is the name
+    /// (tex.ch:1998), and `"` quotes a name that may contain spaces
+    /// (tex.ch:1670).
+    ///
+    /// The driver resolves the name, so the engine only assembles it: no
+    /// area, no extension and no search path are added here.
     fn scan_file_name(&mut self) -> Option<String> {
+        // `@<Get the next non-blank non-call token@>`: the first token is
+        // read expanded and put back, because only a brace changes how the
+        // rest is scanned.
+        let (first, span) = self.ex.next_expanded_nonspace()?;
+        if matches!(first, Token::Char(_, Catcode::BeginGroup)) {
+            return self.scan_braced_file_name();
+        }
+        self.ex.push_back((first, span));
         let mut name = String::new();
+        let mut quoted = false;
         while let Some(token) = self.ex.next_expanded() {
             match token {
-                Token::Char(c, Catcode::Letter | Catcode::Other) => name.push(char::from(c)),
-                // A space ends the name; leading spaces are skipped.
-                Token::Char(b' ', _) => {
+                // A quote delimits the name and is not part of it; inside a
+                // quoted name a space is a character.
+                Token::Char(b'"', _) => quoted = !quoted,
+                // A space ends the name, and leading spaces are skipped.
+                Token::Char(b' ', _) if !quoted => {
                     if !name.is_empty() {
                         break;
                     }
                 }
+                Token::Char(c, Catcode::Letter | Catcode::Other | Catcode::Space) => {
+                    name.push(char::from(c));
+                }
+                // Not a character: it ends the name and is put back, so a
+                // `\relax` after the name is executed next (tex.ch:1994).
                 other => {
                     let span = self.ex.lexer().span();
                     self.ex.push_back((other, span));
@@ -3652,6 +3682,18 @@ impl Interpreter {
                 }
             }
         }
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// A `{`-delimited file name (tex.ch:4808): the token list is expanded
+    /// and printed the way it would be written out, and every character of
+    /// that text is a name character, spaces included.
+    fn scan_braced_file_name(&mut self) -> Option<String> {
+        let tokens = self.ex.scan_tokens(true);
+        let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens);
+        // `stop_at_space` is false and a quote is a delimiter, so the name is
+        // the text with the quotes removed.
+        let name: String = text.chars().filter(|&c| c != '"').collect();
         (!name.is_empty()).then_some(name)
     }
 

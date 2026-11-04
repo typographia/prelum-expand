@@ -363,6 +363,18 @@ fn rule_success_ifx_compares_meanings_not_names() {
     // A defined one is not.
     let it = run("\\def\\a{}\\ifx\\a\\b yes\\else no\\fi");
     assert_eq!(text(&it).trim_end(), "no");
+    // Two definitions of the same text are the same meaning, even though
+    // they are different macros: expl3 relies on it, because the loader
+    // and the code each define \ExplFileDate.
+    let it = run("\\def\\a{x}\\def\\b{x}\\ifx\\a\\b yes\\else no\\fi");
+    assert_eq!(text(&it).trim_end(), "yes");
+    // The body and the prefixes are part of the definition.
+    let it = run("\\def\\a{x}\\def\\b{y}\\ifx\\a\\b yes\\else no\\fi");
+    assert_eq!(text(&it).trim_end(), "no");
+    let it = run("\\def\\a{x}\\long\\def\\b{x}\\ifx\\a\\b yes\\else no\\fi");
+    assert_eq!(text(&it).trim_end(), "no");
+    let it = run("\\def\\a{x}\\protected\\def\\b{x}\\ifx\\a\\b yes\\else no\\fi");
+    assert_eq!(text(&it).trim_end(), "no");
 }
 
 #[test]
@@ -977,4 +989,16 @@ fn detokenize_prints_the_tokens_as_characters() {
     assert_eq!(it.transcript(), "[macro:->\\a ]");
     let it = run(r"\message{[\detokenize{}]}");
     assert_eq!(it.transcript(), "[]");
+}
+
+#[test]
+fn expandafter_expands_its_second_token_once() {
+    // One step, not to exhaustion: \csname becomes the name, and \ifx then
+    // compares the name.  Expanding the name as well would compare its
+    // meaning instead, which is the idiom expl3 uses to ask whether a
+    // primitive exists (pdftex: `\expandafter\ifx\csname x\endcsname\relax`).
+    let it = run(r"\expandafter\ifx\csname relax\endcsname\relax T\else F\fi");
+    assert_eq!(text(&it).trim(), "T");
+    let it = run(r"\def\x{q}\expandafter\ifx\csname x\endcsname\relax T\else F\fi");
+    assert_eq!(text(&it).trim(), "F");
 }

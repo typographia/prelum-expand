@@ -14,6 +14,7 @@ use crate::eqtb::{
     Code, DimenPar, Eqtb, Glue, GluePar, IntPar, Macro, MacroId, Meaning, Primitive, ToksPar, Undo,
     MATH_FAMILIES, REGISTERS,
 };
+use crate::interp::FileSource;
 use crate::print::{print_glue, print_int, print_mu_glue, print_roman_int};
 use prelum_box::{print_scaled, Node};
 use prelum_input::{Catcode, CatcodeTable, Cs, Lexer, Source, SourceSpan, Spanned, Token};
@@ -116,7 +117,6 @@ pub struct Expander {
     arith_error: bool,
     /// How deep the expression scanner is nested.
     expr_depth: u32,
-    endcsname: Cs,
     /// The control sequence `\relax`, which `insert_relax` puts before a
     /// conditional delimiter that a scanner met too early.
     relax: Cs,
@@ -146,6 +146,8 @@ pub struct Expander {
     unless_next: bool,
     /// The sixteen read streams, `\openin` to `\closein`.
     reads: [Option<ReadStream>; 16],
+    /// Where `\input`, `\openin` and `\pdffilesize` read their files.
+    file_source: Option<Box<dyn FileSource>>,
 }
 
 /// One open read stream: the file's lines and how many have been read.
@@ -156,6 +158,21 @@ struct ReadStream {
 
 /// How many expansions one token may cost before we give up.
 const EXPANSION_BUDGET: u32 = 1_000_000;
+
+/// The pdfTeX version Prelum claims: pdfTeX 1.40 (`pdftex.web:309`).
+///
+/// A format asks who the engine is before it uses an extension, and LaTeX
+/// asks by testing `\pdffilesize` (latex.ltx:1117).  The acceptance oracle is
+/// `pdflatex -output-format=dvi`, so the claim is pdfTeX's, and this constant
+/// and its revision are the only place the claim is made.
+pub const PDFTEX_VERSION: i32 = 140;
+
+/// The revision the engine reports, as `\pdftexrevision` prints it.
+///
+/// `pdftex.web:310` in the reference tree already says 29, but the oracle,
+/// TeX Live 2025's pdfTeX 1.40.28, says 28, and a revision is a claim about
+/// what the engine prints.
+pub const PDFTEX_REVISION: &str = "28";
 
 impl Expander {
     #[must_use]
@@ -193,7 +210,6 @@ impl Expander {
         // undefined name (`tex.web:7866`).
         let relax = lexer.interner_mut().intern_multi(b"relax");
         eqtb.set(relax, Meaning::Relax, true);
-        let endcsname = lexer.interner_mut().intern_multi(b"endcsname");
         Self {
             lexer,
             eqtb,
@@ -204,7 +220,6 @@ impl Expander {
             protected: false,
             arith_error: false,
             expr_depth: 0,
-            endcsname,
             relax,
             int_ended_on_space: false,
             radix: 10,
@@ -215,11 +230,25 @@ impl Expander {
             no_expand: false,
             unless_next: false,
             reads: std::array::from_fn(|_| None),
+            file_source: None,
         }
     }
 
     pub fn push_source(&mut self, source: Box<dyn Source>) {
         self.lexer.push(source);
+    }
+
+    /// Give `\input`, `\openin` and `\pdffilesize` a place to read files.
+    ///
+    /// The expander owns the read streams, so it owns the file source too:
+    /// `\openin` fills a stream here and `\pdffilesize` only asks for bytes.
+    pub fn set_file_source(&mut self, source: Box<dyn FileSource>) {
+        self.file_source = Some(source);
+    }
+
+    /// Where files are read.
+    pub fn file_source_mut(&mut self) -> Option<&mut Box<dyn FileSource>> {
+        self.file_source.as_mut()
     }
 
     pub fn push_tokens(&mut self, list: Vec<Spanned>) {
@@ -268,12 +297,6 @@ impl Expander {
 
     pub fn take_diagnostics(&mut self) -> Vec<Diagnostic> {
         std::mem::take(&mut self.diags)
-    }
-
-    /// The control sequence `\endcsname`, for comparing.
-    #[must_use]
-    pub fn endcsname_cs(&self) -> Cs {
-        self.endcsname
     }
 
     /// The next token, unexpanded.  A `\noexpand` that is waiting is
@@ -356,12 +379,30 @@ impl Expander {
                 let tokens = self.scan_tokens(false);
                 self.push_back_all(tokens);
             }
+            // pdfTeX's `\expanded`: the text is expanded to the end and the
+            // tokens are inserted, so the loop reads them (and expands them
+            // again, which is what `\edef\x{\expanded{\noexpand\a}}`
+            // shows: the `\noexpand` survives `\expanded` and not the
+            // definition scan).
+            Meaning::Primitive(Primitive::Expanded) => {
+                let tokens = self.scan_tokens(true);
+                self.push_back_all(tokens);
+            }
             // e-TeX's `\detokenize`: the text becomes characters, which
             // the loop then reads like any other token.
             Meaning::Primitive(Primitive::Detokenize) => {
                 let tokens = self.detokenize();
                 self.push_back_all(tokens);
             }
+            // pdfTeX's identity: `\pdftexrevision` is a `convert`, so it
+            // expands to the revision as characters (pdftex.web:10857).
+            Meaning::Primitive(Primitive::Pdftexrevision) => {
+                let span = self.lexer.span();
+                let tokens = string_tokens(PDFTEX_REVISION, span);
+                self.push_back_all(tokens);
+            }
+            Meaning::Primitive(Primitive::Pdfstrcmp) => self.pdf_strcmp(),
+            Meaning::Primitive(Primitive::Pdffilesize) => self.pdf_file_size(),
             Meaning::Primitive(Primitive::Number) => self.number(),
             Meaning::Primitive(Primitive::String) => self.string(),
             Meaning::Primitive(Primitive::Meaning) => self.meaning(),
@@ -529,6 +570,14 @@ impl Expander {
 
     /// `\expandafter A B`: expand `B` once, then read `A`, then `B`'s
     /// expansion (`tex.web:7796`).
+    /// `\expandafter` (`tex.web:7699`): two tokens are read, and the
+    /// second is expanded **once** — one step of `expand`, not the whole
+    /// `get_x_token` loop — before the first is put back in front of it.
+    ///
+    /// One step is what makes the idiom work: in
+    /// `\expandafter\ifx\csname x\endcsname`, `\csname` is expanded to
+    /// the name and `\ifx` then compares it, whereas expanding the name
+    /// itself would compare its meaning instead.
     fn expandafter(&mut self) {
         let Some(a) = self.next_spanned() else {
             let span = self.lexer.span();
@@ -538,11 +587,18 @@ impl Expander {
             });
             return;
         };
-        // Expanding B leaves the rest of its expansion on the input stack, so
-        // pushing B's first token back and then A gives A, B, rest.
-        let b = self.next_expanded().map(|t| (t, self.lexer.span()));
-        if let Some(b) = b {
-            self.push_back(b);
+        let Some((b, span)) = self.next_spanned() else {
+            self.push_back(a);
+            return;
+        };
+        // `if cur_cmd>max_command then expand else back_input`
+        // (tex.web:7701): a token that cannot expand goes back as it was.
+        let expanded = match self.active_to_cs(b) {
+            Token::Cs(cs) => self.expand_one(cs),
+            _ => false,
+        };
+        if !expanded {
+            self.push_back((b, span));
         }
         self.push_back(a);
     }
@@ -566,7 +622,11 @@ impl Expander {
                 break;
             };
             match token {
-                Token::Cs(cs) if cs == self.endcsname => break,
+                // `end_cs_name` is a meaning and not a name: an alias made
+                // with `\let` ends the name as well (tex.web:7862).
+                Token::Cs(cs) if self.eqtb.get(cs) == Meaning::Primitive(Primitive::Endcsname) => {
+                    break
+                }
                 Token::Char(c, _) => name.push(c),
                 other => self.diags.push(Diagnostic {
                     kind: DiagnosticKind::NotACharacter(other),
@@ -648,7 +708,10 @@ impl Expander {
 
     fn csname(&mut self) {
         let name = self.scan_csname();
-        let cs = self.lexer.interner_mut().intern_multi(&name);
+        // A name of one character is the control symbol of that character,
+        // not a hashed entry: `\csname x\endcsname` is `\x`
+        // (tex.web:7783).
+        let cs = self.lexer.interner_mut().intern(&name);
         if self.eqtb.get(cs) == Meaning::Undefined {
             self.eqtb.set(cs, Meaning::Relax, false);
         }
@@ -1940,7 +2003,7 @@ impl Expander {
             Primitive::Ifcsname => {
                 self.cond.push(Cond::Pending);
                 let name = self.scan_csname();
-                let cs = self.lexer.interner_mut().intern_multi(&name);
+                let cs = self.lexer.interner_mut().intern(&name);
                 let defined = !matches!(self.eqtb.get(cs), Meaning::Undefined);
                 self.condition(defined);
             }
@@ -2228,7 +2291,28 @@ impl Expander {
     fn same_meaning(&self, a: Token, b: Token) -> bool {
         match (a, b) {
             (Token::Char(c1, k1), Token::Char(c2, k2)) => c1 == c2 && k1 == k2,
-            (Token::Cs(x), Token::Cs(y)) => self.eqtb.get(x) == self.eqtb.get(y),
+            (Token::Cs(x), Token::Cs(y)) => {
+                let (x, y) = (self.eqtb.get(x), self.eqtb.get(y));
+                match (x, y) {
+                    // Two macros are equal when their definitions are: the
+                    // parameter text, the body and the prefixes.  The names
+                    // and the identity of the macro object are not part of
+                    // it, so two separate \def's of the same text compare
+                    // equal (\ifx, tex.web:9840).
+                    (Meaning::Macro(i), Meaning::Macro(j)) => {
+                        let (a, b) = (self.eqtb.macro_(i), self.eqtb.macro_(j));
+                        a.param_text == b.param_text
+                            && a.long == b.long
+                            && a.outer == b.outer
+                            && a.protected == b.protected
+                            && a.body.len() == b.body.len()
+                            && a.body.iter().zip(&b.body).all(|(x, y)| x.0 == y.0)
+                    }
+                    // Everything else is its meaning, and the meaning is a
+                    // plain value: two \chardef's of the same code are equal.
+                    _ => x == y,
+                }
+            }
             _ => false,
         }
     }
@@ -2494,6 +2578,10 @@ impl Expander {
             // e-TeX's expressions (etex.ch:4969).  Each is scanned at its own
             // level and converted down like any other internal value.
             Primitive::Numexpr => Value::Int(self.scan_numexpr()),
+            // `\pdftexversion` is a `last_item` with int_val, so `\the` and
+            // `\numexpr` read it and `\message` does not expand it
+            // (pdftex.web:9867).
+            Primitive::Pdftexversion => Value::Int(PDFTEX_VERSION),
             Primitive::Dimexpr => {
                 let v = self.scan_dimexpr();
                 if level == Level::Int {
@@ -2589,6 +2677,43 @@ impl Expander {
         let text = crate::print::show_tokens(self.lexer(), self.eqtb(), &tokens);
         let span = self.lexer.span();
         string_tokens(&text, span)
+    }
+
+    /// A general text, expanded, as the string it would be written as
+    /// (`tokens_to_string`, pdftex.web:34173).
+    fn general_text_string(&mut self) -> String {
+        let tokens = self.scan_tokens(true);
+        crate::print::show_tokens(self.lexer(), self.eqtb(), &tokens)
+    }
+
+    /// `\pdfstrcmp` (pdftex.web:34169): both arguments are expanded general
+    /// texts, turned into strings and compared byte by byte.  The answer is
+    /// `-1`, `0` or `1`, and it is inserted, so an `\edef` keeps it.
+    fn pdf_strcmp(&mut self) {
+        let a = self.general_text_string();
+        let b = self.general_text_string();
+        let text = match a.as_bytes().cmp(b.as_bytes()) {
+            std::cmp::Ordering::Less => "-1",
+            std::cmp::Ordering::Equal => "0",
+            std::cmp::Ordering::Greater => "1",
+        };
+        let span = self.lexer.span();
+        self.push_back_all(string_tokens(text, span));
+    }
+
+    /// `\pdffilesize` (pdftex.web:11144): the file name is an expanded
+    /// general text and the size is inserted as digits.  A file that does not
+    /// exist inserts nothing, which is what `getfilesize` leaves behind.
+    fn pdf_file_size(&mut self) {
+        let name = self.general_text_string();
+        let size = self
+            .file_source
+            .as_mut()
+            .and_then(|source| source.read(&name))
+            .map(|bytes| bytes.len());
+        let text = size.map(|n| n.to_string()).unwrap_or_default();
+        let span = self.lexer.span();
+        self.push_back_all(string_tokens(&text, span));
     }
     /// `ins_the_toks` (`tex.web:9213`): `\the` inserts the printed form of
     /// an internal quantity into the input.

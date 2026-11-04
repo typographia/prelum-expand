@@ -155,3 +155,30 @@ fn rule_failure_the_expression_ends_at_relax_1() {
     let it = run(r"\message{[\the\numexpr 1+2]}");
     assert_eq!(it.transcript(), "[3]");
 }
+
+// ----------------------------------------------------------------
+// rule-success.AnExpressionIsOnlyAValue
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_an_expression_is_only_a_value() {
+    // In horizontal mode the scanner is refused, in the mode it was used in,
+    // and it reads nothing: \numexpr is a last_item, not a command
+    // (tex.web:20430).
+    let it = run(r"a\numexpr 1+1\relax b");
+    assert_eq!(
+        it.diagnostics()[0].kind,
+        DiagnosticKind::CantUseInHorizontalMode { name: "numexpr" }
+    );
+}
+
+#[test]
+fn rule_failure_an_expression_is_only_a_value_1() {
+    // The same refusal names the vertical mode, so the message follows the
+    // mode and not the primitive.
+    let it = run(r"\dimexpr 1pt\relax");
+    assert_eq!(
+        it.diagnostics()[0].kind,
+        DiagnosticKind::CantUseInVerticalMode { name: "dimexpr" }
+    );
+}

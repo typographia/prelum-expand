@@ -73,12 +73,19 @@ prelum_macros::named_enum! {
         Expandafter => b"expandafter",
         Noexpand => b"noexpand",
         Csname => b"csname",
+        /// `\endcsname` (tex.web:7871): ends the name a `\csname` builds.
+        /// It is a primitive, so `\let\cs_end:\endcsname` ends a name too.
+        Endcsname => b"endcsname",
         The => b"the",
         /// e-TeX's `\unexpanded`: the tokens of its argument, unexpanded
         /// (etex.ch:3682).  In an `\edef` it is spliced into the body as it
         /// stands, so the body keeps the tokens; in the document the tokens
         /// go back into the input and expand as usual.
         Unexpanded => b"unexpanded",
+        /// pdfTeX's `\expanded`: the text expanded as far as it goes, inserted
+        /// as tokens (pdftex.web:10875).  Unlike `\unexpanded` it is not a
+        /// splice inside a definition: the tokens it inserts are read again.
+        Expanded => b"expanded",
         /// e-TeX's four expression scanners (`etex.ch:4945`): each is a
         /// `last_item`, so it is read as a value, not executed.
         Numexpr => b"numexpr",
@@ -299,6 +306,18 @@ prelum_macros::named_enum! {
         /// expands to digits like `\number`; a format tests it before it
         /// uses anything the extensions add.
         EtexVersion => b"eTeXversion",
+        /// pdfTeX's identity (`pdftex.web:10813`).  `\pdftexversion` is a
+        /// `last_item` (pdftex.web:9867), so it is read with `\the` and does
+        /// not expand; `\pdftexrevision` is a `convert` and expands to the
+        /// revision as characters.
+        Pdftexversion => b"pdftexversion",
+        Pdftexrevision => b"pdftexrevision",
+        /// pdfTeX's `\pdfstrcmp` (pdftex.web:34169): two general texts,
+        /// compared byte by byte, as `-1`, `0` or `1`.
+        Pdfstrcmp => b"pdfstrcmp",
+        /// pdfTeX's `\pdffilesize` (pdftex.web:11144): the size of a file in
+        /// bytes, or nothing when there is no such file.
+        Pdffilesize => b"pdffilesize",
         /// Diagnostics.
         Message => b"message",
         /// `\errmessage`: a message the document itself raises

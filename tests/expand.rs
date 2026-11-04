@@ -455,26 +455,31 @@ fn rule_failure_let_of_undefined_stays_undefined_1() {
 }
 
 // ----------------------------------------------------------------
-// rule-success.CsnameHashesTheName / rule-failure.CsnameHashesTheName.1
+// rule-success.CsnameNamesTheControlSequence
+// rule-failure.CsnameNamesTheControlSequence.1
 // ----------------------------------------------------------------
 
 #[test]
-fn rule_success_csname_hashes_the_name() {
-    // `\def a{x}` defines the *single-character* control sequence \a;
-    // `\csname a\endcsname` is the hashed name, which is a different
-    // control sequence, so it is undefined and becomes \relax.
-    let r = run("\\def a{x}\\csname a\\endcsname");
-    assert_eq!(r.out, ["\\a"]);
-    // The single-character one does expand.
-    assert_eq!(run("\\def a{x}\\a").out, ["x"]);
+fn rule_success_csname_names_the_control_sequence() {
+    // A name of one character is the control symbol of that character, so
+    // `\csname a\endcsname` is `\a` and expands to what `\a` was defined as
+    // (tex.web:7783).
+    assert_eq!(run("\\def\\a{x}\\csname a\\endcsname").out, ["x"]);
+    // A longer name is hashed, and matches the definition either way.
+    assert_eq!(run("\\def\\bb{y}\\csname bb\\endcsname").out, ["y"]);
+    // `\endcsname` is a meaning and not a name, so an alias made with
+    // `\let` ends the name too (tex.web:7862) — expl3 calls it `\cs_end:`.
+    assert_eq!(
+        run("\\def\\a{x}\\let\\endx\\endcsname\\csname a\\endx").out,
+        ["x"]
+    );
 }
 
 #[test]
-fn rule_failure_csname_hashes_the_name_1() {
-    // A name of two letters is hashed either way, so `\csname bb\endcsname`
-    // is the same control sequence as `\bb`.  (One letter would not be: see
-    // the success case.)
-    assert_eq!(run("\\def\\bb{y}\\csname bb\\endcsname").out, ["y"]);
+fn rule_failure_csname_names_the_control_sequence_1() {
+    // The name is the characters, not a prefix of them: `\csname aa\endcsname`
+    // is `\aa`, which a definition of `\a` does not reach.
+    assert_eq!(run("\\def\\a{x}\\csname aa\\endcsname").out, ["\\aa"]);
 }
 
 #[test]
@@ -572,4 +577,28 @@ fn rule_failure_long_macro_accepts_par_1() {
     // \long is about \par, not about running out of input.
     let r = run("\\long\\def\\a#1{<#1>}\\a");
     assert!(r.diags.contains(&DiagnosticKind::MissingBrace));
+}
+
+// ----------------------------------------------------------------
+// rule-success.ExpandedExpandsItsText
+// rule-failure.ExpandedExpandsItsText.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_expanded_expands_its_text() {
+    // A chain of macros is expanded to the end before the tokens are read.
+    let r = run("\\def\\a{\\b}\\def\\b{xy}\\expanded{\\a}");
+    assert_eq!(&r.out[..2], ["x", "y"]);
+}
+
+#[test]
+fn rule_failure_expanded_expands_its_text_1() {
+    // Text without a macro is inserted as it stands...
+    let r = run("\\expanded{ab}");
+    assert_eq!(&r.out[..2], ["a", "b"]);
+    // ...and the inserted tokens are read again, so the \noexpand below
+    // survives \expanded and not the definition scan: this is what makes
+    // \expanded different from \unexpanded.
+    let r = run("\\def\\a{AAA}\\edef\\x{\\expanded{\\noexpand\\a}}\\x");
+    assert_eq!(&r.out[..3], ["A", "A", "A"]);
 }
