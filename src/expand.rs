@@ -113,6 +113,10 @@ pub struct Expander {
     outer: bool,
     /// A pending `\protected`.
     protected: bool,
+    /// The last delimiter put back with a `\relax` in front, and how deep
+    /// the conditional stack was then.  Seeing the same one again means the
+    /// scanner did not eat the relax, so `insert_relax` would loop.
+    relax_guard: Option<(Token, usize)>,
     /// Set when an expression step went out of range (`arith_error`).
     arith_error: bool,
     /// How deep the expression scanner is nested.
@@ -218,6 +222,7 @@ impl Expander {
             long: false,
             outer: false,
             protected: false,
+            relax_guard: None,
             arith_error: false,
             expr_depth: 0,
             relax,
@@ -1965,60 +1970,60 @@ impl Expander {
             // \if and \ifcat read both operands with get_x_token
             // (tex.web:9827), so a macro is expanded before it is compared.
             Primitive::If => {
-                self.cond.push(Cond::Pending);
-                self.do_if(true);
+                let at = self.push_cond();
+                self.do_if(true, at);
             }
             Primitive::Ifcat => {
-                self.cond.push(Cond::Pending);
-                self.do_if(false);
+                let at = self.push_cond();
+                self.do_if(false, at);
             }
             Primitive::Ifx => {
-                self.cond.push(Cond::Pending);
-                self.do_ifx();
+                let at = self.push_cond();
+                self.do_ifx(at);
             }
             // `\ifdefined` (e-TeX): the next token, read unexpanded, is a
             // defined control sequence.  A character is always defined.
             Primitive::Ifdefined => {
-                self.cond.push(Cond::Pending);
+                let at = self.push_cond();
                 let defined = match self.next_token() {
                     Some(Token::Cs(cs)) => !matches!(self.eqtb.get(cs), Meaning::Undefined),
                     Some(_) => true,
                     None => false,
                 };
-                self.condition(defined);
+                self.condition(at, defined);
             }
             // `\ifeof<n>` (tex.web:10036): no stream, or every line read.
             Primitive::Ifeof => {
-                self.cond.push(Cond::Pending);
+                let at = self.push_cond();
                 let n = self.scan_int();
                 let eof = match usize::try_from(n) {
                     Ok(n) if n < 16 => self.is_eof(n),
                     _ => true,
                 };
-                self.condition(eof);
+                self.condition(at, eof);
             }
             // `\ifcsname` (e-TeX): build the name the way `\csname` does,
             // but only ask whether it was defined -- the name is not made
             // `\relax` and does not appear in the eqtb because of the test.
             Primitive::Ifcsname => {
-                self.cond.push(Cond::Pending);
+                let at = self.push_cond();
                 let name = self.scan_csname();
                 let cs = self.lexer.interner_mut().intern(&name);
                 let defined = !matches!(self.eqtb.get(cs), Meaning::Undefined);
-                self.condition(defined);
+                self.condition(at, defined);
             }
             Primitive::Ifnum => {
-                self.cond.push(Cond::Pending);
-                self.do_ifnum();
+                let at = self.push_cond();
+                self.do_ifnum(at);
             }
             Primitive::Ifdim => {
-                self.cond.push(Cond::Pending);
-                self.do_ifdim();
+                let at = self.push_cond();
+                self.do_ifdim(at);
             }
             // \ifvoid, \ifhbox and \ifvbox read a box number and test what
             // is in the register (tex.web:10036).
             Primitive::Ifvoid | Primitive::Ifhbox | Primitive::Ifvbox => {
-                self.cond.push(Cond::Pending);
+                let at = self.push_cond();
                 let n = self.scan_register();
                 let ok = match self.eqtb.box_register(n) {
                     None => matches!(p, Primitive::Ifvoid),
@@ -2026,13 +2031,13 @@ impl Expander {
                     Some(Node::VList(_)) => matches!(p, Primitive::Ifvbox),
                     Some(_) => false,
                 };
-                self.condition(ok);
+                self.condition(at, ok);
             }
             // The parity of the low bit, so -1 is odd as well as 1.
             Primitive::Ifodd => {
-                self.cond.push(Cond::Pending);
+                let at = self.push_cond();
                 let v = self.scan_int();
-                self.condition(v & 1 == 1);
+                self.condition(at, v & 1 == 1);
             }
             Primitive::Ifcase => self.do_ifcase(),
             Primitive::Or => self.do_or(token, span),
@@ -2040,12 +2045,12 @@ impl Expander {
             // same recording as the rest: that is what lets \unless invert
             // them.
             Primitive::Iftrue => {
-                self.cond.push(Cond::Pending);
-                self.condition(true);
+                let at = self.push_cond();
+                self.condition(at, true);
             }
             Primitive::Iffalse => {
-                self.cond.push(Cond::Pending);
-                self.condition(false);
+                let at = self.push_cond();
+                self.condition(at, false);
             }
             Primitive::Else => self.do_else(token, span),
             Primitive::Fi => self.do_fi(token, span),
@@ -2057,19 +2062,22 @@ impl Expander {
     /// (tex.web:9826).  Both read with `get_x_token`, so the operands are
     /// expanded, and a non-character becomes one fixed value (relax, 256):
     /// two control sequences are equal to each other under `\if`.
-    fn do_if(&mut self, compare_chars: bool) {
+    fn do_if(&mut self, compare_chars: bool, at: usize) {
         let a = self.next_expanded();
         let b = self.next_expanded();
         let (cmd_a, chr_a) = classify(a);
         let (cmd_b, chr_b) = classify(b);
-        self.condition(if compare_chars {
-            chr_a == chr_b
-        } else {
-            cmd_a == cmd_b
-        });
+        self.condition(
+            at,
+            if compare_chars {
+                chr_a == chr_b
+            } else {
+                cmd_a == cmd_b
+            },
+        );
     }
 
-    fn do_ifx(&mut self) {
+    fn do_ifx(&mut self, at: usize) {
         // get_token, not next_nonspace: a space after a character operand is
         // a token, because the lexer has left skip_blanks (tex.web:7299).
         let a = self.next_token();
@@ -2078,10 +2086,10 @@ impl Expander {
             (Some(a), Some(b)) => self.same_meaning(a, b),
             _ => false,
         };
-        self.condition(equal);
+        self.condition(at, equal);
     }
 
-    fn do_ifnum(&mut self) {
+    fn do_ifnum(&mut self, at: usize) {
         let a = self.scan_int();
         let rel = self.next_nonspace().map(|t| t.0);
         let b = self.scan_int();
@@ -2094,10 +2102,10 @@ impl Expander {
             },
             _ => false,
         };
-        self.condition(equal);
+        self.condition(at, equal);
     }
 
-    fn do_ifdim(&mut self) {
+    fn do_ifdim(&mut self, at: usize) {
         let a = self.scan_dimen();
         let rel = self.next_nonspace().map(|t| t.0);
         let b = self.scan_dimen();
@@ -2110,34 +2118,42 @@ impl Expander {
             },
             _ => false,
         };
-        self.condition(equal);
+        self.condition(at, equal);
     }
 
     /// `\ifcase` (`tex.web:9875`): skip whole cases until the selected one.
     /// A negative or too-large value selects the `\else` branch, and a
     /// `\fi` before the case is reached ends the conditional.
     fn do_ifcase(&mut self) {
-        self.cond.push(Cond::Pending);
+        let at = self.push_cond();
         let mut remaining = self.scan_int();
+        // The number scan expands macros, so it may have left a conditional
+        // of its own open above this one; see `push_cond`.  The guard in
+        // `insert_relax` can also have dropped this one altogether.
+        if at >= self.cond.len() {
+            return;
+        }
+        self.cond.truncate(at + 1);
         while remaining != 0 {
             match self.pass_text() {
                 Some(Delim::Or) => remaining -= 1,
                 // The `\else` starts the default branch, which executes.
                 Some(Delim::Else) => {
-                    *self.cond.last_mut().expect("pushed above") = Cond::Case;
+                    self.cond[at] = Cond::Case;
                     return;
                 }
                 Some(Delim::Fi) => {
-                    self.cond.pop();
+                    self.cond.truncate(at);
                     return;
                 }
                 None => {
+                    self.cond.truncate(at);
                     self.diag(DiagnosticKind::UnbalancedConditional);
                     return;
                 }
             }
         }
-        *self.cond.last_mut().expect("pushed above") = Cond::Case;
+        self.cond[at] = Cond::Case;
     }
 
     /// `\or` (`tex.web:9901`): only meaningful in an `\ifcase` branch, where
@@ -2174,37 +2190,67 @@ impl Expander {
         }
         None
     }
-    fn condition(&mut self, taken: bool) {
+    /// Push a conditional whose condition is still being scanned and return
+    /// its place in the stack.
+    ///
+    /// The place, not the top of the stack, is what the condition is written
+    /// to afterwards.  Scanning the operands of `\ifnum` and its relatives
+    /// expands macros, and an expanded macro may begin a conditional of its
+    /// own that is still open when the scan ends — `\def\a{\iftrue}\ifnum\a
+    /// 1=1` is enough.  Writing to the top would then record the value on
+    /// the wrong conditional and leave this one `Pending` for ever, and a
+    /// `Pending` entry turns every later `\or`, `\else` and `\fi` into an
+    /// `insert_relax` that never terminates.  TeX keeps the entry's address
+    /// in `save_cond_ptr` for the same reason (tex.web:9723).
+    fn push_cond(&mut self) -> usize {
+        self.cond.push(Cond::Pending);
+        self.cond.len() - 1
+    }
+
+    /// Record the value of the condition at `at`.
+    ///
+    /// A conditional left open above `at` by the operand scan is dropped:
+    /// the stack has to stay well nested, or every later `\else` and `\fi`
+    /// lands on the wrong entry.  TeX cannot match those up either — its
+    /// `change_if_limit` walks down to `save_cond_ptr` and gives up on the
+    /// ones above (tex.web:9699) — and it reports the input as an error.
+    fn condition(&mut self, at: usize, taken: bool) {
         let taken = taken != std::mem::take(&mut self.unless_next);
-        *self.cond.last_mut().expect("pushed by conditional") =
-            if taken { Cond::True } else { Cond::Skipping };
+        // The entry can be gone: the guard in `insert_relax` drops a
+        // conditional it cannot match up, and the scanner that pushed it
+        // still reports here.
+        if at >= self.cond.len() {
+            return;
+        }
+        self.cond.truncate(at + 1);
+        self.cond[at] = if taken { Cond::True } else { Cond::Skipping };
         if !taken {
-            self.skip_branch();
+            self.skip_branch(at);
         }
     }
 
-    /// Skip to the `else` of the conditional on top of the stack (execute
-    /// the other branch) or to its `fi` (close it).
-    fn skip_branch(&mut self) {
+    /// Skip to the `else` of the conditional at `at` (execute the other
+    /// branch) or to its `fi` (close it).
+    fn skip_branch(&mut self, at: usize) {
         let mut depth = 1;
         while let Some((token, _)) = self.next_spanned() {
             if let Token::Cs(cs) = token {
                 if self.is(cs, Primitive::Fi) {
                     depth -= 1;
                     if depth == 0 {
-                        self.cond.pop();
+                        self.cond.truncate(at);
                         return;
                     }
                 } else if self.is(cs, Primitive::Else) && depth == 1 {
-                    if let Some(top) = self.cond.last_mut() {
-                        *top = Cond::True;
-                    }
+                    self.cond.truncate(at + 1);
+                    self.cond[at] = Cond::True;
                     return;
                 } else if self.is_if(cs) {
                     depth += 1;
                 }
             }
         }
+        self.cond.truncate(at);
         self.diag(DiagnosticKind::UnbalancedConditional);
     }
 
@@ -2240,6 +2286,20 @@ impl Expander {
     /// once the branch is known.  Without this, `\ifnum 1>2\else x\fi` would
     /// lose its `\else` to the scan of `2`.
     fn insert_relax(&mut self, token: Token, span: SourceSpan) {
+        // TeX relies on the scanner that asked for the relax to eat it and
+        // then read the delimiter again (tex.web:9898).  A scanner that does
+        // not -- an expanding scan such as \edef or \message -- reads the
+        // same delimiter for ever, pushing one input level each time until
+        // memory runs out.  The same request twice in a row means the
+        // conditional cannot be matched up at all: drop it and say so, which
+        // is what TeX's error limit would do to the run.
+        if self.relax_guard == Some((token, self.cond.len())) {
+            self.relax_guard = None;
+            self.cond.pop();
+            self.diag_at(DiagnosticKind::UnbalancedConditional, span);
+            return;
+        }
+        self.relax_guard = Some((token, self.cond.len()));
         self.push_back_all(vec![(Token::Cs(self.relax), span), (token, span)]);
     }
 
@@ -3099,7 +3159,15 @@ impl Expander {
         };
         let mut source = self.next_nonspace();
         if matches!(source, Some((Token::Char(b'=', Catcode::Other), _))) {
-            source = self.next_nonspace();
+            // Only one space token is skipped after the `=` (tex.web:22844),
+            // not a run of them: a macro body can end in a space and the next
+            // input token be a space as well, and the operand is then the
+            // second one.  `\cs_set_eq:NN` relies on it -- its body ends with
+            // `#1=~`, and under `\ExplSyntaxOn` a `~` is a space.
+            source = self.next_spanned();
+            if matches!(source, Some((Token::Char(b' ', Catcode::Space), _))) {
+                source = self.next_spanned();
+            }
         }
         let Some((token, span)) = source else {
             self.diag(DiagnosticKind::MissingToken);
@@ -3107,6 +3175,16 @@ impl Expander {
         };
         let meaning = match token {
             Token::Cs(cs) => self.eqtb.get(cs),
+            // An active character is a control sequence in disguise: `get_next`
+            // turns it into the one that names it before `\let` sees it
+            // (tex.web:7299), so what is copied is the meaning the character
+            // has now -- `\def~{x}` then `\let\a=~` makes `\a` run x, and a
+            // character with no meaning leaves the target undefined
+            // (tex.web:22839).
+            Token::Char(ch, Catcode::Active) => {
+                let cs = self.lexer.interner_mut().intern_single(ch);
+                self.eqtb.get(cs)
+            }
             // `\let\x=a` copies the token, not a meaning: `\x` becomes a
             // character with that catcode, so `\let\x={` opens a group.
             Token::Char(ch, cat) => Meaning::CharToken { ch, cat },

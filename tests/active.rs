@@ -60,6 +60,23 @@ fn rule_failure_active_character_is_expanded_when_it_is_read_1() {
 }
 
 #[test]
+fn rule_success_let_copies_the_meaning_of_an_active_character() {
+    // \let copies the meaning the character has now, so \a runs the body of
+    // z; the character itself is not what is copied.
+    let it = run("\\catcode\u{60}z=13 \\def z{Q}\\let\\a=z\\a");
+    assert_eq!(text(&it), "Q");
+    assert_eq!(it.stop(), Some(Stop::EndOfInput));
+}
+
+#[test]
+fn rule_failure_let_copies_the_meaning_of_an_active_character_1() {
+    // A character with no meaning is copied as undefined, not as the
+    // character, so \a prints nothing and \meaning\a says so.
+    let it = run("\\catcode\u{60}z=13 \\let\\a=z \\message{[\\meaning\\a]}");
+    assert_eq!(it.transcript(), "[undefined]");
+}
+
+#[test]
 fn rule_success_get_token_keeps_an_active_character() {
     // \string reads with get_token, so it sees the character and prints it
     // without the escape character.

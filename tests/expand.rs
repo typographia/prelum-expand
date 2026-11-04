@@ -8,7 +8,7 @@
 //! interpreter (M2) will dispatch on the same tokens.
 
 use prelum_expand::{DefKind, DiagnosticKind, Expander, Meaning};
-use prelum_input::{BytesSource, CatcodeTable, Token};
+use prelum_input::{BytesSource, Catcode, CatcodeTable, Token};
 
 /// A space token, rendered as U+2423 so that it shows up in a diff.
 const SP: &str = "\u{2423}";
@@ -442,6 +442,30 @@ fn rule_success_let_of_undefined_stays_undefined() {
     assert_eq!(r.out, ["\\b"]);
     let cs_b = r.ex.lexer_mut().interner_mut().intern_single(b'b');
     assert_eq!(r.ex.eqtb().get(cs_b), Meaning::Undefined);
+}
+
+#[test]
+fn rule_success_let_skips_one_space_after_the_equals() {
+    // The body of \body ends in a space and \sp supplies another, so the
+    // operand is the second one: \a becomes a space, not the token after it.
+    let mut r = run("\\def\\tmp{\\let\\a= }\\def\\two{ \\relax}\\expandafter\\tmp\\two");
+    let cs_a = r.ex.lexer_mut().interner_mut().intern_single(b'a');
+    assert_eq!(
+        r.ex.eqtb().get(cs_a),
+        Meaning::CharToken {
+            ch: b' ',
+            cat: Catcode::Space
+        }
+    );
+}
+
+#[test]
+fn rule_failure_let_skips_one_space_after_the_equals_1() {
+    // One space only: the operand is the token after it, so \a copies
+    // \relax and the run goes on.
+    let mut r = run("\\let\\a= \\relax");
+    let cs_a = r.ex.lexer_mut().interner_mut().intern_single(b'a');
+    assert_eq!(r.ex.eqtb().get(cs_a), Meaning::Relax);
 }
 
 #[test]

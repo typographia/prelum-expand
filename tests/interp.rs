@@ -1002,3 +1002,29 @@ fn expandafter_expands_its_second_token_once() {
     let it = run(r"\def\x{q}\expandafter\ifx\csname x\endcsname\relax T\else F\fi");
     assert_eq!(text(&it).trim(), "F");
 }
+
+// ----------------------------------------------------------------
+// rule.AConditionalKeepsItsPlace
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_conditional_keeps_its_place() {
+    // \ifnum expands its operands, and \a begins a conditional that is still
+    // open when the scan ends.  The comparison is true, so the branch runs,
+    // and the \fi closes \ifnum because the \iftrue went with it.
+    let it = run(r"\def\a{\iftrue}\ifnum\a1=1 y\else n\fi ");
+    assert_eq!(text(&it).trim(), "y");
+    assert_eq!(it.conditional_depth(), 0);
+    assert!(it.diagnostics().is_empty());
+}
+
+#[test]
+fn rule_failure_a_conditional_keeps_its_place_1() {
+    // A false comparison: the \else that is honoured must be the one that
+    // belongs to \ifnum, and the conditional after it must still work.
+    let it = run(r"\def\a{\iftrue}\ifnum\a1=2 y\else n\fi \iftrue t\fi ");
+    // The space after \fi is swallowed with the control word, as always.
+    assert_eq!(text(&it).trim(), "nt");
+    assert_eq!(it.conditional_depth(), 0);
+    assert!(it.diagnostics().is_empty());
+}
