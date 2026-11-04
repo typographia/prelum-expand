@@ -1278,6 +1278,7 @@ impl Interpreter {
             Primitive::Openout => self.do_openout(immediate),
             Primitive::Closeout => self.do_closeout(immediate),
             Primitive::Input => self.do_input(),
+            Primitive::Endinput => self.ex.lexer_mut().end_input(),
             // `\end` finishes the run (tex.web:20490).  The page is shipped by
             // whatever the document said before it, as in TeX.
             Primitive::End => self.stop = Some(Stop::EndOfInput),

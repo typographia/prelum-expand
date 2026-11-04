@@ -221,6 +221,9 @@ prelum_macros::named_enum! {
         Closeout => b"closeout",
         /// `\input`: read a file and run it (tex.web:10260).
         Input => b"input",
+        /// `\endinput`: stop reading the current file at the next line
+        /// (tex.web:7557).
+        Endinput => b"endinput",
         /// `\end`: finish the run (tex.web:20490).
         End => b"end",
         /// Case shifting: a token list rewritten in place and put back.

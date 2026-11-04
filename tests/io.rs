@@ -111,6 +111,24 @@ fn rule_success_a_missing_file_is_reported() {
 }
 
 // ----------------------------------------------------------------
+// rule-success.EndinputEndsTheFile
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_endinput_ends_the_file() {
+    // The rest of the line runs, the next line does not, and the caller of
+    // \input carries on.
+    let it = run_with(
+        r"\input a \message{outer}",
+        &[(
+            "a",
+            "\\message{in}\\endinput\\message{line}\n\\message{next}",
+        )],
+    );
+    assert_eq!(it.transcript(), "in line outer");
+}
+
+// ----------------------------------------------------------------
 // rule-success.AnErrorMessageIsPrinted
 // ----------------------------------------------------------------
 
@@ -130,6 +148,20 @@ fn rule_success_an_error_message_is_printed() {
         [DiagnosticKind::ErrorMessage("Bad value 0".to_string())]
     );
     assert_eq!(it.transcript().matches('!').count(), 1);
+}
+
+// ----------------------------------------------------------------
+// rule-failure.EndinputEndsTheFile.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_failure_endinput_ends_the_file_1() {
+    // Without it the next line is read like any other.
+    let it = run_with(
+        r"\input a ",
+        &[("a", "\\message{in}\\message{line}\n\\message{next}")],
+    );
+    assert_eq!(it.transcript(), "in line next");
 }
 
 // ----------------------------------------------------------------
