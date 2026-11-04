@@ -718,3 +718,44 @@ fn rule_failure_a_self_expanding_macro_stops_1() {
     assert!(r.diags.is_empty(), "{:?}", r.diags);
     assert_eq!(r.out, ["x"]);
 }
+
+#[test]
+fn rule_success_a_space_can_be_the_delimiter() {
+    // Parameter scanning reads with `get_token` (tex.web:8028), so a space
+    // that comes from a token list is the delimiter and not something to
+    // skip: `\wrap{}` passes an empty argument to `\inner`, whose delimiter
+    // is the space after `#1`.
+    let r = run(r"\def\inner#1 {<#1>}\def\wrap#1{\inner #1 }\wrap{xy}\wrap{}");
+    assert!(r.diags.is_empty(), "{:?}", r.diags);
+    assert_eq!(r.out, ["<", "x", "y", ">", "<", ">", SP]);
+}
+
+#[test]
+fn rule_failure_a_space_can_be_the_delimiter_1() {
+    // A delimiter that is not a space is matched the same way as before.
+    let r = run(r"\def\a#1.{<#1>}\a xy.");
+    assert!(r.diags.is_empty(), "{:?}", r.diags);
+    assert_eq!(r.out, ["<", "x", "y", ">", SP]);
+}
+
+#[test]
+fn rule_success_an_extra_right_brace_ends_the_call() {
+    // `@<Report an extra right brace@>` (tex.web:8069): the brace is
+    // reported, put back, and the inserted `\par` ends the call as a runaway
+    // argument (tex.web:8085), so `<#1>` never runs.  The brace is left in
+    // the input, where it is "Too many }'s".
+    let r = run(r"\def\a#1.{<#1>}\a x}y.");
+    assert_eq!(
+        r.diags,
+        [DiagnosticKind::ExtraBrace, DiagnosticKind::ParagraphEnded]
+    );
+    assert_eq!(r.out, ["}", "y", ".", SP]);
+}
+
+#[test]
+fn rule_failure_an_extra_right_brace_ends_the_call_1() {
+    // A call whose argument ends at the delimiter does not report.
+    let r = run(r"\def\a#1.{<#1>}\a x.");
+    assert!(r.diags.is_empty(), "{:?}", r.diags);
+    assert_eq!(r.out, ["<", "x", ">", SP]);
+}

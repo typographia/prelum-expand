@@ -137,6 +137,9 @@ pub struct Expander {
     /// Set when the budget ran out: the run is over, the way TeX's
     /// overflow ends it (tex.web:1183).
     limit_hit: bool,
+    /// Set by the extra-right-brace recovery: the call being scanned is
+    /// abandoned (tex.web:8085).
+    args_aborted: bool,
     /// The conditionals that are open, innermost last.
     cond: Vec<Cond>,
     /// The tokens saved by `\aftergroup`, and where each open group's run
@@ -227,6 +230,7 @@ impl Expander {
             radix: 10,
             budget: EXPANSION_BUDGET,
             limit_hit: false,
+            args_aborted: false,
             cond: Vec::new(),
             after_tokens: Vec::new(),
             after_marks: Vec::new(),
@@ -639,6 +643,9 @@ impl Expander {
         let param_text = self.eqtb.macro_(id).param_text.clone();
         let long = self.eqtb.macro_(id).long;
         let args = self.scan_arguments(&param_text, long);
+        if std::mem::take(&mut self.args_aborted) {
+            return;
+        }
         let body = self.eqtb.macro_(id).body.clone();
         let mut out = Vec::with_capacity(body.len());
         for (token, span) in body {
@@ -854,6 +861,11 @@ impl Expander {
                 self.scan_delimited(delim, long)
             };
             args.push(arg);
+            // `@<Report an extra right brace@>` ends the whole call, not
+            // just the parameter it was scanning (tex.web:8085).
+            if self.args_aborted {
+                break;
+            }
             i = end;
         }
         args
@@ -870,8 +882,16 @@ impl Expander {
     }
 
     /// One token, or one group with its braces stripped.
+    ///
+    /// The token is read with `get_token` (tex.web:8028), which does not skip
+    /// blanks of its own: blanks disappear only where the lexer is in
+    /// `skip_blanks` state, that is in a file after a control word.  In a
+    /// token list a space is a token like any other, and a macro whose
+    /// parameter is delimited by a space depends on it -- expl3's
+    /// `\__cs_generate_variant_loop_end:nwwwNNnn` takes its third parameter
+    /// that way.
     fn scan_undelimited(&mut self, long: bool) -> Vec<Spanned> {
-        let Some(token) = self.next_nonspace() else {
+        let Some(token) = self.next_spanned() else {
             self.diag(DiagnosticKind::MissingBrace);
             return Vec::new();
         };
@@ -902,7 +922,9 @@ impl Expander {
     }
 
     fn scan_delimited_raw(&mut self, delim: &[Token], long: bool) -> Vec<Spanned> {
-        let Some(first) = self.next_nonspace() else {
+        // `get_token` (tex.web:8028): a space token is the delimiter itself
+        // when the delimiter starts with one, so it must not be skipped here.
+        let Some(first) = self.next_spanned() else {
             self.diag(DiagnosticKind::MissingBrace);
             return Vec::new();
         };
@@ -969,7 +991,21 @@ impl Expander {
                     arg.push((Token::Char(b'}', Catcode::EndGroup), SourceSpan::SYNTHETIC));
                 }
                 Token::Char(_, Catcode::EndGroup) => {
+                    // `@<Report an extra right brace and |goto continue|@>`
+                    // (tex.web:8069): TeX reports, backs the brace up, and
+                    // inserts a `\par` with `long_state` set to `call`, so
+                    // the `\par` is a runaway argument and the call is
+                    // abandoned (tex.web:8085).  The brace stays in the
+                    // input, where it is "Too many }'s" or the end of an
+                    // enclosing group.  Scanning on past it instead would
+                    // run to the end of the file, because the brace that
+                    // closed the group is gone and nothing balances the
+                    // ones that follow.
                     self.diag_at(DiagnosticKind::ExtraBrace, span);
+                    self.push_back((token, span));
+                    self.diag_at(DiagnosticKind::ParagraphEnded, span);
+                    self.args_aborted = true;
+                    return arg;
                 }
                 Token::Cs(cs) if cs == self.lexer.par_cs() && !long => {
                     self.diag_at(DiagnosticKind::ParagraphEnded, span);
