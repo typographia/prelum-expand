@@ -307,6 +307,7 @@ impl Expander {
                     p @ (Primitive::If
                     | Primitive::Ifcat
                     | Primitive::Ifx
+                    | Primitive::Ifdefined
                     | Primitive::Ifnum
                     | Primitive::Ifdim
                     | Primitive::Ifvoid
@@ -1406,6 +1407,17 @@ impl Expander {
                 self.cond.push(Cond::Pending);
                 self.do_ifx();
             }
+            // `\ifdefined` (e-TeX): the next token, read unexpanded, is a
+            // defined control sequence.  A character is always defined.
+            Primitive::Ifdefined => {
+                self.cond.push(Cond::Pending);
+                let defined = match self.next_token() {
+                    Some(Token::Cs(cs)) => !matches!(self.eqtb.get(cs), Meaning::Undefined),
+                    Some(_) => true,
+                    None => false,
+                };
+                self.condition(defined);
+            }
             Primitive::Ifnum => {
                 self.cond.push(Cond::Pending);
                 self.do_ifnum();
@@ -1664,6 +1676,7 @@ impl Expander {
                 Primitive::If
                     | Primitive::Ifcat
                     | Primitive::Ifx
+                    | Primitive::Ifdefined
                     | Primitive::Ifnum
                     | Primitive::Ifdim
                     | Primitive::Ifvoid

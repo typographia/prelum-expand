@@ -591,6 +591,14 @@ fn xdef_expands_its_body() {
 /// nothing, \weird builds its name, and \inputlineno is the line of the
 /// \message.
 #[test]
+fn rule_success_ifdefined_tests_whether_a_control_sequence_has_a_meaning() {
+    let it = run(r"\ifdefined\count\message{a}\else\message{b}\fi
+                    \ifdefined\nosuch\message{c}\else\message{d}\fi
+                    \ifdefined a\message{e}\else\message{f}\fi");
+    assert_eq!(it.transcript(), "a d e");
+}
+
+#[test]
 fn trip_line_60_message_lands() {
     let it = run(concat!(
         "\\def\\gobble#1{}\n",
