@@ -1297,6 +1297,7 @@ impl Interpreter {
             | Primitive::Ifcat
             | Primitive::Ifx
             | Primitive::Ifdefined
+            | Primitive::Ifcsname
             | Primitive::Ifnum
             | Primitive::Ifdim
             | Primitive::Ifvoid

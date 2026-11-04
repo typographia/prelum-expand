@@ -599,6 +599,15 @@ fn rule_success_ifdefined_tests_whether_a_control_sequence_has_a_meaning() {
 }
 
 #[test]
+fn rule_success_ifcsname_builds_the_name_and_only_tests_it() {
+    let it = run(r"\ifcsname count\endcsname\message{a}\else\message{b}\fi
+                    \ifcsname nosuch\endcsname\message{c}\else\message{d}\fi
+                    \def\zz{1}\ifcsname zz\endcsname\message{e}\fi
+                    \ifdefined\nosuch\message{f}\else\message{g}\fi");
+    assert_eq!(it.transcript(), "a d e g");
+}
+
+#[test]
 fn trip_line_60_message_lands() {
     let it = run(concat!(
         "\\def\\gobble#1{}\n",

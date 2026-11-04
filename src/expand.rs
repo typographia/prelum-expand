@@ -308,6 +308,7 @@ impl Expander {
                     | Primitive::Ifcat
                     | Primitive::Ifx
                     | Primitive::Ifdefined
+                    | Primitive::Ifcsname
                     | Primitive::Ifnum
                     | Primitive::Ifdim
                     | Primitive::Ifvoid
@@ -487,7 +488,10 @@ impl Expander {
     ///
     /// The characters are read with `get_x_token`, so a macro inside the
     /// braces is expanded: `\csname\string\a\endcsname` is the name `\a`.
-    fn csname(&mut self) {
+    /// The characters up to `\endcsname`, expanded as they are read
+    /// (tex.web:9245).  `\csname` interns the name and defines it as
+    /// `\relax` when it was undefined; `\ifcsname` only asks.
+    fn scan_csname(&mut self) -> Vec<u8> {
         let mut name = Vec::new();
         loop {
             let Some((token, span)) = self.next_expanded_spanned() else {
@@ -506,6 +510,11 @@ impl Expander {
                 }),
             }
         }
+        name
+    }
+
+    fn csname(&mut self) {
+        let name = self.scan_csname();
         let cs = self.lexer.interner_mut().intern_multi(&name);
         if self.eqtb.get(cs) == Meaning::Undefined {
             self.eqtb.set(cs, Meaning::Relax, false);
@@ -1418,6 +1427,16 @@ impl Expander {
                 };
                 self.condition(defined);
             }
+            // `\ifcsname` (e-TeX): build the name the way `\csname` does,
+            // but only ask whether it was defined -- the name is not made
+            // `\relax` and does not appear in the eqtb because of the test.
+            Primitive::Ifcsname => {
+                self.cond.push(Cond::Pending);
+                let name = self.scan_csname();
+                let cs = self.lexer.interner_mut().intern_multi(&name);
+                let defined = !matches!(self.eqtb.get(cs), Meaning::Undefined);
+                self.condition(defined);
+            }
             Primitive::Ifnum => {
                 self.cond.push(Cond::Pending);
                 self.do_ifnum();
@@ -1677,6 +1696,7 @@ impl Expander {
                     | Primitive::Ifcat
                     | Primitive::Ifx
                     | Primitive::Ifdefined
+                    | Primitive::Ifcsname
                     | Primitive::Ifnum
                     | Primitive::Ifdim
                     | Primitive::Ifvoid

@@ -255,6 +255,8 @@ prelum_macros::named_enum! {
         Ifx => b"ifx",
         /// `\ifdefined`: is the next token a defined control sequence?
         Ifdefined => b"ifdefined",
+        /// `\ifcsname`: is the name built up to `\endcsname` defined?
+        Ifcsname => b"ifcsname",
         Ifnum => b"ifnum",
         Ifdim => b"ifdim",
         Ifvoid => b"ifvoid",
