@@ -178,6 +178,8 @@ pub fn print_cs(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
 pub fn show_token(lexer: &Lexer, eqtb: &Eqtb, token: Token) -> String {
     match token {
         Token::Cs(cs) => print_cs(lexer, eqtb, cs),
+        // The name TeX gives the marker: `\notexpanded:` (tex.web:5525).
+        Token::DontExpand => format!("{}notexpanded: ", esc(eqtb)),
         Token::Param(n) => format!("#{n}"),
         Token::Char(c, Catcode::Parameter) => {
             let mut out = String::new();
@@ -322,7 +324,7 @@ pub fn meaning(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
 #[must_use]
 pub fn describe_token(lexer: &Lexer, eqtb: &Eqtb, token: Token) -> String {
     match token {
-        Token::Cs(_) | Token::Param(_) => show_token(lexer, eqtb, token),
+        Token::Cs(_) | Token::Param(_) | Token::DontExpand => show_token(lexer, eqtb, token),
         Token::Char(c, cat) => {
             let ch = char::from(c);
             match cat {

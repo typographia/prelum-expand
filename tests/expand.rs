@@ -85,6 +85,7 @@ fn render(ex: &Expander, token: Token) -> String {
             String::from_utf8_lossy(ex.lexer().interner().name(cs))
         ),
         Token::Param(n) => format!("#{n}"),
+        Token::DontExpand => String::from("\\notexpanded:"),
     }
 }
 
@@ -268,6 +269,33 @@ fn rule_success_delimited_argument_stops_at_the_delimiter() {
     assert_eq!(
         run("\\def\\a#1.{<#1>}\\a{xy}.").out,
         ["<", "x", "y", ">", SP]
+    );
+}
+
+// ----------------------------------------------------------------
+// rule-success.DelimitedParameterTakesAWholeGroup
+// rule-failure.DelimitedParameterTakesAWholeGroup.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_delimited_parameter_takes_a_whole_group() {
+    // A brace that is not part of the delimiter contributes its whole group
+    // and the scan goes on looking for the delimiter (tex.web:8060).  The
+    // braces stay, because the parameter is more than one group
+    // (tex.web:8162) -- pdftex prints \detokenize{#1} as {xy}z here.
+    assert_eq!(
+        run("\\def\\a#1.{[#1]}\\a{xy}z.").out,
+        ["[", "{", "x", "y", "}", "z", "]", SP]
+    );
+}
+
+#[test]
+fn rule_failure_delimited_parameter_takes_a_whole_group_1() {
+    // The group is the whole parameter, so it is one group and nothing else
+    // and loses its braces (tex.web:8162): the parameter is xy, not {xy}.
+    assert_eq!(
+        run("\\def\\a#1.{[#1]}\\a{xy}.").out,
+        ["[", "x", "y", "]", SP]
     );
 }
 
@@ -536,6 +564,47 @@ fn rule_failure_csname_defines_relax_when_undefined_1() {
     // An already-defined name keeps its meaning.
     let r = run("\\def\\foo{x}\\csname foo\\endcsname");
     assert_eq!(r.out, ["x"]);
+}
+
+// ----------------------------------------------------------------
+// rule-success.CsnameStopsAtAControlSequence
+// rule-failure.CsnameStopsAtAControlSequence.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_csname_stops_at_a_control_sequence() {
+    // The loop stops at the first control sequence, whether or not it is
+    // \endcsname, and the token is read again (tex.web:7747): the name is
+    // `aa`, then \relax, then the text `bb`, then "Extra \endcsname".
+    let r = run("\\message{[\\csname aa\\relax bb\\endcsname]}");
+    assert_eq!(
+        r.out,
+        [
+            "\\message",
+            "{",
+            "[",
+            "\\aa",
+            "\\relax",
+            "b",
+            "b",
+            "\\endcsname",
+            "]",
+            "}",
+            SP
+        ]
+    );
+    assert!(r.diags.contains(&DiagnosticKind::MissingEndCsname));
+}
+
+#[test]
+fn rule_failure_csname_stops_at_a_control_sequence_1() {
+    // A name that is only characters ends at \endcsname, and nothing is
+    // reported: \csname ab\endcsname is \ab.
+    let mut r = run("\\csname ab\\endcsname");
+    let ab = r.ex.lexer_mut().interner_mut().intern_multi(b"ab");
+    assert_eq!(r.out, ["\\ab"]);
+    assert!(r.diags.is_empty());
+    assert_eq!(r.ex.eqtb().get(ab), Meaning::Relax);
 }
 
 // ----------------------------------------------------------------

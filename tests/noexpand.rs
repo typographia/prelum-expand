@@ -70,6 +70,29 @@ fn rule_failure_noexpand_of_a_character_changes_nothing_1() {
 }
 
 #[test]
+fn rule_success_noexpand_marker_survives_a_pushback() {
+    // \expandafter runs \noexpand first, so the marker is already in the
+    // input when \ifx is pushed back in front of it.  The protected \a is
+    // undefined, so the marker makes it the special \relax of
+    // tex.web:7513 and it is not equal to the \a that follows: pdftex
+    // prints F.
+    let it = run("\\edef\\y{\\expandafter\\ifx\\noexpand\\a\\a T\\else F\\fi}\\show\\y");
+    assert_eq!(it.transcript(), "> \\y=macro:\n->F.\n");
+    // A token that does not expand keeps its meaning: \relax is not
+    // turned into the special one, so the two are equal.
+    let it = run("\\edef\\z{\\expandafter\\ifx\\noexpand\\relax\\relax T\\else F\\fi}\\show\\z");
+    assert_eq!(it.transcript(), "> \\z=macro:\n->T.\n");
+}
+
+#[test]
+fn rule_failure_noexpand_marker_survives_a_pushback_1() {
+    // Nothing is pushed back between the marker and its token, so the
+    // definition scan reads the marker with the token and stores the token.
+    let it = run("\\edef\\y{\\noexpand\\a}\\show\\y");
+    assert_eq!(it.transcript(), "> \\y=macro:\n->\\a .\n");
+}
+
+#[test]
 fn rule_success_noexpand_is_not_expanded_by_def() {
     // \def copies its body, so the primitive is part of it.
     let it = run("\\def\\e{\\noexpand\\a}\\show\\e");

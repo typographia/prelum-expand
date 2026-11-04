@@ -140,12 +140,6 @@ pub struct Expander {
     /// begins.  TeX keeps one `after_token` list and saves it per level.
     after_tokens: Vec<Spanned>,
     after_marks: Vec<usize>,
-    /// Set by `\noexpand`: the next token read through `next_expanded` is
-    /// returned without expanding, and the flag is cleared.  TeX instead
-    /// inserts a `\notexpanded:` marker into the input (`tex.web:7718`),
-    /// which every `get_next` consumes; `next_token` and `next_spanned`
-    /// clear the flag for the same reason.
-    no_expand: bool,
     /// `\unless` was read and the next conditional is to be inverted.
     unless_next: bool,
     /// The sixteen read streams, `\openin` to `\closein`.
@@ -232,7 +226,6 @@ impl Expander {
             cond: Vec::new(),
             after_tokens: Vec::new(),
             after_marks: Vec::new(),
-            no_expand: false,
             unless_next: false,
             reads: std::array::from_fn(|_| None),
             file_source: None,
@@ -304,23 +297,17 @@ impl Expander {
         std::mem::take(&mut self.diags)
     }
 
-    /// The next token, unexpanded.  A `\noexpand` that is waiting is
-    /// consumed here too: `get_token` reads the marker and returns the token
-    /// that follows it.
+    /// The next token, unexpanded.
     pub fn next_token(&mut self) -> Option<Token> {
-        self.no_expand = false;
-        self.lexer.next_token()
+        self.next_spanned().map(|(token, _)| token)
     }
 
     /// The next token after expansion: macro calls are performed, `\csname` is
     /// resolved, and the first token that cannot expand is returned.
-    /// The next token after expansion: macro calls are performed, `\csname` is
-    /// resolved, and the first token that cannot expand is returned.
     pub fn next_expanded(&mut self) -> Option<Token> {
         loop {
-            let token = self.lexer.next_token()?;
-            // `\noexpand` marks exactly one token (`tex.web:7510`).
-            if std::mem::take(&mut self.no_expand) {
+            let (token, _, frozen) = self.next_raw()?;
+            if frozen {
                 return Some(token);
             }
             let token = self.active_to_cs(token);
@@ -366,9 +353,21 @@ impl Expander {
         match self.eqtb.get(cs) {
             Meaning::Macro(id) => self.call(id),
             Meaning::Primitive(Primitive::Expandafter) => self.expandafter(),
-            // `no_expand` sets the flag; the loop then reads the next
-            // token and returns it unexpanded.
-            Meaning::Primitive(Primitive::Noexpand) => self.no_expand = true,
+            // tex.web:7716: the token after \noexpand is read now and put
+            // back behind a marker, so a token pushed back in between -- the
+            // \ifx of expl3's \__cs_generate_variant:N is one -- lands in
+            // front of it and the marker is consumed with the token.
+            Meaning::Primitive(Primitive::Noexpand) => {
+                if let Some((token, span)) = self.next_spanned() {
+                    self.push_back((token, span));
+                    // Only a control sequence is marked (tex.web:7716):
+                    // a character has nothing to suppress, so
+                    // `\ifx\noexpand a a` is true.
+                    if matches!(token, Token::Cs(_)) {
+                        self.push_back((Token::DontExpand, span));
+                    }
+                }
+            }
             // `\unless` (e-TeX) inverts the next conditional.  The flag
             // is taken when a condition is recorded, so a stray `\unless`
             // waits for the next one instead of inverting nothing.
@@ -442,11 +441,78 @@ impl Expander {
         true
     }
 
+    /// Whether `expand_one` would act on this control sequence
+    /// (tex.web:7494, `cur_cmd>max_command`).  This is the test that
+    /// decides whether a `\noexpand` marker has to turn a token into the
+    /// special `\relax`, so it has to name the same primitives `expand_one`
+    /// does -- an undefined control sequence included, which is why
+    /// `\ifx\noexpand\a\a` is false in TeX.
+    fn would_expand(&self, cs: Cs) -> bool {
+        match self.eqtb.get(cs) {
+            Meaning::Undefined | Meaning::Macro(_) => true,
+            // Everything else is a meaning a scanner reads as it is: a
+            // register, a font, a character a `\let` copied, `\relax`.
+            Meaning::Primitive(
+                Primitive::Expandafter
+                | Primitive::Noexpand
+                | Primitive::Csname
+                | Primitive::The
+                | Primitive::Unexpanded
+                | Primitive::Expanded
+                | Primitive::Detokenize
+                | Primitive::Number
+                | Primitive::String
+                | Primitive::Meaning
+                | Primitive::Romannumeral
+                | Primitive::EtexVersion
+                | Primitive::Pdftexrevision
+                | Primitive::Pdfstrcmp
+                | Primitive::Pdffilesize
+                | Primitive::If
+                | Primitive::Ifcat
+                | Primitive::Ifx
+                | Primitive::Ifdefined
+                | Primitive::Ifcsname
+                | Primitive::Ifeof
+                | Primitive::Ifnum
+                | Primitive::Ifdim
+                | Primitive::Ifvoid
+                | Primitive::Ifhbox
+                | Primitive::Ifvbox
+                | Primitive::Ifodd
+                | Primitive::Ifcase
+                | Primitive::Iftrue
+                | Primitive::Iffalse
+                | Primitive::Or
+                | Primitive::Else
+                | Primitive::Fi,
+            ) => true,
+            _ => false,
+        }
+    }
+
     /// The next token with its span.
+    ///
+    /// A raw read does not take the `\noexpand` flag: TeX puts a marker in
+    /// the input and only the reader that expands tokens acts on it, so a
+    /// scanner that reads in between (the operand of `\ifx`, the text of a
+    /// definition) leaves it for the expansion loop that follows.
     pub fn next_spanned(&mut self) -> Option<Spanned> {
-        self.no_expand = false;
+        self.next_raw().map(|(token, span, _)| (token, span))
+    }
+
+    /// One read, saying whether a `\noexpand` marker protected the token.
+    ///
+    /// tex.web:7486: the marker is not a token of the document.  It makes the
+    /// next one come out as it is, and the reader that would have expanded it
+    /// must not: `\edef\x{\noexpand\a}` stores `\a`, not its body.
+    fn next_raw(&mut self) -> Option<(Token, SourceSpan, bool)> {
         let token = self.lexer.next_token()?;
-        Some((token, self.lexer.span()))
+        if token == Token::DontExpand {
+            let token = self.lexer.next_token()?;
+            return Some((token, self.lexer.span(), true));
+        }
+        Some((token, self.lexer.span(), false))
     }
 
     /// Put a token back, as back_input does (tex.web:3244).
@@ -632,6 +698,20 @@ impl Expander {
                 Token::Cs(cs) if self.eqtb.get(cs) == Meaning::Primitive(Primitive::Endcsname) => {
                     break
                 }
+                // Any other control sequence ends the name as well: the
+                // loop stops at the first token with `cur_cs<>0`, and the
+                // complaint is that \endcsname is missing (tex.web:7747).
+                // The token is backed up, so `\csname aa\relax
+                // bb\endcsname` is \aa, then \relax, then the text `bb`,
+                // then "Extra \endcsname" -- what pdftex does.
+                Token::Cs(_) => {
+                    self.push_back((token, span));
+                    self.diags.push(Diagnostic {
+                        kind: DiagnosticKind::MissingEndCsname,
+                        span,
+                    });
+                    break;
+                }
                 Token::Char(c, _) => name.push(c),
                 other => self.diags.push(Diagnostic {
                     kind: DiagnosticKind::NotACharacter(other),
@@ -799,16 +879,24 @@ impl Expander {
     /// (tex.web:8109).  That is what makes a delimiter such as `01001{`
     /// find the second `01001` rather than giving up on the first.
     fn scan_delimited(&mut self, delim: &[Token], long: bool) -> Vec<Spanned> {
+        let arg = self.scan_delimited_raw(delim, long);
+        // `@<Tidy up the parameter just scanned@>` (tex.web:8162): a
+        // parameter that is one group and nothing else loses its braces, so
+        // `\def\a#1.{\show#1}\a{xy}.` shows `xy` and not `{xy}`.
+        tidy_group(arg)
+    }
+
+    fn scan_delimited_raw(&mut self, delim: &[Token], long: bool) -> Vec<Spanned> {
         let Some(first) = self.next_nonspace() else {
             self.diag(DiagnosticKind::MissingBrace);
             return Vec::new();
         };
-        if matches!(first.0, Token::Char(_, Catcode::BeginGroup)) && first.0 != delim[0] {
-            let arg = self.scan_group(long);
-            self.match_delimiter(delim);
-            return arg;
-        }
-
+        // A left brace is not special here: TeX reads one token at a time
+        // and contributes a whole group to the parameter when it meets a
+        // brace that is not part of the delimiter (tex.web:8060), then goes
+        // on looking for the delimiter.  Requiring the delimiter right after
+        // the group is what made expl3's variant loop report a runaway
+        // argument for a spec that ends in a group.
         let mut arg = Vec::new();
         // The tokens matched against the delimiter so far, oldest first.
         let mut matched: Vec<Spanned> = Vec::new();
@@ -2080,13 +2168,36 @@ impl Expander {
     fn do_ifx(&mut self, at: usize) {
         // get_token, not next_nonspace: a space after a character operand is
         // a token, because the lexer has left skip_blanks (tex.web:7299).
-        let a = self.next_token();
-        let b = self.next_token();
+        let a = self.ifx_operand();
+        let b = self.ifx_operand();
         let equal = match (a, b) {
-            (Some(a), Some(b)) => self.same_meaning(a, b),
+            (Some(a), Some(b)) => self.same_operand(a, b),
             _ => false,
         };
         self.condition(at, equal);
+    }
+
+    /// One `\ifx` operand: the token and whether a `\noexpand` marker
+    /// turned it into the special `\relax` (`@<Get the next token,
+    /// suppressing expansion@>`, tex.web:7510).
+    ///
+    /// A marker only does that to a token `expand` would have acted on; a
+    /// `\relax` keeps its meaning, which is why `\ifx\noexpand\relax\relax`
+    /// is true and `\ifx\noexpand\a\a` is false.
+    fn ifx_operand(&mut self) -> Option<(Token, bool)> {
+        let (token, _, frozen) = self.next_raw()?;
+        let frozen = frozen && matches!(&token, Token::Cs(cs) if self.would_expand(*cs));
+        Some((token, frozen))
+    }
+
+    /// Two operands of `\ifx` are equal when they are the same token, and
+    /// the two special `\relax`es are equal whatever they were made from.
+    fn same_operand(&self, (a, a_frozen): (Token, bool), (b, b_frozen): (Token, bool)) -> bool {
+        match (a_frozen, b_frozen) {
+            (true, true) => true,
+            (true, false) | (false, true) => false,
+            (false, false) => self.same_meaning(a, b),
+        }
     }
 
     fn do_ifnum(&mut self, at: usize) {
@@ -2231,6 +2342,13 @@ impl Expander {
 
     /// Skip to the `else` of the conditional at `at` (execute the other
     /// branch) or to its `fi` (close it).
+    /// `\if\iftrue abc\else d\fi` has two `\else`s, and the first one is
+    /// not the one this skip is looking for.  The stack tells them apart: an
+    /// entry above `at` belongs to a conditional the *operand* scan left
+    /// open, so a `\fi` met now closes that one and the skip goes on
+    /// (tex.web:9731).  That is how
+    /// `\if:w #4 \__cs_generate_variant_loop_base:N #2 \else:` works with
+    /// the nine `\fi:` the second operand leaves behind.
     fn skip_branch(&mut self, at: usize) {
         let mut depth = 1;
         while let Some((token, _)) = self.next_spanned() {
@@ -2266,7 +2384,9 @@ impl Expander {
             // Not reachable: a skipping conditional is consumed by
             // skip_branch, which stops at its else or its fi.
             Some(Cond::Skipping) => self.diag(DiagnosticKind::UnbalancedConditional),
-            None => self.diag(DiagnosticKind::UnbalancedConditional),
+            None => {
+                self.diag(DiagnosticKind::UnbalancedConditional);
+            }
         }
     }
 
@@ -2276,7 +2396,9 @@ impl Expander {
             Some(_) => {
                 self.cond.pop();
             }
-            None => self.diag(DiagnosticKind::UnbalancedConditional),
+            None => {
+                self.diag(DiagnosticKind::UnbalancedConditional);
+            }
         }
     }
 
@@ -2851,6 +2973,16 @@ impl Expander {
             // has already substituted it; `print_char(cur_chr)` would print
             // the parameter number.
             Token::Param(n) => self.push_back((Token::Char(n, Catcode::Other), span)),
+            // The marker is consumed by the read that produced this token, so
+            // `\string` never sees one; print TeX's name for it anyway.
+            Token::DontExpand => {
+                let mut bytes = Vec::new();
+                if let Some(e) = crate::print::escape_char(&self.eqtb) {
+                    bytes.push(u8::try_from(u32::from(e)).unwrap_or(b'\\'));
+                }
+                bytes.extend_from_slice(b"notexpanded:");
+                self.push_bytes(&bytes, span);
+            }
         }
     }
 
@@ -2998,11 +3130,8 @@ impl Expander {
     /// itself (`etex.ch:2754`).
     fn next_part(&mut self) -> Option<Vec<Spanned>> {
         loop {
-            let token = self.lexer.next_token()?;
-            let span = self.lexer.span();
-            // `\noexpand` marks exactly one token, and in a definition that
-            // token is stored as it stands (`tex.web:7510`).
-            if std::mem::take(&mut self.no_expand) {
+            let (token, span, frozen) = self.next_raw()?;
+            if frozen {
                 return Some(vec![(token, span)]);
             }
             let token = self.active_to_cs(token);
@@ -3045,7 +3174,6 @@ impl Expander {
         let Some(cs) = self.scan_definition_target() else {
             return;
         };
-
         let mut param_text = Vec::new();
         let mut next_parameter = 1u8;
         // A hash followed by a left brace is not a parameter number: TeX
@@ -3192,6 +3320,9 @@ impl Expander {
                 self.diag_at(DiagnosticKind::MissingToken, span);
                 Meaning::Undefined
             }
+            // Unreachable: the read that produced this token consumed the
+            // marker, so `\let` never has one to copy.
+            Token::DontExpand => Meaning::Undefined,
         };
         self.eqtb.set(target, meaning, global);
     }
@@ -3244,6 +3375,30 @@ fn string_token(b: u8, span: SourceSpan) -> Spanned {
 /// A string as tokens, the printed form that `\the` inserts.
 fn string_tokens(s: &str, span: SourceSpan) -> Vec<Spanned> {
     s.bytes().map(|b| string_token(b, span)).collect()
+}
+
+/// A delimited parameter that is one group and nothing else, with its braces
+/// off (tex.web:8162).  `m=1` there counts the group as one item.
+fn tidy_group(arg: Vec<Spanned>) -> Vec<Spanned> {
+    let mut depth = 0i32;
+    let mut close = None;
+    for (at, (token, _)) in arg.iter().enumerate() {
+        match token {
+            Token::Char(b'{', Catcode::BeginGroup) => depth += 1,
+            Token::Char(b'}', Catcode::EndGroup) => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(at);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    match close {
+        Some(at) if at + 1 == arg.len() => arg[1..at].to_vec(),
+        _ => arg,
+    }
 }
 
 /// The operator between two terms of an expression (`o` in `scan_expr`).
