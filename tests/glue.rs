@@ -220,6 +220,16 @@ fn rule_failure_a_glue_register_is_its_width_below_the_glue_level_1() {
 }
 
 #[test]
+fn rule_success_a_keyword_is_matched_through_expansion() {
+    // The conditional between "fil" and "lll" is expanded while the unit is
+    // being read, so the unit is filll; and the U of "plUs" is a parameter
+    // character, which does not stop it matching "plus".
+    let it = run(r"\skip0=10pt plUs5fil\ifdim\hsize<\hsize\fi lllminus 0 fill
+          \showthe\skip0");
+    assert_eq!(it.transcript(), "> 10.0pt plus 5.0filll.\n");
+}
+
+#[test]
 fn rule_success_an_integer_is_read_as_units_of_glue() {
     // \skip0=\count1 needs a unit, exactly as \dimen0=\count1 does.
     let it = run("\\count1=2 \\skip0=\\count1 \\showthe\\skip0");

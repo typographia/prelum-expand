@@ -37,9 +37,11 @@ fn rule_success_escapechar_outside_the_byte_range_prints_nothing() {
 
 #[test]
 fn rule_failure_escapechar_outside_the_byte_range_prints_nothing_1() {
-    // 255 is the last byte inside the range, and is printed.
+    // 255 is the last byte inside the range, and is printed: the escape
+    // character goes through `print_char`, so a byte with no visible glyph
+    // comes out in TeX's `^^` notation (tex.web:1483).
     let it = run("\\escapechar=255 \\message{[\\string\\a]}");
-    assert_eq!(it.transcript(), "[\u{ff}a]");
+    assert_eq!(it.transcript(), "[^^ffa]");
 }
 
 #[test]

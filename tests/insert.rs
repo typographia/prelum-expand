@@ -167,6 +167,41 @@ fn rule_success_an_insertion_in_a_paragraph_belongs_to_the_page() {
 }
 
 #[test]
+fn rule_success_an_insertion_class_discards_an_hbox_in_its_box() {
+    // Box 0 holds the page's 6pt hbox, and ensure_vbox throws it away before
+    // the class's height is read, so the page reserves 20pt and not 26pt.
+    let it = run(r"\vsize=100pt \topskip=10pt \maxdepth=5pt \baselineskip=0pt
+          \lineskip=0pt \lineskiplimit=0pt
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\copy0
+          \dimen0=100pt \count0=1000 \insert0{\vskip 20pt}\showthe\pagegoal");
+    assert_eq!(it.transcript(), "> 80.0pt.\n");
+    assert!(
+        it.diagnostics()
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::InsertionNotVbox { class: 0 }),
+        "{:?}",
+        it.diagnostics()
+    );
+}
+
+#[test]
+fn rule_success_the_might_split_count_includes_the_split_insertion() {
+    // The second insertion does not fit, so it is the one that is split and
+    // it is counted: pdftex prints "#2 might split".
+    let it = run(&page(
+        r"\dimen0=30pt \count0=1000 \showboxdepth=0
+          \insert0{\hbox{\vrule height 20pt width 1pt}}\penalty0
+          \insert0{\hbox{\vrule height 20pt width 1pt}}\penalty0
+          \showlists",
+    ));
+    let text = it.transcript();
+    assert!(
+        text.contains("\\insert0 adds 40.0, #2 might split"),
+        "{text}"
+    );
+}
+
+#[test]
 fn rule_success_an_insertion_of_the_page_box_is_of_class_zero() {
     let it = run(r"\vsize=100pt \dimen0=100pt \count0=1000
           \insert255{\vskip 3pt}\showthe\pagegoal");

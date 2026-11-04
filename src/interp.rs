@@ -2330,6 +2330,12 @@ impl Interpreter {
         if !every_par.is_empty() {
             self.ex.push_tokens(every_par);
         }
+        // A paragraph that starts on the page level measures the glue that
+        // was waiting for a box, so \pagetotal already includes the
+        // \parskip it just appended (tex.web:21128).
+        if self.levels.len() == 2 {
+            self.flush_page_pending();
+        }
     }
 
     /// `end_graf` (tex.web:21178): the paragraph ends and its lines join the
@@ -3594,8 +3600,12 @@ impl Interpreter {
         for entry in &self.page_inserts {
             let count = self.ex.eqtb().count(u16::from(entry.class));
             let adds = page::scale(entry.height, count);
+            // The count runs from the head of the page through the insertion
+            // that was split, which is the one that did not fit
+            // (tex.web:19302).
             let split_after = entry.broken.map(|(at, _)| {
-                self.levels[0].list[..at]
+                let end = (at + 1).min(self.levels[0].list.len());
+                self.levels[0].list[..end]
                     .iter()
                     .filter(|node| matches!(node, Node::Ins(ins) if ins.class == entry.class))
                     .count()

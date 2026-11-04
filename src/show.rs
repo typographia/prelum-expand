@@ -192,7 +192,7 @@ impl<'a> Printer<'a> {
                     self.out.push('|');
                 }
                 for &c in &l.components {
-                    self.out.push_str(&print_ascii(c));
+                    self.out.push_str(&print::print_char(c));
                 }
                 if l.boundaries % 2 == 1 {
                     self.out.push('|');
@@ -378,7 +378,7 @@ impl<'a> Printer<'a> {
                 .push_str(&print::sprint_cs(self.lexer, self.eqtb, cs));
         }
         self.out.push(' ');
-        self.out.push_str(&print_ascii(ch as u8));
+        self.out.push_str(&print::print_char(ch as u8));
     }
 }
 
@@ -406,26 +406,6 @@ fn spec(g: &Glue) -> String {
 }
 
 /// print_ASCII (tex.web:3720): a character of the font's own encoding.
-fn print_ascii(c: u8) -> String {
-    // print_char goes through xchr, which the terminal maps to the ^^ form
-    // for the characters that have no visible glyph of their own.
-    if c < 32 {
-        let mut s = String::from("^^");
-        s.push(char::from(c + 64));
-        s
-    } else if c == 127 {
-        String::from("^^?")
-    } else if c < 128 {
-        String::from(char::from(c))
-    } else if c < 192 {
-        let mut s = String::from("^^");
-        s.push(char::from(c - 128 + 64));
-        s
-    } else {
-        String::from(char::from(c - 128))
-    }
-}
-
 /// print_mode (tex.web:3752): the mode's name, without the word "mode".
 fn mode_name(mode: Mode) -> &'static str {
     match mode {

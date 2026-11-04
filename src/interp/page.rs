@@ -75,12 +75,14 @@ impl Interpreter {
         match node {
             // Glue and kerns at the top of a page are discarded: there is
             // nothing for them to separate (tex.web:19495).
-            Node::Glue(_) | Node::Kern(_) | Node::Penalty(_)
+            Node::Glue(_) | Node::Leaders(_) | Node::Kern(_) | Node::Penalty(_)
                 if self.ex.eqtb().page().contents.is_empty() => {}
             // A glue after a box is a legal breakpoint with no penalty, and
             // it is not measured until the next box shows where the page
-            // would break (tex.web:19496).
-            Node::Glue(_) => {
+            // would break (tex.web:19496).  Leaders are glue as far as the
+            // page is concerned: their node has a glue specification and
+            // `update_heights` reads it like any other (tex.web:19498).
+            Node::Glue(_) | Node::Leaders(_) => {
                 let at = self.levels[0].list.len();
                 self.levels[0].list.push(node.clone());
                 self.page_pending.push(node);
@@ -183,7 +185,13 @@ impl Interpreter {
             ..topskip
         };
         self.page_list().push(Node::glue(glue));
-        self.ex.eqtb_mut().page_mut().total += width;
+        // The glue is measured like any other: its stretch and shrink join
+        // the page's totals (tex.web:19538).
+        let order = glue.stretch_order.index();
+        let page = self.ex.eqtb_mut().page_mut();
+        page.stretch[order] += glue.stretch;
+        page.shrink += glue.shrink;
+        page.total += width;
     }
 
     /// Append an insertion to the page (tex.web:19601).
@@ -203,6 +211,13 @@ impl Interpreter {
         let at_entry = match self.page_inserts.binary_search_by_key(&class, |i| i.class) {
             Ok(i) => i,
             Err(i) => {
+                // ensure_vbox (tex.web:19394): an insertion can only extend a
+                // vbox, so an \hbox in the register is reported and thrown
+                // away before its height is read.
+                if matches!(self.ex.eqtb().box_register(n), Some(Node::HList(_))) {
+                    self.diag(DiagnosticKind::InsertionNotVbox { class });
+                    self.ex.eqtb_mut().set_box_register(n, None, true);
+                }
                 let existing = self.ex.eqtb().box_register(n).map_or(0, |node| {
                     let (height, depth) = box_dims(node);
                     height + depth
@@ -420,6 +435,14 @@ impl Interpreter {
                     page.stretch[order] += g.stretch;
                     page.shrink += g.shrink;
                     page.total += page.depth + g.width;
+                    page.depth = 0;
+                }
+                Node::Leaders(l) => {
+                    let order = l.glue.stretch_order.index();
+                    let page = self.ex.eqtb_mut().page_mut();
+                    page.stretch[order] += l.glue.stretch;
+                    page.shrink += l.glue.shrink;
+                    page.total += page.depth + l.glue.width;
                     page.depth = 0;
                 }
                 Node::Kern(w) => {

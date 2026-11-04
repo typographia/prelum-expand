@@ -330,6 +330,16 @@ fn rule_success_show_the_prints_a_value() {
 }
 
 #[test]
+fn rule_success_a_character_without_a_visible_glyph_is_printed_in_caret_notation() {
+    // print_char writes two carets and the code, so a byte with no glyph of
+    // its own never reaches the transcript as itself: byte 1 is ^^A, byte
+    // 128 is ^^80 and byte 200 is ^^c8.  (127 cannot be written at all: its
+    // catcode is 15, so the reader drops it as an invalid character.)
+    let it = run("\\message{^^01a^^80b^^c8c}");
+    assert_eq!(it.transcript(), "^^Aa^^80b^^c8c");
+}
+
+#[test]
 fn rule_failure_show_the_prints_a_value_1() {
     // A catcode is an integer, and prints without a unit.  A digit is catcode
     // 12 (other); a letter would be 11, which is also a plausible default, so

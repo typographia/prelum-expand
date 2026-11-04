@@ -1220,35 +1220,42 @@ impl Expander {
         Unit::Ratio(1, 1)
     }
 
-    /// scan_keyword (`tex.web:10903`): match a keyword made of letters,
+    /// scan_keyword (`tex.web:8239`): match a keyword made of characters,
     /// case-insensitively, and put it back if it does not match.
+    ///
+    /// TeX reads each character with `get_x_token`, so a macro or a
+    /// conditional between two of them is expanded and the keyword can be
+    /// split across it: `5fil\ifdim...\fi lll` is the unit `filll`
+    /// (tex.web:8246).  The test is on the character code, not the catcode,
+    /// which is why trip's `plUs` is `plus` even though `U` is a parameter
+    /// character there (tex.web:8248).
     pub fn scan_keyword(&mut self, kw: &[u8]) -> bool {
-        let mut read: Vec<(u8, SourceSpan)> = Vec::with_capacity(kw.len());
-        for _ in 0..kw.len() {
-            let Some((t, sp)) = self.next_spanned() else {
+        let mut read: Vec<Spanned> = Vec::with_capacity(kw.len());
+        for k in kw {
+            let mut next = self.next_expanded_spanned();
+            // A space before the first character is skipped, not put back
+            // (tex.web:8252).
+            while read.is_empty() {
+                match next {
+                    Some((Token::Char(b' ', _), _)) => next = self.next_expanded_spanned(),
+                    _ => break,
+                }
+            }
+            let Some((t, sp)) = next else {
                 break;
             };
             match t {
-                Token::Char(c, Catcode::Letter) => read.push((c, sp)),
+                Token::Char(c, _) if c.to_ascii_lowercase() == *k => read.push((t, sp)),
                 _ => {
                     self.push_back((t, sp));
                     break;
                 }
             }
         }
-        let matched = read.len() == kw.len()
-            && read
-                .iter()
-                .zip(kw)
-                .all(|((c, _), k)| c.to_ascii_lowercase() == *k);
-        if matched {
+        if read.len() == kw.len() {
             return true;
         }
-        let back = read
-            .into_iter()
-            .map(|(c, sp)| (Token::Char(c, Catcode::Letter), sp))
-            .collect();
-        self.push_back_all(back);
+        self.push_back_all(read);
         false
     }
 

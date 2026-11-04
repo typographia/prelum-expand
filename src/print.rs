@@ -185,7 +185,25 @@ pub fn show_token(lexer: &Lexer, eqtb: &Eqtb, token: Token) -> String {
             out.push(char::from(c));
             out
         }
-        Token::Char(c, _) => char::from(c).to_string(),
+        Token::Char(c, _) => print_char(c),
+    }
+}
+
+/// `print_char` as the transcript shows it (tex.web:1483): a character with
+/// no visible glyph is written in TeX's `^^` notation, so byte 128 is
+/// `^^80` and byte 200 is `^^c8`.
+#[must_use]
+pub fn print_char(c: u8) -> String {
+    if c < 32 {
+        let mut s = String::from("^^");
+        s.push(char::from(c + 64));
+        s
+    } else if c == 127 {
+        String::from("^^?")
+    } else if c < 127 {
+        String::from(char::from(c))
+    } else {
+        format!("^^{c:02x}")
     }
 }
 

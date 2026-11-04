@@ -42,6 +42,56 @@ fn rule_success_a_page_starts_with_top_skip() {
         r"\setbox0=\hbox{\vrule height 20pt width 1pt}\box0 \showthe\pagetotal",
     ));
     assert_eq!(it.transcript(), "> 20.0pt.\n");
+
+    // The glue is measured like any other, so its stretch and shrink join
+    // the totals even when its width is zero.
+    let it = run(
+        r"\vsize=100pt \topskip=10pt plus 5pt minus 3pt \maxdepth=5pt
+          \setbox0=\hbox{\vrule height 20pt width 1pt}\box0 \showlists",
+    );
+    assert!(
+        it.transcript()
+            .contains("total height 20.0 plus 5.0 minus 3.0"),
+        "{}",
+        it.transcript()
+    );
+}
+
+// ----------------------------------------------------------------
+// rule-success.ALeadersNodeIsGlueOnThePage
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_leaders_node_is_glue_on_the_page() {
+    // A leaders node is glue with a different subtype: the page measures its
+    // glue, not the copies it will draw.
+    let it = run(&page(
+        r"\setbox0=\hbox{\vrule height 6pt width 1pt}\box0
+          \cleaders\hbox{\vrule height 2pt width 1pt}\vskip 5pt plus 2pt minus 1pt
+          \setbox1=\hbox{\vrule height 4pt width 1pt}\box1 \showthe\pagetotal
+          \showlists",
+    ));
+    let text = it.transcript();
+    assert!(text.starts_with("> 19.0pt.\n"), "{text}");
+    assert!(
+        text.contains("total height 19.0 plus 2.0 minus 1.0"),
+        "{text}"
+    );
+}
+
+// ----------------------------------------------------------------
+// rule-success.AParagraphStartMeasuresThePendingGlue
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_paragraph_start_measures_the_pending_glue() {
+    // The glue that was waiting for a box is measured before \everypar runs,
+    // so \pagetotal already counts it.
+    let it = run(&page(
+        r"\setbox0=\hbox{\vrule height 6pt width 1pt}\box0
+          \vskip 5pt \everypar{\showthe\pagetotal}x\par",
+    ));
+    assert_eq!(it.transcript(), "> 15.0pt.\n");
 }
 
 // ----------------------------------------------------------------

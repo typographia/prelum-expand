@@ -765,22 +765,23 @@ fn trip_dumps_at_line_92() {
         [
             "Bad character code (256)",
             "Bad mathchar (32768)",
+            // Line 27 asks for a font at `scaled 32769`, one past the largest
+            // legal magnification (tex.web:23358).
+            "Illegal magnification has been changed to 1000",
             "Missing number, treated as zero",
             "Bad register code (256)",
+            // Line 32 writes `5fil\ifdim...\fi lll`, which is four l's: TeX
+            // clamps the unit to filll and says so (tex.web:8930).
+            "Illegal unit of measure (replaced by filll)",
             // Line 61 uses \badness as a command, which TeX forbids in
             // every mode: it is a last_item, not a place.
-            "You can't use `\\badness' in horizontal mode",
+            "You can't use `\\badness' in vertical mode",
             "Bad \\patterns",
             "Nonletter",
             "Duplicate pattern",
-            // The first known divergence: line 83 ends its dimension with
-            // "01p", which TeX's scan_keyword backtracks out of before the
-            // scan ends; Prelum reads the p as a unit and reports it.
-            "Illegal unit of measure (pt inserted)",
-            // A second divergence of the same kind: line 73's
+            // The one remaining divergence of this kind: line 73's
             // {\parindent\\\looseness-1} only runs once \everypar is
-            // expanded, and it reports one more illegal unit.  TeX reports
-            // nothing for either, so the pair is Prelum's own.
+            // expanded, and it reports an illegal unit TeX does not.
             "Illegal unit of measure (pt inserted)",
         ]
     );
