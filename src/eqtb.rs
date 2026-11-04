@@ -265,6 +265,10 @@ prelum_macros::named_enum! {
         Or => b"or",
         Else => b"else",
         Fi => b"fi",
+        /// The e-TeX extensions.  `\eTeXversion` is a `convert`, so it
+        /// expands to digits like `\number`; a format tests it before it
+        /// uses anything the extensions add.
+        EtexVersion => b"eTeXversion",
         /// Diagnostics.
         Message => b"message",
         /// `\errmessage`: a message the document itself raises

@@ -142,6 +142,23 @@ fn rule_failure_roman_numeral_prints_lowercase_1() {
     assert_eq!(inserted(&run("\\romannumeral4")), "iv");
 }
 
+// ----------------------------------------------------------------
+// \eTeXversion
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_the_extensions_version_is_two() {
+    // A convert, so it can be used where a number is scanned, and it is not
+    // \undefined: a format's e-TeX test passes.
+    let it = run("\\message{[\\eTeXversion]}");
+    assert_eq!(it.transcript(), "[2]");
+    // A convert can be read as a number, like \number.
+    let it = run("\\count0=\\eTeXversion \\message{\\the\\count0}");
+    assert_eq!(it.transcript(), "2");
+    let it = run("\\ifx\\eTeXversion\\undefined\\message{no}\\else\\message{yes}\\fi");
+    assert_eq!(it.transcript(), "yes");
+}
+
 #[test]
 fn rule_success_roman_numeral_is_subtractive() {
     assert_eq!(inserted(&run("\\romannumeral9")), "ix");

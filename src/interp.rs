@@ -1292,6 +1292,7 @@ impl Interpreter {
             | Primitive::String
             | Primitive::Meaning
             | Primitive::Romannumeral
+            | Primitive::EtexVersion
             | Primitive::If
             | Primitive::Ifcat
             | Primitive::Ifx

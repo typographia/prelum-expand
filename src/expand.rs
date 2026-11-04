@@ -298,6 +298,7 @@ impl Expander {
                 Meaning::Primitive(Primitive::String) => self.string(),
                 Meaning::Primitive(Primitive::Meaning) => self.meaning(),
                 Meaning::Primitive(Primitive::Romannumeral) => self.romannumeral(),
+                Meaning::Primitive(Primitive::EtexVersion) => self.etex_version(),
                 // Conditionals are expandable: `expand` has a case for
                 // `if_test` and for `fi_or_else` (tex.web:7690), which is
                 // why a conditional inside a scanned value is *executed*
@@ -2102,6 +2103,14 @@ impl Expander {
         let v = self.scan_int();
         let span = self.lexer.span();
         self.push_string(&print_roman_int(v), span);
+    }
+
+    /// `\eTeXversion` (e-TeX's `convert`): the version of the extensions
+    /// this engine answers to, as digits.  It is 2, the last version e-TeX
+    /// reached, and what a format tests before it uses the extensions.
+    fn etex_version(&mut self) {
+        let span = self.lexer.span();
+        self.push_string("2", span);
     }
 
     /// Push a string as tokens; `push_bytes` does the work.
