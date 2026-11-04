@@ -16,7 +16,7 @@
 
 use std::collections::VecDeque;
 
-use prelum_box::{is_running, Glue, Node, Target, VList, MAX_DIMEN};
+use prelum_box::{is_running, print_scaled, Glue, Node, Target, VList, MAX_DIMEN};
 use prelum_input::{SourceSpan, Spanned};
 
 use crate::diag::DiagnosticKind;
@@ -76,17 +76,26 @@ impl Interpreter {
             // Glue and kerns at the top of a page are discarded: there is
             // nothing for them to separate (tex.web:19495).
             Node::Glue(_) | Node::Leaders(_) | Node::Kern(_) | Node::Penalty(_)
-                if self.ex.eqtb().page().contents.is_empty() => {}
+                if !self.ex.eqtb().page().contents.is_box_there() => {}
             // A glue after a box is a legal breakpoint with no penalty, and
             // it is not measured until the next box shows where the page
             // would break (tex.web:19496).  Leaders are glue as far as the
             // page is concerned: their node has a glue specification and
             // `update_heights` reads it like any other (tex.web:19498).
             Node::Glue(_) | Node::Leaders(_) => {
+                // A glue is a breakpoint only when the node before it is not
+                // glue, a kern or a penalty; otherwise it merges with the
+                // break that is already there (tex.web:19496).
+                let breakpoint = !matches!(
+                    self.levels[0].list.last(),
+                    Some(Node::Glue(_) | Node::Leaders(_) | Node::Kern(_) | Node::Penalty(_))
+                );
                 let at = self.levels[0].list.len();
                 self.levels[0].list.push(node.clone());
                 self.page_pending.push(node);
-                self.break_at(at, 0);
+                if breakpoint {
+                    self.break_at(at, 0);
+                }
             }
             Node::Kern(_) => {
                 self.page_pending.push(node.clone());
@@ -157,6 +166,15 @@ impl Interpreter {
         page.shrink = 0;
         page.least_cost = AWFUL_BAD;
         page.best_break = None;
+        // \tracingpages says what the page will be measured against, once
+        // per page (tex.web:19326).
+        if self.ex.eqtb().int_par(IntPar::TracingPages) > 0 {
+            let mut line = String::from("%% goal height=");
+            line.push_str(&print_scaled(vsize));
+            line.push_str(", max depth=");
+            line.push_str(&print_scaled(max_depth));
+            self.write_line(&line);
+        }
     }
 
     /// Start the page: freeze the goal and the maximum depth, and put the
@@ -304,6 +322,26 @@ impl Interpreter {
         entry.height = entry.height.saturating_add(split.height);
         entry.split = true;
         entry.broken = Some((at, split.at));
+        // The break's own penalty joins the held-over total, and a break at
+        // the end of the material ejects (tex.web:19660).
+        let penalty = match ins.list.get(split.at) {
+            None => EJECT_PENALTY,
+            Some(Node::Penalty(p)) => *p,
+            Some(_) => 0,
+        };
+        // The trace names the room that was left and what the head took
+        // (tex.web:19679).
+        if self.ex.eqtb().int_par(IntPar::TracingPages) > 0 {
+            let mut line = String::from("% split");
+            line.push_str(&n.to_string());
+            line.push_str(" to ");
+            line.push_str(&print_scaled(room));
+            line.push(',');
+            line.push_str(&print_scaled(split.height));
+            line.push_str(" p=");
+            line.push_str(&penalty.to_string());
+            self.write_line(&line);
+        }
         let share = scale(split.height, count);
         self.ex.eqtb_mut().page_mut().goal -= share;
         // The break's own penalty joins the held-over total, and a break at
@@ -506,6 +544,33 @@ impl Interpreter {
         if held >= INF_BAD {
             cost = AWFUL_BAD;
         }
+        // The trace names the break before the best-so-far test, so a
+        // trailing sharp means the break is at least as good as the one it
+        // compares with (tex.web:19579).
+        if self.ex.eqtb().int_par(IntPar::TracingPages) > 0 {
+            let mut line = String::from("% t=");
+            line.push_str(&trace_totals(&page));
+            line.push_str(" g=");
+            line.push_str(&print_scaled(page.goal));
+            line.push_str(" b=");
+            if badness == AWFUL_BAD {
+                line.push('*');
+            } else {
+                line.push_str(&badness.to_string());
+            }
+            line.push_str(" p=");
+            line.push_str(&penalty.to_string());
+            line.push_str(" c=");
+            if cost == AWFUL_BAD {
+                line.push('*');
+            } else {
+                line.push_str(&cost.to_string());
+            }
+            if cost <= page.least_cost {
+                line.push('#');
+            }
+            self.write_line(&line);
+        }
         if cost <= page.least_cost {
             let page = self.ex.eqtb_mut().page_mut();
             page.best_break = Some(at);
@@ -662,6 +727,24 @@ pub(super) fn scale(height: i32, count: i32) -> i32 {
     }
     let scaled = i64::from(height / 1000) * i64::from(count);
     scaled.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+/// print_totals (tex.web:19273): the page total, each order of infinite
+/// stretch that has a nonzero amount, and the shrink.
+fn trace_totals(page: &crate::eqtb::PageSoFar) -> String {
+    let mut out = print_scaled(page.total);
+    for (order, unit) in ["", "fil", "fill", "filll"].into_iter().enumerate() {
+        if page.stretch[order] != 0 {
+            out.push_str(" plus ");
+            out.push_str(&print_scaled(page.stretch[order]));
+            out.push_str(unit);
+        }
+    }
+    if page.shrink != 0 {
+        out.push_str(" minus ");
+        out.push_str(&print_scaled(page.shrink));
+    }
+    out
 }
 
 /// A box's height and depth, with a running dimension read as zero: the page

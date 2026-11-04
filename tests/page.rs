@@ -479,3 +479,94 @@ fn rule_success_the_last_page_is_shipped_at_end() {
     let it = run(&page(r"\end"));
     assert!(it.pages().is_empty());
 }
+
+// ----------------------------------------------------------------
+// rule-success.GlueOnAPageWithOnlyInsertionsIsDiscarded
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_glue_on_a_page_with_only_insertions_is_discarded() {
+    // An insertion has opened the page but no box has started it, and the
+    // page builder recycles glue until a box arrives (tex.web:19495), so the
+    // 20pt \vskip is not part of the page.
+    let it = run(
+        r"\vsize=100pt \topskip=10pt \maxdepth=5pt \dimen100=50pt \count100=1000
+          \skip100=0pt \setbox0=\hbox{\vrule height 6pt width 1pt}
+          \insert100{\vbox to 5pt{}} \vskip 20pt \box0 \showthe\pagetotal",
+    );
+    assert_eq!(it.transcript(), "> 10.0pt.\n");
+}
+
+// ----------------------------------------------------------------
+// rule-success.AGlueAfterAGlueIsNotABreakpoint
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_glue_after_a_glue_is_not_a_breakpoint() {
+    // The second \vskip only adds to the break the first one made, so the
+    // page costs two breaks, not three (tex.web:19496).
+    let it = run(r"\vsize=100pt \topskip=10pt \maxdepth=5pt \tracingpages=1
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0
+          \vskip20pt \vskip30pt \penalty0");
+    let breaks: Vec<&str> = it
+        .transcript()
+        .lines()
+        .filter(|line| line.starts_with("% t="))
+        .collect();
+    assert_eq!(breaks.len(), 2, "{}", it.transcript());
+}
+
+// ----------------------------------------------------------------
+// rule-success.ThePageTraceNamesItsGoal
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_the_page_trace_names_its_goal() {
+    // \tracingpages prints what the page is measured against when it starts
+    // (tex.web:19326).
+    let it = run(r"\vsize=100pt \topskip=10pt \maxdepth=5pt \tracingpages=1
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0");
+    assert!(
+        it.transcript()
+            .contains("%% goal height=100.0, max depth=5.0"),
+        "{}",
+        it.transcript()
+    );
+}
+
+// ----------------------------------------------------------------
+// rule-success.TheBreakTraceNamesItsCost
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_the_break_trace_names_its_cost() {
+    // A break at an eject penalty costs the penalty itself, and the sharp
+    // marks it as the best break so far (tex.web:19579).
+    let it = run(r"\vsize=100pt \topskip=10pt \maxdepth=5pt \tracingpages=1
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0 \penalty-10000");
+    assert!(
+        it.transcript()
+            .contains("% t=10.0 g=100.0 b=10000 p=-10000 c=-10000#"),
+        "{}",
+        it.transcript()
+    );
+}
+
+#[test]
+fn rule_failure_the_page_trace_names_its_goal_1() {
+    // With \tracingpages off the page says nothing.
+    let it = run(r"\vsize=100pt \topskip=10pt \maxdepth=5pt \tracingpages=0
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0");
+    assert!(
+        !it.transcript().contains("%% goal height="),
+        "{}",
+        it.transcript()
+    );
+}
+
+#[test]
+fn rule_failure_the_break_trace_names_its_cost_1() {
+    let it = run(r"\vsize=100pt \topskip=10pt \maxdepth=5pt \tracingpages=0
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0 \penalty-10000");
+    assert!(!it.transcript().contains("% t="), "{}", it.transcript());
+}

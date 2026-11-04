@@ -215,3 +215,30 @@ fn rule_success_an_insertion_of_the_page_box_is_of_class_zero() {
     // The material went to class 0: the page reserved its 3pt.
     assert_eq!(it.transcript(), "> 97.0pt.\n");
 }
+
+// ----------------------------------------------------------------
+// rule-success.TheInsertionSplitTraceNamesTheRoom
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_the_insertion_split_trace_names_the_room() {
+    // The class is cut at the 20pt \dimen100 allows, and the head is the
+    // first 10pt box: "\split100 to 20.0,10.0 p=0" (tex.web:19679).
+    let it = run(r"\vsize=200pt \topskip=10pt \maxdepth=5pt \dimen100=20pt
+          \count100=1000 \skip100=0pt \tracingpages=1
+          \insert100{\vbox to 10pt{}\vbox to 10pt{}\vbox to 10pt{}}");
+    assert!(
+        it.transcript().contains("% split100 to 20.0,10.0 p=0"),
+        "{}",
+        it.transcript()
+    );
+}
+
+#[test]
+fn rule_failure_the_insertion_split_trace_names_the_room_1() {
+    // With \tracingpages off the split says nothing.
+    let it = run(r"\vsize=200pt \topskip=10pt \maxdepth=5pt \dimen100=20pt
+          \count100=1000 \skip100=0pt \tracingpages=0
+          \insert100{\vbox to 10pt{}\vbox to 10pt{}\vbox to 10pt{}}");
+    assert!(!it.transcript().contains("% split"), "{}", it.transcript());
+}
