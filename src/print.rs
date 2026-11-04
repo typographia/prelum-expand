@@ -230,12 +230,24 @@ pub fn meaning(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
         Meaning::Macro(id) => {
             let m = eqtb.macro_(id);
             let e = esc(eqtb);
-            let mut out = match (m.long, m.outer) {
-                (false, false) => String::from("macro:"),
-                (true, false) => format!("{e}long macro:"),
-                (false, true) => format!("{e}outer macro:"),
-                (true, true) => format!("{e}long{e}outer macro:"),
-            };
+            // The prefixes print in TeX's order: `\protected`, then
+            // `\long`, then `\outer` (etex.ch:3053).
+            let mut out = String::new();
+            if m.protected {
+                out.push_str(&format!("{e}protected"));
+            }
+            if m.long {
+                out.push_str(&format!("{e}long"));
+            }
+            if m.outer {
+                out.push_str(&format!("{e}outer"));
+            }
+            // The space goes before "macro:" and not between the prefixes:
+            // `\long\outer macro:`, as TeX prints it.
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str("macro:");
             out.push('\n');
             for token in &m.param_text {
                 out.push_str(&show_token(lexer, eqtb, *token));

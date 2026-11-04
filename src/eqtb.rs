@@ -74,6 +74,11 @@ prelum_macros::named_enum! {
         Noexpand => b"noexpand",
         Csname => b"csname",
         The => b"the",
+        /// e-TeX's `\unexpanded`: the tokens of its argument, unexpanded
+        /// (etex.ch:3682).  In an `\edef` it is spliced into the body as it
+        /// stands, so the body keeps the tokens; in the document the tokens
+        /// go back into the input and expand as usual.
+        Unexpanded => b"unexpanded",
         Number => b"number",
         String => b"string",
         Meaning => b"meaning",
@@ -89,6 +94,10 @@ prelum_macros::named_enum! {
         Global => b"global",
         Long => b"long",
         Outer => b"outer",
+        /// e-TeX's `\protected`: a prefix for `\def` and friends that makes
+        /// the macro refuse to expand inside another definition
+        /// (etex.ch:2754).
+        Protected => b"protected",
         Begingroup => b"begingroup",
         Endgroup => b"endgroup",
         Aftergroup => b"aftergroup",
@@ -379,6 +388,9 @@ pub struct Macro {
     pub long: bool,
     /// `\outer`: the macro may not appear in an argument (not enforced yet).
     pub outer: bool,
+    /// `\protected`: the macro is not expanded inside another definition
+    /// (etex.ch:2754).
+    pub protected: bool,
 }
 
 impl Macro {

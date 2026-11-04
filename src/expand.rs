@@ -110,6 +110,8 @@ pub struct Expander {
     long: bool,
     /// A pending `\outer`.
     outer: bool,
+    /// A pending `\protected`.
+    protected: bool,
     endcsname: Cs,
     /// The control sequence `\relax`, which `insert_relax` puts before a
     /// conditional delimiter that a scanner met too early.
@@ -195,6 +197,7 @@ impl Expander {
             global: false,
             long: false,
             outer: false,
+            protected: false,
             endcsname,
             relax,
             int_ended_on_space: false,
@@ -277,6 +280,8 @@ impl Expander {
 
     /// The next token after expansion: macro calls are performed, `\csname` is
     /// resolved, and the first token that cannot expand is returned.
+    /// The next token after expansion: macro calls are performed, `\csname` is
+    /// resolved, and the first token that cannot expand is returned.
     pub fn next_expanded(&mut self) -> Option<Token> {
         loop {
             let token = self.lexer.next_token()?;
@@ -284,62 +289,12 @@ impl Expander {
             if std::mem::take(&mut self.no_expand) {
                 return Some(token);
             }
-            // An active character is a control sequence with a character's
-            // name.  TeX makes this conversion inside `get_next`
-            // (tex.web:7395); this engine makes it here, on the path that
-            // executes tokens, so `get_token` still hands the character to
-            // `\string` and `\uppercase`.
-            let token = match token {
-                Token::Char(c, Catcode::Active) => {
-                    Token::Cs(self.lexer.interner_mut().intern_single(c))
-                }
-                other => other,
-            };
+            let token = self.active_to_cs(token);
             let Token::Cs(cs) = token else {
                 return Some(token);
             };
-            match self.eqtb.get(cs) {
-                Meaning::Macro(id) => self.call(id),
-                Meaning::Primitive(Primitive::Expandafter) => self.expandafter(),
-                // `no_expand` sets the flag; the loop then reads the next
-                // token and returns it unexpanded.
-                Meaning::Primitive(Primitive::Noexpand) => self.no_expand = true,
-                // `\unless` (e-TeX) inverts the next conditional.  The flag
-                // is taken when a condition is recorded, so a stray `\unless`
-                // waits for the next one instead of inverting nothing.
-                Meaning::Primitive(Primitive::Unless) => self.unless_next = true,
-                Meaning::Primitive(Primitive::Csname) => self.csname(),
-                Meaning::Primitive(Primitive::The) => self.ins_the_toks(),
-                Meaning::Primitive(Primitive::Number) => self.number(),
-                Meaning::Primitive(Primitive::String) => self.string(),
-                Meaning::Primitive(Primitive::Meaning) => self.meaning(),
-                Meaning::Primitive(Primitive::Romannumeral) => self.romannumeral(),
-                Meaning::Primitive(Primitive::EtexVersion) => self.etex_version(),
-                // Conditionals are expandable: `expand` has a case for
-                // `if_test` and for `fi_or_else` (tex.web:7690), which is
-                // why a conditional inside a scanned value is *executed*
-                // rather than returned.
-                Meaning::Primitive(
-                    p @ (Primitive::If
-                    | Primitive::Ifcat
-                    | Primitive::Ifx
-                    | Primitive::Ifdefined
-                    | Primitive::Ifcsname
-                    | Primitive::Ifeof
-                    | Primitive::Ifnum
-                    | Primitive::Ifdim
-                    | Primitive::Ifvoid
-                    | Primitive::Ifhbox
-                    | Primitive::Ifvbox
-                    | Primitive::Ifodd
-                    | Primitive::Ifcase
-                    | Primitive::Iftrue
-                    | Primitive::Iffalse
-                    | Primitive::Or
-                    | Primitive::Else
-                    | Primitive::Fi),
-                ) => self.conditional(p, token, self.lexer.span()),
-                _ => return Some(token),
+            if !self.expand_one(cs) {
+                return Some(token);
             }
             if self.budget == 0 {
                 let span = self.lexer.span();
@@ -351,6 +306,82 @@ impl Expander {
             }
             self.budget -= 1;
         }
+    }
+
+    /// An active character is a control sequence with a character's name.  TeX
+    /// makes this conversion inside `get_next` (tex.web:7395); this engine
+    /// makes it on the path that executes tokens, so `get_token` still hands
+    /// the character to `\string` and `\uppercase`.
+    fn active_to_cs(&mut self, token: Token) -> Token {
+        match token {
+            Token::Char(c, Catcode::Active) => {
+                Token::Cs(self.lexer.interner_mut().intern_single(c))
+            }
+            other => other,
+        }
+    }
+
+    /// One step of `expand` (`tex.web:7663`): perform the expansion of `cs`
+    /// and say whether there was one.
+    ///
+    /// `next_expanded` repeats this until a token cannot expand.  The scan of
+    /// a definition does the same thing and stops at a protected macro, which
+    /// is why the step is a function of its own: `expand` refuses to expand
+    /// one (`etex.ch:2758`), while the `macro_call` of `get_x_token` does not.
+    fn expand_one(&mut self, cs: Cs) -> bool {
+        match self.eqtb.get(cs) {
+            Meaning::Macro(id) => self.call(id),
+            Meaning::Primitive(Primitive::Expandafter) => self.expandafter(),
+            // `no_expand` sets the flag; the loop then reads the next
+            // token and returns it unexpanded.
+            Meaning::Primitive(Primitive::Noexpand) => self.no_expand = true,
+            // `\unless` (e-TeX) inverts the next conditional.  The flag
+            // is taken when a condition is recorded, so a stray `\unless`
+            // waits for the next one instead of inverting nothing.
+            Meaning::Primitive(Primitive::Unless) => self.unless_next = true,
+            Meaning::Primitive(Primitive::Csname) => self.csname(),
+            Meaning::Primitive(Primitive::The) => self.ins_the_toks(),
+            // e-TeX's `\unexpanded`: the tokens go back into the input
+            // as they are.  In the document the loop that reads them next
+            // expands them, which is what TeX does; inside a definition
+            // `scan_body` splices the list instead, so they never reach
+            // the input at all (tex.web:9399).
+            Meaning::Primitive(Primitive::Unexpanded) => {
+                let tokens = self.scan_tokens(false);
+                self.push_back_all(tokens);
+            }
+            Meaning::Primitive(Primitive::Number) => self.number(),
+            Meaning::Primitive(Primitive::String) => self.string(),
+            Meaning::Primitive(Primitive::Meaning) => self.meaning(),
+            Meaning::Primitive(Primitive::Romannumeral) => self.romannumeral(),
+            Meaning::Primitive(Primitive::EtexVersion) => self.etex_version(),
+            // Conditionals are expandable: `expand` has a case for
+            // `if_test` and for `fi_or_else` (tex.web:7690), which is
+            // why a conditional inside a scanned value is *executed*
+            // rather than returned.
+            Meaning::Primitive(
+                p @ (Primitive::If
+                | Primitive::Ifcat
+                | Primitive::Ifx
+                | Primitive::Ifdefined
+                | Primitive::Ifcsname
+                | Primitive::Ifeof
+                | Primitive::Ifnum
+                | Primitive::Ifdim
+                | Primitive::Ifvoid
+                | Primitive::Ifhbox
+                | Primitive::Ifvbox
+                | Primitive::Ifodd
+                | Primitive::Ifcase
+                | Primitive::Iftrue
+                | Primitive::Iffalse
+                | Primitive::Or
+                | Primitive::Else
+                | Primitive::Fi),
+            ) => self.conditional(p, Token::Cs(cs), self.lexer.span()),
+            _ => return false,
+        }
+        true
     }
 
     /// The next token with its span.
@@ -407,6 +438,10 @@ impl Expander {
 
     pub fn set_outer(&mut self, on: bool) {
         self.outer = on;
+    }
+
+    pub fn set_protected(&mut self, on: bool) {
+        self.protected = on;
     }
 
     pub fn begin_group(&mut self) {
@@ -594,6 +629,7 @@ impl Expander {
             body,
             long: false,
             outer: false,
+            protected: false,
         });
         self.eqtb.set(cs, Meaning::Macro(id), false);
     }
@@ -2153,22 +2189,33 @@ impl Expander {
     /// an internal quantity into the input.
     fn ins_the_toks(&mut self) {
         let span = self.lexer.span();
+        let tokens = self.the_toks_tokens(span);
+        self.push_back_all(tokens);
+    }
+
+    /// What `\the` inserts, as tokens rather than as input.
+    ///
+    /// An `\edef` needs the list itself: TeX splices it into the body without
+    /// expanding it again (`@<Expand the next part of the input@>`,
+    /// `tex.web:9399`), which is why `\edef\x{\the\toks0}` keeps `\toks0`'s
+    /// tokens as they are.
+    fn the_toks_tokens(&mut self, span: SourceSpan) -> Vec<Spanned> {
         match self.the_toks() {
-            Some(Value::Int(v)) => self.push_string(&print_int(v), span),
+            Some(Value::Int(v)) => string_tokens(&print_int(v), span),
             Some(Value::Dimen(v)) => {
                 let mut s = print_scaled(v);
                 s.push_str("pt");
-                self.push_string(&s, span);
+                string_tokens(&s, span)
             }
             // The printed form of a font identifier is the identifier itself:
             // put it back, and the main loop selects the font.
-            Some(Value::Ident(cs)) => self.push_back((Token::Cs(cs), span)),
+            Some(Value::Ident(cs)) => vec![(Token::Cs(cs), span)],
             // A token register's contents are inserted as they are: no
             // expansion here, because the main loop will read them next.
-            Some(Value::Tokens(list)) => self.push_back_all(list),
-            Some(Value::Glue(g)) => self.push_string(&print_glue(&g), span),
-            Some(Value::MuGlue(g)) => self.push_string(&print_mu_glue(&g), span),
-            None => {}
+            Some(Value::Tokens(list)) => list,
+            Some(Value::Glue(g)) => string_tokens(&print_glue(&g), span),
+            Some(Value::MuGlue(g)) => string_tokens(&print_mu_glue(&g), span),
+            None => Vec::new(),
         }
     }
 
@@ -2257,17 +2304,7 @@ impl Expander {
     /// Push bytes as tokens, the way `str_toks` does (`tex.web:9150`): every
     /// byte is catcode 12 except a space, which stays a space.
     fn push_bytes(&mut self, bytes: &[u8], span: SourceSpan) {
-        let tokens = bytes
-            .iter()
-            .map(|&b| {
-                let cat = if b == b' ' {
-                    Catcode::Space
-                } else {
-                    Catcode::Other
-                };
-                (Token::Char(b, cat), span)
-            })
-            .collect();
+        let tokens = bytes.iter().map(|&b| string_token(b, span)).collect();
         self.push_back_all(tokens);
     }
 
@@ -2323,31 +2360,69 @@ impl Expander {
         let mut out = Vec::new();
         let mut depth = 1;
         loop {
-            let next = if expand {
-                self.next_expanded_spanned()
+            let part = if expand {
+                self.next_part()
             } else {
-                self.next_spanned()
+                self.next_spanned().map(|t| vec![t])
             };
-            let Some((token, span)) = next else {
+            let Some(part) = part else {
                 break;
             };
-            match token {
-                Token::Char(_, Catcode::BeginGroup) => {
-                    depth += 1;
-                    out.push((token, span));
-                }
-                Token::Char(_, Catcode::EndGroup) => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return out;
+            for (token, span) in part {
+                match token {
+                    Token::Char(_, Catcode::BeginGroup) => {
+                        depth += 1;
+                        out.push((token, span));
                     }
-                    out.push((token, span));
+                    Token::Char(_, Catcode::EndGroup) => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return out;
+                        }
+                        out.push((token, span));
+                    }
+                    _ => out.push((token, span)),
                 }
-                _ => out.push((token, span)),
             }
         }
         self.diag(DiagnosticKind::MissingBrace);
         out
+    }
+
+    /// One step of `@<Expand the next part of the input@>` (`tex.web:9399`):
+    /// `get_next` and then `expand`, except that `\the` and `\unexpanded`
+    /// splice their tokens into the list being built instead of inserting them
+    /// into the input, where the next `get_x_token` would expand them again.
+    /// A protected macro is not expanded either: it stays in the list as
+    /// itself (`etex.ch:2754`).
+    fn next_part(&mut self) -> Option<Vec<Spanned>> {
+        loop {
+            let token = self.lexer.next_token()?;
+            let span = self.lexer.span();
+            // `\noexpand` marks exactly one token, and in a definition that
+            // token is stored as it stands (`tex.web:7510`).
+            if std::mem::take(&mut self.no_expand) {
+                return Some(vec![(token, span)]);
+            }
+            let token = self.active_to_cs(token);
+            let Token::Cs(cs) = token else {
+                return Some(vec![(token, span)]);
+            };
+            match self.eqtb.get(cs) {
+                Meaning::Macro(id) if self.eqtb.macro_(id).protected => {
+                    return Some(vec![(token, span)]);
+                }
+                Meaning::Primitive(Primitive::Unexpanded) => {
+                    return Some(self.scan_tokens(false));
+                }
+                Meaning::Primitive(Primitive::The) => return Some(self.the_toks_tokens(span)),
+                _ => {
+                    if !self.expand_one(cs) {
+                        return Some(vec![(token, span)]);
+                    }
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------
@@ -2363,6 +2438,7 @@ impl Expander {
         let expand = matches!(kind, DefKind::Edef | DefKind::Xdef);
         let long = std::mem::take(&mut self.long);
         let outer = std::mem::take(&mut self.outer);
+        let protected = std::mem::take(&mut self.protected);
 
         let Some(cs) = self.scan_definition_target() else {
             return;
@@ -2415,6 +2491,7 @@ impl Expander {
             body,
             long,
             outer,
+            protected,
         });
         self.eqtb.set(cs, Meaning::Macro(id), global);
     }
@@ -2425,40 +2502,42 @@ impl Expander {
         let mut body = Vec::new();
         let mut depth = 1;
         loop {
-            let next = if expand {
-                self.next_expanded().map(|t| (t, self.lexer.span()))
+            let part = if expand {
+                self.next_part()
             } else {
-                self.next_spanned()
+                self.next_spanned().map(|t| vec![t])
             };
-            let Some((token, span)) = next else { break };
-            match token {
-                Token::Char(_, Catcode::BeginGroup) => {
-                    depth += 1;
-                    body.push((token, span));
-                }
-                Token::Char(_, Catcode::EndGroup) => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return body;
+            let Some(part) = part else { break };
+            for (token, span) in part {
+                match token {
+                    Token::Char(_, Catcode::BeginGroup) => {
+                        depth += 1;
+                        body.push((token, span));
                     }
-                    body.push((token, span));
-                }
-                Token::Char(_, Catcode::Parameter) => match self.next_spanned() {
-                    // `##` is one literal `#` (`tex.web:12238`).
-                    Some((Token::Char(c, Catcode::Parameter), _)) => {
-                        body.push((Token::Char(c, Catcode::Parameter), span));
-                    }
-                    Some((Token::Char(d, _), _)) if (b'1'..=b'9').contains(&d) => {
-                        body.push((Token::Param(d - b'0'), span));
-                    }
-                    other => {
-                        self.diag_at(DiagnosticKind::IllegalParameter, span);
-                        if let Some(x) = other {
-                            body.push(x);
+                    Token::Char(_, Catcode::EndGroup) => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return body;
                         }
+                        body.push((token, span));
                     }
-                },
-                other => body.push((other, span)),
+                    Token::Char(_, Catcode::Parameter) => match self.next_spanned() {
+                        // `##` is one literal `#` (`tex.web:12238`).
+                        Some((Token::Char(c, Catcode::Parameter), _)) => {
+                            body.push((Token::Char(c, Catcode::Parameter), span));
+                        }
+                        Some((Token::Char(d, _), _)) if (b'1'..=b'9').contains(&d) => {
+                            body.push((Token::Param(d - b'0'), span));
+                        }
+                        other => {
+                            self.diag_at(DiagnosticKind::IllegalParameter, span);
+                            if let Some(x) = other {
+                                body.push(x);
+                            }
+                        }
+                    },
+                    other => body.push((other, span)),
+                }
             }
         }
         self.diag(DiagnosticKind::MissingBrace);
@@ -2530,6 +2609,22 @@ const TWO: i64 = 131_072;
 const MAX_DIMEN: i32 = (1 << 30) - 1;
 /// The largest number TeX knows (`infinity`, `@'17777777777`).
 const INFINITY: i32 = i32::MAX;
+
+/// One byte as a token, the way `str_toks` does (`tex.web:9150`): a space
+/// stays a space, everything else is catcode 12.
+fn string_token(b: u8, span: SourceSpan) -> Spanned {
+    let cat = if b == b' ' {
+        Catcode::Space
+    } else {
+        Catcode::Other
+    };
+    (Token::Char(b, cat), span)
+}
+
+/// A string as tokens, the printed form that `\the` inserts.
+fn string_tokens(s: &str, span: SourceSpan) -> Vec<Spanned> {
+    s.bytes().map(|b| string_token(b, span)).collect()
+}
 
 /// Whether a token is a decimal point.  TeX accepts `,` as well as `.`
 /// (`continental_point_token`, `tex.web:8689`).

@@ -887,3 +887,76 @@ fn rule_failure_a_box_conditional_tests_the_register_1() {
     );
     assert_eq!(it.transcript(), "[n][n]");
 }
+
+// ----------------------------------------------------------------
+// rule-success.UnexpandedKeepsItsTokens
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_unexpanded_keeps_its_tokens() {
+    // \edef stores the tokens as they stand; the document expands them.
+    let it = run(r"\def\a{AAA}\edef\x{\unexpanded{\a}}\message{[\meaning\x]}");
+    assert_eq!(it.transcript(), "[macro:->\\a ]");
+    // The same tokens in the document expand, because there they go back into
+    // the input instead of being spliced into a definition.
+    let it = run(r"\def\a{AAA}\message{[\unexpanded{\a}]}");
+    assert_eq!(it.transcript(), "[\\a ]");
+}
+
+// ----------------------------------------------------------------
+// rule-success.TheTokensOfTheAreNotExpanded
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_the_tokens_of_the_are_not_expanded() {
+    // \the\toks0 prints the register's tokens into the body; they are not
+    // expanded again on the way in (tex.web:9399).
+    let it = run(r"\def\a{AAA}\toks0={\a}\edef\x{\the\toks0}\message{[\meaning\x]}");
+    assert_eq!(it.transcript(), "[macro:->\\a ]");
+}
+
+// ----------------------------------------------------------------
+// rule-success.AProtectedMacroIsNotExpandedInADefinition
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_protected_macro_is_not_expanded_in_a_definition() {
+    // \protected keeps the macro out of another definition but not out of the
+    // document: macro_call runs it, expand does not (etex.ch:2754).
+    let it = run(r"\def\a{AAA}\protected\def\p{PP}\edef\x{\p\a}\message{[\meaning\x]}");
+    assert_eq!(it.transcript(), "[macro:->\\p AAA]");
+    // A message is expanded the same way, so the name is printed, not PP.
+    let it = run(r"\protected\def\p{PP}\message{[\p]}");
+    assert_eq!(it.transcript(), "[\\p ]");
+    // In the document the macro runs: macro_call expands it.
+    let it = run(r"\protected\def\p{PP}\p");
+    assert_eq!(text(&it).trim_end(), "PP");
+    // \show says so, with the prefix before `macro:` (etex.ch:3053).
+    let it = run(r"\protected\def\p{PP}\show\p");
+    assert!(
+        it.transcript().contains("\\protected macro:"),
+        "{}",
+        it.transcript()
+    );
+}
+
+#[test]
+fn rule_failure_unexpanded_keeps_its_tokens_1() {
+    // Without it the body is the expansion: the same tokens, one step further.
+    let it = run(r"\def\a{AAA}\edef\x{\a}\message{[\meaning\x]}");
+    assert_eq!(it.transcript(), "[macro:->AAA]");
+}
+
+#[test]
+fn rule_failure_the_tokens_of_the_are_not_expanded_1() {
+    // A body that does not use \the is expanded as usual.
+    let it = run(r"\def\a{AAA}\toks0={\a}\edef\x{\a}\message{[\meaning\x]}");
+    assert_eq!(it.transcript(), "[macro:->AAA]");
+}
+
+#[test]
+fn rule_failure_a_protected_macro_is_not_expanded_in_a_definition_1() {
+    // Without \protected the macro is expanded into the body.
+    let it = run(r"\def\p{PP}\edef\x{\p}\message{[\meaning\x]}");
+    assert_eq!(it.transcript(), "[macro:->PP]");
+}

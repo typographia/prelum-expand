@@ -379,6 +379,11 @@ fn rule_success_a_closed_stream_is_a_file_no_more() {
         "{:?}",
         it.diagnostics()
     );
+    // Closing it again is not an error: TeX closes only a stream that is open
+    // and says nothing otherwise (tex.web:24923).  latex.ltx closes stream 15
+    // twice for that reason.
+    let (it, _) = run_to_files(r"\openout0=aux \closeout0 \closeout0");
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
 }
 
 #[test]

@@ -1098,6 +1098,7 @@ impl Interpreter {
             Primitive::Global => self.ex.set_global(true),
             Primitive::Long => self.ex.set_long(true),
             Primitive::Outer => self.ex.set_outer(true),
+            Primitive::Protected => self.ex.set_protected(true),
             Primitive::Begingroup => self.begin_plain_group(),
             Primitive::Aftergroup => self.ex.after_group(),
             Primitive::Afterassignment => self.do_afterassignment(),
@@ -1292,6 +1293,7 @@ impl Interpreter {
             | Primitive::Unless
             | Primitive::Csname
             | Primitive::The
+            | Primitive::Unexpanded
             | Primitive::Number
             | Primitive::String
             | Primitive::Meaning
@@ -3541,6 +3543,11 @@ impl Interpreter {
 
     /// \closeout (tex.web:24956): the stream's file is written and the number
     /// is free again.
+    ///
+    /// Closing a stream that is not open is not an error: TeX closes only
+    /// when `write_open[j]` is true and says nothing otherwise
+    /// (tex.web:24923), which is what latex.ltx relies on when it closes
+    /// stream 15 a second time.
     fn do_closeout(&mut self, _immediate: bool) {
         let number = self.scan_write_stream();
         // 16 and 17 are the log and the terminal, which this engine has as
@@ -3548,9 +3555,8 @@ impl Interpreter {
         let Some(at) = stream_index(number) else {
             return;
         };
-        match self.streams[at].take() {
-            Some(stream) => self.flush(stream),
-            None => self.diag(DiagnosticKind::StreamNotOpen { number }),
+        if let Some(stream) = self.streams[at].take() {
+            self.flush(stream);
         }
     }
 
