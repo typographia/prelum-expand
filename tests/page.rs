@@ -95,6 +95,52 @@ fn rule_success_a_paragraph_start_measures_the_pending_glue() {
 }
 
 // ----------------------------------------------------------------
+// rule-success.TopSkipIsABreakOnlyAfterSomethingThatCanPrecedeOne
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_top_skip_is_a_break_only_after_something_that_can_precede_one() {
+    // An insertion has opened the page but no box has started it, so the
+    // \topskip glue that arrives with the first box follows a node a break
+    // may follow: it is costed before it is measured, and the page could
+    // eject with nothing on it but the insertion (tex.web:19496).
+    let it = run(&page(
+        r"\tracingpages=1 \dimen100=200pt \count100=1000 \skip100=0pt
+          \insert100{\vbox to 90pt{}}
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0
+          \penalty-10000",
+    ));
+    let breaks: Vec<&str> = it
+        .transcript()
+        .lines()
+        .filter(|line| line.starts_with("% t="))
+        .collect();
+    assert_eq!(breaks.len(), 2, "{}", it.transcript());
+    // The insertion takes 90pt of the 100pt goal, and the glue is costed at
+    // a total of zero: the deplorable break.
+    assert_eq!(
+        breaks[0],
+        "% t=0.0 g=10.0 b=10000 p=0 c=100000#",
+        "{}",
+        it.transcript()
+    );
+
+    // With nothing above it the page is the glue head TeX keeps, and the
+    // same glue is no breakpoint at all.
+    let it = run(&page(
+        r"\tracingpages=1
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0
+          \penalty-10000",
+    ));
+    let breaks: Vec<&str> = it
+        .transcript()
+        .lines()
+        .filter(|line| line.starts_with("% t="))
+        .collect();
+    assert_eq!(breaks.len(), 1, "{}", it.transcript());
+}
+
+// ----------------------------------------------------------------
 // rule-success.GlueBeforeTheFirstBoxIsDiscarded
 // ----------------------------------------------------------------
 
@@ -456,6 +502,8 @@ fn rule_success_the_remainder_waits_for_the_routine() {
     // The page overflows at the second box, so the interline glue and that
     // box are the remainder.  The routine ships the page and contributes a
     // 2pt box; the remainder follows that box, not the other way round.
+    // The \penalty 0 that fired the page is not linked in yet, so it belongs
+    // to neither the page nor the remainder (tex.web:19734).
     let it = run(&page(
         r"\vsize=10pt
           \output={\shipout\box255 \vsize=40pt
@@ -468,10 +516,7 @@ fn rule_success_the_remainder_waits_for_the_routine() {
     let second = page_box(&it, 1);
     // The \penalty 0 is before the break, so it is on the page; the break
     // node itself is not.
-    assert_eq!(
-        kinds(&second.list),
-        ["glue", "hbox", "glue", "hbox", "penalty"]
-    );
+    assert_eq!(kinds(&second.list), ["glue", "hbox", "glue", "hbox"]);
     assert_eq!(second.list[1].dims().height, 2 * 65_536);
     assert_eq!(second.list[3].dims().height, 6 * 65_536);
 }

@@ -83,13 +83,10 @@ impl Interpreter {
             // page is concerned: their node has a glue specification and
             // `update_heights` reads it like any other (tex.web:19498).
             Node::Glue(_) | Node::Leaders(_) => {
-                // A glue is a breakpoint only when the node before it is not
-                // glue, a kern or a penalty; otherwise it merges with the
-                // break that is already there (tex.web:19496).
-                let breakpoint = !matches!(
-                    self.levels[0].list.last(),
-                    Some(Node::Glue(_) | Node::Leaders(_) | Node::Kern(_) | Node::Penalty(_))
-                );
+                // A glue is a breakpoint only when the node before it can
+                // precede one; otherwise it merges with the break that is
+                // already there (tex.web:19496).
+                let breakpoint = precedes_break(self.levels[0].list.last());
                 let at = self.levels[0].list.len();
                 self.levels[0].list.push(node.clone());
                 self.page_pending.push(node);
@@ -113,7 +110,16 @@ impl Interpreter {
                 }
             }
             Node::HList(_) | Node::VList(_) | Node::Rule(_) => {
-                self.start_page(&node);
+                if self.start_page(&node) {
+                    // The page fired at the \topskip glue, which leaves with
+                    // it: the box belongs to the page after, ahead of what the
+                    // fire left over (tex.web:19509).
+                    self.resume.push_front(node);
+                    if !self.output_active {
+                        self.resume_page_builder();
+                    }
+                    return;
+                }
                 self.flush_page_pending();
                 self.measure_box(&node);
                 self.page_list().push(node);
@@ -179,10 +185,15 @@ impl Interpreter {
 
     /// Start the page: freeze the goal and the maximum depth, and put the
     /// \topskip glue before the first box (tex.web:19509).
-    fn start_page(&mut self, node: &Node) {
+    ///
+    /// Returns true when the page fired at that glue.  TeX puts the glue back
+    /// on the contribution list ahead of the box, so the glue is costed as a
+    /// breakpoint before it is measured: a page that already holds insertions
+    /// can eject there with nothing on it but them.
+    fn start_page(&mut self, node: &Node) -> bool {
         let contents = self.ex.eqtb().page().contents;
         if contents.is_box_there() {
-            return;
+            return false;
         }
         if contents.is_empty() {
             self.freeze_page_specs(PageContents::BoxThere);
@@ -202,7 +213,17 @@ impl Interpreter {
             name: Some(b"topskip"),
             ..topskip
         };
+        // The glue is costed as a breakpoint before it is measured, but only
+        // when something that can precede a break is already on the page: an
+        // empty page is a glue head, and a glue after a glue is no breakpoint
+        // (tex.web:19509).  Insertions and marks count, which is how a page
+        // full of them can eject with nothing else on it.
+        let breakpoint = precedes_break(self.page_list().last());
+        let at = self.page_list().len();
         self.page_list().push(Node::glue(glue));
+        if breakpoint && self.break_at(at, 0) {
+            return true;
+        }
         // The glue is measured like any other: its stretch and shrink join
         // the page's totals (tex.web:19538).
         let order = glue.stretch_order.index();
@@ -210,6 +231,7 @@ impl Interpreter {
         page.stretch[order] += glue.stretch;
         page.shrink += glue.shrink;
         page.total += width;
+        false
     }
 
     /// Append an insertion to the page (tex.web:19601).
@@ -509,7 +531,7 @@ impl Interpreter {
 
     /// A legal breakpoint: cost the break, remember it if it is the cheapest,
     /// and fire the page when it is awful or ejects (tex.web:19552).
-    fn break_at(&mut self, at: usize, penalty: i32) {
+    fn break_at(&mut self, at: usize, penalty: i32) -> bool {
         let page = self.ex.eqtb().page().clone();
         let badness = if page.total < page.goal {
             // Any infinite stretch makes the page as good as it can be.
@@ -583,8 +605,9 @@ impl Interpreter {
             }
         }
         if cost == AWFUL_BAD || penalty <= EJECT_PENALTY {
-            self.fire_up();
+            return self.fire_up();
         }
+        false
     }
 
     /// Ship the page up to the best break, and start a new page with what is
@@ -592,29 +615,29 @@ impl Interpreter {
     ///
     /// The break's own penalty becomes `\outputpenalty`; a break at a glue
     /// has no penalty, and TeX reports `\outputpenalty=10000` for it
-    /// (tex.web:19737).
-    fn fire_up(&mut self) {
+    /// (tex.web:19737).  Returns whether a page actually fired: a break that
+    /// would fire while the previous routine still runs does not.
+    fn fire_up(&mut self) -> bool {
         // A page cannot fire while the routine that handles the last one is
         // still running (tex.web:1009).
         if self.output_active {
-            return;
+            return false;
         }
         let page = self.ex.eqtb().page().clone();
         let Some(cut) = page.best_break else {
-            return;
+            return false;
         };
         let output_penalty = match self.levels[0].list.get(cut) {
             Some(Node::Penalty(p)) => *p,
             _ => INF_PENALTY,
         };
-        let total = self.levels[0].list.len();
         let mut rest: VecDeque<Node> = self.levels[0].list.split_off(cut).into();
-        // The node that fired the page may be the one that was just
-        // contributed: it is not linked in yet, so it belongs to neither the
-        // page nor the remainder (tex.web:19734).
-        if cut + 1 == total {
-            rest.pop_front();
-        }
+        // The node that asked for the page is not linked in yet, so it
+        // belongs to neither the page nor the remainder: when it is the break
+        // itself TeX drops it, and when the break is earlier TeX drops it too
+        // (tex.web:19734).  It is always the last node, because a break is
+        // costed the moment the node is contributed.
+        rest.pop_back();
         // Otherwise the break node heads the remainder, and a penalty there
         // cannot fire the next page again (tex.web:19740).
         if let Some(Node::Penalty(p)) = rest.front_mut() {
@@ -675,7 +698,7 @@ impl Interpreter {
             // The default output routine: ship it and carry on (tex.web:19906).
             self.ship(Node::VList(packed));
             self.resume_page_builder();
-            return;
+            return true;
         }
         let cycles = self.ex.eqtb().int_par(IntPar::DeadCycles);
         let limit = self.ex.eqtb().int_par(IntPar::MaxDeadCycles);
@@ -688,7 +711,7 @@ impl Interpreter {
             self.ship(Node::VList(packed));
             self.ex.eqtb_mut().set_int_par(IntPar::DeadCycles, 0, true);
             self.resume_page_builder();
-            return;
+            return true;
         }
         self.ex
             .eqtb_mut()
@@ -703,6 +726,7 @@ impl Interpreter {
         let mut tokens = routine;
         tokens.push((Token::Cs(self.end_output), SourceSpan::SYNTHETIC));
         self.ex.push_tokens(tokens);
+        true
     }
 
     /// \topmark is the mark that was in force at the top of the page, which
@@ -722,6 +746,20 @@ impl Interpreter {
                 break;
             }
         }
+    }
+}
+
+/// `precedes_break` (tex.web:3109): whether a break may follow this node.
+///
+/// A glue, a kern and a penalty merge with the break that is already there,
+/// so they cannot precede one; a box, a rule, an insertion and a mark can.
+/// The page has no head node of its own, so an empty list is the glue head
+/// TeX keeps, and nothing can break at its front.
+fn precedes_break(node: Option<&Node>) -> bool {
+    match node {
+        None => false,
+        Some(Node::Glue(_) | Node::Leaders(_) | Node::Kern(_) | Node::Penalty(_)) => false,
+        Some(_) => true,
     }
 }
 
