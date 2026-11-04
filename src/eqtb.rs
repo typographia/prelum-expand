@@ -1188,12 +1188,32 @@ impl Eqtb {
     /// assignment happens is the same rule seen from the other end: a later
     /// `\endgroup` has nothing left to restore for it.
     ///
+    /// Only the entries of the open group are looked at.  An entry below the
+    /// innermost boundary belongs to a group that is still running (or to the
+    /// outer level), and removing it would shift the indices that `end_group`
+    /// compares its boundary against.
+    ///
     /// This is what keeps `\begingroup \expandafter\gdef\csname x\endcsname{q}
     /// \endgroup` from losing the definition: `\csname` saves `\x` as
     /// undefined (locally, tex.web:7754), and the `\gdef` that follows makes
     /// that save irrelevant.
     fn supersede(&mut self, same: impl Fn(&Save) -> bool) {
-        self.save.retain(|entry| !same(entry));
+        let Some(boundary) = self.boundaries.last().copied() else {
+            return;
+        };
+        let tail = self.save.split_off(boundary);
+        self.save
+            .extend(tail.into_iter().filter(|entry| !same(entry)));
+    }
+
+    /// Whether an assignment has to be saved on the stack.
+    ///
+    /// `eq_define` saves only when `cur_level>level_one` (tex.web:5995), so a
+    /// top-level assignment is never undone: there is no group to end.  A save
+    /// entry pushed there would also make every later group boundary one index
+    /// too high, so the group's own entries would never be popped.
+    fn saves_locally(&self, global: bool) -> bool {
+        !global && !self.boundaries.is_empty()
     }
 
     /// Assign a meaning.  A local assignment saves the old value, which is what
@@ -1205,7 +1225,7 @@ impl Eqtb {
         }
         if global {
             self.supersede(|entry| matches!(entry, Save::Meaning(other, _) if *other == cs));
-        } else {
+        } else if self.saves_locally(global) {
             self.save.push(Save::Meaning(cs, self.meanings[slot]));
         }
         self.meanings[slot] = meaning;
@@ -1216,7 +1236,7 @@ impl Eqtb {
     pub fn assign_catcode(&mut self, ch: u8, old: Catcode, global: bool) {
         if global {
             self.supersede(|entry| matches!(entry, Save::Catcode(other, _) if *other == ch));
-        } else {
+        } else if self.saves_locally(global) {
             self.save.push(Save::Catcode(ch, old));
         }
     }
@@ -1225,7 +1245,7 @@ impl Eqtb {
     pub fn assign_endlinechar(&mut self, old: Option<u8>, global: bool) {
         if global {
             self.supersede(|entry| matches!(entry, Save::Endlinechar(_)));
-        } else {
+        } else if self.saves_locally(global) {
             self.save.push(Save::Endlinechar(old));
         }
     }
@@ -1256,7 +1276,7 @@ impl Eqtb {
         let slot = usize::from(i);
         if global {
             self.supersede(|entry| matches!(entry, Save::Count(other, _) if *other == i));
-        } else {
+        } else if self.saves_locally(global) {
             self.save.push(Save::Count(i, self.counts[slot]));
         }
         self.counts[slot] = value;
@@ -1267,7 +1287,7 @@ impl Eqtb {
         let slot = usize::from(i);
         if global {
             self.supersede(|entry| matches!(entry, Save::Dimen(other, _) if *other == i));
-        } else {
+        } else if self.saves_locally(global) {
             self.save.push(Save::Dimen(i, self.dimens[slot]));
         }
         self.dimens[slot] = value;
@@ -1289,7 +1309,7 @@ impl Eqtb {
         let slot = usize::from(i);
         if global {
             self.supersede(|entry| matches!(entry, Save::Toks(other, _) if *other == i));
-        } else {
+        } else if self.saves_locally(global) {
             self.save
                 .push(Save::Toks(i, std::mem::take(&mut self.toks[slot])));
         }
@@ -1312,7 +1332,7 @@ impl Eqtb {
         let slot = usize::from(i);
         if global {
             self.supersede(|entry| matches!(entry, Save::Skip(other, _) if *other == i));
-        } else {
+        } else if self.saves_locally(global) {
             self.save.push(Save::Skip(i, self.skips[slot]));
         }
         self.skips[slot] = value;
@@ -1334,7 +1354,7 @@ impl Eqtb {
         let slot = usize::from(i);
         if global {
             self.supersede(|entry| matches!(entry, Save::Box(other, _) if *other == i));
-        } else {
+        } else if self.saves_locally(global) {
             self.save.push(Save::Box(i, self.boxes[slot].clone()));
         }
         self.boxes[slot] = value;
@@ -1362,7 +1382,7 @@ impl Eqtb {
         let slot = p.index();
         if global {
             self.supersede(|entry| matches!(entry, Save::IntPar(other, _) if *other == p));
-        } else {
+        } else if self.saves_locally(global) {
             self.save.push(Save::IntPar(p, self.int_pars[slot]));
         }
         self.int_pars[slot] = value;
@@ -1383,7 +1403,7 @@ impl Eqtb {
         let slot = p.index();
         if global {
             self.supersede(|entry| matches!(entry, Save::DimenPar(other, _) if *other == p));
-        } else {
+        } else if self.saves_locally(global) {
             self.save.push(Save::DimenPar(p, self.dimen_pars[slot]));
         }
         self.dimen_pars[slot] = value;
@@ -1404,7 +1424,7 @@ impl Eqtb {
         let slot = usize::from(i);
         if global {
             self.supersede(|entry| matches!(entry, Save::MuSkip(other, _) if *other == i));
-        } else {
+        } else if self.saves_locally(global) {
             self.save.push(Save::MuSkip(i, self.mu_skips[slot]));
         }
         self.mu_skips[slot] = value;
@@ -1446,7 +1466,7 @@ impl Eqtb {
         let slot = p.index();
         if global {
             self.supersede(|entry| matches!(entry, Save::GluePar(other, _) if *other == p));
-        } else {
+        } else if self.saves_locally(global) {
             self.save.push(Save::GluePar(p, self.glue_pars[slot]));
         }
         self.glue_pars[slot] = value;
@@ -1468,7 +1488,7 @@ impl Eqtb {
         let slot = p.index();
         if global {
             self.supersede(|entry| matches!(entry, Save::ToksPar(other, _) if *other == p));
-        } else {
+        } else if self.saves_locally(global) {
             self.save
                 .push(Save::ToksPar(p, std::mem::take(&mut self.toks_pars[slot])));
         }
@@ -1493,7 +1513,7 @@ impl Eqtb {
             self.supersede(
                 |entry| matches!(entry, Save::Code(other, ch2, _) if *other == kind && *ch2 == ch),
             );
-        } else {
+        } else if self.saves_locally(global) {
             self.save
                 .push(Save::Code(kind, ch, self.codes[slot][usize::from(ch)]));
         }
@@ -1606,7 +1626,7 @@ impl Eqtb {
             self.supersede(
                 |entry| matches!(entry, Save::MathFont(s, f, _) if *s == size && *f == family),
             );
-        } else {
+        } else if self.saves_locally(global) {
             self.save.push(Save::MathFont(size, family, old));
         }
         self.math_fonts[size.index()][usize::from(family)] = i32::from(font);
@@ -1622,7 +1642,9 @@ impl Eqtb {
     /// Select a font.  `set_font` goes through `define`, so a group restores
     /// the previous one (`tex.web:22815`).
     pub fn set_cur_font(&mut self, font: u16) {
-        self.save.push(Save::CurFont(self.cur_font));
+        if !self.boundaries.is_empty() {
+            self.save.push(Save::CurFont(self.cur_font));
+        }
         self.cur_font = font;
     }
 

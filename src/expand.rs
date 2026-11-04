@@ -887,10 +887,32 @@ impl Expander {
         args
     }
 
+    /// Whether a token is a blank: `cur_cmd=spacer` (tex.web:4077).
+    ///
+    /// TeX gives the space character and the control space `\ ` the same
+    /// command, so every scanner that skips blanks -- and every scanner
+    /// where a blank ends a number -- has to treat them alike.  `^^M` is
+    /// active in a LaTeX document and defined as `\ ` (latex.ltx:558), so
+    /// the control space is what a line break becomes there.
+    fn is_blank(&self, token: &Token) -> bool {
+        match token {
+            Token::Char(b' ', Catcode::Space) => true,
+            Token::Cs(cs) => matches!(
+                self.eqtb.get(*cs),
+                Meaning::Primitive(Primitive::ExSpace)
+                    | Meaning::CharToken {
+                        ch: b' ',
+                        cat: Catcode::Space
+                    }
+            ),
+            _ => false,
+        }
+    }
+
     pub fn next_nonspace(&mut self) -> Option<Spanned> {
         loop {
             let token = self.next_spanned()?;
-            if token.0 == Token::Char(b' ', Catcode::Space) {
+            if self.is_blank(&token.0) {
                 continue;
             }
             return Some(token);
@@ -917,7 +939,7 @@ impl Expander {
     fn scan_undelimited(&mut self, long: bool) -> Vec<Spanned> {
         let token = loop {
             match self.next_spanned() {
-                Some((Token::Char(b' ', Catcode::Space), _)) => continue,
+                Some((token, _)) if self.is_blank(&token) => continue,
                 other => break other,
             }
         };
@@ -1107,7 +1129,7 @@ impl Expander {
     pub fn next_expanded_nonspace(&mut self) -> Option<Spanned> {
         loop {
             let token = self.next_expanded()?;
-            if token == Token::Char(b' ', Catcode::Space) {
+            if self.is_blank(&token) {
                 continue;
             }
             return Some((token, self.lexer.span()));
@@ -1127,13 +1149,15 @@ impl Expander {
         let mut name = Vec::new();
         let mut pending = loop {
             match self.next_expanded_spanned() {
-                Some((Token::Char(b' ', _), _)) => continue,
+                Some((token, _)) if self.is_blank(&token) => continue,
                 other => break other,
             }
         };
         while let Some((token, span)) = pending {
+            if self.is_blank(&token) {
+                break;
+            }
             match token {
-                Token::Char(b' ', _) => break,
                 Token::Char(c, Catcode::Letter | Catcode::Other) => name.push(c),
                 other => {
                     self.push_back((other, span));
@@ -1269,7 +1293,7 @@ impl Expander {
                     // therefore active.  Backing the space up would leave the
                     // tokenizer in mid_line and the z would keep its old
                     // catcode.
-                    if token == Token::Char(b' ', Catcode::Space) {
+                    if self.is_blank(&token) {
                         self.int_ended_on_space = true;
                     } else {
                         self.push_back((token, span));
@@ -1432,13 +1456,15 @@ impl Expander {
     fn scan_fraction(&mut self) -> i64 {
         let mut digits = Vec::new();
         while let Some((t, sp)) = self.next_expanded_spanned() {
+            if self.is_blank(&t) {
+                break;
+            }
             match t {
                 Token::Char(d, _) if d.is_ascii_digit() => {
                     if digits.len() < 17 {
                         digits.push(d - b'0');
                     }
                 }
-                Token::Char(b' ', Catcode::Space) => break,
                 _ => {
                     self.push_back((t, sp));
                     break;
@@ -1587,7 +1613,7 @@ impl Expander {
     fn next_expr_token(&mut self) -> Option<Spanned> {
         loop {
             let (token, span) = self.next_spanned()?;
-            if token == Token::Char(b' ', Catcode::Space) {
+            if self.is_blank(&token) {
                 continue;
             }
             return Some((token, span));
@@ -1894,7 +1920,7 @@ impl Expander {
     /// that expands to a space ends the number too.
     fn skip_optional_space(&mut self) {
         if let Some((token, span)) = self.next_expanded_spanned() {
-            if token != Token::Char(b' ', Catcode::Space) {
+            if !self.is_blank(&token) {
                 self.push_back((token, span));
             }
         }
@@ -3450,7 +3476,10 @@ impl Expander {
             // second one.  `\cs_set_eq:NN` relies on it -- its body ends with
             // `#1=~`, and under `\ExplSyntaxOn` a `~` is a space.
             source = self.next_spanned();
-            if matches!(source, Some((Token::Char(b' ', Catcode::Space), _))) {
+            if source
+                .as_ref()
+                .is_some_and(|(token, _)| self.is_blank(token))
+            {
                 source = self.next_spanned();
             }
         }

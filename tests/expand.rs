@@ -151,8 +151,10 @@ fn entity_fields_macro() {
 fn invariant_eqtb_save_depth_is_not_negative() {
     let mut r = run("\\def\\a{x}");
     assert_eq!(r.ex.eqtb().depth(), 0);
+    // A top-level definition is not saved: `eq_define` saves only when
+    // `cur_level>level_one` (tex.web:5995), and there is no group to end.
+    assert_eq!(r.ex.eqtb().save_depth(), 0);
     let before = r.ex.eqtb().save_depth();
-    assert!(before > 0, "a local definition saves the old meaning");
 
     let cs = r.ex.lexer_mut().interner_mut().intern_multi(b"c");
     r.ex.begin_group();

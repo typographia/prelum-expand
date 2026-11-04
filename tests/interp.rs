@@ -118,6 +118,18 @@ fn rule_failure_catcode_is_restored_by_a_group_1() {
 }
 
 #[test]
+fn a_definition_outside_a_group_does_not_disturb_the_next_group() {
+    // `eq_define` saves only when `cur_level>level_one` (tex.web:5995), so a
+    // top-level definition leaves nothing on the save stack.  If it did, the
+    // entry would sit below the next group's boundary and the global `\let`
+    // would drop it, moving the group's own `\catcode` entry to the boundary
+    // where `end_group` never pops it: `\catcode` inside the group would then
+    // outlive the `\endgroup`.
+    let it = run("\\def\\a{x}\\begingroup\\catcode\u{60}z=13\\global\\let\\a\\relax\\endgroup z");
+    assert_eq!(it.expander().lexer().catcodes().get(b'z'), Catcode::Letter);
+}
+
+#[test]
 fn rule_success_catcode_accepts_a_control_symbol_argument() {
     // The character constant: \u{60}\@ is 64, and \u{60}\^^@ is 0.
     let it = run("\\catcode\u{60}\\@=15 \\catcode\u{60}\\^^@=11");
@@ -475,6 +487,16 @@ fn rule_success_ifnum_compares_numbers() {
 fn rule_failure_ifnum_compares_numbers_1() {
     let it = run("\\ifnum 2>3 a\\else b\\fi");
     assert_eq!(text(&it).trim_end(), "b");
+}
+
+#[test]
+fn a_control_space_is_a_blank() {
+    // A space character and `\ ` are both `cur_cmd=spacer` (tex.web:4077), so
+    // a scanner that skips blanks skips either.  Here the `\ ` ends the first
+    // number and is consumed, and the relation is the `>`; treating `\ ` as
+    // anything else makes it the relation and the comparison is 1 = 0.
+    let it = run("\\def\\s{\\ }\\ifnum 1\\s>0 yes\\else no\\fi");
+    assert_eq!(text(&it).trim(), "yes");
 }
 
 #[test]
