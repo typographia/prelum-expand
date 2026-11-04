@@ -449,6 +449,8 @@ pub enum Stop {
     Dumped,
     /// The first control sequence this engine does not implement.
     Unsupported(Cs),
+    /// A fatal error: the run cannot go on (`fatal_error`, tex.web:93).
+    Fatal,
 }
 
 /// Which font integer \hyphenchar and \skewchar write.
@@ -1294,6 +1296,7 @@ impl Interpreter {
             | Primitive::Csname
             | Primitive::The
             | Primitive::Unexpanded
+            | Primitive::Detokenize
             | Primitive::Numexpr
             | Primitive::Dimexpr
             | Primitive::Glueexpr
@@ -3359,7 +3362,17 @@ impl Interpreter {
     /// stored unexpanded, so a macro on it is not called until the
     /// definition is used.
     fn do_read(&mut self) {
-        let number = self.scan_stream_number();
+        // \read takes any integer (tex.web:22937): a number that is not a
+        // stream reads the terminal, which this engine does not have, and TeX
+        // makes that fatal in the nonstop modes.  latex.ltx relies on it: the
+        // \read -1 in its "LaTeX requires expl3" branch is there to stop the
+        // run.
+        let number = self.ex.scan_int();
+        if !(0..=15).contains(&number) {
+            self.diag(DiagnosticKind::CannotReadFromTerminal);
+            self.stop = Some(Stop::Fatal);
+            return;
+        }
         let at = stream_index(number).expect("a stream number is 0 to 15");
         // `to` is a keyword, not a command: it is letters, scanned and
         // dropped, and a missing one is reported and skipped over

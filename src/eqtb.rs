@@ -82,6 +82,9 @@ prelum_macros::named_enum! {
         /// e-TeX's four expression scanners (`etex.ch:4945`): each is a
         /// `last_item`, so it is read as a value, not executed.
         Numexpr => b"numexpr",
+        /// e-TeX's `\detokenize`: the text as characters, the way it would
+        /// be written to a file (etex.ch:3682).
+        Detokenize => b"detokenize",
         Dimexpr => b"dimexpr",
         Glueexpr => b"glueexpr",
         Muexpr => b"muexpr",

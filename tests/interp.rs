@@ -960,3 +960,21 @@ fn rule_failure_a_protected_macro_is_not_expanded_in_a_definition_1() {
     let it = run(r"\def\p{PP}\edef\x{\p}\message{[\meaning\x]}");
     assert_eq!(it.transcript(), "[macro:->PP]");
 }
+
+/// \detokenize (etex.ch:3682): the text as characters, verified against
+/// `etex` -- `[\a ]`, `[a b]`, `[\a ##1$]`, `[macro:->\a ]`, `[]`.
+#[test]
+fn detokenize_prints_the_tokens_as_characters() {
+    let it = run(r"\def\a{x}\message{[\detokenize{\a}]}");
+    assert_eq!(it.transcript(), "[\\a ]");
+    let it = run(r"\message{[\detokenize{a b}]}");
+    assert_eq!(it.transcript(), "[a b]");
+    // A parameter character is doubled, as the printer shows it.
+    let it = run(r"\message{[\detokenize{\a#1$}]}");
+    assert_eq!(it.transcript(), "[\\a ##1$]");
+    // In a definition the characters are spliced like \the's tokens.
+    let it = run(r"\def\a{x}\edef\x{\detokenize{\a}}\message{[\meaning\x]}");
+    assert_eq!(it.transcript(), "[macro:->\\a ]");
+    let it = run(r"\message{[\detokenize{}]}");
+    assert_eq!(it.transcript(), "[]");
+}

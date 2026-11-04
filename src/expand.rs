@@ -356,6 +356,12 @@ impl Expander {
                 let tokens = self.scan_tokens(false);
                 self.push_back_all(tokens);
             }
+            // e-TeX's `\detokenize`: the text becomes characters, which
+            // the loop then reads like any other token.
+            Meaning::Primitive(Primitive::Detokenize) => {
+                let tokens = self.detokenize();
+                self.push_back_all(tokens);
+            }
             Meaning::Primitive(Primitive::Number) => self.number(),
             Meaning::Primitive(Primitive::String) => self.string(),
             Meaning::Primitive(Primitive::Meaning) => self.meaning(),
@@ -2574,6 +2580,16 @@ impl Expander {
         value
     }
 
+    /// `\detokenize` (etex.ch:3682): the general text as characters, the way
+    /// it would be written to a file.  A control word keeps the space that
+    /// separates it from what follows, and `#` is doubled as the printer
+    /// shows it.
+    fn detokenize(&mut self) -> Vec<Spanned> {
+        let tokens = self.scan_tokens(false);
+        let text = crate::print::show_tokens(self.lexer(), self.eqtb(), &tokens);
+        let span = self.lexer.span();
+        string_tokens(&text, span)
+    }
     /// `ins_the_toks` (`tex.web:9213`): `\the` inserts the printed form of
     /// an internal quantity into the input.
     fn ins_the_toks(&mut self) {
@@ -2733,7 +2749,18 @@ impl Expander {
     /// tokens with the braces stripped.  `\message` expands its argument,
     /// which is what the `expand` flag asks for.
     pub fn scan_tokens(&mut self, expand: bool) -> Vec<Spanned> {
-        let Some(first) = self.next_nonspace() else {
+        // `scan_left_brace` (tex.web:8194) expands, and skips spaces and
+        // `\relax` on the way: `\toks0=\expandafter{\a}` stores the
+        // expansion of `\a`, and `\toks1=\relax{\a}` stores `\a`
+        // itself.  This holds even when the body is not expanded, because the
+        // brace is looked for before the body is scanned.
+        let first = loop {
+            match self.next_expanded_nonspace() {
+                Some((Token::Cs(cs), _)) if self.eqtb.get(cs) == Meaning::Relax => continue,
+                other => break other,
+            }
+        };
+        let Some(first) = first else {
             self.diag(DiagnosticKind::MissingBrace);
             return Vec::new();
         };
@@ -2804,6 +2831,7 @@ impl Expander {
                 Meaning::Primitive(Primitive::Unexpanded) => {
                     return Some(self.scan_tokens(false));
                 }
+                Meaning::Primitive(Primitive::Detokenize) => return Some(self.detokenize()),
                 Meaning::Primitive(Primitive::The) => return Some(self.the_toks_tokens(span)),
                 _ => {
                     if !self.expand_one(cs) {

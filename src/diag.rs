@@ -68,6 +68,10 @@ pub enum DiagnosticKind {
     /// A register command whose register is not a register: "You can't use
     /// `\relax' after \advance".
     CantUseAfter { what: String, command: &'static str },
+    /// "cannot \read from terminal in nonstop modes": a \read of a number
+    /// that is not a stream, which needs a keyboard this engine does not have
+    /// (tex.web:9520).
+    CannotReadFromTerminal,
     /// "Missing ) inserted for expression": a parenthesized expression met
     /// something that is not `)` (etex.ch:5078).
     MissingRightParen,
@@ -221,6 +225,9 @@ impl std::fmt::Display for DiagnosticKind {
             Self::IllegalUnit => write!(f, "Illegal unit of measure (pt inserted)"),
             Self::CantUseAfter { what, command } => {
                 write!(f, "You can't use `{what}' after \\{command}")
+            }
+            Self::CannotReadFromTerminal => {
+                write!(f, "cannot \\read from terminal in nonstop modes")
             }
             Self::MissingRightParen => write!(f, "Missing ) inserted for expression"),
             Self::ArithmeticOverflow => write!(f, "Arithmetic overflow"),

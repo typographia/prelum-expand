@@ -513,3 +513,17 @@ fn rule_failure_a_write_stream_number_is_never_wrong_1() {
         it.diagnostics()
     );
 }
+
+/// A \read of a number that is not a stream reads the terminal, and TeX
+/// makes that fatal in the nonstop modes (tex.web:9520).  latex.ltx relies on
+/// it: the \read -1 in its "LaTeX requires expl3" branch is there to stop.
+#[test]
+fn a_read_from_the_terminal_is_fatal() {
+    let it = run(r"\read -1 to \x \message{after}");
+    assert_eq!(it.stop(), Some(Stop::Fatal));
+    assert!(it.transcript().is_empty(), "nothing after it runs");
+    assert!(it
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == DiagnosticKind::CannotReadFromTerminal));
+}

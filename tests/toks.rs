@@ -165,3 +165,15 @@ fn rule_failure_missing_brace_is_reported_1() {
     assert!(!has(&it, &DiagnosticKind::MissingLeftBrace));
     assert_eq!(it.transcript(), "> x.\n");
 }
+
+/// A brace is looked for through expansion (`scan_left_brace`,
+/// tex.web:8194): `\toks0=\expandafter{\a}` stores the expansion of `\a`,
+/// and a `\relax` before the brace is skipped.  Both verified against
+/// `etex`: `[x]` and `[\a ]`.
+#[test]
+fn a_left_brace_is_found_through_expansion() {
+    let it = run(r"\def\a{x}\toks0=\expandafter{\a}\message{[\the\toks0]}");
+    assert_eq!(it.transcript(), "[x]");
+    let it = run(r"\def\a{x}\toks1=\relax{\a}\message{[\the\toks1]}");
+    assert_eq!(it.transcript(), "[\\a ]");
+}
