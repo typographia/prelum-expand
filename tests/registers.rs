@@ -82,6 +82,14 @@ fn rule_failure_global_count_survives_the_group_1() {
 }
 
 #[test]
+fn rule_failure_global_count_survives_the_group_2() {
+    // A local assignment first leaves a save-stack entry for the register,
+    // and the global one still wins (tex.web:6070): pdftex prints 3.
+    let it = run("\\count0=1\\begingroup\\count0=2\\global\\count0=3\\endgroup");
+    assert_eq!(count(&it, 0), 3);
+}
+
+#[test]
 fn rule_success_count_def_aliases_a_register() {
     let it = run("\\countdef\\c=3 \\c=7");
     assert_eq!(count(&it, 3), 7);

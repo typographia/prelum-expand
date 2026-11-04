@@ -163,6 +163,14 @@ struct ReadStream {
 /// How many expansions one token may cost before we give up.
 const EXPANSION_BUDGET: u32 = 1_000_000;
 
+/// What one step of `@<Expand the next part of the input@>` produced.
+enum Part {
+    /// A token read from the input, which the caller still interprets.
+    One(Spanned),
+    /// A list linked in whole by `\the`, `\unexpanded` or `\detokenize`.
+    Spliced(Vec<Spanned>),
+}
+
 /// The pdfTeX version Prelum claims: pdfTeX 1.40 (`pdftex.web:309`).
 ///
 /// A format asks who the engine is before it uses an extension, and LaTeX
@@ -820,6 +828,14 @@ impl Expander {
         // (tex.web:7783).
         let cs = self.lexer.interner_mut().intern(&name);
         if self.eqtb.get(cs) == Meaning::Undefined {
+            // `eq_define(cur_cs,relax,256)` (tex.web:7754) is the *local*
+            // definition: `256` is the `equiv` a `\relax` carries, not a
+            // global flag.  So the `\relax` a `\csname` gives an unknown
+            // name is undone by the group it was made in -- `\begingroup
+            // \csname zz\endcsname\endgroup` leaves `\zz` undefined -- and a
+            // `\gdef` after the `\csname` survives the `\endgroup` only
+            // because a global definition is not undone (tex.web:6070), not
+            // because of anything `\csname` did.
             self.eqtb.set(cs, Meaning::Relax, false);
         }
         let span = self.lexer.span();
@@ -3177,7 +3193,11 @@ impl Expander {
         let mut depth = 1;
         loop {
             let part = if expand {
-                self.next_part()
+                match self.next_part() {
+                    Some(Part::One(token)) => Some(vec![token]),
+                    Some(Part::Spliced(tokens)) => Some(tokens),
+                    None => None,
+                }
             } else {
                 self.next_spanned().map(|t| vec![t])
             };
@@ -3211,28 +3231,37 @@ impl Expander {
     /// into the input, where the next `get_x_token` would expand them again.
     /// A protected macro is not expanded either: it stays in the list as
     /// itself (`etex.ch:2754`).
-    fn next_part(&mut self) -> Option<Vec<Spanned>> {
+    ///
+    /// The difference between the two cases matters to a definition body:
+    /// `\the`, `\unexpanded` and `\detokenize` link their list straight into
+    /// the body (`tex.web:9399`), so a `#` in it is never looked at again,
+    /// while a token read one at a time goes through the `#` rule.
+    fn next_part(&mut self) -> Option<Part> {
         loop {
             let (token, span, frozen) = self.next_raw()?;
             if frozen {
-                return Some(vec![(token, span)]);
+                return Some(Part::One((token, span)));
             }
             let token = self.active_to_cs(token);
             let Token::Cs(cs) = token else {
-                return Some(vec![(token, span)]);
+                return Some(Part::One((token, span)));
             };
             match self.eqtb.get(cs) {
                 Meaning::Macro(id) if self.eqtb.macro_(id).protected => {
-                    return Some(vec![(token, span)]);
+                    return Some(Part::One((token, span)));
                 }
                 Meaning::Primitive(Primitive::Unexpanded) => {
-                    return Some(self.scan_tokens(false));
+                    return Some(Part::Spliced(self.scan_tokens(false)));
                 }
-                Meaning::Primitive(Primitive::Detokenize) => return Some(self.detokenize()),
-                Meaning::Primitive(Primitive::The) => return Some(self.the_toks_tokens(span)),
+                Meaning::Primitive(Primitive::Detokenize) => {
+                    return Some(Part::Spliced(self.detokenize()));
+                }
+                Meaning::Primitive(Primitive::The) => {
+                    return Some(Part::Spliced(self.the_toks_tokens(span)));
+                }
                 _ => {
                     if !self.expand_one(cs) {
-                        return Some(vec![(token, span)]);
+                        return Some(Part::One((token, span)));
                     }
                     // The same budget as next_expanded: a scan of \expanded
                     // or \edef that runs away -- a macro that expands to
@@ -3328,43 +3357,78 @@ impl Expander {
             let part = if expand {
                 self.next_part()
             } else {
-                self.next_spanned().map(|t| vec![t])
+                self.next_spanned().map(Part::One)
             };
             let Some(part) = part else { break };
-            for (token, span) in part {
-                match token {
-                    Token::Char(_, Catcode::BeginGroup) => {
-                        depth += 1;
-                        body.push((token, span));
-                    }
-                    Token::Char(_, Catcode::EndGroup) => {
-                        depth -= 1;
-                        if depth == 0 {
-                            return body;
-                        }
-                        body.push((token, span));
-                    }
-                    Token::Char(_, Catcode::Parameter) => match self.next_spanned() {
-                        // `##` is one literal `#` (`tex.web:12238`).
-                        Some((Token::Char(c, Catcode::Parameter), _)) => {
-                            body.push((Token::Char(c, Catcode::Parameter), span));
-                        }
-                        Some((Token::Char(d, _), _)) if (b'1'..=b'9').contains(&d) => {
-                            body.push((Token::Param(d - b'0'), span));
-                        }
-                        other => {
-                            self.diag_at(DiagnosticKind::IllegalParameter, span);
-                            if let Some(x) = other {
-                                body.push(x);
-                            }
-                        }
-                    },
-                    other => body.push((other, span)),
+            let (token, span) = match part {
+                // `\the`, `\unexpanded` and `\detokenize` are linked into the
+                // body as they stand (`tex.web:9399`), so nothing in the list
+                // is read again and a `#` in it stays a `#`: `\xdef\a#1{\unexpanded{#1}}`
+                // stores `##1`, not the parameter (pdftex prints
+                // `macro:#1->##1`).
+                Part::Spliced(tokens) => {
+                    body.extend(tokens);
+                    continue;
                 }
+                Part::One(token) => token,
+            };
+            match token {
+                Token::Char(_, Catcode::BeginGroup) => {
+                    depth += 1;
+                    body.push((token, span));
+                }
+                Token::Char(_, Catcode::EndGroup) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return body;
+                    }
+                    body.push((token, span));
+                }
+                Token::Char(_, Catcode::Parameter) => {
+                    if let Some(token) = self.hash_parameter(expand, span) {
+                        body.push((token, span));
+                    }
+                }
+                other => body.push((other, span)),
             }
         }
         self.diag(DiagnosticKind::MissingBrace);
         body
+    }
+
+    /// `@<Look for parameter number or \.{\#\#}@>` (`tex.web:9411`): the token
+    /// after a `#` in a body.  A second `#` is one literal `#`; a digit makes
+    /// a parameter; anything else is an error, and TeX drops the `#` and
+    /// keeps the token it found (`cur_tok:=s` is not stored, so the token is
+    /// read again by the loop -- here it is simply not returned).
+    ///
+    /// The token is read the way the body is being read: `\xdef` expands it
+    /// (`get_x_token`, `tex.web:9413`), `\def` does not (`get_token`).
+    fn hash_parameter(&mut self, expand: bool, at: SourceSpan) -> Option<Token> {
+        let next = if expand {
+            self.next_part()
+        } else {
+            self.next_spanned().map(Part::One)
+        };
+        let (token, rest) = match next {
+            Some(Part::One(token)) => (token, Vec::new()),
+            Some(Part::Spliced(mut tokens)) if !tokens.is_empty() => {
+                let first = tokens.remove(0);
+                (first, tokens)
+            }
+            Some(Part::Spliced(_)) | None => return None,
+        };
+        // `get_x_token` puts a spliced list on the input stack, so what it
+        // did not take is read again by the body loop.
+        self.push_back_all(rest);
+        match token.0 {
+            Token::Char(c, Catcode::Parameter) => Some(Token::Char(c, Catcode::Parameter)),
+            Token::Char(d, _) if (b'1'..=b'9').contains(&d) => Some(Token::Param(d - b'0')),
+            _ => {
+                self.diag_at(DiagnosticKind::IllegalParameter, at);
+                None
+            }
+        }
     }
 
     /// `\let` (`tex.web:12435`).
@@ -3471,27 +3535,40 @@ fn string_tokens(s: &str, span: SourceSpan) -> Vec<Spanned> {
 }
 
 /// A delimited parameter that is one group and nothing else, with its braces
-/// off (tex.web:8162).  `m=1` there counts the group as one item.
+/// off (tex.web:8162).  `m=1` there counts the group as one item, so the
+/// braces come off only when the group is the *whole* parameter: `\def\a#1.{<#1>}`
+/// shows `<y>` for `\a {y}.` but `<x{y}>` for `\a x{y}.`.  A group that merely
+/// happens to end the parameter -- `x{y}` -- leaves `x` in front of it, and
+/// stripping the first token then would swallow a token that is not a brace.
 fn tidy_group(arg: Vec<Spanned>) -> Vec<Spanned> {
+    // The group has to start at the first token; otherwise there is something
+    // in front of it and the parameter is not a single item.
+    if !matches!(
+        arg.first(),
+        Some((Token::Char(b'{', Catcode::BeginGroup), _))
+    ) {
+        return arg;
+    }
     let mut depth = 0i32;
-    let mut close = None;
     for (at, (token, _)) in arg.iter().enumerate() {
         match token {
             Token::Char(b'{', Catcode::BeginGroup) => depth += 1,
             Token::Char(b'}', Catcode::EndGroup) => {
                 depth -= 1;
                 if depth == 0 {
-                    close = Some(at);
-                    break;
+                    // A group that closes before the end leaves the rest of
+                    // the parameter outside it, so the braces stay.
+                    return if at + 1 == arg.len() {
+                        arg[1..at].to_vec()
+                    } else {
+                        arg
+                    };
                 }
             }
             _ => {}
         }
     }
-    match close {
-        Some(at) if at + 1 == arg.len() => arg[1..at].to_vec(),
-        _ => arg,
-    }
+    arg
 }
 
 /// The operator between two terms of an expression (`o` in `scan_expr`).

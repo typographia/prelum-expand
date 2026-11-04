@@ -310,6 +310,30 @@ fn rule_failure_delimited_argument_stops_at_the_delimiter_1() {
 }
 
 // ----------------------------------------------------------------
+// rule-success.OnlyALoneGroupLosesItsBraces
+// rule-failure.OnlyALoneGroupLosesItsBraces.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_only_a_lone_group_loses_its_braces() {
+    // The group ends the parameter but `x` is in front of it, so it is not
+    // the whole parameter and the braces stay (tex.web:8162).  pdftex prints
+    // `<x{y}>` here; dropping the first token because the last one is a brace
+    // would print `<y>` and leave the argument a token short.
+    assert_eq!(
+        run("\\def\\a#1.{<#1>}\\a x{y}.").out,
+        ["<", "x", "{", "y", "}", ">", SP]
+    );
+}
+
+#[test]
+fn rule_failure_only_a_lone_group_loses_its_braces_1() {
+    // The group is the whole parameter, so it is one group and nothing else
+    // and loses its braces: pdftex prints `<y>`.
+    assert_eq!(run("\\def\\a#1.{<#1>}\\a {y}.").out, ["<", "y", ">", SP]);
+}
+
+// ----------------------------------------------------------------
 // rule-success.DelimiterMatchBacktracks
 // rule-failure.DelimiterMatchBacktracks.1
 // ----------------------------------------------------------------
@@ -407,6 +431,8 @@ fn rule_failure_definition_is_local_to_its_group_1() {
 
 // ----------------------------------------------------------------
 // rule-success.GlobalDefinitionSurvivesTheGroup
+// rule-success.GlobalDefinitionSurvivesTheGroup.2
+// rule-success.GlobalDefinitionSurvivesTheGroup.3
 // rule-failure.GlobalDefinitionSurvivesTheGroup.1
 // ----------------------------------------------------------------
 
@@ -415,6 +441,29 @@ fn rule_success_global_definition_survives_the_group() {
     assert_eq!(
         run("\\begingroup\\global\\def\\a{x}\\endgroup\\a").out,
         ["x"]
+    );
+}
+
+#[test]
+fn rule_success_global_definition_survives_the_group_2() {
+    // A local definition made first leaves a save-stack entry behind, and the
+    // global one must still win: `@<Store \(s)|save_stack[save_ptr]| in
+    // |eqtb[p]|@>` (tex.web:6070) keeps a value whose level is `level_one`
+    // instead of restoring the saved one.  pdftex prints `x`.
+    assert_eq!(
+        run("\\def\\a{o}\\begingroup\\def\\a{y}\\global\\def\\a{x}\\endgroup\\a").out,
+        ["x"]
+    );
+}
+
+#[test]
+fn rule_success_global_definition_survives_the_group_3() {
+    // The same rule seen through `\csname`: it saved the name as undefined
+    // before the `\gdef` defined it, and that save must not undo the
+    // definition when the group closes.
+    assert_eq!(
+        run("\\begingroup\\expandafter\\gdef\\csname zzq\\endcsname{q}\\endgroup\\zzq").out,
+        ["q"]
     );
 }
 
@@ -549,6 +598,7 @@ fn rule_failure_csname_expands_its_characters_1() {
 // ----------------------------------------------------------------
 // rule-success.CsnameDefinesRelaxWhenUndefined
 // rule-failure.CsnameDefinesRelaxWhenUndefined.1
+// rule-failure.CsnameDefinesRelaxWhenUndefined.2
 // ----------------------------------------------------------------
 
 #[test]
@@ -564,6 +614,19 @@ fn rule_failure_csname_defines_relax_when_undefined_1() {
     // An already-defined name keeps its meaning.
     let r = run("\\def\\foo{x}\\csname foo\\endcsname");
     assert_eq!(r.out, ["x"]);
+}
+
+#[test]
+fn rule_failure_csname_defines_relax_when_undefined_2() {
+    // The `\relax` is a local assignment: `eq_define(cur_cs,relax,256)`
+    // (tex.web:7754) is the local `eq_define`, and the `256` is the `equiv`
+    // a `\relax` carries, not a global flag.  So a group takes the name away
+    // again -- pdftex answers NO here, and `\meaning` says `undefined` --
+    // which is why `\ifdefined` on a name a format never made is false.
+    let mut r = run("\\begingroup\\csname foo\\endcsname\\endgroup");
+    let foo = r.ex.lexer_mut().interner_mut().intern_multi(b"foo");
+    assert_eq!(r.ex.eqtb().get(foo), Meaning::Undefined);
+    assert_eq!(r.out, ["\\foo"]);
 }
 
 // ----------------------------------------------------------------

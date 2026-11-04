@@ -1178,6 +1178,24 @@ impl Eqtb {
             .unwrap_or(Meaning::Undefined)
     }
 
+    /// A global assignment takes the entry away from the save stack.
+    ///
+    /// "A global definition ... will not be undone by |unsave|" (tex.web:6070):
+    /// `@<Store \(s)|save_stack[save_ptr]| in |eqtb[p]|@>` keeps a value whose
+    /// level is `level_one` and only restores a saved one below that
+    /// (tex.web:6078), so a global definition survives the group it was made
+    /// in.  Dropping the pending entries of that one eqtb slot when the global
+    /// assignment happens is the same rule seen from the other end: a later
+    /// `\endgroup` has nothing left to restore for it.
+    ///
+    /// This is what keeps `\begingroup \expandafter\gdef\csname x\endcsname{q}
+    /// \endgroup` from losing the definition: `\csname` saves `\x` as
+    /// undefined (locally, tex.web:7754), and the `\gdef` that follows makes
+    /// that save irrelevant.
+    fn supersede(&mut self, same: impl Fn(&Save) -> bool) {
+        self.save.retain(|entry| !same(entry));
+    }
+
     /// Assign a meaning.  A local assignment saves the old value, which is what
     /// `\endgroup` restores.
     pub fn set(&mut self, cs: Cs, meaning: Meaning, global: bool) {
@@ -1185,7 +1203,9 @@ impl Eqtb {
         if slot >= self.meanings.len() {
             self.meanings.resize(slot + 1, Meaning::Undefined);
         }
-        if !global {
+        if global {
+            self.supersede(|entry| matches!(entry, Save::Meaning(other, _) if *other == cs));
+        } else {
             self.save.push(Save::Meaning(cs, self.meanings[slot]));
         }
         self.meanings[slot] = meaning;
@@ -1194,14 +1214,18 @@ impl Eqtb {
     /// Record a `\catcode` assignment.  The caller writes the table; this only
     /// remembers the old value so that `end_group` can put it back.
     pub fn assign_catcode(&mut self, ch: u8, old: Catcode, global: bool) {
-        if !global {
+        if global {
+            self.supersede(|entry| matches!(entry, Save::Catcode(other, _) if *other == ch));
+        } else {
             self.save.push(Save::Catcode(ch, old));
         }
     }
 
     /// Record an `\endlinechar` assignment.
     pub fn assign_endlinechar(&mut self, old: Option<u8>, global: bool) {
-        if !global {
+        if global {
+            self.supersede(|entry| matches!(entry, Save::Endlinechar(_)));
+        } else {
             self.save.push(Save::Endlinechar(old));
         }
     }
@@ -1230,7 +1254,9 @@ impl Eqtb {
     /// is global.
     pub fn set_count(&mut self, i: u16, value: i32, global: bool) {
         let slot = usize::from(i);
-        if !global {
+        if global {
+            self.supersede(|entry| matches!(entry, Save::Count(other, _) if *other == i));
+        } else {
             self.save.push(Save::Count(i, self.counts[slot]));
         }
         self.counts[slot] = value;
@@ -1239,7 +1265,9 @@ impl Eqtb {
     /// Assign a dimension register, in scaled points.
     pub fn set_dimen(&mut self, i: u16, value: i32, global: bool) {
         let slot = usize::from(i);
-        if !global {
+        if global {
+            self.supersede(|entry| matches!(entry, Save::Dimen(other, _) if *other == i));
+        } else {
             self.save.push(Save::Dimen(i, self.dimens[slot]));
         }
         self.dimens[slot] = value;
@@ -1259,7 +1287,9 @@ impl Eqtb {
     /// global.
     pub fn set_toks(&mut self, i: u16, value: Vec<Spanned>, global: bool) {
         let slot = usize::from(i);
-        if !global {
+        if global {
+            self.supersede(|entry| matches!(entry, Save::Toks(other, _) if *other == i));
+        } else {
             self.save
                 .push(Save::Toks(i, std::mem::take(&mut self.toks[slot])));
         }
@@ -1280,7 +1310,9 @@ impl Eqtb {
     /// global.
     pub fn set_skip(&mut self, i: u16, value: Glue, global: bool) {
         let slot = usize::from(i);
-        if !global {
+        if global {
+            self.supersede(|entry| matches!(entry, Save::Skip(other, _) if *other == i));
+        } else {
             self.save.push(Save::Skip(i, self.skips[slot]));
         }
         self.skips[slot] = value;
@@ -1300,7 +1332,9 @@ impl Eqtb {
     /// assignment is global.
     pub fn set_box_register(&mut self, i: u16, value: Option<Node>, global: bool) {
         let slot = usize::from(i);
-        if !global {
+        if global {
+            self.supersede(|entry| matches!(entry, Save::Box(other, _) if *other == i));
+        } else {
             self.save.push(Save::Box(i, self.boxes[slot].clone()));
         }
         self.boxes[slot] = value;
@@ -1326,7 +1360,9 @@ impl Eqtb {
     /// save stack, because TeX keeps it in the eqtb's `int_par` region.
     pub fn set_int_par(&mut self, p: IntPar, value: i32, global: bool) {
         let slot = p.index();
-        if !global {
+        if global {
+            self.supersede(|entry| matches!(entry, Save::IntPar(other, _) if *other == p));
+        } else {
             self.save.push(Save::IntPar(p, self.int_pars[slot]));
         }
         self.int_pars[slot] = value;
@@ -1345,7 +1381,9 @@ impl Eqtb {
     /// Assign a dimension parameter.
     pub fn set_dimen_par(&mut self, p: DimenPar, value: i32, global: bool) {
         let slot = p.index();
-        if !global {
+        if global {
+            self.supersede(|entry| matches!(entry, Save::DimenPar(other, _) if *other == p));
+        } else {
             self.save.push(Save::DimenPar(p, self.dimen_pars[slot]));
         }
         self.dimen_pars[slot] = value;
@@ -1364,7 +1402,9 @@ impl Eqtb {
     /// Assign a muglue register.
     pub fn set_mu_skip(&mut self, i: u16, value: Glue, global: bool) {
         let slot = usize::from(i);
-        if !global {
+        if global {
+            self.supersede(|entry| matches!(entry, Save::MuSkip(other, _) if *other == i));
+        } else {
             self.save.push(Save::MuSkip(i, self.mu_skips[slot]));
         }
         self.mu_skips[slot] = value;
@@ -1404,7 +1444,9 @@ impl Eqtb {
     /// Assign a glue parameter.
     pub fn set_glue_par(&mut self, p: GluePar, value: Glue, global: bool) {
         let slot = p.index();
-        if !global {
+        if global {
+            self.supersede(|entry| matches!(entry, Save::GluePar(other, _) if *other == p));
+        } else {
             self.save.push(Save::GluePar(p, self.glue_pars[slot]));
         }
         self.glue_pars[slot] = value;
@@ -1424,7 +1466,9 @@ impl Eqtb {
     /// Assign a token parameter.
     pub fn set_toks_par(&mut self, p: ToksPar, value: Vec<Spanned>, global: bool) {
         let slot = p.index();
-        if !global {
+        if global {
+            self.supersede(|entry| matches!(entry, Save::ToksPar(other, _) if *other == p));
+        } else {
             self.save
                 .push(Save::ToksPar(p, std::mem::take(&mut self.toks_pars[slot])));
         }
@@ -1445,7 +1489,11 @@ impl Eqtb {
     /// it, as with every other eqtb assignment.
     pub fn set_code(&mut self, kind: Code, ch: u8, value: i32, global: bool) {
         let slot = kind.index();
-        if !global {
+        if global {
+            self.supersede(
+                |entry| matches!(entry, Save::Code(other, ch2, _) if *other == kind && *ch2 == ch),
+            );
+        } else {
             self.save
                 .push(Save::Code(kind, ch, self.codes[slot][usize::from(ch)]));
         }
@@ -1554,7 +1602,11 @@ impl Eqtb {
     /// Assign a math font slot.  Like every eqtb entry, a group restores it.
     pub fn set_math_font(&mut self, size: MathSize, family: u8, font: u16, global: bool) {
         let old = self.math_fonts[size.index()][usize::from(family)];
-        if !global {
+        if global {
+            self.supersede(
+                |entry| matches!(entry, Save::MathFont(s, f, _) if *s == size && *f == family),
+            );
+        } else {
             self.save.push(Save::MathFont(size, family, old));
         }
         self.math_fonts[size.index()][usize::from(family)] = i32::from(font);
