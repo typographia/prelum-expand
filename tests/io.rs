@@ -111,6 +111,41 @@ fn rule_success_a_missing_file_is_reported() {
 }
 
 // ----------------------------------------------------------------
+// rule-success.AFileIsReadALineAtATime
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_file_is_read_a_line_at_a_time() {
+    // \read stores the line unexpanded, one line per call, and \ifeof says
+    // when there is nothing left.
+    let it = run_with(
+        r"\openin0=cfg \read0 to\line \message{[\line]}
+          \read0 to\line \message{[\line]}
+          \closein0 \ifeof0\message{eof}\else\message{more}\fi",
+        &[("cfg", "first line\nsecond\n")],
+    );
+    // The endline character becomes a space token, as it does in a file:
+    // TeX prints "[abc ]" for a line "abc".
+    assert_eq!(it.transcript(), "[first line ] [second ] eof");
+}
+
+// ----------------------------------------------------------------
+// rule-failure.AFileIsReadALineAtATime.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_failure_a_file_is_read_a_line_at_a_time_1() {
+    // A file that is not there leaves the stream closed, so \ifeof is true
+    // at once and \read has nothing to give.
+    let it = run_with(
+        r"\openin0=missing \ifeof0\message{eof}\else\message{more}\fi
+          \read0 to\line \message{[\line]}",
+        &[],
+    );
+    assert_eq!(it.transcript(), "eof []");
+}
+
+// ----------------------------------------------------------------
 // rule-success.EndinputEndsTheFile
 // ----------------------------------------------------------------
 

@@ -224,6 +224,12 @@ prelum_macros::named_enum! {
         /// `\endinput`: stop reading the current file at the next line
         /// (tex.web:7557).
         Endinput => b"endinput",
+        /// The read side of the streams: `\openin`, `\closein`, `\read`
+        /// and the `\ifeof` test (tex.web:10440).
+        Openin => b"openin",
+        Closein => b"closein",
+        Read => b"read",
+        Ifeof => b"ifeof",
         /// `\end`: finish the run (tex.web:20490).
         End => b"end",
         /// Case shifting: a token list rewritten in place and put back.

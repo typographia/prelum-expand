@@ -138,6 +138,14 @@ pub struct Expander {
     no_expand: bool,
     /// `\unless` was read and the next conditional is to be inverted.
     unless_next: bool,
+    /// The sixteen read streams, `\openin` to `\closein`.
+    reads: [Option<ReadStream>; 16],
+}
+
+/// One open read stream: the file's lines and how many have been read.
+struct ReadStream {
+    lines: Vec<Vec<u8>>,
+    at: usize,
 }
 
 /// How many expansions one token may cost before we give up.
@@ -197,6 +205,7 @@ impl Expander {
             after_marks: Vec::new(),
             no_expand: false,
             unless_next: false,
+            reads: std::array::from_fn(|_| None),
         }
     }
 
@@ -316,6 +325,7 @@ impl Expander {
                     | Primitive::Ifx
                     | Primitive::Ifdefined
                     | Primitive::Ifcsname
+                    | Primitive::Ifeof
                     | Primitive::Ifnum
                     | Primitive::Ifdim
                     | Primitive::Ifvoid
@@ -518,6 +528,74 @@ impl Expander {
             }
         }
         name
+    }
+
+    // ------------------------------------------------------------
+    // Read streams: \openin, \read, \closein, \ifeof
+    // ------------------------------------------------------------
+
+    /// `\openin<n>`: the bytes become the stream's lines.  TeX reads a line
+    /// at a time, so the split is the file's line ends and the endline
+    /// character is added again when a line is read (`tex.web:10470`).
+    pub fn open_read(&mut self, n: usize, bytes: &[u8]) {
+        let mut lines: Vec<Vec<u8>> = bytes
+            .split(|&b| b == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line).to_vec())
+            .collect();
+        // A file that ends with a newline has no line after it.
+        if lines.last().is_some_and(Vec::is_empty) {
+            lines.pop();
+        }
+        self.reads[n] = Some(ReadStream { lines, at: 0 });
+    }
+
+    /// `\closein<n>`.
+    pub fn close_read(&mut self, n: usize) {
+        self.reads[n] = None;
+    }
+
+    /// `\ifeof<n>`: no stream, or the last line has been read.
+    #[must_use]
+    pub fn is_eof(&self, n: usize) -> bool {
+        match self.reads.get(n) {
+            Some(Some(stream)) => stream.at >= stream.lines.len(),
+            _ => true,
+        }
+    }
+
+    /// `\read<n>`: the next line's tokens, unexpanded.  The lexer adds the
+    /// endline character the way it does for a file, so a line read this way
+    /// ends in a space token exactly as TeX's does.  At the end of the file
+    /// the stream closes and the result is empty, which is TeX's empty line
+    /// at end of file (`tex.web:9520`).
+    pub fn read_line(&mut self, n: usize) -> Vec<Spanned> {
+        let Some(Some(stream)) = self.reads.get_mut(n) else {
+            return Vec::new();
+        };
+        if stream.at >= stream.lines.len() {
+            self.reads[n] = None;
+            return Vec::new();
+        }
+        let line = stream.lines[stream.at].clone();
+        stream.at += 1;
+        let span = SourceSpan::SYNTHETIC;
+        self.lexer
+            .tokens_of(Box::new(prelum_input::BytesSource::new("read", line)))
+            .into_iter()
+            .map(|token| (token, span))
+            .collect()
+    }
+
+    /// `\read` makes its control sequence a macro with the line as its body
+    /// and no parameters (`tex.web:9448`).
+    pub fn define_read(&mut self, cs: Cs, body: Vec<Spanned>) {
+        let id = self.eqtb.add_macro(Macro {
+            param_text: Vec::new(),
+            body,
+            long: false,
+            outer: false,
+        });
+        self.eqtb.set(cs, Meaning::Macro(id), false);
     }
 
     fn csname(&mut self) {
@@ -1434,6 +1512,16 @@ impl Expander {
                 };
                 self.condition(defined);
             }
+            // `\ifeof<n>` (tex.web:10036): no stream, or every line read.
+            Primitive::Ifeof => {
+                self.cond.push(Cond::Pending);
+                let n = self.scan_int();
+                let eof = match usize::try_from(n) {
+                    Ok(n) if n < 16 => self.is_eof(n),
+                    _ => true,
+                };
+                self.condition(eof);
+            }
             // `\ifcsname` (e-TeX): build the name the way `\csname` does,
             // but only ask whether it was defined -- the name is not made
             // `\relax` and does not appear in the eqtb because of the test.
@@ -1711,6 +1799,7 @@ impl Expander {
                     | Primitive::Ifx
                     | Primitive::Ifdefined
                     | Primitive::Ifcsname
+                    | Primitive::Ifeof
                     | Primitive::Ifnum
                     | Primitive::Ifdim
                     | Primitive::Ifvoid

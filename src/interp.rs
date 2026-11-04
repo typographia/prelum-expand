@@ -1278,6 +1278,9 @@ impl Interpreter {
             Primitive::Openout => self.do_openout(immediate),
             Primitive::Closeout => self.do_closeout(immediate),
             Primitive::Input => self.do_input(),
+            Primitive::Openin => self.do_openin(),
+            Primitive::Closein => self.do_closein(),
+            Primitive::Read => self.do_read(),
             Primitive::Endinput => self.ex.lexer_mut().end_input(),
             // `\end` finishes the run (tex.web:20490).  The page is shipped by
             // whatever the document said before it, as in TeX.
@@ -1299,6 +1302,7 @@ impl Interpreter {
             | Primitive::Ifx
             | Primitive::Ifdefined
             | Primitive::Ifcsname
+            | Primitive::Ifeof
             | Primitive::Ifnum
             | Primitive::Ifdim
             | Primitive::Ifvoid
@@ -3319,6 +3323,55 @@ impl Interpreter {
         self.transcript.push_str(&text);
     }
 
+    /// \openin<n> [=] name (tex.web:10440): the file becomes stream n.
+    ///
+    /// A name that does not resolve leaves the stream closed and says
+    /// nothing, which is what TeX does: the test that follows is \ifeof.
+    fn do_openin(&mut self) {
+        let number = self.scan_stream_number();
+        let at = stream_index(number).expect("a stream number is 0 to 15");
+        self.skip_optional_equals();
+        let Some(name) = self.scan_file_name() else {
+            self.diag(DiagnosticKind::MissingFileName);
+            return;
+        };
+        match self.file_source.as_mut().and_then(|s| s.read(&name)) {
+            Some(bytes) => self.ex.open_read(at, &bytes),
+            None => self.ex.close_read(at),
+        }
+    }
+
+    /// \closein<n>.
+    fn do_closein(&mut self) {
+        let number = self.scan_stream_number();
+        let at = stream_index(number).expect("a stream number is 0 to 15");
+        self.ex.close_read(at);
+    }
+
+    /// \read<n> to <control sequence> (tex.web:22928): the next line of the
+    /// stream becomes the body of a macro with no parameters.  The line is
+    /// stored unexpanded, so a macro on it is not called until the
+    /// definition is used.
+    fn do_read(&mut self) {
+        let number = self.scan_stream_number();
+        let at = stream_index(number).expect("a stream number is 0 to 15");
+        // `to` is a keyword, not a command: it is letters, scanned and
+        // dropped, and a missing one is reported and skipped over
+        // (tex.web:22928).
+        if !self.ex.scan_keyword(b"to") {
+            self.diag(DiagnosticKind::MissingTo);
+        }
+        let Some((token, _)) = self.ex.next_nonspace() else {
+            self.diag(DiagnosticKind::MissingToken);
+            return;
+        };
+        let Token::Cs(cs) = token else {
+            self.diag(DiagnosticKind::NotACommand);
+            return;
+        };
+        let body = self.ex.read_line(at);
+        self.ex.define_read(cs, body);
+    }
     /// `\errmessage{text}` (tex.web:1315): the text is expanded, printed
     /// after a `!`, and `\errhelp` follows it.
     ///
