@@ -61,12 +61,14 @@ fn rule_success_a_write_expands_its_tokens() {
 
 #[test]
 fn rule_success_a_write_without_immediate_is_deferred() {
-    // TeX keeps the tokens in a whatsit until the page ships; this engine
-    // writes them now and reports that it could not defer.
-    let it = run(r"\write16{hello}");
-    assert_eq!(it.transcript(), "hello\n");
-    assert_eq!(it.diagnostics().len(), 1);
-    assert_eq!(it.diagnostics()[0].kind, DiagnosticKind::DeferredWrite);
+    // The tokens wait in a whatsit.  The listing shows it as \write*{...}
+    // -- the * is stream 16, the log -- and nothing is written until the
+    // box that holds it ships.
+    let it = run(r"\showboxdepth=1 \setbox0=\hbox{\write16{late}}\showbox0\shipout\box0");
+    let text = it.transcript();
+    assert!(text.contains(r".\write*{late}"), "{text}");
+    assert!(text.ends_with("late\n"), "{text}");
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
 }
 
 // ----------------------------------------------------------------
@@ -153,12 +155,12 @@ fn rule_failure_a_write_expands_its_tokens_1() {
 
 #[test]
 fn rule_failure_a_write_without_immediate_is_deferred_1() {
-    // \immediate is the absence of the report, and it applies to one command
-    // only: the next write is deferred again.
-    let it = run(r"\immediate\write16{a}\write16{b}");
-    assert_eq!(it.transcript(), "a\nb\n");
-    assert_eq!(it.diagnostics().len(), 1);
-    assert_eq!(it.diagnostics()[0].kind, DiagnosticKind::DeferredWrite);
+    // \immediate writes at once: by the time the next command runs the text
+    // is already on the transcript and no whatsit joined the list.
+    let it = run(r"\immediate\write16{a}\setbox0=\hbox{b}\showbox0");
+    let text = it.transcript();
+    assert!(text.starts_with("a\n"), "{text}");
+    assert!(!text.contains("write"), "{text}");
 }
 
 // ----------------------------------------------------------------
@@ -257,7 +259,8 @@ fn rule_success_a_write_goes_to_its_stream() {
 
 #[test]
 fn rule_success_a_closed_stream_is_a_file_no_more() {
-    let (it, files) = run_to_files(r"\openout0=aux \write0{one}\closeout0 \write0{two}");
+    let (it, files) =
+        run_to_files(r"\openout0=aux \immediate\write0{one}\closeout0 \immediate\write0{two}");
     assert_eq!(files["aux.tex"], "one\n");
     assert_eq!(it.transcript(), "two\n", "a closed stream is the terminal");
     assert!(
@@ -273,7 +276,7 @@ fn rule_success_a_closed_stream_is_a_file_no_more() {
 fn rule_success_a_stream_number_must_be_a_stream() {
     // A number that is not 0 to 15 is reported and becomes zero, so the bad
     // number names stream 0 and the write that follows reaches its file.
-    let (it, files) = run_to_files(r"\openout16=log \write0{one}\closeout0");
+    let (it, files) = run_to_files(r"\openout16=log \immediate\write0{one}\closeout0");
     assert_eq!(files["log.tex"], "one\n");
     assert!(
         it.diagnostics()
@@ -322,13 +325,14 @@ fn rule_success_a_write_stream_number_is_never_wrong() {
 
 #[test]
 fn an_open_stream_is_closed_at_the_end() {
-    let (_, files) = run_to_files(r"\openout0=aux \write0{one}\end");
+    let (_, files) = run_to_files(r"\openout0=aux \immediate\write0{one}\end");
     assert_eq!(files["aux.tex"], "one\n", "\\end closes the streams");
 }
 
 #[test]
 fn a_stream_cannot_be_opened_twice() {
-    let (it, files) = run_to_files(r"\openout0=aux \openout0=other \write0{one}\closeout0");
+    let (it, files) =
+        run_to_files(r"\openout0=aux \openout0=other \immediate\write0{one}\closeout0");
     assert_eq!(files["aux.tex"], "one\n", "the first name wins");
     assert!(
         it.diagnostics()

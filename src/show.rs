@@ -231,6 +231,21 @@ impl<'a> Printer<'a> {
                     .push_str(&print::show_tokens(self.lexer, self.eqtb, &spanned));
                 self.out.push('}');
             }
+            // print_write_whatsit (tex.web:24728): \write, then the stream
+            // -- a number, * for the log and - for the terminal -- and the
+            // text in braces.
+            Node::Write(w) => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("write");
+                match w.stream {
+                    n if n < 16 => self.out.push_str(&n.to_string()),
+                    16 => self.out.push('*'),
+                    _ => self.out.push('-'),
+                }
+                self.out.push('{');
+                self.out.push_str(&String::from_utf8_lossy(&w.text));
+                self.out.push('}');
+            }
             // print_spec (tex.web:13520): the bytes the driver will read.
             Node::Special(s) => {
                 self.out.push_str(&print::escape(self.eqtb));

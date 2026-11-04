@@ -129,9 +129,6 @@ pub enum DiagnosticKind {
     },
     /// `\input` could not open a file.
     FileNotFound { name: String },
-    /// A `\write` without `\immediate`: TeX keeps the token list in a whatsit
-    /// until the page is shipped, and this engine has no whatsit yet.
-    DeferredWrite,
     /// `\insert255`: box 255 is the page, so TeX changes it to `\insert0`
     /// (tex.web:21195).
     Insert255,
@@ -268,10 +265,6 @@ impl std::fmt::Display for DiagnosticKind {
                 write!(f, "Output loop---{cycles} consecutive dead cycles")
             }
             Self::FileNotFound { name } => write!(f, "I can't find file `{name}'"),
-            Self::DeferredWrite => write!(
-                f,
-                "Deferred \\write is not implemented; the text is written now"
-            ),
             Self::Insert255 => write!(
                 f,
                 "You can't \\insert255; I'm changing to \\insert0, because box 255 is special"

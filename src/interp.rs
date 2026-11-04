@@ -152,6 +152,33 @@ fn norm_min(h: i32) -> u8 {
     h.clamp(1, 63) as u8
 }
 
+/// Every deferred \write inside a shipped node, in the order the page would
+/// draw them (tex.web:12640).  The material of an insertion is drawn from
+/// \box<n>, which is a different tree, so it is not visited here.
+fn collect_writes(node: &Node, out: &mut Vec<(i32, Vec<u8>)>) {
+    match node {
+        Node::Write(w) => out.push((w.stream, w.text.clone())),
+        Node::HList(h) => h.list.iter().for_each(|n| collect_writes(n, out)),
+        Node::VList(v) => v.list.iter().for_each(|n| collect_writes(n, out)),
+        Node::Leaders(l) => collect_writes(&l.leader, out),
+        Node::Discretionary(d) => {
+            d.pre.iter().for_each(|n| collect_writes(n, out));
+            d.post.iter().for_each(|n| collect_writes(n, out));
+            d.replace.iter().for_each(|n| collect_writes(n, out));
+        }
+        Node::Adjust(list) => list.iter().for_each(|n| collect_writes(n, out)),
+        Node::Rule(_)
+        | Node::Glyph(_)
+        | Node::Ligature(_)
+        | Node::Glue(_)
+        | Node::Kern(_)
+        | Node::Penalty(_)
+        | Node::Ins(_)
+        | Node::Mark(_)
+        | Node::Special(_) => {}
+    }
+}
+
 /// Whether a node may stand in a discretionary list (tex.web:21465): boxes,
 /// rules, kerns, characters and ligatures, and nothing else.  Glue and
 /// penalties are refused.
@@ -1643,7 +1670,7 @@ impl Interpreter {
             BoxTarget::Ship { .. } => {
                 self.apply_shift(&mut node);
                 if matches!(node, Node::HList(_) | Node::VList(_)) {
-                    self.pages.push(node);
+                    self.ship(node);
                     self.ex.eqtb_mut().set_int_par(IntPar::DeadCycles, 0, true);
                 }
             }
@@ -3265,10 +3292,27 @@ impl Interpreter {
         let stream = self.scan_write_stream();
         let tokens = self.ex.scan_tokens(true);
         let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens);
-        if !immediate {
-            self.diag(DiagnosticKind::DeferredWrite);
+        if immediate {
+            self.write_to(stream, &text);
+        } else {
+            // A deferred \write is a whatsit: it is performed when the box
+            // that holds it is shipped out, so it stays where it was written
+            // (tex.web:24847).
+            self.push_node(Node::write(stream, text.into_bytes()));
         }
-        self.write_to(stream, &text);
+    }
+
+    /// `\shipout` (tex.web:12640): the page joins the output list, and every
+    /// deferred \write inside it runs now, in the order the page would draw
+    /// them.
+    fn ship(&mut self, node: Node) {
+        let mut writes = Vec::new();
+        collect_writes(&node, &mut writes);
+        for (stream, text) in writes {
+            let text = String::from_utf8_lossy(&text).into_owned();
+            self.write_to(stream, &text);
+        }
+        self.pages.push(node);
     }
 
     /// One line to stream `number`.

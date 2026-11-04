@@ -160,6 +160,9 @@ fn show(nodes: &[Node], depth: usize, out: &mut String) {
             Node::Adjust(_) => {
                 let _ = writeln!(out, "{pad}vadjust");
             }
+            Node::Write(_) => {
+                let _ = writeln!(out, "{pad}write");
+            }
         }
     }
 }

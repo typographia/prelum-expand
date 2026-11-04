@@ -578,7 +578,7 @@ impl Interpreter {
         let routine = self.ex.eqtb().toks_par(ToksPar::Output).to_vec();
         if routine.is_empty() {
             // The default output routine: ship it and carry on (tex.web:19906).
-            self.pages.push(Node::VList(packed));
+            self.ship(Node::VList(packed));
             self.resume_page_builder();
             return;
         }
@@ -590,7 +590,7 @@ impl Interpreter {
             self.diag(DiagnosticKind::OutputLoop {
                 cycles: u32::try_from(cycles).unwrap_or(0),
             });
-            self.pages.push(Node::VList(packed));
+            self.ship(Node::VList(packed));
             self.ex.eqtb_mut().set_int_par(IntPar::DeadCycles, 0, true);
             self.resume_page_builder();
             return;
