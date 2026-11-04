@@ -33,11 +33,14 @@ fn rule_success_a_vadjust_joins_the_list_after_its_line() {
 }
 
 #[test]
-fn rule_success_a_vadjust_box_takes_interline_glue() {
+fn rule_success_a_vadjust_material_takes_no_interline_glue() {
+    // pdftex: the vbox is 2pt tall -- the line alone -- and the adjust box
+    // follows it with no baselineskip in between.
     let line = shown(
         r"\hsize=100pt\setbox0=\vbox{\noindent\vrule height 2pt width 3pt\vadjust{\hbox to 10pt{}}\par}\showbox0",
     );
-    assert!(line.contains("\\glue(\\baselineskip) 12.0"), "{line}");
+    assert!(line.contains("\\vbox(2.0+0.0)x100.0"), "{line}");
+    assert!(!line.contains("baselineskip"), "{line}");
     assert!(line.contains(".\\hbox(0.0+0.0)x10.0"), "{line}");
 }
 
@@ -52,15 +55,11 @@ fn rule_success_a_vadjust_needs_horizontal_mode() {
         "{:?}",
         it.diagnostics()
     );
-    let it = run(r"\hbox{\vadjust{x}}");
-    assert!(
-        it.diagnostics().iter().any(|d| matches!(
-            d.kind,
-            DiagnosticKind::CantUseInHorizontalMode { name: "vadjust" }
-        )),
-        "{:?}",
-        it.diagnostics()
-    );
+    // A restricted horizontal list is horizontal mode, so an \hbox keeps
+    // the adjust node instead of reporting it (pdftex prints ".\vadjust").
+    let line = shown(r"\setbox0=\hbox{a\vadjust{\vskip 3pt}b}\showbox0");
+    assert!(line.contains(".\\vadjust"), "{line}");
+    assert!(!line.contains("You can't use"), "{line}");
     // The command is reported once and its argument is left to the
     // enclosing list, so nothing is spliced where the line would have been.
     let it = run(r"\vadjust{x}");

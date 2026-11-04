@@ -915,6 +915,15 @@ impl IntPar {
         Self::Badness,
     ];
 
+    /// Whether the parameter is a `last_item` rather than a place.  TeX
+    /// keeps `\\badness` in the `last_item` command, which is forbidden in
+    /// every mode when it is used as a command (tex.web:8446, 20430); it is
+    /// only a value, read by a scanner.
+    #[must_use]
+    pub const fn is_last_item(self) -> bool {
+        matches!(self, Self::Badness)
+    }
+
     /// The slot in the parameter array.  The variants are fieldless and in
     /// slot order, so the discriminant is the slot.
     #[must_use]

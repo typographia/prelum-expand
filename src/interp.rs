@@ -479,19 +479,12 @@ pub struct Interpreter {
     /// The shift a `\moveleft`, `\moveright`, `\raise` or `\lower`
     /// asked for, waiting for the next box (tex.web:21035).
     shift: i32,
-    /// Insertions made inside a paragraph: they belong to the page, not to
-    /// the line, so they wait here until the paragraph is broken
-    /// (tex.web:21220, where hpack moves them out of the box).
-    pending_vertical: Vec<Node>,
     /// The insertion classes the current page has taken, and how full each
     /// one is (tex.web:19199).
     page_inserts: Vec<PageInsert>,
     /// The box a `\leaders` repeats, waiting for the skip that follows it
     /// (tex.web:20915).
     pending_leader: Option<(LeaderKind, Node)>,
-    /// The marks a paragraph made.  They join the enclosing list after the
-    /// lines, not inside them (tex.web:21245).
-    pending_marks: Vec<Node>,
     /// The open alignments, innermost last (tex.web:15306).
     aligns: Vec<align::Alignment>,
     /// `\endtemplate` and the end of a `u` template, interned once.
@@ -541,9 +534,7 @@ impl Interpreter {
             sink: None,
             immediate: false,
             shift: 0,
-            pending_vertical: Vec::new(),
             pending_leader: None,
-            pending_marks: Vec::new(),
             page_inserts: Vec::new(),
             levels: vec![Level {
                 mode: Mode::Vertical,
@@ -981,8 +972,16 @@ impl Interpreter {
                 true
             }
             // A named parameter is assigned in place, with its own scanner.
+            // The exception is a last_item like \\badness: it is a value,
+            // not a place, so using it as a command is forbidden in every
+            // mode and reads nothing (tex.web:20430).
             Meaning::IntPar(p) => {
-                self.do_int_par_assign(p);
+                if p.is_last_item() {
+                    // \\badness is the only one (see IntPar).
+                    self.cant_use_last_item("badness");
+                } else {
+                    self.do_int_par_assign(p);
+                }
                 true
             }
             Meaning::DimenPar(p) => {
@@ -1176,9 +1175,7 @@ impl Interpreter {
             Primitive::Discretionary => self.do_discretionary(),
             Primitive::ExSpace => self.do_control_space(),
             Primitive::Unkern => self.do_unkern(),
-            Primitive::Lastkern => {
-                self.diag(DiagnosticKind::CantUseInVerticalMode { name: "lastkern" });
-            }
+            Primitive::Lastkern => self.cant_use_last_item("lastkern"),
             Primitive::Special => self.do_special(),
             Primitive::Leaders => self.leader_ship(LeaderKind::Normal),
             Primitive::Cleaders => self.leader_ship(LeaderKind::Centered),
@@ -1378,9 +1375,22 @@ impl Interpreter {
                 }
                 let level = self.pop_level().expect("a box level is always pushed");
                 self.close_group();
+                // An \hbox scanned in vertical mode is an adjusted hbox
+                // group: the adjust nodes inside it are moved out to the
+                // vertical list after the box (tex.web:21016, 20897).
+                let adjusted = kind == BoxKind::Hbox
+                    && matches!(target, BoxTarget::Append { .. })
+                    && !self.mode().is_horizontal();
+                let mut hoisted = Vec::new();
                 let mut node = match level.mode {
                     Mode::InternalVertical => {
                         Node::VList(VList::packed(level.list, target.spec(), max_depth))
+                    }
+                    _ if adjusted => {
+                        let (h, out) =
+                            HList::packed_detaching(level.list, target.spec(), self.overfull());
+                        hoisted = out;
+                        Node::HList(h)
                     }
                     _ => Node::HList(HList::packed_with(
                         level.list,
@@ -1403,6 +1413,9 @@ impl Interpreter {
                     }
                 }
                 self.box_end(target, node);
+                for node in hoisted {
+                    self.push_node(node);
+                }
             }
         }
     }
@@ -1606,28 +1619,26 @@ impl Interpreter {
                     split_depth,
                     float_cost,
                 ));
-                if self.mode().is_horizontal() {
-                    // The insertion belongs to the page, not to the line: it
-                    // waits until the paragraph is broken.
-                    self.pending_vertical.push(ins);
-                } else {
-                    self.push_node(ins);
-                }
+                // An insertion written in a paragraph joins the line and is
+                // moved to the vertical list when the line is packed
+                // (tex.web:12956).
+                self.push_node(ins);
             }
             // The box a \leaders scanned is the pattern; the glue that
             // follows turns it into a leader node (tex.web:20902).
             BoxTarget::Leader { kind, .. } => {
                 self.pending_leader = Some((kind, node));
             }
-            // The material of a \vadjust is spliced into the enclosing
-            // vertical list where the line ends (tex.web:21245); it is not
+            // The material of a \vadjust becomes an adjust node in the
+            // current list (tex.web:21245).  hpack moves it out to the
+            // vertical list right after the line it was written in; it is not
             // an insertion, so it never reaches \box<n>.
             BoxTarget::Vadjust { .. } => {
                 let list = match node {
                     Node::VList(v) => v.list,
                     other => vec![other],
                 };
-                self.pending_vertical.extend(list);
+                self.push_node(Node::Adjust(list));
             }
             BoxTarget::Ship { .. } => {
                 self.apply_shift(&mut node);
@@ -2065,15 +2076,13 @@ impl Interpreter {
     /// The group is set in internal vertical mode like a `\vbox`, and what
     /// it holds is spliced into the enclosing list when the line ends.
     fn do_vadjust(&mut self) {
-        // Only a paragraph has a line to hang the material on: a restricted
-        // horizontal list is an \hbox, which is already a box (tex.web:21191).
-        if self.mode() != Mode::Horizontal {
+        // \vadjust is allowed in both horizontal modes and forbidden in
+        // vertical mode (tex.web:21189, 21244).  The material goes into the
+        // current list as an adjust node; hpack moves it out when a line is
+        // packed, and in a restricted horizontal list it simply stays.
+        if !self.mode().is_horizontal() {
             let name = "vadjust";
-            if matches!(self.mode(), Mode::Vertical | Mode::InternalVertical) {
-                self.diag(DiagnosticKind::CantUseInVerticalMode { name });
-            } else {
-                self.diag(DiagnosticKind::CantUseInHorizontalMode { name });
-            }
+            self.diag(DiagnosticKind::CantUseInVerticalMode { name });
             return;
         }
         if !self.scan_left_brace() {
@@ -2164,12 +2173,10 @@ impl Interpreter {
             .into_iter()
             .map(|(token, _)| token)
             .collect();
-        let node = Node::mark(text);
-        if self.mode() == Mode::Horizontal {
-            self.pending_marks.push(node);
-        } else {
-            self.push_node(node);
-        }
+        // The mark joins the current list wherever it is written; a
+        // paragraph line's marks are moved to the vertical list when the line
+        // is packed (tex.web:12956).
+        self.push_node(Node::mark(text));
     }
 
     /// `append_glue` for the infinite shorthands (tex.web:20596): the
@@ -2309,30 +2316,6 @@ impl Interpreter {
         } else {
             self.break_paragraph();
         }
-        // What the paragraph queued joins the enclosing list now: the
-        // insertions, as hpack would have moved them out of the line
-        // (tex.web:21220), and the material of a \vadjust, spliced in where
-        // the line ends (tex.web:21245).
-        let mut spliced = false;
-        for node in std::mem::take(&mut self.pending_vertical) {
-            match node {
-                // A box in the spliced material takes interline glue like
-                // any other box on the list.
-                Node::HList(_) | Node::VList(_) | Node::Rule(_) => self.append_to_vlist(node),
-                other => {
-                    spliced = true;
-                    self.push_node(other);
-                }
-            }
-        }
-        // The material of a \vadjust is counted on the page at once, not
-        // when the next box shows where a break would fall (tex.web:19630).
-        if spliced {
-            self.flush_page_pending();
-        }
-        for node in std::mem::take(&mut self.pending_marks) {
-            self.push_node(node);
-        }
     }
 
     /// `line_break` (tex.web:16054) and `post_line_break` (tex.web:17260):
@@ -2372,12 +2355,20 @@ impl Interpreter {
 
         let count = lines.len();
         for (i, line) in lines.into_iter().enumerate() {
-            let node = Node::HList(HList::packed_with(
-                line.nodes,
-                Target::To(params.width),
-                self.overfull(),
-            ));
-            self.append_to_vlist(node);
+            let (line_box, hoisted) =
+                HList::packed_detaching(line.nodes, Target::To(params.width), self.overfull());
+            self.append_to_vlist(Node::HList(line_box));
+            // The insertions, marks and adjustments the line held follow it
+            // on the vertical list, without interline glue of their own
+            // (tex.web:17415).  Glue among them is measured at once, as TeX
+            // adds it to the page total when it is contributed.
+            let spliced = !hoisted.is_empty();
+            for node in hoisted {
+                self.push_node(node);
+            }
+            if spliced {
+                self.flush_page_pending();
+            }
             // The penalty between two lines: \interlinepenalty, plus
             // \clubpenalty on the first line, \widowpenalty before the last
             // and \brokenpenalty after a hyphen (tex.web:17449).
@@ -2800,6 +2791,17 @@ impl Interpreter {
 
     /// Assign one integer parameter.  The scanner is scan_int, so the `=` is
     /// optional and any integer constant is accepted (`tex.web:23253`).
+    /// A `last_item` used as a command: forbidden in every mode, and it
+    /// reads nothing, so the token after it is untouched (tex.web:20430).
+    fn cant_use_last_item(&mut self, name: &'static str) {
+        let kind = if self.mode().is_horizontal() {
+            DiagnosticKind::CantUseInHorizontalMode { name }
+        } else {
+            DiagnosticKind::CantUseInVerticalMode { name }
+        };
+        self.diag(kind);
+    }
+
     fn do_int_par_assign(&mut self, p: IntPar) {
         self.maybe_equals();
         let v = self.ex.scan_int();

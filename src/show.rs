@@ -270,6 +270,14 @@ impl<'a> Printer<'a> {
                 self.out.push('|');
                 self.list(&d.post, level + 1);
             }
+            // @<Display adjustment |p|@>: the escape, then the material at
+            // the same level.  It only reaches a listing when a line is
+            // shown before it is packed.
+            Node::Adjust(list) => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("vadjust");
+                self.list(list, level);
+            }
             Node::Ins(ins) => {
                 self.out.push_str(&print::escape(self.eqtb));
                 self.out.push_str("insert");

@@ -767,6 +767,9 @@ fn trip_dumps_at_line_92() {
             "Bad mathchar (32768)",
             "Missing number, treated as zero",
             "Bad register code (256)",
+            // Line 61 uses \badness as a command, which TeX forbids in
+            // every mode: it is a last_item, not a place.
+            "You can't use `\\badness' in horizontal mode",
             "Bad \\patterns",
             "Nonletter",
             "Duplicate pattern",

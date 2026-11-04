@@ -557,6 +557,13 @@ impl Interpreter {
         }
         *self.ex.eqtb_mut().page_mut() = crate::eqtb::PageSoFar::default();
         self.page_pending.clear();
+        // The new page has no box on it yet, so the first one takes \topskip
+        // and not the interline glue of the page that just ended.
+        self.ex.eqtb_mut().set_dimen_par(
+            crate::eqtb::DimenPar::Prevdepth,
+            super::IGNORE_DEPTH,
+            true,
+        );
         // The remainder is contributed again after the routine, ahead of
         // anything an earlier fire left waiting (tex.web:19937).
         rest.append(&mut self.resume);
