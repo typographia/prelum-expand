@@ -296,6 +296,8 @@ struct Level {
     /// The `\prevdepth` of the enclosing list, which comes back when this
     /// one is popped (`push_nest`, tex.web:4335).
     saved_prevdepth: i32,
+    /// The `\prevgraf` of the enclosing list, saved the same way.
+    saved_prev_graf: i32,
 }
 
 /// One open group, in step with the eqtb's save stack.
@@ -568,6 +570,7 @@ impl Interpreter {
                 list: Vec::new(),
                 line: 0,
                 saved_prevdepth: IGNORE_DEPTH,
+                saved_prev_graf: 0,
             }],
             groups: Vec::new(),
             hyphen: Hyphenation::new(),
@@ -1557,23 +1560,31 @@ impl Interpreter {
     /// ignored, and the enclosing value comes back when the list is popped.
     fn push_level(&mut self, mode: Mode, line: i32) {
         let saved = self.ex.eqtb().dimen_par(DimenPar::Prevdepth);
+        let saved_prev_graf = self.ex.eqtb().int_par(IntPar::PrevGraf);
         self.levels.push(Level {
             mode,
             list: Vec::new(),
             line,
             saved_prevdepth: saved,
+            saved_prev_graf,
         });
         self.ex
             .eqtb_mut()
             .set_dimen_par(DimenPar::Prevdepth, IGNORE_DEPTH, true);
+        // A new level starts with no paragraph behind it (tex.web:4379).
+        self.ex.eqtb_mut().set_int_par(IntPar::PrevGraf, 0, true);
     }
 
-    /// `pop_nest` (tex.web:4340): the enclosing list's `\prevdepth` returns.
+    /// `pop_nest` (tex.web:4340): the enclosing list's `\prevdepth` and
+    /// `\prevgraf` return.
     fn pop_level(&mut self) -> Option<Level> {
         let level = self.levels.pop()?;
         self.ex
             .eqtb_mut()
             .set_dimen_par(DimenPar::Prevdepth, level.saved_prevdepth, true);
+        self.ex
+            .eqtb_mut()
+            .set_int_par(IntPar::PrevGraf, level.saved_prev_graf, true);
         Some(level)
     }
 
@@ -2313,6 +2324,11 @@ impl Interpreter {
             self.push_node(Node::glue(box_glue(g).named(b"parskip")));
         }
         self.push_level(Mode::Horizontal, self.ex.lexer().line() as i32);
+        // TeX packs the hyphenation minima and the language into this
+        // level's \prevgraf for line_break to read back (tex.web:21122).
+        // This engine reads them from the parameters directly, so the value
+        // stays zero, which is what \prevgraf reports while a paragraph is
+        // open: it walks down to the nearest vertical level (tex.web:8505).
         if indented {
             // The indent is an empty box, so that it takes part in
             // justification like any other word (tex.web:21125).
@@ -2387,6 +2403,15 @@ impl Interpreter {
         let lines = prelum_par::break_lines(&list, &params, hyphenator.as_ref());
 
         let count = lines.len();
+        // \prevgraf is the number of lines the paragraph made, and it
+        // belongs to the list the lines went to: line_break pops the
+        // paragraph before post_line_break sets it (tex.web:16088,
+        // 17283).
+        self.ex.eqtb_mut().set_int_par(
+            IntPar::PrevGraf,
+            i32::try_from(count).unwrap_or(i32::MAX),
+            true,
+        );
         for (i, line) in lines.into_iter().enumerate() {
             let (line_box, hoisted) =
                 HList::packed_detaching(line.nodes, Target::To(params.width), self.overfull());
@@ -3593,6 +3618,7 @@ impl Interpreter {
         // `\prevdepth` is one value, kept where `\prevdepth` can read it;
         // the enclosing lists show the value they had when they were pushed.
         let current = self.ex.eqtb().dimen_par(DimenPar::Prevdepth);
+        let prev_graf = self.ex.eqtb().int_par(IntPar::PrevGraf);
         let last = self.levels.len().saturating_sub(1);
         // The page's totals, and one line for each insertion class it has
         // taken (tex.web:19290).
@@ -3638,6 +3664,11 @@ impl Interpreter {
                     current
                 } else {
                     level.saved_prevdepth
+                },
+                prev_graf: if i == last {
+                    prev_graf
+                } else {
+                    level.saved_prev_graf
                 },
                 list: &level.list,
                 page: if i == 0 { page.clone() } else { None },

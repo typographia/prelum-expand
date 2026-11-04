@@ -850,6 +850,10 @@ pub enum IntPar {
     /// but this engine keeps it in the table so trip.tex line 20 can read it
     /// before a paragraph exists (spec/interp.allium, P3).
     Badness,
+    /// `\prevgraf`.  Like `\prevdepth` it belongs to the current level, so
+    /// `push_nest` saves the enclosing value and `pop_nest` restores it
+    /// (tex.web:4333).
+    PrevGraf,
 }
 
 impl IntPar {
@@ -913,6 +917,7 @@ impl IntPar {
         Self::HoldingInserts,
         Self::ErrorContextLines,
         Self::Badness,
+        Self::PrevGraf,
     ];
 
     /// Whether the parameter is a `last_item` rather than a place.  TeX
@@ -1013,13 +1018,14 @@ impl IntPar {
             Self::HoldingInserts => b"holdinginserts",
             Self::ErrorContextLines => b"errorcontextlines",
             Self::Badness => b"badness",
+            Self::PrevGraf => b"prevgraf",
         }
     }
 }
 
 /// How many integer parameters exist: the 54 of `tex.web`, plus `\badness`
 /// (a `last_item` there) and `\deadcycles` (a page integer there).
-pub const INT_PARS: usize = 58;
+pub const INT_PARS: usize = 59;
 
 /// A dimension parameter: the `dimen_par` region (`tex.web:5323`), in the
 /// order of `dimen_base+code`.

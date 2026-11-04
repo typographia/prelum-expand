@@ -23,6 +23,8 @@ pub struct LevelView<'a> {
     pub line: i32,
     /// \prevdepth, for a vertical level.
     pub prevdepth: i32,
+    /// \prevgraf, printed after \prevdepth when it is not zero.
+    pub prev_graf: i32,
     /// The list itself.
     pub list: &'a [Node],
     /// The page's running totals, for the outermost level (tex.web:19290).
@@ -119,6 +121,17 @@ impl<'a> Printer<'a> {
                 } else {
                     self.out.push_str("prevdepth ");
                     self.out.push_str(&print_scaled(level.prevdepth));
+                }
+                // The number of lines the last paragraph made, when there
+                // is one (tex.web:4428).
+                if level.prev_graf != 0 {
+                    self.out.push_str(", prevgraf ");
+                    self.out.push_str(&level.prev_graf.to_string());
+                    self.out.push_str(if level.prev_graf == 1 {
+                        " line"
+                    } else {
+                        " lines"
+                    });
                 }
                 self.out.push('\n');
             }

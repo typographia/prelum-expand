@@ -45,6 +45,33 @@ fn par(body: &str) -> Option<Interpreter> {
     ))
 }
 
+#[test]
+fn rule_success_the_last_paragraphs_line_count_is_prevgraf() {
+    // Two lines on a 100pt measure, and \prevgraf reports them after \par.
+    // Inside the paragraph it is still zero: TeX walks down to the nearest
+    // vertical level, and the paragraph's own level has not finished
+    // (tex.web:8505, 17283).
+    let body = "A\\showthe\\prevgraf\\par\\showthe\\prevgraf";
+    let src = format!(
+        r"\hsize=100pt \parindent=0pt \parfillskip=0pt plus 1fil \baselineskip=12pt
+          \tolerance=10000 \font\a=cmr10 \a {body}"
+    );
+    let Some(it) = run_with_cmr10(&src) else {
+        return;
+    };
+    assert_eq!(it.transcript(), "> 0.\n> 1.\n");
+
+    // And the listing prints it after \prevdepth.
+    let Some(it) = par(r"A\par\showlists") else {
+        return;
+    };
+    assert!(
+        it.transcript().contains("prevdepth 0.0, prevgraf 1 line\n"),
+        "{}",
+        it.transcript()
+    );
+}
+
 /// A character's metrics, straight from the metric file.
 fn metrics(ch: u8) -> Dimensions {
     let bytes = std::fs::read(tfm_path()).expect("cmr10.tfm");
