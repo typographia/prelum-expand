@@ -599,6 +599,13 @@ prelum_macros::named_enum! {
         /// `push_nest` saves the enclosing value and `pop_nest` restores it
         /// (tex.web:4333).
         PrevGraf => b"prevgraf",
+        /// pdfTeX's `\pdfoutput` (`pdftex.web:5683`): 1 when the run writes
+        /// PDF, 0 when it writes DVI.  Not an `int_par` in `pdftex.web` -- it
+        /// sits in the pdfTeX integer region -- but `primitive("pdfoutput",
+        /// assign_int,...)` (pdftex.web:6071) makes it an ordinary integer
+        /// there, assignable and restored by a group, which is what this table
+        /// gives it.  The value is `expand::PDFOUTPUT`.
+        Pdfoutput => b"pdfoutput",
     }
 }
 
@@ -635,14 +642,16 @@ impl IntPar {
             Self::Day => 4,
             Self::Month => 7,
             Self::Year => 1776,
+            Self::Pdfoutput => crate::expand::PDFOUTPUT,
             _ => 0,
         }
     }
 }
 
 /// How many integer parameters exist: the 54 of `tex.web`, plus `\badness`
-/// (a `last_item` there) and `\deadcycles` (a page integer there).
-pub const INT_PARS: usize = 59;
+/// (a `last_item` there), `\deadcycles` (a page integer there) and pdfTeX's
+/// `\pdfoutput`.
+pub const INT_PARS: usize = 60;
 
 prelum_macros::named_enum! {
     /// A dimension parameter: the `dimen_par` region (`tex.web:5323`), in the
@@ -854,6 +863,10 @@ impl MathSize {
 /// One entry on the save stack.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Save {
+    /// A save a later global assignment made void (`supersede`).  The entry
+    /// stays on the stack so that the indices in `boundaries` keep pointing
+    /// at the right places, but `end_group` has nothing to restore for it.
+    Nothing,
     Meaning(Cs, Meaning),
     Catcode(u8, Catcode),
     Endlinechar(Option<u8>),
@@ -1183,27 +1196,29 @@ impl Eqtb {
     /// "A global definition ... will not be undone by |unsave|" (tex.web:6070):
     /// `@<Store \(s)|save_stack[save_ptr]| in |eqtb[p]|@>` keeps a value whose
     /// level is `level_one` and only restores a saved one below that
-    /// (tex.web:6078), so a global definition survives the group it was made
-    /// in.  Dropping the pending entries of that one eqtb slot when the global
+    /// (tex.web:6078), so a global definition survives every group it was made
+    /// in.  Voiding the pending entries of that one eqtb slot when the global
     /// assignment happens is the same rule seen from the other end: a later
     /// `\endgroup` has nothing left to restore for it.
     ///
-    /// Only the entries of the open group are looked at.  An entry below the
-    /// innermost boundary belongs to a group that is still running (or to the
-    /// outer level), and removing it would shift the indices that `end_group`
-    /// compares its boundary against.
+    /// *Every* pending entry is voided, not only the ones of the innermost
+    /// group.  The level the assignment gives the slot is `level_one` whatever
+    /// the group depth, so `\begingroup \csname x\endcsname \begingroup
+    /// \global\def\x{q} \endgroup \endgroup` leaves `\x` defined -- the
+    /// `\csname` of the outer group saved it as undefined, and pdftex prints
+    /// `macro:->q`.  This is also what keeps a name that expl3 builds with
+    /// `\csname` inside a group from losing its global definition when the
+    /// group ends.
     ///
-    /// This is what keeps `\begingroup \expandafter\gdef\csname x\endcsname{q}
-    /// \endgroup` from losing the definition: `\csname` saves `\x` as
-    /// undefined (locally, tex.web:7754), and the `\gdef` that follows makes
-    /// that save irrelevant.
+    /// The entries are voided rather than removed because `boundaries` holds
+    /// save-stack indices: dropping one below a boundary would make
+    /// `end_group` pop past the group's own entries.
     fn supersede(&mut self, same: impl Fn(&Save) -> bool) {
-        let Some(boundary) = self.boundaries.last().copied() else {
-            return;
-        };
-        let tail = self.save.split_off(boundary);
-        self.save
-            .extend(tail.into_iter().filter(|entry| !same(entry)));
+        for entry in &mut self.save {
+            if same(entry) {
+                *entry = Save::Nothing;
+            }
+        }
     }
 
     /// Whether an assignment has to be saved on the stack.
@@ -1532,6 +1547,7 @@ impl Eqtb {
         let mut undos = Vec::new();
         while self.save.len() > boundary {
             match self.save.pop().expect("length checked") {
+                Save::Nothing => {}
                 Save::Meaning(cs, old) => {
                     let slot = cs.index() as usize;
                     if slot < self.meanings.len() {

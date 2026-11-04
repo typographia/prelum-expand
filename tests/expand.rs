@@ -470,6 +470,23 @@ fn rule_success_global_definition_survives_the_group_3() {
 }
 
 #[test]
+fn rule_success_global_definition_survives_the_group_4() {
+    // The save belongs to an *outer* group and the definition is made in an
+    // inner one.  A global assignment sets the entry's level to `level_one`
+    // whatever the group depth, so neither `\endgroup` restores anything
+    // (tex.web:6078).  pdftex prints `q`; voiding only the entries of the
+    // innermost group left the outer save in place and restored `undefined`,
+    // which is how expl3's `\msg_error:nne` disappeared half-way through
+    // `latex.ltx`.
+    assert_eq!(
+        run("\\begingroup\\csname zzr\\endcsname\\begingroup\\global\\def\\zzr{q}\\endgroup\\endgroup\\zzr")
+            .out,
+        // The first `\csname` puts the (then undefined) name on the output.
+        ["\\zzr", "q"]
+    );
+}
+
+#[test]
 fn rule_failure_global_definition_survives_the_group_1() {
     // The same definition without `\global` does not survive.
     assert_eq!(run("\\begingroup\\def\\a{x}\\endgroup\\a").out, ["\\a"]);

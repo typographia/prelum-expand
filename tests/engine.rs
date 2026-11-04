@@ -60,6 +60,20 @@ fn rule_failure_the_engine_is_pdftex_1() {
     assert_eq!(it.transcript(), "[\\pdftexversion ]");
 }
 
+#[test]
+fn pdfoutput_says_dvi_output() {
+    // `pdflatex -output-format=dvi`, the acceptance oracle, prints 0: the
+    // claim about the version is about behaviour, and so is this one
+    // (docs/08-open-decisions.md, B2).  It is an integer parameter, so a
+    // group restores it and a format may set it.
+    let it = run(concat!(
+        r"\message{[\the\pdfoutput]}",
+        r"\begingroup\pdfoutput=1 \message{[\the\pdfoutput]}\endgroup",
+        r"\message{[\the\pdfoutput]}",
+    ));
+    assert_eq!(it.transcript(), "[0] [1] [0]");
+}
+
 // ----------------------------------------------------------------
 // rule-success.AStringComparisonComparesBytes
 // ----------------------------------------------------------------

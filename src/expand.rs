@@ -186,6 +186,15 @@ pub const PDFTEX_VERSION: i32 = 140;
 /// what the engine prints.
 pub const PDFTEX_REVISION: &str = "28";
 
+/// What `\pdfoutput` says (`pdftex.web:5683`): 0, DVI output.
+///
+/// This is the one place the answer lives, the way `PDFTEX_VERSION` is for
+/// the version.  The acceptance oracle is `pdflatex -output-format=dvi`, and
+/// it reports 0; a run that says 1 while writing DVI would disagree with the
+/// thing it is measured against.  It becomes 1 when `-T xdv` exists, since
+/// that is the target where 1 is true (docs/08-open-decisions.md, B2).
+pub const PDFOUTPUT: i32 = 0;
+
 impl Expander {
     #[must_use]
     pub fn new(catcodes: CatcodeTable) -> Self {
@@ -384,6 +393,9 @@ impl Expander {
             // back behind a marker, so a token pushed back in between -- the
             // \ifx of expl3's \__cs_generate_variant:N is one -- lands in
             // front of it and the marker is consumed with the token.
+            //
+            // The read is `get_token` (tex.web:7715), which does not skip a
+            // blank.
             Meaning::Primitive(Primitive::Noexpand) => {
                 if let Some((token, span)) = self.next_spanned() {
                     self.push_back((token, span));
@@ -680,6 +692,9 @@ impl Expander {
     /// the name and `\ifx` then compares it, whereas expanding the name
     /// itself would compare its meaning instead.
     fn expandafter(&mut self) {
+        // `get_token; t:=cur_tok; get_token;` (tex.web:7700): `get_token` reads
+        // one token and does not skip a blank (tex.web:7629), so a space
+        // between `\expandafter` and its operands is one of the operands.
         let Some(a) = self.next_spanned() else {
             let span = self.lexer.span();
             self.diags.push(Diagnostic {
@@ -936,10 +951,21 @@ impl Expander {
     /// is stored and matched like any other (tex.web:8048).  The rest of
     /// the scan reads with `get_token` (tex.web:8028), which skips
     /// nothing.
+    ///
+    /// Only a space *character* is skipped here: the test is
+    /// `cur_tok=space_token` (tex.web:8049), a token value that names
+    /// character 32 with the space catcode.  A control sequence that means a
+    /// space -- expl3's `\exp_stop_f:` -- has a control-sequence token
+    /// value, so it is a parameter like any other.  `get_token` is wider
+    /// (`cur_cmd=spacer`, tex.web:8222), which is why `next_nonspace` uses
+    /// `is_blank` and this scan does not: `\exp_args:NNc \exp_after:wN
+    /// \exp_stop_f: {newread}` (expl3-code.tex:11690) passes the control
+    /// space as `#2`, and skipping it would hand the group to `#2` and read
+    /// `#3` from beyond the call.
     fn scan_undelimited(&mut self, long: bool) -> Vec<Spanned> {
         let token = loop {
             match self.next_spanned() {
-                Some((token, _)) if self.is_blank(&token) => continue,
+                Some((Token::Char(b' ', Catcode::Space), _)) => continue,
                 other => break other,
             }
         };

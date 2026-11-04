@@ -500,6 +500,23 @@ fn a_control_space_is_a_blank() {
 }
 
 #[test]
+fn a_control_space_is_an_undelimited_argument() {
+    // `@<Store the current token, but |goto continue| if it is a blank space
+    // that would become an undelimited parameter@>` tests `cur_tok=space_token`
+    // (tex.web:8049), a token value that names the space *character*.  A
+    // control sequence that means a space has a control-sequence token value,
+    // so it is a parameter like any other: `\a\x{y}` gives `#1` = `\x` and
+    // `#2` = `y`, which is what pdftex prints.  Skipping it hands `{y}` to
+    // `#1` and reads `#2` from beyond the call, which is how expl3's
+    // `\exp_args:NNc \exp_after:wN \exp_stop_f: {newread}` lost its `\csname`
+    // and ended a name that was never started.
+    let it = run("\\expandafter\\let\\expandafter\\x\\csname \\endcsname\
+         \\def\\a#1#2{\\message{ONE[\\detokenize{#1}] TWO[\\detokenize{#2}]}}\
+         \\a\\x{y}");
+    assert_eq!(it.transcript().trim(), "ONE[\\x ] TWO[y]");
+}
+
+#[test]
 fn rule_success_nested_conditionals_are_skipped_correctly() {
     let it = run("\\iffalse a\\iftrue b\\fi c\\else d\\fi");
     assert_eq!(text(&it).trim_end(), "d");
