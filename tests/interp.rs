@@ -608,6 +608,14 @@ fn rule_success_ifcsname_builds_the_name_and_only_tests_it() {
 }
 
 #[test]
+fn rule_success_unless_inverts_the_next_conditional() {
+    let it = run(r"\unless\ifx\count\dimen\message{a}\else\message{b}\fi
+                    \unless\iftrue\message{c}\else\message{d}\fi
+                    \iftrue\message{e}\else\message{f}\fi");
+    assert_eq!(it.transcript(), "a d e");
+}
+
+#[test]
 fn trip_line_60_message_lands() {
     let it = run(concat!(
         "\\def\\gobble#1{}\n",

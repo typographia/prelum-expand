@@ -1286,6 +1286,7 @@ impl Interpreter {
             // \let alias of one is expandable too, so these cannot arrive.
             Primitive::Expandafter
             | Primitive::Noexpand
+            | Primitive::Unless
             | Primitive::Csname
             | Primitive::The
             | Primitive::Number

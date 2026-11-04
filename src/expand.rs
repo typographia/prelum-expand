@@ -136,6 +136,8 @@ pub struct Expander {
     /// which every `get_next` consumes; `next_token` and `next_spanned`
     /// clear the flag for the same reason.
     no_expand: bool,
+    /// `\unless` was read and the next conditional is to be inverted.
+    unless_next: bool,
 }
 
 /// How many expansions one token may cost before we give up.
@@ -194,6 +196,7 @@ impl Expander {
             after_tokens: Vec::new(),
             after_marks: Vec::new(),
             no_expand: false,
+            unless_next: false,
         }
     }
 
@@ -292,6 +295,10 @@ impl Expander {
                 // `no_expand` sets the flag; the loop then reads the next
                 // token and returns it unexpanded.
                 Meaning::Primitive(Primitive::Noexpand) => self.no_expand = true,
+                // `\unless` (e-TeX) inverts the next conditional.  The flag
+                // is taken when a condition is recorded, so a stray `\unless`
+                // waits for the next one instead of inverting nothing.
+                Meaning::Primitive(Primitive::Unless) => self.unless_next = true,
                 Meaning::Primitive(Primitive::Csname) => self.csname(),
                 Meaning::Primitive(Primitive::The) => self.ins_the_toks(),
                 Meaning::Primitive(Primitive::Number) => self.number(),
@@ -1466,10 +1473,16 @@ impl Expander {
             }
             Primitive::Ifcase => self.do_ifcase(),
             Primitive::Or => self.do_or(token, span),
-            Primitive::Iftrue => self.cond.push(Cond::True),
+            // \iftrue and \iffalse scan nothing, so they go through the
+            // same recording as the rest: that is what lets \unless invert
+            // them.
+            Primitive::Iftrue => {
+                self.cond.push(Cond::Pending);
+                self.condition(true);
+            }
             Primitive::Iffalse => {
-                self.cond.push(Cond::Skipping);
-                self.skip_branch();
+                self.cond.push(Cond::Pending);
+                self.condition(false);
             }
             Primitive::Else => self.do_else(token, span),
             Primitive::Fi => self.do_fi(token, span),
@@ -1599,6 +1612,7 @@ impl Expander {
         None
     }
     fn condition(&mut self, taken: bool) {
+        let taken = taken != std::mem::take(&mut self.unless_next);
         *self.cond.last_mut().expect("pushed by conditional") =
             if taken { Cond::True } else { Cond::Skipping };
         if !taken {

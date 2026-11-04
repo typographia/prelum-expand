@@ -257,6 +257,8 @@ prelum_macros::named_enum! {
         Ifdefined => b"ifdefined",
         /// `\ifcsname`: is the name built up to `\endcsname` defined?
         Ifcsname => b"ifcsname",
+        /// `\unless`: invert the conditional that follows.
+        Unless => b"unless",
         Ifnum => b"ifnum",
         Ifdim => b"ifdim",
         Ifvoid => b"ifvoid",
