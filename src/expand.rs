@@ -112,6 +112,10 @@ pub struct Expander {
     outer: bool,
     /// A pending `\protected`.
     protected: bool,
+    /// Set when an expression step went out of range (`arith_error`).
+    arith_error: bool,
+    /// How deep the expression scanner is nested.
+    expr_depth: u32,
     endcsname: Cs,
     /// The control sequence `\relax`, which `insert_relax` puts before a
     /// conditional delimiter that a scanner met too early.
@@ -198,6 +202,8 @@ impl Expander {
             long: false,
             outer: false,
             protected: false,
+            arith_error: false,
+            expr_depth: 0,
             endcsname,
             relax,
             int_ended_on_space: false,
@@ -1199,6 +1205,365 @@ impl Expander {
         round_decimals(&digits)
     }
 
+    // ------------------------------------------------------------
+    // e-TeX expressions
+    // ------------------------------------------------------------
+
+    /// `\numexpr` (etex.ch:4969): an integer expression.
+    pub fn scan_numexpr(&mut self) -> i32 {
+        match self.scan_expression(Level::Int) {
+            Value::Int(v) => v,
+            _ => 0,
+        }
+    }
+
+    /// `\dimexpr`: a dimension expression, in scaled points.
+    pub fn scan_dimexpr(&mut self) -> i32 {
+        match self.scan_expression(Level::Dimen) {
+            Value::Dimen(v) => v,
+            _ => 0,
+        }
+    }
+
+    /// `\glueexpr`: a glue expression.
+    pub fn scan_glueexpr(&mut self) -> Glue {
+        match self.scan_expression(Level::Glue) {
+            Value::Glue(g) => g,
+            _ => Glue::default(),
+        }
+    }
+
+    /// `\muexpr`: a muglue expression, whose numbers are in mu.
+    pub fn scan_muexpr(&mut self) -> Glue {
+        match self.scan_expression(Level::Mu) {
+            Value::MuGlue(g) => g,
+            _ => Glue::default(),
+        }
+    }
+
+    /// `scan_expr` (etex.ch:5006): one expression at `level`, reported once if
+    /// any step overflowed, and with the result zeroed when it did.
+    fn scan_expression(&mut self, level: Level) -> Value {
+        let outer = std::mem::replace(&mut self.arith_error, false);
+        let mut value = self.expression(level);
+        if std::mem::take(&mut self.arith_error) {
+            self.diag(DiagnosticKind::ArithmeticOverflow);
+            value = zero_value(level);
+        }
+        self.arith_error = outer;
+        value
+    }
+
+    /// `expr := term (('+'|'-') term)*` (etex.ch:5043).
+    fn expression(&mut self, level: Level) -> Value {
+        let (mut e, mut op) = self.expr_term(level);
+        while op != ExprOp::End {
+            let (t, next) = self.expr_term(level);
+            e = self.add_values(e, t, op == ExprOp::Sub);
+            op = next;
+        }
+        e
+    }
+
+    /// `term := factor (('*'|'/') factor)*`.
+    ///
+    /// A multiplication followed by a division is one scaling operation, so
+    /// `2*3/4` is 2 and not two roundings (etex.ch:5305).  The factor of a
+    /// `*` waits for the next operator before it is applied, which is how the
+    /// two are combined.
+    fn expr_term(&mut self, level: Level) -> (Value, ExprOp) {
+        let mut t = self.expr_factor(level);
+        let mut pending: Option<Value> = None;
+        loop {
+            let op = self.next_expr_op();
+            match op {
+                ExprOp::Mul => {
+                    let f = self.expr_factor(Level::Int);
+                    if let Some(f0) = pending.take() {
+                        t = self.mul_values(t, f0);
+                    }
+                    pending = Some(f);
+                }
+                ExprOp::Div => {
+                    let f = self.expr_factor(Level::Int);
+                    t = match pending.take() {
+                        Some(n) => self.scale_values(t, n, f),
+                        None => self.div_values(t, f),
+                    };
+                }
+                ExprOp::Add | ExprOp::Sub | ExprOp::End => {
+                    if let Some(f0) = pending.take() {
+                        t = self.mul_values(t, f0);
+                    }
+                    return (t, op);
+                }
+            }
+        }
+    }
+
+    /// One factor: a parenthesized expression, or a value of the factor's own
+    /// type.  A factor after `*` or `/` is an integer, which is what makes
+    /// `1pt*2` legal and `1pt*2pt` not (etex.ch:5083).
+    fn expr_factor(&mut self, level: Level) -> Value {
+        let Some((token, span)) = self.next_expr_token() else {
+            self.diag(DiagnosticKind::MissingNumber);
+            return zero_value(level);
+        };
+        if token == Token::Char(b'(', Catcode::Other) {
+            if self.expr_depth >= EXPR_DEPTH {
+                self.diag_at(DiagnosticKind::ExpansionLimit, span);
+                return zero_value(level);
+            }
+            self.expr_depth += 1;
+            let value = self.expression(level);
+            self.expr_depth -= 1;
+            // The `)` is still in the input: the operator scan put it back.
+            match self.next_expr_token() {
+                Some((Token::Char(b')', Catcode::Other), _)) => {}
+                Some((token, span)) => {
+                    self.push_back((token, span));
+                    self.diag_at(DiagnosticKind::MissingRightParen, span);
+                }
+                None => self.diag(DiagnosticKind::MissingRightParen),
+            }
+            return value;
+        }
+        self.push_back((token, span));
+        match level {
+            Level::Int => Value::Int(self.scan_int()),
+            Level::Dimen => Value::Dimen(self.scan_dimen()),
+            Level::Glue => Value::Glue(self.scan_glue()),
+            Level::Mu => Value::MuGlue(self.scan_glue_mu()),
+            // No expression is scanned at the token level.
+            Level::Tok => Value::Int(0),
+        }
+    }
+
+    /// The next token of an expression, without expansion and without
+    /// blanks (`@<Get the next non-blank non-call token@>`, etex.ch:5066).
+    fn next_expr_token(&mut self) -> Option<Spanned> {
+        loop {
+            let (token, span) = self.next_spanned()?;
+            if token == Token::Char(b' ', Catcode::Space) {
+                continue;
+            }
+            return Some((token, span));
+        }
+    }
+
+    /// The next operator.  `\relax` ends the expression and is consumed;
+    /// anything else is put back for the scanner that follows
+    /// (etex.ch:5065).
+    fn next_expr_op(&mut self) -> ExprOp {
+        let Some((token, span)) = self.next_expr_token() else {
+            return ExprOp::End;
+        };
+        match token {
+            Token::Char(b'+', Catcode::Other) => ExprOp::Add,
+            Token::Char(b'-', Catcode::Other) => ExprOp::Sub,
+            Token::Char(b'*', Catcode::Other) => ExprOp::Mul,
+            Token::Char(b'/', Catcode::Other) => ExprOp::Div,
+            Token::Cs(cs) if self.eqtb.get(cs) == Meaning::Relax => ExprOp::End,
+            _ => {
+                self.push_back((token, span));
+                ExprOp::End
+            }
+        }
+    }
+
+    /// `+` or `-` of two values of the same level.
+    fn add_values(&mut self, e: Value, t: Value, negative: bool) -> Value {
+        match (e, t) {
+            (Value::Int(a), Value::Int(b)) => Value::Int(self.add_or_sub(a, b, i32::MAX, negative)),
+            (Value::Dimen(a), Value::Dimen(b)) => {
+                Value::Dimen(self.add_or_sub(a, b, MAX_DIMEN, negative))
+            }
+            (Value::Glue(a), Value::Glue(b)) => Value::Glue(self.glue_add(a, b, negative)),
+            (Value::MuGlue(a), Value::MuGlue(b)) => Value::MuGlue(self.glue_add(a, b, negative)),
+            // The level of an expression is fixed by its first factor, so a
+            // pair of different levels cannot happen.
+            (a, _) => a,
+        }
+    }
+
+    /// `add_or_sub` (etex.ch:5196): a sum whose absolute value must not
+    /// exceed `max_answer`.
+    fn add_or_sub(&mut self, x: i32, y: i32, max_answer: i32, negative: bool) -> i32 {
+        let y = if negative {
+            -i64::from(y)
+        } else {
+            i64::from(y)
+        };
+        let a = i64::from(x) + y;
+        if a > i64::from(max_answer) || a < -i64::from(max_answer) {
+            self.arith_error = true;
+            0
+        } else {
+            a as i32
+        }
+    }
+
+    /// `t*f`, the factor being an integer (`expr_m`, etex.ch:5308).
+    fn mul_values(&mut self, t: Value, f: Value) -> Value {
+        let Value::Int(f) = f else {
+            return t;
+        };
+        let f = i64::from(f);
+        match t {
+            Value::Int(a) => Value::Int(self.times(a, f, i32::MAX)),
+            Value::Dimen(a) => Value::Dimen(self.times(a, f, MAX_DIMEN)),
+            Value::Glue(g) => Value::Glue(self.glue_times(g, f)),
+            Value::MuGlue(g) => Value::MuGlue(self.glue_times(g, f)),
+            other => other,
+        }
+    }
+
+    /// `quotient` of one component, for `expr_d` (etex.ch:5334).
+    fn div_values(&mut self, t: Value, f: Value) -> Value {
+        let Value::Int(d) = f else {
+            return t;
+        };
+        match t {
+            Value::Int(a) => Value::Int(self.quotient(a, d)),
+            Value::Dimen(a) => Value::Dimen(self.quotient(a, d)),
+            Value::Glue(g) => Value::Glue(self.glue_quotient(g, d)),
+            Value::MuGlue(g) => Value::MuGlue(self.glue_quotient(g, d)),
+            other => other,
+        }
+    }
+
+    /// `t*n/d` in one step, for `expr_scale` (etex.ch:5360).
+    fn scale_values(&mut self, t: Value, n: Value, d: Value) -> Value {
+        let (Value::Int(n), Value::Int(d)) = (n, d) else {
+            return t;
+        };
+        match t {
+            Value::Int(a) => Value::Int(self.fract(a, n, d, i32::MAX)),
+            Value::Dimen(a) => Value::Dimen(self.fract(a, n, d, MAX_DIMEN)),
+            Value::Glue(g) => Value::Glue(self.glue_fract(g, n, d)),
+            Value::MuGlue(g) => Value::MuGlue(self.glue_fract(g, n, d)),
+            other => other,
+        }
+    }
+
+    /// `x*f` with a range check; an overflow is reported by the caller's
+    /// expression.
+    fn times(&mut self, x: i32, f: i64, max: i32) -> i32 {
+        let v = i64::from(x) * f;
+        if v > i64::from(max) || v < -i64::from(max) {
+            self.arith_error = true;
+            0
+        } else {
+            v as i32
+        }
+    }
+
+    /// `quotient(n,d)` (etex.ch:5336): `floor(n/d + 1/2)`, with the sign of
+    /// the answer taken from the operands, so `-7/2` is -4.
+    fn quotient(&mut self, n: i32, d: i32) -> i32 {
+        if d == 0 {
+            self.arith_error = true;
+            return 0;
+        }
+        let mut negative = d < 0;
+        let d = i64::from(d).abs();
+        let mut n = i64::from(n);
+        if n < 0 {
+            negative = !negative;
+            n = -n;
+        }
+        let mut a = n / d;
+        if 2 * (n - a * d) >= d {
+            a += 1;
+        }
+        let a = if negative { -a } else { a };
+        a as i32
+    }
+
+    /// `fract(x,n,d,max_answer)` (etex.ch:5366): `floor(x*n/d + 1/2)`
+    /// computed exactly, so that `2*3/4` rounds once and not twice.
+    fn fract(&mut self, x: i32, n: i32, d: i32, max_answer: i32) -> i32 {
+        if d == 0 {
+            self.arith_error = true;
+            return 0;
+        }
+        let mut negative = d < 0;
+        let d = i64::from(d).abs();
+        let n = i64::from(n);
+        let x = i64::from(x);
+        let (n, x) = if n < 0 {
+            negative = !negative;
+            (-n, x)
+        } else {
+            (n, x)
+        };
+        let x = if x < 0 {
+            negative = !negative;
+            -x
+        } else {
+            x
+        };
+        // Exact in 128 bits: |x*n| is below 2^62 for the values TeX allows.
+        let q = (2 * i128::from(x) * i128::from(n) + i128::from(d)) / (2 * i128::from(d));
+        if q > i128::from(max_answer) {
+            self.arith_error = true;
+            return 0;
+        }
+        let q = q as i64;
+        let q = if negative { -q } else { q };
+        q as i32
+    }
+
+    /// `@<Compute the sum or diff...@>` (etex.ch:5210): component-wise, and
+    /// an order of infinity that only one side has wins.
+    fn glue_add(&mut self, e: Glue, t: Glue, negative: bool) -> Glue {
+        let mut out = Glue {
+            width: self.add_or_sub(e.width, t.width, MAX_DIMEN, negative),
+            ..e
+        };
+        if e.stretch_order == t.stretch_order {
+            out.stretch = self.add_or_sub(e.stretch, t.stretch, MAX_DIMEN, negative);
+        } else if e.stretch_order < t.stretch_order && t.stretch != 0 {
+            out.stretch = t.stretch;
+            out.stretch_order = t.stretch_order;
+        }
+        if e.shrink_order == t.shrink_order {
+            out.shrink = self.add_or_sub(e.shrink, t.shrink, MAX_DIMEN, negative);
+        } else if e.shrink_order < t.shrink_order && t.shrink != 0 {
+            out.shrink = t.shrink;
+            out.shrink_order = t.shrink_order;
+        }
+        normalize_glue(&mut out);
+        out
+    }
+
+    fn glue_times(&mut self, g: Glue, f: i64) -> Glue {
+        let mut out = g;
+        for c in [&mut out.width, &mut out.stretch, &mut out.shrink] {
+            *c = self.times(*c, f, MAX_DIMEN);
+        }
+        normalize_glue(&mut out);
+        out
+    }
+
+    fn glue_quotient(&mut self, g: Glue, d: i32) -> Glue {
+        let mut out = g;
+        for c in [&mut out.width, &mut out.stretch, &mut out.shrink] {
+            *c = self.quotient(*c, d);
+        }
+        normalize_glue(&mut out);
+        out
+    }
+
+    fn glue_fract(&mut self, g: Glue, n: i32, d: i32) -> Glue {
+        let mut out = g;
+        for c in [&mut out.width, &mut out.stretch, &mut out.shrink] {
+            *c = self.fract(*c, n, d, MAX_DIMEN);
+        }
+        normalize_glue(&mut out);
+        out
+    }
+
     /// `scan_glue` (tex.web:9074): a width, then an optional `plus` and
     /// `minus`.  A glue register may stand for the whole value, and a sign
     /// negates all three components.
@@ -1240,6 +1605,11 @@ impl Expander {
                     | Meaning::GluePar(_)
                     | Meaning::Primitive(Primitive::Skip)
                     | Meaning::Primitive(Primitive::Muskip)
+                    // An expression is a whole specification, stretch and
+                    // shrink included, so it is read here rather than as a
+                    // width (etex.ch:4981).
+                    | Meaning::Primitive(Primitive::Glueexpr)
+                    | Meaning::Primitive(Primitive::Muexpr)
             );
             if glue_internal {
                 let level = if mu { Level::Mu } else { Level::Glue };
@@ -2115,6 +2485,25 @@ impl Expander {
                 let g = self.eqtb.mu_skip(i);
                 self.glue_value(g, true, level)
             }
+            // e-TeX's expressions (etex.ch:4969).  Each is scanned at its own
+            // level and converted down like any other internal value.
+            Primitive::Numexpr => Value::Int(self.scan_numexpr()),
+            Primitive::Dimexpr => {
+                let v = self.scan_dimexpr();
+                if level == Level::Int {
+                    Value::Int(v)
+                } else {
+                    Value::Dimen(v)
+                }
+            }
+            Primitive::Glueexpr => {
+                let g = self.scan_glueexpr();
+                self.glue_value(g, false, level)
+            }
+            Primitive::Muexpr => {
+                let g = self.scan_muexpr();
+                self.glue_value(g, true, level)
+            }
             Primitive::Lccode => self.code_value(Code::Lower),
             Primitive::Uccode => self.code_value(Code::Upper),
             Primitive::Sfcode => self.code_value(Code::SpaceFactor),
@@ -2624,6 +3013,45 @@ fn string_token(b: u8, span: SourceSpan) -> Spanned {
 /// A string as tokens, the printed form that `\the` inserts.
 fn string_tokens(s: &str, span: SourceSpan) -> Vec<Spanned> {
     s.bytes().map(|b| string_token(b, span)).collect()
+}
+
+/// The operator between two terms of an expression (`o` in `scan_expr`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExprOp {
+    /// The expression ended: `\relax`, `)`, or a token that is not an
+    /// operator.
+    End,
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+/// How deep parentheses may nest.  TeX's limit is `expand_depth`, 10000;
+/// this is lower because each level is a Rust stack frame.
+const EXPR_DEPTH: u32 = 500;
+
+/// The zero of a level, which is what an expression that overflowed becomes.
+fn zero_value(level: Level) -> Value {
+    match level {
+        Level::Int => Value::Int(0),
+        Level::Dimen => Value::Dimen(0),
+        Level::Glue => Value::Glue(Glue::default()),
+        Level::Mu => Value::MuGlue(Glue::default()),
+        Level::Tok => Value::Int(0),
+    }
+}
+
+/// `normalize_glue` (etex.ch:5172): a component of zero has a normal order,
+/// so it prints without `plus` or `minus`.
+fn normalize_glue(g: &mut Glue) {
+    // Order zero is `normal`, the order of finite glue.
+    if g.stretch == 0 {
+        g.stretch_order = 0;
+    }
+    if g.shrink == 0 {
+        g.shrink_order = 0;
+    }
 }
 
 /// Whether a token is a decimal point.  TeX accepts `,` as well as `.`

@@ -1294,6 +1294,10 @@ impl Interpreter {
             | Primitive::Csname
             | Primitive::The
             | Primitive::Unexpanded
+            | Primitive::Numexpr
+            | Primitive::Dimexpr
+            | Primitive::Glueexpr
+            | Primitive::Muexpr
             | Primitive::Number
             | Primitive::String
             | Primitive::Meaning

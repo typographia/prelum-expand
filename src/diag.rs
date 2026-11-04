@@ -68,6 +68,9 @@ pub enum DiagnosticKind {
     /// A register command whose register is not a register: "You can't use
     /// `\relax' after \advance".
     CantUseAfter { what: String, command: &'static str },
+    /// "Missing ) inserted for expression": a parenthesized expression met
+    /// something that is not `)` (etex.ch:5078).
+    MissingRightParen,
     /// "Arithmetic overflow": a multiply or a divide whose result does not
     /// fit in 32 bits, or a division by zero.  The register keeps its value.
     ArithmeticOverflow,
@@ -219,6 +222,7 @@ impl std::fmt::Display for DiagnosticKind {
             Self::CantUseAfter { what, command } => {
                 write!(f, "You can't use `{what}' after \\{command}")
             }
+            Self::MissingRightParen => write!(f, "Missing ) inserted for expression"),
             Self::ArithmeticOverflow => write!(f, "Arithmetic overflow"),
             Self::IllegalUnitFilll => {
                 write!(f, "Illegal unit of measure (replaced by filll)")

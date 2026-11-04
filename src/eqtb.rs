@@ -79,6 +79,12 @@ prelum_macros::named_enum! {
         /// stands, so the body keeps the tokens; in the document the tokens
         /// go back into the input and expand as usual.
         Unexpanded => b"unexpanded",
+        /// e-TeX's four expression scanners (`etex.ch:4945`): each is a
+        /// `last_item`, so it is read as a value, not executed.
+        Numexpr => b"numexpr",
+        Dimexpr => b"dimexpr",
+        Glueexpr => b"glueexpr",
+        Muexpr => b"muexpr",
         Number => b"number",
         String => b"string",
         Meaning => b"meaning",
