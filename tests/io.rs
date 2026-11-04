@@ -111,6 +111,48 @@ fn rule_success_a_missing_file_is_reported() {
 }
 
 // ----------------------------------------------------------------
+// rule-success.AnErrorMessageIsPrinted
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_an_error_message_is_printed() {
+    // The text is expanded as it is printed, the line starts with `!`, and
+    // the help in \errhelp follows it (tex.web:1315).
+    let it = run(r"\errhelp{Use the other one.}\errmessage{Bad value \the\count0}");
+    assert_eq!(it.transcript(), "! Bad value 0\nUse the other one.\n");
+    // The document's message is an error: the driver sees it, and the run
+    // goes on, which is what \nonstopmode does.
+    assert_eq!(
+        it.diagnostics()
+            .iter()
+            .map(|d| d.kind.clone())
+            .collect::<Vec<_>>(),
+        [DiagnosticKind::ErrorMessage("Bad value 0".to_string())]
+    );
+    assert_eq!(it.transcript().matches('!').count(), 1);
+}
+
+// ----------------------------------------------------------------
+// rule-failure.AnErrorMessageIsPrinted.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_failure_an_error_message_is_printed_1() {
+    // A message with no braces is empty, and the missing brace is reported
+    // like any other: the line is still printed, so the log has the marker.
+    let it = run(r"\errmessage");
+    assert_eq!(it.transcript(), "! \n");
+    let kinds: Vec<_> = it.diagnostics().iter().map(|d| d.kind.clone()).collect();
+    assert_eq!(
+        kinds,
+        [
+            DiagnosticKind::ErrorMessage(String::new()),
+            DiagnosticKind::MissingBrace
+        ]
+    );
+}
+
+// ----------------------------------------------------------------
 // rule-success.EndStopsTheRun
 // ----------------------------------------------------------------
 

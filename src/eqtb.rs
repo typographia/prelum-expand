@@ -264,6 +264,9 @@ prelum_macros::named_enum! {
         Fi => b"fi",
         /// Diagnostics.
         Message => b"message",
+        /// `\errmessage`: a message the document itself raises
+        /// (tex.web:1315).
+        Errmessage => b"errmessage",
         Show => b"show",
         Showthe => b"showthe",
         /// `\showbox`: the box in a register, printed (tex.web:23714).

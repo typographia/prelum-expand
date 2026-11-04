@@ -1103,6 +1103,7 @@ impl Interpreter {
             Primitive::Afterassignment => self.do_afterassignment(),
             Primitive::Endgroup => self.do_endgroup(),
             Primitive::Message => self.do_message(),
+            Primitive::Errmessage => self.do_errmessage(),
             Primitive::Dump => self.do_dump(),
             Primitive::Show => self.do_show(),
             Primitive::Showbox => self.do_showbox(),
@@ -3311,6 +3312,28 @@ impl Interpreter {
             self.transcript.push(' ');
         }
         self.transcript.push_str(&text);
+    }
+
+    /// `\errmessage{text}` (tex.web:1315): the text is expanded, printed
+    /// after a `!`, and `\errhelp` follows it.
+    ///
+    /// TeX stops and waits for a response in the interactive modes.  This
+    /// engine has no keyboard, so the message is a diagnostic and the run
+    /// goes on -- what TeX does in `\nonstopmode`.
+    fn do_errmessage(&mut self) {
+        let tokens = self.ex.scan_tokens(true);
+        let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens);
+        let help = self.ex.eqtb().toks_par(ToksPar::ErrHelp).to_vec();
+        let help = if help.is_empty() {
+            None
+        } else {
+            Some(print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &help))
+        };
+        self.write_line(&format!("! {text}"));
+        if let Some(help) = help {
+            self.write_line(&help);
+        }
+        self.diag(DiagnosticKind::ErrorMessage(text));
     }
 
     /// `\write` (tex.web:24847): a stream number, then the token list.
