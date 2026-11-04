@@ -454,154 +454,93 @@ impl Code {
 /// How many code tables exist.
 pub const CODES: usize = 5;
 
-/// An integer parameter: the `int_par` region of the eqtb, which unlike a
-/// register has a fixed, named slot (`tex.web:5029`).
-///
-/// The order is the order of `int_base+code` in `tex.web:4985`, so a slot
-/// number is a section of the source, not an accident of this file.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum IntPar {
-    Pretolerance,
-    Tolerance,
-    LinePenalty,
-    HyphenPenalty,
-    ExHyphenPenalty,
-    ClubPenalty,
-    WidowPenalty,
-    DisplayWidowPenalty,
-    BrokenPenalty,
-    BinOpPenalty,
-    RelPenalty,
-    PreDisplayPenalty,
-    PostDisplayPenalty,
-    InterLinePenalty,
-    DoubleHyphenDemerits,
-    FinalHyphenDemerits,
-    AdjDemerits,
-    Mag,
-    DelimiterFactor,
-    Looseness,
-    Time,
-    Day,
-    Month,
-    Year,
-    ShowBoxBreadth,
-    ShowBoxDepth,
-    HBadness,
-    VBadness,
-    Pausing,
-    TracingOnline,
-    TracingMacros,
-    TracingStats,
-    TracingParagraphs,
-    TracingPages,
-    TracingOutput,
-    TracingLostChars,
-    TracingCommands,
-    TracingRestores,
-    UCHyph,
-    OutputPenalty,
-    MaxDeadCycles,
-    /// `\deadcycles`: output routines that have run without a `\shipout`
-    /// since the last one that shipped.  TeX keeps it outside the eqtb
-    /// (`tex.web:1014`); here it is an ordinary integer parameter, which is
-    /// what makes it readable and assignable.
-    DeadCycles,
-    /// `\spacefactor`: the punctuation state of the last character, 1000 in
-    /// the ordinary case.  TeX keeps it in the nest (`set_aux`); here it is
-    /// an integer parameter, so a group restores it and a format carries it.
-    SpaceFactor,
-    /// `\insertpenalties`: insertions held over from the last page.  The page
-    /// builder does not place insertions yet, so it stays zero
-    /// (tex.web:1004).
-    InsertPenalties,
-    HangAfter,
-    FloatingPenalty,
-    GlobalDefs,
-    Fam,
-    EscapeChar,
-    DefaultHyphenchar,
-    DefaultSkewchar,
-    NewLineChar,
-    Language,
-    LeftHyphenMin,
-    RightHyphenMin,
-    HoldingInserts,
-    ErrorContextLines,
-    /// `\badness`.  Not an `int_par` in `tex.web` (it is a `last_item`),
-    /// but this engine keeps it in the table so trip.tex line 20 can read it
-    /// before a paragraph exists (spec/interp.allium, P3).
-    Badness,
-    /// `\prevgraf`.  Like `\prevdepth` it belongs to the current level, so
-    /// `push_nest` saves the enclosing value and `pop_nest` restores it
-    /// (tex.web:4333).
-    PrevGraf,
+prelum_macros::named_enum! {
+    /// An integer parameter: the `int_par` region of the eqtb, which unlike a
+    /// register has a fixed, named slot (`tex.web:5029`).
+    ///
+    /// The order is the order of `int_base+code` in `tex.web:4985`, so a slot
+    /// number is a section of the source, not an accident of this file.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum IntPar {
+        Pretolerance => b"pretolerance",
+        Tolerance => b"tolerance",
+        LinePenalty => b"linepenalty",
+        HyphenPenalty => b"hyphenpenalty",
+        ExHyphenPenalty => b"exhyphenpenalty",
+        ClubPenalty => b"clubpenalty",
+        WidowPenalty => b"widowpenalty",
+        DisplayWidowPenalty => b"displaywidowpenalty",
+        BrokenPenalty => b"brokenpenalty",
+        BinOpPenalty => b"binoppenalty",
+        RelPenalty => b"relpenalty",
+        PreDisplayPenalty => b"predisplaypenalty",
+        PostDisplayPenalty => b"postdisplaypenalty",
+        InterLinePenalty => b"interlinepenalty",
+        DoubleHyphenDemerits => b"doublehyphendemerits",
+        FinalHyphenDemerits => b"finalhyphendemerits",
+        AdjDemerits => b"adjdemerits",
+        Mag => b"mag",
+        DelimiterFactor => b"delimiterfactor",
+        Looseness => b"looseness",
+        Time => b"time",
+        Day => b"day",
+        Month => b"month",
+        Year => b"year",
+        ShowBoxBreadth => b"showboxbreadth",
+        ShowBoxDepth => b"showboxdepth",
+        HBadness => b"hbadness",
+        VBadness => b"vbadness",
+        Pausing => b"pausing",
+        TracingOnline => b"tracingonline",
+        TracingMacros => b"tracingmacros",
+        TracingStats => b"tracingstats",
+        TracingParagraphs => b"tracingparagraphs",
+        TracingPages => b"tracingpages",
+        TracingOutput => b"tracingoutput",
+        TracingLostChars => b"tracinglostchars",
+        TracingCommands => b"tracingcommands",
+        TracingRestores => b"tracingrestores",
+        UCHyph => b"uchyph",
+        OutputPenalty => b"outputpenalty",
+        MaxDeadCycles => b"maxdeadcycles",
+        /// `\deadcycles`: output routines that have run without a `\shipout`
+        /// since the last one that shipped.  TeX keeps it outside the eqtb
+        /// (`tex.web:1014`); here it is an ordinary integer parameter, which is
+        /// what makes it readable and assignable.
+        DeadCycles => b"deadcycles",
+        /// `\spacefactor`: the punctuation state of the last character, 1000 in
+        /// the ordinary case.  TeX keeps it in the nest (`set_aux`); here it is
+        /// an integer parameter, so a group restores it and a format carries it.
+        SpaceFactor => b"spacefactor",
+        /// `\insertpenalties`: insertions held over from the last page.  The page
+        /// builder does not place insertions yet, so it stays zero
+        /// (tex.web:1004).
+        InsertPenalties => b"insertpenalties",
+        HangAfter => b"hangafter",
+        FloatingPenalty => b"floatingpenalty",
+        GlobalDefs => b"globaldefs",
+        Fam => b"fam",
+        EscapeChar => b"escapechar",
+        DefaultHyphenchar => b"defaulthyphenchar",
+        DefaultSkewchar => b"defaultskewchar",
+        NewLineChar => b"newlinechar",
+        Language => b"language",
+        LeftHyphenMin => b"lefthyphenmin",
+        RightHyphenMin => b"righthyphenmin",
+        HoldingInserts => b"holdinginserts",
+        ErrorContextLines => b"errorcontextlines",
+        /// `\badness`.  Not an `int_par` in `tex.web` (it is a `last_item`),
+        /// but this engine keeps it in the table so trip.tex line 20 can read it
+        /// before a paragraph exists (spec/interp.allium, P3).
+        Badness => b"badness",
+        /// `\prevgraf`.  Like `\prevdepth` it belongs to the current level, so
+        /// `push_nest` saves the enclosing value and `pop_nest` restores it
+        /// (tex.web:4333).
+        PrevGraf => b"prevgraf",
+    }
 }
 
 impl IntPar {
-    /// Every parameter, in slot order.
-    pub const ALL: &'static [Self] = &[
-        Self::Pretolerance,
-        Self::Tolerance,
-        Self::LinePenalty,
-        Self::HyphenPenalty,
-        Self::ExHyphenPenalty,
-        Self::ClubPenalty,
-        Self::WidowPenalty,
-        Self::DisplayWidowPenalty,
-        Self::BrokenPenalty,
-        Self::BinOpPenalty,
-        Self::RelPenalty,
-        Self::PreDisplayPenalty,
-        Self::PostDisplayPenalty,
-        Self::InterLinePenalty,
-        Self::DoubleHyphenDemerits,
-        Self::FinalHyphenDemerits,
-        Self::AdjDemerits,
-        Self::Mag,
-        Self::DelimiterFactor,
-        Self::Looseness,
-        Self::Time,
-        Self::Day,
-        Self::Month,
-        Self::Year,
-        Self::ShowBoxBreadth,
-        Self::ShowBoxDepth,
-        Self::HBadness,
-        Self::VBadness,
-        Self::Pausing,
-        Self::TracingOnline,
-        Self::TracingMacros,
-        Self::TracingStats,
-        Self::TracingParagraphs,
-        Self::TracingPages,
-        Self::TracingOutput,
-        Self::TracingLostChars,
-        Self::TracingCommands,
-        Self::TracingRestores,
-        Self::UCHyph,
-        Self::OutputPenalty,
-        Self::MaxDeadCycles,
-        Self::DeadCycles,
-        Self::SpaceFactor,
-        Self::InsertPenalties,
-        Self::HangAfter,
-        Self::FloatingPenalty,
-        Self::GlobalDefs,
-        Self::Fam,
-        Self::EscapeChar,
-        Self::DefaultHyphenchar,
-        Self::DefaultSkewchar,
-        Self::NewLineChar,
-        Self::Language,
-        Self::LeftHyphenMin,
-        Self::RightHyphenMin,
-        Self::HoldingInserts,
-        Self::ErrorContextLines,
-        Self::Badness,
-        Self::PrevGraf,
-    ];
-
     /// Whether the parameter is a `last_item` rather than a place.  TeX
     /// keeps `\\badness` in the `last_item` command, which is forbidden in
     /// every mode when it is used as a command (tex.web:8446, 20430); it is
@@ -637,170 +576,51 @@ impl IntPar {
             _ => 0,
         }
     }
-
-    /// The name the primitive is bound to.
-    #[must_use]
-    pub const fn name(self) -> &'static [u8] {
-        match self {
-            Self::Pretolerance => b"pretolerance",
-            Self::Tolerance => b"tolerance",
-            Self::LinePenalty => b"linepenalty",
-            Self::HyphenPenalty => b"hyphenpenalty",
-            Self::ExHyphenPenalty => b"exhyphenpenalty",
-            Self::ClubPenalty => b"clubpenalty",
-            Self::WidowPenalty => b"widowpenalty",
-            Self::DisplayWidowPenalty => b"displaywidowpenalty",
-            Self::BrokenPenalty => b"brokenpenalty",
-            Self::BinOpPenalty => b"binoppenalty",
-            Self::RelPenalty => b"relpenalty",
-            Self::PreDisplayPenalty => b"predisplaypenalty",
-            Self::PostDisplayPenalty => b"postdisplaypenalty",
-            Self::InterLinePenalty => b"interlinepenalty",
-            Self::DoubleHyphenDemerits => b"doublehyphendemerits",
-            Self::FinalHyphenDemerits => b"finalhyphendemerits",
-            Self::AdjDemerits => b"adjdemerits",
-            Self::Mag => b"mag",
-            Self::DelimiterFactor => b"delimiterfactor",
-            Self::Looseness => b"looseness",
-            Self::Time => b"time",
-            Self::Day => b"day",
-            Self::Month => b"month",
-            Self::Year => b"year",
-            Self::ShowBoxBreadth => b"showboxbreadth",
-            Self::ShowBoxDepth => b"showboxdepth",
-            Self::HBadness => b"hbadness",
-            Self::VBadness => b"vbadness",
-            Self::Pausing => b"pausing",
-            Self::TracingOnline => b"tracingonline",
-            Self::TracingMacros => b"tracingmacros",
-            Self::TracingStats => b"tracingstats",
-            Self::TracingParagraphs => b"tracingparagraphs",
-            Self::TracingPages => b"tracingpages",
-            Self::TracingOutput => b"tracingoutput",
-            Self::TracingLostChars => b"tracinglostchars",
-            Self::TracingCommands => b"tracingcommands",
-            Self::TracingRestores => b"tracingrestores",
-            Self::UCHyph => b"uchyph",
-            Self::OutputPenalty => b"outputpenalty",
-            Self::MaxDeadCycles => b"maxdeadcycles",
-            Self::DeadCycles => b"deadcycles",
-            Self::SpaceFactor => b"spacefactor",
-            Self::InsertPenalties => b"insertpenalties",
-            Self::HangAfter => b"hangafter",
-            Self::FloatingPenalty => b"floatingpenalty",
-            Self::GlobalDefs => b"globaldefs",
-            Self::Fam => b"fam",
-            Self::EscapeChar => b"escapechar",
-            Self::DefaultHyphenchar => b"defaulthyphenchar",
-            Self::DefaultSkewchar => b"defaultskewchar",
-            Self::NewLineChar => b"newlinechar",
-            Self::Language => b"language",
-            Self::LeftHyphenMin => b"lefthyphenmin",
-            Self::RightHyphenMin => b"righthyphenmin",
-            Self::HoldingInserts => b"holdinginserts",
-            Self::ErrorContextLines => b"errorcontextlines",
-            Self::Badness => b"badness",
-            Self::PrevGraf => b"prevgraf",
-        }
-    }
 }
 
 /// How many integer parameters exist: the 54 of `tex.web`, plus `\badness`
 /// (a `last_item` there) and `\deadcycles` (a page integer there).
 pub const INT_PARS: usize = 59;
 
-/// A dimension parameter: the `dimen_par` region (`tex.web:5323`), in the
-/// order of `dimen_base+code`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum DimenPar {
-    ParIndent,
-    MathSurround,
-    LineSkipLimit,
-    HSize,
-    VSize,
-    MaxDepth,
-    SplitMaxDepth,
-    BoxMaxDepth,
-    HFuzz,
-    VFuzz,
-    DelimiterShortfall,
-    NullDelimiterSpace,
-    ScriptSpace,
-    PreDisplaySize,
-    DisplayWidth,
-    DisplayIndent,
-    OverfullRule,
-    HangIndent,
-    HOffset,
-    VOffset,
-    EmergencyStretch,
-    /// `\prevdepth`: the depth of the last box in the current vertical list.
-    /// TeX keeps it in the nest (`push_nest`, tex.web:4335); here it is a
-    /// dimension parameter, and the interpreter saves it when it pushes a
-    /// list and restores it when it pops one.
-    Prevdepth,
+prelum_macros::named_enum! {
+    /// A dimension parameter: the `dimen_par` region (`tex.web:5323`), in the
+    /// order of `dimen_base+code`.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum DimenPar {
+        ParIndent => b"parindent",
+        MathSurround => b"mathsurround",
+        LineSkipLimit => b"lineskiplimit",
+        HSize => b"hsize",
+        VSize => b"vsize",
+        MaxDepth => b"maxdepth",
+        SplitMaxDepth => b"splitmaxdepth",
+        BoxMaxDepth => b"boxmaxdepth",
+        HFuzz => b"hfuzz",
+        VFuzz => b"vfuzz",
+        DelimiterShortfall => b"delimitershortfall",
+        NullDelimiterSpace => b"nulldelimiterspace",
+        ScriptSpace => b"scriptspace",
+        PreDisplaySize => b"predisplaysize",
+        DisplayWidth => b"displaywidth",
+        DisplayIndent => b"displayindent",
+        OverfullRule => b"overfullrule",
+        HangIndent => b"hangindent",
+        HOffset => b"hoffset",
+        VOffset => b"voffset",
+        EmergencyStretch => b"emergencystretch",
+        /// `\prevdepth`: the depth of the last box in the current vertical list.
+        /// TeX keeps it in the nest (`push_nest`, tex.web:4335); here it is a
+        /// dimension parameter, and the interpreter saves it when it pushes a
+        /// list and restores it when it pops one.
+        Prevdepth => b"prevdepth",
+    }
 }
 
 impl DimenPar {
-    /// Every dimension parameter, in slot order.
-    pub const ALL: &'static [Self] = &[
-        Self::ParIndent,
-        Self::MathSurround,
-        Self::LineSkipLimit,
-        Self::HSize,
-        Self::VSize,
-        Self::MaxDepth,
-        Self::SplitMaxDepth,
-        Self::BoxMaxDepth,
-        Self::HFuzz,
-        Self::VFuzz,
-        Self::DelimiterShortfall,
-        Self::NullDelimiterSpace,
-        Self::ScriptSpace,
-        Self::PreDisplaySize,
-        Self::DisplayWidth,
-        Self::DisplayIndent,
-        Self::OverfullRule,
-        Self::HangIndent,
-        Self::HOffset,
-        Self::VOffset,
-        Self::EmergencyStretch,
-        Self::Prevdepth,
-    ];
-
     /// The slot in the parameter array.
     #[must_use]
     pub const fn index(self) -> usize {
         self as usize
-    }
-
-    /// The name the primitive is bound to.
-    #[must_use]
-    pub const fn name(self) -> &'static [u8] {
-        match self {
-            Self::ParIndent => b"parindent",
-            Self::MathSurround => b"mathsurround",
-            Self::LineSkipLimit => b"lineskiplimit",
-            Self::HSize => b"hsize",
-            Self::VSize => b"vsize",
-            Self::MaxDepth => b"maxdepth",
-            Self::SplitMaxDepth => b"splitmaxdepth",
-            Self::BoxMaxDepth => b"boxmaxdepth",
-            Self::HFuzz => b"hfuzz",
-            Self::VFuzz => b"vfuzz",
-            Self::DelimiterShortfall => b"delimitershortfall",
-            Self::NullDelimiterSpace => b"nulldelimiterspace",
-            Self::ScriptSpace => b"scriptspace",
-            Self::PreDisplaySize => b"predisplaysize",
-            Self::DisplayWidth => b"displaywidth",
-            Self::DisplayIndent => b"displayindent",
-            Self::OverfullRule => b"overfullrule",
-            Self::HangIndent => b"hangindent",
-            Self::HOffset => b"hoffset",
-            Self::VOffset => b"voffset",
-            Self::EmergencyStretch => b"emergencystretch",
-            Self::Prevdepth => b"prevdepth",
-        }
     }
 
     /// The value iniTeX gives the parameter.  Every one is zero except
@@ -821,29 +641,31 @@ impl DimenPar {
 /// How many dimension parameters exist (`dimen_pars`, `tex.web:5323`).
 pub const DIMEN_PARS: usize = 22;
 
-/// A glue parameter: the `glue_par` region (`tex.web:4600`), in the order of
-/// `glue_base+code`.  The last three hold muglue, whose numbers are in mu
-/// rather than points (spec/muglue.allium).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum GluePar {
-    LineSkip,
-    BaselineSkip,
-    ParSkip,
-    AboveDisplaySkip,
-    BelowDisplaySkip,
-    AboveDisplayShortSkip,
-    BelowDisplayShortSkip,
-    LeftSkip,
-    RightSkip,
-    TopSkip,
-    SplitTopSkip,
-    TabSkip,
-    SpaceSkip,
-    XSpaceSkip,
-    ParFillSkip,
-    ThinMuSkip,
-    MedMuSkip,
-    ThickMuSkip,
+prelum_macros::named_enum! {
+    /// A glue parameter: the `glue_par` region (`tex.web:4600`), in the order of
+    /// `glue_base+code`.  The last three hold muglue, whose numbers are in mu
+    /// rather than points (spec/muglue.allium).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum GluePar {
+        LineSkip => b"lineskip",
+        BaselineSkip => b"baselineskip",
+        ParSkip => b"parskip",
+        AboveDisplaySkip => b"abovedisplayskip",
+        BelowDisplaySkip => b"belowdisplayskip",
+        AboveDisplayShortSkip => b"abovedisplayshortskip",
+        BelowDisplayShortSkip => b"belowdisplayshortskip",
+        LeftSkip => b"leftskip",
+        RightSkip => b"rightskip",
+        TopSkip => b"topskip",
+        SplitTopSkip => b"splittopskip",
+        TabSkip => b"tabskip",
+        SpaceSkip => b"spaceskip",
+        XSpaceSkip => b"xspaceskip",
+        ParFillSkip => b"parfillskip",
+        ThinMuSkip => b"thinmuskip",
+        MedMuSkip => b"medmuskip",
+        ThickMuSkip => b"thickmuskip",
+    }
 }
 
 /// A glue specification with both orders normal, for the initial values.
@@ -858,28 +680,6 @@ const fn normal_glue(width: i32, stretch: i32, shrink: i32) -> Glue {
 }
 
 impl GluePar {
-    /// Every glue parameter, in slot order.
-    pub const ALL: &'static [Self] = &[
-        Self::LineSkip,
-        Self::BaselineSkip,
-        Self::ParSkip,
-        Self::AboveDisplaySkip,
-        Self::BelowDisplaySkip,
-        Self::AboveDisplayShortSkip,
-        Self::BelowDisplayShortSkip,
-        Self::LeftSkip,
-        Self::RightSkip,
-        Self::TopSkip,
-        Self::SplitTopSkip,
-        Self::TabSkip,
-        Self::SpaceSkip,
-        Self::XSpaceSkip,
-        Self::ParFillSkip,
-        Self::ThinMuSkip,
-        Self::MedMuSkip,
-        Self::ThickMuSkip,
-    ];
-
     /// The slot in the parameter array.
     #[must_use]
     pub const fn index(self) -> usize {
@@ -903,107 +703,45 @@ impl GluePar {
     pub const fn initial(self) -> Glue {
         normal_glue(0, 0, 0)
     }
-
-    /// The name the primitive is bound to.
-    #[must_use]
-    pub const fn name(self) -> &'static [u8] {
-        match self {
-            Self::LineSkip => b"lineskip",
-            Self::BaselineSkip => b"baselineskip",
-            Self::ParSkip => b"parskip",
-            Self::AboveDisplaySkip => b"abovedisplayskip",
-            Self::BelowDisplaySkip => b"belowdisplayskip",
-            Self::AboveDisplayShortSkip => b"abovedisplayshortskip",
-            Self::BelowDisplayShortSkip => b"belowdisplayshortskip",
-            Self::LeftSkip => b"leftskip",
-            Self::RightSkip => b"rightskip",
-            Self::TopSkip => b"topskip",
-            Self::SplitTopSkip => b"splittopskip",
-            Self::TabSkip => b"tabskip",
-            Self::SpaceSkip => b"spaceskip",
-            Self::XSpaceSkip => b"xspaceskip",
-            Self::ParFillSkip => b"parfillskip",
-            Self::ThinMuSkip => b"thinmuskip",
-            Self::MedMuSkip => b"medmuskip",
-            Self::ThickMuSkip => b"thickmuskip",
-        }
-    }
 }
 
 /// How many glue parameters exist: 15 in points and 3 in mu.
 pub const GLUE_PARS: usize = 18;
 
-/// A token parameter: the ten fixed token-list slots of region 4
-/// (`local_base`..`toks_base-1`, `tex.web:4720`).  They are assigned like
-/// `\toks` registers but have a name instead of a number, and the paragraph
-/// builder and the page builder read them.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ToksPar {
-    Output,
-    EveryPar,
-    EveryMath,
-    EveryDisplay,
-    EveryHbox,
-    EveryVbox,
-    EveryJob,
-    EveryCr,
-    ErrHelp,
-    /// `\topmark`: the last mark on the page before this one (tex.web:1232).
-    TopMark,
-    /// `\firstmark`: the first mark on the page being shipped.
-    FirstMark,
-    /// `\botmark`: the last mark on the page being shipped.
-    BotMark,
-    /// `\splitfirstmark`: the first mark of the last `\vsplit`.
-    SplitFirstMark,
-    /// `\splitbotmark`: the last mark of the last `\vsplit`.
-    SplitBotMark,
+prelum_macros::named_enum! {
+    /// A token parameter: the ten fixed token-list slots of region 4
+    /// (`local_base`..`toks_base-1`, `tex.web:4720`).  They are assigned like
+    /// `\toks` registers but have a name instead of a number, and the paragraph
+    /// builder and the page builder read them.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum ToksPar {
+        Output => b"output",
+        EveryPar => b"everypar",
+        EveryMath => b"everymath",
+        EveryDisplay => b"everydisplay",
+        EveryHbox => b"everyhbox",
+        EveryVbox => b"everyvbox",
+        EveryJob => b"everyjob",
+        EveryCr => b"everycr",
+        ErrHelp => b"errhelp",
+        /// `\topmark`: the last mark on the page before this one (tex.web:1232).
+        TopMark => b"topmark",
+        /// `\firstmark`: the first mark on the page being shipped.
+        FirstMark => b"firstmark",
+        /// `\botmark`: the last mark on the page being shipped.
+        BotMark => b"botmark",
+        /// `\splitfirstmark`: the first mark of the last `\vsplit`.
+        SplitFirstMark => b"splitfirstmark",
+        /// `\splitbotmark`: the last mark of the last `\vsplit`.
+        SplitBotMark => b"splitbotmark",
+    }
 }
 
 impl ToksPar {
-    /// Every token parameter, in slot order.
-    pub const ALL: &'static [Self] = &[
-        Self::Output,
-        Self::EveryPar,
-        Self::EveryMath,
-        Self::EveryDisplay,
-        Self::EveryHbox,
-        Self::EveryVbox,
-        Self::EveryJob,
-        Self::EveryCr,
-        Self::ErrHelp,
-        Self::TopMark,
-        Self::FirstMark,
-        Self::BotMark,
-        Self::SplitFirstMark,
-        Self::SplitBotMark,
-    ];
-
     /// The slot in the parameter array.
     #[must_use]
     pub const fn index(self) -> usize {
         self as usize
-    }
-
-    /// The name the primitive is bound to.
-    #[must_use]
-    pub const fn name(self) -> &'static [u8] {
-        match self {
-            Self::Output => b"output",
-            Self::EveryPar => b"everypar",
-            Self::EveryMath => b"everymath",
-            Self::EveryDisplay => b"everydisplay",
-            Self::EveryHbox => b"everyhbox",
-            Self::EveryVbox => b"everyvbox",
-            Self::EveryJob => b"everyjob",
-            Self::EveryCr => b"everycr",
-            Self::ErrHelp => b"errhelp",
-            Self::TopMark => b"topmark",
-            Self::FirstMark => b"firstmark",
-            Self::BotMark => b"botmark",
-            Self::SplitFirstMark => b"splitfirstmark",
-            Self::SplitBotMark => b"splitbotmark",
-        }
     }
 }
 
