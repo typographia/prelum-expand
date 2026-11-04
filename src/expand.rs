@@ -883,15 +883,29 @@ impl Expander {
 
     /// One token, or one group with its braces stripped.
     ///
-    /// The token is read with `get_token` (tex.web:8028), which does not skip
-    /// blanks of its own: blanks disappear only where the lexer is in
-    /// `skip_blanks` state, that is in a file after a control word.  In a
-    /// token list a space is a token like any other, and a macro whose
-    /// parameter is delimited by a space depends on it -- expl3's
-    /// `\__cs_generate_variant_loop_end:nwwwNNnn` takes its third parameter
-    /// that way.
+    /// A blank cannot be the argument: `@<Store the current token, but
+    /// |goto continue| if it is a blank space that would become an
+    /// undelimited parameter@>` (tex.web:8048) skips a space token when
+    /// the next token of the parameter text is the end marker.  That is
+    /// what makes `\a {x}` and `\a{x}` pass the same argument even from a
+    /// token list, where the blank is a real token, and it is why expl3's
+    /// variant loop hands `\__cs_generate_variant_loop_end:nwwwNNnn` an
+    /// empty group rather than the space before it.
+    ///
+    /// A space that *is* the delimiter is not skipped, because the test
+    /// is on the parameter text and not on the token: `info(r)` is the
+    /// space of the delimiter, which is below `match_token`, so the token
+    /// is stored and matched like any other (tex.web:8048).  The rest of
+    /// the scan reads with `get_token` (tex.web:8028), which skips
+    /// nothing.
     fn scan_undelimited(&mut self, long: bool) -> Vec<Spanned> {
-        let Some(token) = self.next_spanned() else {
+        let token = loop {
+            match self.next_spanned() {
+                Some((Token::Char(b' ', Catcode::Space), _)) => continue,
+                other => break other,
+            }
+        };
+        let Some(token) = token else {
             self.diag(DiagnosticKind::MissingBrace);
             return Vec::new();
         };

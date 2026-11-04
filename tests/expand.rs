@@ -759,3 +759,25 @@ fn rule_failure_an_extra_right_brace_ends_the_call_1() {
     assert!(r.diags.is_empty(), "{:?}", r.diags);
     assert_eq!(r.out, ["<", "x", ">", SP]);
 }
+
+#[test]
+fn rule_success_a_blank_is_not_an_undelimited_argument() {
+    // `@<Store the current token, but |goto continue| if it is a blank
+    // space that would become an undelimited parameter@>` (tex.web:8048):
+    // a space token is skipped where an undelimited parameter is expected,
+    // so `\a {x}` and `\a{x}` pass the same argument even from a token
+    // list, where the blank is a real token.
+    let r = run(r"\def\a#1{<#1>}\def\b{\a {x}}\b");
+    assert!(r.diags.is_empty(), "{:?}", r.diags);
+    assert_eq!(r.out, ["<", "x", ">"]);
+}
+
+#[test]
+fn rule_failure_a_blank_is_not_an_undelimited_argument_1() {
+    // The blank is skipped only where it would become an undelimited
+    // parameter: a parameter delimited by a space still ends at it, so
+    // this argument is empty rather than the rest of the input.
+    let r = run(r"\def\a#1 {<#1>}\def\b#1{\a#1}\b{ }");
+    assert!(r.diags.is_empty(), "{:?}", r.diags);
+    assert_eq!(r.out, ["<", ">", SP]);
+}
