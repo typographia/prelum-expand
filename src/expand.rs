@@ -1017,21 +1017,25 @@ impl Expander {
 
     /// Whether a token is a blank: `cur_cmd=spacer` (tex.web:4077).
     ///
-    /// TeX gives the space character and the control space `\ ` the same
-    /// command, so every scanner that skips blanks -- and every scanner
-    /// where a blank ends a number -- has to treat them alike.  `^^M` is
-    /// active in a LaTeX document and defined as `\ ` (latex.ltx:558), so
-    /// the control space is what a line break becomes there.
+    /// Only the space *character* is `spacer`.  The control space `\ ` is
+    /// `ex_space` (tex.web:4143), a command of its own, so no scanner skips
+    /// it and no number ends at it: `\hskip 1pt\ ` is a skip and then a
+    /// space, and `\ ` after `2pt` is a token of the text.  `^^M` active in
+    /// a LaTeX document is `\ ` (latex.ltx:558) and is a token for the same
+    /// reason.
+    ///
+    /// A control sequence *let* to a space character is blank all the same:
+    /// TeX stores the character's command in the eqtb, so `get_next` gives
+    /// `cur_cmd=spacer` without expanding anything (tex.web:7395).
     fn is_blank(&self, token: &Token) -> bool {
         match token {
             Token::Char(b' ', Catcode::Space) => true,
             Token::Cs(cs) => matches!(
                 self.eqtb.get(*cs),
-                Meaning::Primitive(Primitive::ExSpace)
-                    | Meaning::CharToken {
-                        ch: b' ',
-                        cat: Catcode::Space
-                    }
+                Meaning::CharToken {
+                    ch: b' ',
+                    cat: Catcode::Space
+                }
             ),
             _ => false,
         }

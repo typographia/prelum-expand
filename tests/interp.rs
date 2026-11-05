@@ -490,12 +490,21 @@ fn rule_failure_ifnum_compares_numbers_1() {
 }
 
 #[test]
-fn a_control_space_is_a_blank() {
-    // A space character and `\ ` are both `cur_cmd=spacer` (tex.web:4077), so
-    // a scanner that skips blanks skips either.  Here the `\ ` ends the first
-    // number and is consumed, and the relation is the `>`; treating `\ ` as
-    // anything else makes it the relation and the comparison is 1 = 0.
+fn rule_success_a_control_space_is_not_a_blank() {
+    // `spacer` is the space *character* (tex.web:4077).  The control space
+    // `\ ` is `ex_space` (tex.web:4143), a command of its own, so a scanner
+    // that skips blanks leaves it alone and it ends the number: pdftex
+    // reports "Missing = inserted for \ifnum" and compares 1 with 0, which
+    // is the `no` branch.
     let it = run("\\def\\s{\\ }\\ifnum 1\\s>0 yes\\else no\\fi");
+    assert_eq!(text(&it).trim(), "no");
+}
+
+#[test]
+fn rule_failure_a_control_space_is_not_a_blank_1() {
+    // The character space is `spacer`, so the number scan does skip it and
+    // the comparison sees the `>`: the same text with a plain space is yes.
+    let it = run("\\ifnum 1 >0 yes\\else no\\fi");
     assert_eq!(text(&it).trim(), "yes");
 }
 
