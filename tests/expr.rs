@@ -156,6 +156,19 @@ fn rule_failure_the_expression_ends_at_relax_1() {
     assert_eq!(it.transcript(), "[3]");
 }
 
+#[test]
+fn an_expression_reads_its_tokens_expanded() {
+    // `@<Get the next non-blank non-call token@>` is `get_x_token`
+    // (tex.web:8220), so a macro after a number is expanded before the
+    // scanner looks at it: `\m` becomes `+2` and the sum goes on.  Reading
+    // the token raw ended the expression at `\m`, which is how expl3's
+    // `\int_step_function:nnnN` lost its second argument -- it scans
+    // `\number\numexpr #2 \expandafter\__int_sep:` and needs the
+    // `\expandafter` expanded before the delimiter scan starts.
+    let it = run(r"\def\m{+2}\def\p{3}\message{[\the\numexpr 1 \m][\the\numexpr 1 + \p]}");
+    assert_eq!(it.transcript(), "[3][4]");
+}
+
 // ----------------------------------------------------------------
 // rule-success.AnExpressionIsOnlyAValue
 // ----------------------------------------------------------------

@@ -1634,16 +1634,20 @@ impl Expander {
         }
     }
 
-    /// The next token of an expression, without expansion and without
-    /// blanks (`@<Get the next non-blank non-call token@>`, etex.ch:5066).
+    /// The next token of an expression, expanded and without blanks
+    /// (`@<Get the next non-blank non-call token@>`, tex.web:8220, used at
+    /// etex.ch:5066 and 5084).
+    ///
+    /// The read expands, because `get_x_token` does.  That is what makes
+    /// `\numexpr 1 \m` with `\def\m{+2}` come out as 3: the scan reads the
+    /// token after the number with `get_x_token`, so `\m` becomes `+2` and
+    /// the expression goes on.  Reading it raw stopped the expression at
+    /// `\m` and left it in the stream, which is how expl3's
+    /// `\int_step_function:nnnN` lost its second argument: it reads
+    /// `\number\numexpr #2 \expandafter\__int_sep:` and needs the
+    /// `\expandafter` expanded before the delimiter scan begins.
     fn next_expr_token(&mut self) -> Option<Spanned> {
-        loop {
-            let (token, span) = self.next_spanned()?;
-            if self.is_blank(&token) {
-                continue;
-            }
-            return Some((token, span));
-        }
+        self.next_expanded_nonspace()
     }
 
     /// The next operator.  `\relax` ends the expression and is consumed;
