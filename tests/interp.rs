@@ -225,6 +225,28 @@ fn rule_failure_number_scan_discards_a_trailing_space_1() {
 }
 
 #[test]
+fn rule_success_an_internal_unit_does_not_scan_the_space_after_it() {
+    // The unit is a register, so scan_dimen reaches attach_sign without the
+    // optional-space scan (tex.web:8983).  The \ifdim is therefore run by the
+    // main loop, after the assignment: it sees 0pt and takes the else.  With
+    // the space scanned it would run inside the assignment, see the old
+    // 24.88pt, and take the then.
+    let it = run("\\dimen0=24.88pt \\dimen1=1pt \
+         \\dimen0=0\\dimen1 \\ifdim\\dimen0>1pt \\message{BIG}\\else \\message{SMALL}\\fi");
+    assert_eq!(it.transcript(), "SMALL");
+    assert_eq!(it.diagnostics().len(), 0);
+}
+
+#[test]
+fn rule_failure_an_internal_unit_does_not_scan_the_space_after_it_1() {
+    // With a `pt` unit the optional space *is* scanned (attach_fraction
+    // reaches `done`, tex.web:8864), so an expandable token there runs while
+    // the assignment is still being scanned: \the sees the old value.
+    let it = run("\\dimen0=24.88pt \\dimen0=1pt\\the\\dimen0");
+    assert_eq!(text(&it), "24.88pt");
+}
+
+#[test]
 fn rule_success_missing_number_is_zero() {
     // A # where a number belongs is reported and becomes zero, and the
     // assignment still happens: the endline character becomes 0.

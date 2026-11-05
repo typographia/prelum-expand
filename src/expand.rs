@@ -73,8 +73,15 @@ enum Unit {
     /// (1, 2 or 3).  Only glue stretch and shrink may use it.
     Fil(u8),
     /// An internal quantity used as the unit (`\vskip 2\p@`): so many scaled
-    /// points per unit (tex.web:8963).
-    Internal(i64),
+    /// points per unit (tex.web:8963).  `space` says whether the optional
+    /// space after the unit is scanned: TeX scans it for `em` and `ex` but
+    /// not for a register.  The register's own number has already ended on
+    /// that space, and the code reaches `attach_sign` directly
+    /// (`goto attach_sign`, tex.web:8983), which is *after* the optional
+    /// space scan.  The difference is observable: `\dimen@=0\dimen1 \ifdim`
+    /// leaves the `\ifdim` to the main loop, while scanning the optional
+    /// space would expand it from inside the assignment.
+    Internal { size: i64, space: bool },
 }
 
 /// Which branch of a conditional we are in.
@@ -1591,14 +1598,14 @@ impl Expander {
             Unit::Fil(o) => (1, 1, o),
             Unit::Ratio(n, d) => (n, d, 0),
             // sp and an internal unit are not ratios.
-            Unit::Sp | Unit::Internal(_) => (0, 0, 0),
+            Unit::Sp | Unit::Internal { .. } => (0, 0, 0),
         };
         let v = match unit {
             Unit::Sp => cur_val,
             // nx_plus_y: the number of units plus the fraction of one
             // (tex.web:8977).  The fraction's share is xn_over_d, which
             // truncates, so 0.01001 of a 1.001pt unit is 656sp and not 657.
-            Unit::Internal(u) => cur_val * u + (u * f) / UNITY,
+            Unit::Internal { size, .. } => cur_val * size + (size * f) / UNITY,
             Unit::Ratio(..) | Unit::Fil(_) => {
                 let (q, r) = xn_over_d(cur_val, num, denom);
                 cur_val = q;
@@ -1609,8 +1616,12 @@ impl Expander {
             }
         };
         // @<Scan an optional space@> after the units (tex.web:8864): the
-        // space that ends `1pt` is not a token of the text.
-        self.skip_optional_space();
+        // space that ends `1pt` is not a token of the text.  A register
+        // used as the unit reaches `attach_sign` without it (`goto
+        // attach_sign`, tex.web:8983); `em` and `ex` do scan it.
+        if !matches!(unit, Unit::Internal { space: false, .. }) {
+            self.skip_optional_space();
+        }
         if v > i64::from(MAX_DIMEN) {
             self.diag(DiagnosticKind::DimensionTooLarge);
             return (apply_sign(MAX_DIMEN, negative), 0);
@@ -2129,7 +2140,10 @@ impl Expander {
                         Value::Glue(g) | Value::MuGlue(g) => i64::from(g.width),
                         Value::Ident(_) | Value::Tokens(_) => 0,
                     };
-                    return Unit::Internal(unit);
+                    return Unit::Internal {
+                        size: unit,
+                        space: false,
+                    };
                 }
             } else {
                 self.push_back((token, span));
@@ -2141,10 +2155,16 @@ impl Expander {
         // goto not_found`), because a mu is not a font dimension.
         if !mu {
             if self.scan_keyword(b"em") {
-                return Unit::Internal(self.font_quad());
+                return Unit::Internal {
+                    size: self.font_quad(),
+                    space: true,
+                };
             }
             if self.scan_keyword(b"ex") {
-                return Unit::Internal(self.font_x_height());
+                return Unit::Internal {
+                    size: self.font_x_height(),
+                    space: true,
+                };
             }
         }
         // `@<Scan for mu units@>` (tex.web:8969): only a muglue scan knows
