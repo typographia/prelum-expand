@@ -50,6 +50,8 @@ pub enum DiagnosticKind {
     /// `\else` or `\fi` with no conditional open, or a conditional that
     /// ran to the end of the input.
     UnbalancedConditional,
+    /// `\unless` before a token that is not a conditional (etex.ch:4745).
+    UnlessNotConditional,
     /// `\errmessage`: the document's own error text, already expanded.
     ErrorMessage(String),
     /// `\catcode` outside 0..=15.
@@ -220,6 +222,9 @@ impl std::fmt::Display for DiagnosticKind {
             Self::ExpansionLimit => write!(f, "Expansion limit exceeded"),
             Self::MissingNumber => write!(f, "Missing number, treated as zero"),
             Self::UnbalancedConditional => write!(f, "Unbalanced conditional"),
+            Self::UnlessNotConditional => {
+                write!(f, "You can't use `\\unless' before this token")
+            }
             Self::ErrorMessage(text) => write!(f, "{text}"),
             Self::InvalidCatcode(n) => write!(f, "Invalid code ({n}) for a category code"),
             Self::BadRegisterCode(n) => write!(f, "Bad register code ({n})"),

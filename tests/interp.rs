@@ -667,6 +667,32 @@ fn rule_success_unless_inverts_the_next_conditional() {
 }
 
 #[test]
+fn rule_success_unless_belongs_to_the_conditional_it_names() {
+    // `\unless` reads the conditional with `get_token` and marks *that*
+    // token (etex.ch:4743), so a conditional expanded while the operands are
+    // scanned does not take the negation.  A flag for "the next conditional"
+    // did: `\one`'s `\iftrue` took it and the outer `\ifnum` lost it.
+    // expl3's `\reverse_if:N \if_int_compare:w` is the same shape, and losing
+    // the negation there turned every `<` comparison into `<=`.
+    let it = run(r"\def\one{\iftrue1\fi}
+                    \unless\ifnum\one=1 \message{a}\else\message{b}\fi
+                    \unless\ifnum\one=2 \message{c}\else\message{d}\fi");
+    assert_eq!(it.transcript(), "b c");
+}
+
+#[test]
+fn rule_failure_unless_needs_a_conditional() {
+    // etex.ch:4745: `\unless` before anything else complains and forgets it,
+    // backing the token up so the run goes on.
+    let it = run(r"\unless x\message{a}");
+    assert!(it
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == DiagnosticKind::UnlessNotConditional));
+    assert_eq!(it.transcript(), "a");
+}
+
+#[test]
 fn trip_line_60_message_lands() {
     let it = run(concat!(
         "\\def\\gobble#1{}\n",

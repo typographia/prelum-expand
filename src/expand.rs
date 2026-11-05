@@ -146,8 +146,13 @@ pub struct Expander {
     /// begins.  TeX keeps one `after_token` list and saves it per level.
     after_tokens: Vec<Spanned>,
     after_marks: Vec<usize>,
-    /// `\unless` was read and the next conditional is to be inverted.
+    /// `\unless` was read and the conditional it names is to be inverted.
+    /// The negation belongs to the conditional's own entry, because the
+    /// scan of its operands may expand other conditionals in between
+    /// (etex.ch:4743 adds `unless_code` to the conditional token itself).
     unless_next: bool,
+    /// The entry `unless_next` belongs to, once that conditional is pushed.
+    unless_at: Option<usize>,
     /// The sixteen read streams, `\openin` to `\closein`.
     reads: [Option<ReadStream>; 16],
     /// Where `\input`, `\openin` and `\pdffilesize` read their files.
@@ -252,6 +257,7 @@ impl Expander {
             after_tokens: Vec::new(),
             after_marks: Vec::new(),
             unless_next: false,
+            unless_at: None,
             reads: std::array::from_fn(|_| None),
             file_source: None,
         }
@@ -407,10 +413,8 @@ impl Expander {
                     }
                 }
             }
-            // `\unless` (e-TeX) inverts the next conditional.  The flag
-            // is taken when a condition is recorded, so a stray `\unless`
-            // waits for the next one instead of inverting nothing.
-            Meaning::Primitive(Primitive::Unless) => self.unless_next = true,
+            // `\unless` (e-TeX) inverts the conditional that follows it.
+            Meaning::Primitive(Primitive::Unless) => self.unless(),
             Meaning::Primitive(Primitive::Csname) => self.csname(),
             Meaning::Primitive(Primitive::The) => self.ins_the_toks(),
             // e-TeX's `\unexpanded`: the tokens go back into the input
@@ -2186,6 +2190,68 @@ impl Expander {
         self.cond.len()
     }
 
+    /// `\unless` (etex.ch:4743): read the next token with `get_token` and,
+    /// if it is a conditional that can be negated, perform it with its
+    /// result reversed.
+    ///
+    /// TeX adds `unless_code` to that conditional's own command code, so the
+    /// negation travels with the token.  A flag meaning "the next
+    /// conditional" is not the same thing: the scan of the conditional's
+    /// operands expands macros, and a conditional expanded there would take
+    /// the flag.  `\reverse_if:N \if_int_compare:w` in expl3's
+    /// `\__int_compare:nnN` is exactly that -- the `\if_int_compare:w` of
+    /// the comparison is read after the operand scan has run
+    /// `\__int_compare_error:`'s own `\if_int_compare:w`, which took the
+    /// flag and left the comparison inverted.  That turned every `<`
+    /// comparison into `<=`, and the `<=` variant then scanned for a `<`
+    /// followed by `=` that the text did not contain.
+    fn unless(&mut self) {
+        let Some((token, span)) = self.next_spanned() else {
+            self.diag(DiagnosticKind::MissingToken);
+            return;
+        };
+        // `\ifcase` cannot be negated (etex.ch:4747).
+        let negatable = match token {
+            Token::Cs(cs) => matches!(
+                self.eqtb.get(cs),
+                Meaning::Primitive(
+                    Primitive::If
+                        | Primitive::Ifcat
+                        | Primitive::Ifx
+                        | Primitive::Ifdefined
+                        | Primitive::Ifcsname
+                        | Primitive::Ifeof
+                        | Primitive::Ifnum
+                        | Primitive::Ifdim
+                        | Primitive::Ifvoid
+                        | Primitive::Ifhbox
+                        | Primitive::Ifvbox
+                        | Primitive::Ifodd
+                        | Primitive::Iftrue
+                        | Primitive::Iffalse
+                )
+            ),
+            _ => false,
+        };
+        let Token::Cs(cs) = token else {
+            self.diag_at(DiagnosticKind::UnlessNotConditional, span);
+            self.push_back((token, span));
+            return;
+        };
+        let Meaning::Primitive(p) = self.eqtb.get(cs) else {
+            self.diag_at(DiagnosticKind::UnlessNotConditional, span);
+            self.push_back((token, span));
+            return;
+        };
+        if !negatable {
+            self.diag_at(DiagnosticKind::UnlessNotConditional, span);
+            self.push_back((token, span));
+            return;
+        }
+        self.unless_next = true;
+        self.conditional(p, token, span);
+    }
+
     fn conditional(&mut self, p: Primitive, token: Token, span: SourceSpan) {
         match p {
             // The condition is pushed *before* its operands are scanned, as
@@ -2451,8 +2517,18 @@ impl Expander {
     /// `insert_relax` that never terminates.  TeX keeps the entry's address
     /// in `save_cond_ptr` for the same reason (tex.web:9723).
     fn push_cond(&mut self) -> usize {
+        // A `\unless` whose conditional never reached the stack -- the
+        // entry was dropped by `insert_relax` -- must not invert whatever
+        // entry reuses its place.
+        if self.unless_at.is_some_and(|at| at >= self.cond.len()) {
+            self.unless_at = None;
+        }
         self.cond.push(Cond::Pending);
-        self.cond.len() - 1
+        let at = self.cond.len() - 1;
+        if std::mem::take(&mut self.unless_next) {
+            self.unless_at = Some(at);
+        }
+        at
     }
 
     /// Record the value of the condition at `at`.
@@ -2463,7 +2539,16 @@ impl Expander {
     /// `at` rather than to the top is what `change_if_limit` does with
     /// `save_cond_ptr` (tex.web:9699).
     fn condition(&mut self, at: usize, taken: bool) {
-        let taken = taken != std::mem::take(&mut self.unless_next);
+        // The negation belongs to this entry, not to whichever conditional
+        // is recorded next: the operand scan of `\ifnum` and its relatives
+        // expands macros, and one of those may run a conditional of its own
+        // before this one is recorded.  expl3's
+        // `\reverse_if:N \if_int_compare:w` is exactly that case.
+        let unless = self.unless_at == Some(at);
+        if unless {
+            self.unless_at = None;
+        }
+        let taken = taken != unless;
         // The entry can be gone: the guard in `insert_relax` drops a
         // conditional it cannot match up, and the scanner that pushed it
         // still reports here.
