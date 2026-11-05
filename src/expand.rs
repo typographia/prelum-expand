@@ -130,6 +130,10 @@ pub struct Expander {
     /// The radix of the last `scan_int` (`tex.web:8760`).  `scan_dimen` may
     /// not scan a fraction after a hexadecimal or octal constant.
     radix: u32,
+    /// The kind of the innermost open group, in e-TeX's numbering, kept up
+    /// to date by the interpreter because `\currentgrouptype` is read while
+    /// tokens expand, where the group stack is not in reach.
+    group_type: i32,
     /// Expansions performed since the last token was returned.  TeX has no such
     /// limit — it runs until memory is exhausted — but a self-reproducing macro
     /// must not hang the process.
@@ -260,6 +264,7 @@ impl Expander {
             outer: false,
             protected: false,
             relax_guard: None,
+            group_type: 0,
             arith_error: false,
             expr_depth: 0,
             relax,
@@ -3007,6 +3012,9 @@ impl Expander {
                     | Primitive::Inputlineno
                     | Primitive::Lastkern
                     | Primitive::Lastskip
+                    | Primitive::Lastpenalty
+                    | Primitive::Parshape
+                    | Primitive::Currentgrouptype
                     | Primitive::Pagegoal
                     | Primitive::Pagetotal
                     | Primitive::Pagestretch
@@ -3289,6 +3297,18 @@ impl Expander {
             Primitive::Lastskip => {
                 let g = self.eqtb.last_skip();
                 self.glue_value(g, false, level)
+            }
+            // `\lastpenalty` is the third: the tail's penalty, or zero when
+            // the tail is something else (tex.web:8543).
+            Primitive::Lastpenalty => Value::Int(self.eqtb.last_penalty()),
+            // `\currentgrouptype` (etex.ch:4745): the innermost group's kind,
+            // or 0 at the top level.  The interpreter keeps the number, since
+            // the group stack lives there.
+            Primitive::Currentgrouptype => Value::Int(self.group_type),
+            // `\parshape` read as a value is the number of lines it has, or
+            // zero when the paragraph is the normal shape (tex.web:8511).
+            Primitive::Parshape => {
+                Value::Int(i32::try_from(self.eqtb.par_shape().len()).unwrap_or(i32::MAX))
             }
             // `@<Fetch a font integer@>` (`tex.web:8575`).
             Primitive::Hyphenchar => {
@@ -3939,6 +3959,11 @@ impl Expander {
             }
             _ => None,
         }
+    }
+
+    /// Record the innermost open group's kind, for `\currentgrouptype`.
+    pub fn set_group_type(&mut self, kind: i32) {
+        self.group_type = kind;
     }
 
     fn diag(&mut self, kind: DiagnosticKind) {

@@ -1199,3 +1199,77 @@ fn a_group_restores_the_outer_definition() {
     assert_eq!(it.transcript(), "two one");
     assert_eq!(it.expander().eqtb().live_macro_count(), 1);
 }
+
+// ----------------------------------------------------------------
+// rule-success.LastPenaltyIsTheTailsPenalty
+// rule-success.AnItalicCorrectionFollowsItsCharacter
+// rule-success.CurrentGroupTypeNamesTheOpenGroup
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_last_penalty_is_the_tails_penalty() {
+    // \lastpenalty is the value of the tail penalty node, and zero for any
+    // other tail (tex.web:8543).
+    let it = run(r"\setbox0=\hbox{\penalty5\showthe\lastpenalty}");
+    assert_eq!(it.transcript(), "> 5.\n");
+    let it = run(r"\setbox0=\hbox{\kern2pt\showthe\lastpenalty}");
+    assert_eq!(it.transcript(), "> 0.\n");
+}
+
+/// Run a document with the TFM directory next to trip.tex, which holds the
+/// fonts the trip tests need (cmti10 among them).
+fn run_with_trip_fonts(src: &str) -> Option<Interpreter> {
+    let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../refs/engines/texlive-source/texk/web2c/tests");
+    if !fonts.exists() {
+        eprintln!("skipping: refs/ is not checked out");
+        return None;
+    }
+    let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.set_font_source(Box::new(DirFonts(fonts.clone())));
+    it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    it.run();
+    Some(it)
+}
+
+#[test]
+fn rule_success_an_italic_correction_follows_its_character() {
+    // `\/` is the italic correction of the character just set, which is the
+    // kern a slanted font wants between it and the next glyph
+    // (tex.web:13474).  cmti10 gives 'a' a non-zero correction.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../refs/engines/texlive-source/texk/web2c/tests/cmti10.tfm");
+    let Some(it) = run_with_trip_fonts(r"\font\i=cmti10 \setbox0=\hbox{\i a\/}") else {
+        return;
+    };
+    let tfm = prelum_font_tfm::Tfm::parse(&std::fs::read(&path).expect("cmti10.tfm"))
+        .expect("cmti10 parses");
+    let italic = tfm
+        .char_info(u16::from(b'a'))
+        .expect("cmti10 has an a")
+        .italic;
+    assert!(
+        italic > 0,
+        "the test needs a font with an italic correction"
+    );
+    let box0 = it.expander().eqtb().box_register(0).expect("box 0");
+    let Node::HList(h) = box0 else {
+        panic!("box 0 should be an hbox, got {box0:?}");
+    };
+    assert_eq!(
+        h.list.last(),
+        Some(&Node::Kern(italic)),
+        "the correction follows the glyph: {:?}",
+        h.list
+    );
+}
+
+#[test]
+fn rule_success_current_group_type_names_the_open_group() {
+    // e-TeX numbers the group a simple `{` opens as 1 and the bottom level
+    // as 0 (etex.ch:4745).
+    let it = run(r"{\showthe\currentgrouptype}");
+    assert_eq!(it.transcript(), "> 1.\n");
+    let it = run(r"\showthe\currentgrouptype");
+    assert_eq!(it.transcript(), "> 0.\n");
+}

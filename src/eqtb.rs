@@ -8,7 +8,7 @@
 //! Spec §7.3: slots are dense and numeric, never a name-keyed map, because the
 //! hot path must not hash.
 
-use prelum_box::{Node, MAX_DIMEN};
+use prelum_box::{Node, Scaled, MAX_DIMEN};
 use prelum_input::{Catcode, Cs, Spanned, Token};
 
 /// What a control sequence means.
@@ -205,8 +205,19 @@ prelum_macros::named_enum! {
         Lastskip => b"lastskip",
         /// `\\lastkern`: the width of the tail kern (tex.web:8431).
         Lastkern => b"lastkern",
+        /// `\\lastpenalty`: the value of the tail penalty (tex.web:8431).
+        Lastpenalty => b"lastpenalty",
         /// `\\ ` (the control space, tex.web:5657): a normal inter-word space.
         ExSpace => b" ",
+        /// `\\/` (it_shift, tex.web:13474): the italic correction of the
+        /// character before it, as a kern.
+        ItalicCorr => b"/",
+        /// `\\parshape` (tex.web:23285): the indent and width of each line
+        /// of the paragraph.
+        Parshape => b"parshape",
+        /// e-TeX's `\\currentgrouptype` (etex.ch:4745): the kind of group
+        /// that is open, in e-TeX's numbering.
+        Currentgrouptype => b"currentgrouptype",
         /// `\\ignorespaces` (tex.web:5694): skip the spaces that follow.
         Ignorespaces => b"ignorespaces",
         /// `\\special{...}`: a whatsit for the output driver
@@ -969,6 +980,9 @@ enum Save {
     DimenPar(DimenPar, i32),
     GluePar(GluePar, Glue),
     ToksPar(ToksPar, Vec<Spanned>),
+    /// `\parshape` (tex.web:23285): the shape is a pointer in TeX, so the
+    /// assignment saves the old one and a group restores it.
+    ParShape(Vec<(Scaled, Scaled)>),
     MathFont(MathSize, u8, i32),
     CurFont(u16),
     Box(u16, Option<Node>),
@@ -1206,11 +1220,19 @@ pub struct Eqtb {
     /// (tex.web:8543).  It is not part of the format: `\dump` needs an empty
     /// list, so there is never a kern to remember.
     last_kern: i32,
+    /// `last_penalty` (tex.web:19235): the value of the penalty node that
+    /// was appended last, or zero.  It is kept with `last_kern` because both
+    /// describe the tail node (tex.web:8543).
+    last_penalty: i32,
     /// `last_glue` (tex.web:8543): the glue at the tail of the current list,
     /// or zero.  It is kept beside `last_kern` because both describe the
     /// tail, and it is a whole glue specification because `\lastskip` is one:
     /// `\@tempskipa\lastskip` keeps the stretch and the shrink.
     last_skip: Glue,
+    /// `\parshape` (tex.web:4732): the indent and width of each line of the
+    /// paragraph, in order.  An empty shape is the normal one, where every
+    /// line is `\hsize` wide.
+    par_shape: Vec<(Scaled, Scaled)>,
     /// `last_node_type` (pdftex.web:10057): the type of the tail node, in
     /// e-TeX's numbering, and -1 when the list is empty.  It is kept up to
     /// date with `last_kern` and `last_skip`, because all three describe the
@@ -1285,6 +1307,8 @@ impl Eqtb {
             glue_pars,
             toks_pars: vec![Vec::new(); TOKS_PARS],
             last_kern: 0,
+            last_penalty: 0,
+            par_shape: Vec::new(),
             last_skip: Glue::default(),
             last_node_type: -1,
             codes: initial_codes(),
@@ -1666,6 +1690,36 @@ impl Eqtb {
         self.last_kern = value;
     }
 
+    /// The paragraph's shape (`\parshape`), empty when there is none.
+    #[must_use]
+    pub fn par_shape(&self) -> &[(Scaled, Scaled)] {
+        &self.par_shape
+    }
+
+    /// Assign `\parshape`.  The old shape is saved, because a list
+    /// environment sets one inside a group and expects the paragraph after
+    /// it to be full width again (tex.web:23285).
+    pub fn set_par_shape(&mut self, value: Vec<(Scaled, Scaled)>, global: bool) {
+        if global {
+            self.supersede(|entry| matches!(entry, Save::ParShape(_)));
+        } else if self.saves_locally(global) {
+            self.save
+                .push(Save::ParShape(std::mem::take(&mut self.par_shape)));
+        }
+        self.par_shape = value;
+    }
+
+    /// The value of the penalty node appended last (`\lastpenalty`).
+    pub fn last_penalty(&self) -> i32 {
+        self.last_penalty
+    }
+
+    /// Remember the tail penalty, or forget it when something else is
+    /// appended.
+    pub fn set_last_penalty(&mut self, value: i32) {
+        self.last_penalty = value;
+    }
+
     /// The glue node at the tail (`\lastskip`), or zero glue.
     #[must_use]
     pub fn last_skip(&self) -> Glue {
@@ -1782,6 +1836,7 @@ impl Eqtb {
                 Save::DimenPar(p, old) => self.dimen_pars[p.index()] = old,
                 Save::GluePar(p, old) => self.glue_pars[p.index()] = old,
                 Save::ToksPar(p, old) => self.toks_pars[p.index()] = old,
+                Save::ParShape(old) => self.par_shape = old,
                 Save::MathFont(size, family, old) => {
                     self.math_fonts[size.index()][usize::from(family)] = old;
                 }

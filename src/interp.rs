@@ -158,11 +158,12 @@ fn node_type(node: &Node) -> i32 {
 /// list: what `\lastkern`, `\lastskip` and `\lastnodetype` read
 /// (`tex.web:8543`, pdftex.web:10057).  An empty list has no tail, so the
 /// type is -1 and the other two are zero.
-fn tail_measure(tail: Option<&Node>) -> (i32, Glue, i32) {
+/// What `\lastkern`, `\lastskip` and `\lastpenalty` read off the tail.
+fn tail_measure(tail: Option<&Node>) -> (i32, Glue, i32, i32) {
     match tail {
         Some(node) => {
-            let (kern, skip) = match node {
-                Node::Kern(w) => (*w, Glue::default()),
+            let (kern, skip, penalty) = match node {
+                Node::Kern(w) => (*w, Glue::default(), 0),
                 Node::Glue(g) => (
                     0,
                     Glue {
@@ -172,12 +173,14 @@ fn tail_measure(tail: Option<&Node>) -> (i32, Glue, i32) {
                         stretch_order: g.stretch_order.index() as u8,
                         shrink_order: g.shrink_order.index() as u8,
                     },
+                    0,
                 ),
-                _ => (0, Glue::default()),
+                Node::Penalty(p) => (0, Glue::default(), *p),
+                _ => (0, Glue::default(), 0),
             };
-            (kern, skip, node_type(node))
+            (kern, skip, penalty, node_type(node))
         }
-        None => (0, Glue::default(), -1),
+        None => (0, Glue::default(), 0, -1),
     }
 }
 
@@ -1286,11 +1289,17 @@ impl Interpreter {
             Primitive::Vadjust => self.do_vadjust(),
             Primitive::Discretionary => self.do_discretionary(),
             Primitive::ExSpace => self.do_control_space(),
+            Primitive::ItalicCorr => self.do_italic_correction(),
+            Primitive::Parshape => self.do_par_shape(),
+            // `\\currentgrouptype` is read as a value, not executed; the
+            // arm here is unreachable and exists so that the match is total.
+            Primitive::Currentgrouptype => {}
             Primitive::Ignorespaces => self.do_ignorespaces(),
             Primitive::Unkern => self.do_unkern(),
             Primitive::Unskip => self.do_unskip(),
             Primitive::Lastkern => self.cant_use_last_item("lastkern"),
             Primitive::Lastskip => self.cant_use_last_item("lastskip"),
+            Primitive::Lastpenalty => self.cant_use_last_item("lastpenalty"),
             Primitive::Lastnodetype => self.cant_use_last_item("lastnodetype"),
             Primitive::Gluestretch => self.cant_use_last_item("gluestretch"),
             Primitive::Glueshrink => self.cant_use_last_item("glueshrink"),
@@ -1343,10 +1352,14 @@ impl Interpreter {
             Primitive::Hyphenation => self.do_hyphenation(),
             Primitive::Char => self.do_char(),
             Primitive::Noboundary => self.do_noboundary(),
-            // A paragraph break: \par (tex.web:21150).
+            // A paragraph break: \par (tex.web:21150).  A \par that arrives
+            // in vertical mode only resets the paragraph parameters
+            // (tex.web:21152).
             Primitive::Par => {
                 if self.mode() == Mode::Horizontal {
                     self.end_graf();
+                } else {
+                    self.normal_paragraph();
                 }
             }
             // \indent and \noindent start a paragraph in vertical mode and
@@ -1444,7 +1457,7 @@ impl Interpreter {
     /// list to pack.
     fn begin_plain_group(&mut self) {
         self.ex.begin_group();
-        self.groups.push(Group::Plain);
+        self.push_group(Group::Plain);
     }
 
     /// A `}`: close the innermost group.  A box group packs its list first.
@@ -1453,7 +1466,7 @@ impl Interpreter {
             self.end_output_routine();
             return;
         }
-        match self.groups.pop() {
+        match self.pop_group() {
             None => self.diag(DiagnosticKind::ExtraBrace),
             // The output group is closed above, before the pop.
             Some(Group::Output) => unreachable!("the output group closes early"),
@@ -1485,11 +1498,9 @@ impl Interpreter {
                     // list after the discretionary, so the tail — and what
                     // `\lastkern` reads — is its last node.
                     _ => {
-                        let (kern, skip, kind) = tail_measure(list.last());
+                        let tail = tail_measure(list.last());
                         self.push_node(Node::disc(pre, post, list));
-                        self.ex.eqtb_mut().set_last_kern(kern);
-                        self.ex.eqtb_mut().set_last_skip(skip);
-                        self.ex.eqtb_mut().set_last_node_type(kind);
+                        self.remember(tail);
                         return;
                     }
                 }
@@ -1500,7 +1511,7 @@ impl Interpreter {
                 }
                 self.push_level(Mode::RestrictedHorizontal, self.ex.lexer().line() as i32);
                 self.ex.begin_group();
-                self.groups.push(Group::Disc {
+                self.push_group(Group::Disc {
                     which: which + 1,
                     pre,
                     post,
@@ -1588,7 +1599,7 @@ impl Interpreter {
             self.diag(DiagnosticKind::UnbalancedConditional);
             return;
         }
-        self.groups.pop();
+        self.pop_group();
         self.close_group();
     }
 
@@ -1728,13 +1739,65 @@ impl Interpreter {
         Some(level)
     }
 
+    /// `\currentgrouptype` (etex.ch:4745): the kind of the innermost open
+    /// group, in e-TeX's numbering.  LaTeX reads it to decide whether an
+    /// `\aftergroup` can carry `\@endpe` out of an environment.
+    fn group_type(&self) -> i32 {
+        const BOTTOM: i32 = 0;
+        const SIMPLE: i32 = 1;
+        const HBOX: i32 = 2;
+        const VBOX: i32 = 4;
+        const VTOP: i32 = 5;
+        const ALIGN: i32 = 6;
+        const NO_ALIGN: i32 = 7;
+        const OUTPUT: i32 = 8;
+        const DISC: i32 = 10;
+        match self.groups.last() {
+            None => BOTTOM,
+            Some(Group::Plain) => SIMPLE,
+            Some(Group::Box { kind, .. }) => match kind {
+                BoxKind::Hbox => HBOX,
+                BoxKind::Vbox => VBOX,
+                BoxKind::Vtop => VTOP,
+            },
+            Some(Group::Align) => ALIGN,
+            Some(Group::AlignNoAlign) => NO_ALIGN,
+            Some(Group::Output) => OUTPUT,
+            Some(Group::Disc { .. }) => DISC,
+        }
+    }
+
+    /// Open a group and tell the expander what kind it is, because
+    /// `\currentgrouptype` is read while tokens expand.
+    fn push_group(&mut self, group: Group) {
+        self.groups.push(group);
+        let kind = self.group_type();
+        self.ex.set_group_type(kind);
+    }
+
+    /// Close a group and tell the expander the new innermost kind.
+    fn pop_group(&mut self) -> Option<Group> {
+        let group = self.groups.pop();
+        let kind = self.group_type();
+        self.ex.set_group_type(kind);
+        group
+    }
+
+    /// Record what the tail node says, for `\lastkern`, `\lastskip`,
+    /// `\lastpenalty` and `\lastnodetype`.  All four read the same node, so
+    /// they are written together and cannot disagree (tex.web:8543).
+    fn remember(&mut self, (kern, skip, penalty, kind): (i32, Glue, i32, i32)) {
+        let eqtb = self.ex.eqtb_mut();
+        eqtb.set_last_kern(kern);
+        eqtb.set_last_skip(skip);
+        eqtb.set_last_penalty(penalty);
+        eqtb.set_last_node_type(kind);
+    }
+
     fn push_node(&mut self, node: Node) {
-        // `\lastkern` and `\lastskip` read the tail, so they are kept here,
-        // where every node joins its list (tex.web:19235).
-        let (kern, skip, kind) = tail_measure(Some(&node));
-        self.ex.eqtb_mut().set_last_kern(kern);
-        self.ex.eqtb_mut().set_last_skip(skip);
-        self.ex.eqtb_mut().set_last_node_type(kind);
+        // `\lastkern`, `\lastskip` and `\lastpenalty` read the tail, so they
+        // are kept here, where every node joins its list (tex.web:19235).
+        self.remember(tail_measure(Some(&node)));
         // The outermost vertical list is the page, so what is appended to it
         // is also a contribution the page builder measures (tex.web:19460).
         if self.levels.len() == 1 {
@@ -1930,7 +1993,7 @@ impl Interpreter {
         };
         self.push_level(mode, self.ex.lexer().line() as i32);
         self.ex.begin_group();
-        self.groups.push(Group::Box {
+        self.push_group(Group::Box {
             target: target.with_spec(spec),
             kind,
         });
@@ -2335,7 +2398,7 @@ impl Interpreter {
         }
         self.push_level(Mode::InternalVertical, self.ex.lexer().line() as i32);
         self.ex.begin_group();
-        self.groups.push(Group::Box {
+        self.push_group(Group::Box {
             target: BoxTarget::Vadjust {
                 spec: Target::Natural,
             },
@@ -2388,7 +2451,7 @@ impl Interpreter {
         }
         self.push_level(Mode::RestrictedHorizontal, self.ex.lexer().line() as i32);
         self.ex.begin_group();
-        self.groups.push(Group::Disc {
+        self.push_group(Group::Disc {
             which: 0,
             pre: Vec::new(),
             post: Vec::new(),
@@ -2409,10 +2472,8 @@ impl Interpreter {
         }
         level.list.pop();
         // `\lastkern` and `\lastskip` describe whatever the tail is now.
-        let (kern, skip, kind) = tail_measure(level.list.last());
-        self.ex.eqtb_mut().set_last_kern(kern);
-        self.ex.eqtb_mut().set_last_skip(skip);
-        self.ex.eqtb_mut().set_last_node_type(kind);
+        let tail = tail_measure(level.list.last());
+        self.remember(tail);
     }
 
     /// `\unskip` (tex.web:21256, `remove_item(glue_node)`): the tail of the
@@ -2425,10 +2486,50 @@ impl Interpreter {
             return;
         }
         level.list.pop();
-        let (kern, skip, kind) = tail_measure(level.list.last());
-        self.ex.eqtb_mut().set_last_kern(kern);
-        self.ex.eqtb_mut().set_last_skip(skip);
-        self.ex.eqtb_mut().set_last_node_type(kind);
+        let tail = tail_measure(level.list.last());
+        self.remember(tail);
+    }
+
+    /// `\parshape` (tex.web:23285): the indent and the width of each line,
+    /// scanned as a count followed by that many dimension pairs.
+    /// `\parshape=0` clears the shape.
+    fn do_par_shape(&mut self) {
+        self.maybe_equals();
+        let n = self.ex.scan_int();
+        let mut lines = Vec::new();
+        for _ in 0..n.max(0) {
+            let indent = self.ex.scan_dimen();
+            let width = self.ex.scan_dimen();
+            lines.push((indent, width));
+        }
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set_par_shape(lines, global);
+    }
+
+    /// `\/` (it_shift, tex.web:13474): a kern as wide as the italic
+    /// correction of the character before it, when the font gives it one.
+    /// TeX reads the correction from the character most recently set, which
+    /// is the tail of the list here.
+    fn do_italic_correction(&mut self) {
+        let Some(level) = self.levels.last() else {
+            return;
+        };
+        let (font, ch) = match level.list.last() {
+            Some(Node::Glyph(g)) => (g.font, g.ch),
+            Some(Node::Ligature(l)) => (l.font, l.ch),
+            _ => return,
+        };
+        let italic = self
+            .ex
+            .eqtb()
+            .font(font)
+            .metrics
+            .as_ref()
+            .and_then(|metrics| metrics.char_info(u16::try_from(ch).ok()?))
+            .map_or(0, |info| info.italic);
+        if italic > 0 {
+            self.push_node(Node::Kern(italic));
+        }
     }
 
     /// `\special{...}` (tex.web:13500): a whatsit for whatever reads the
@@ -2639,6 +2740,25 @@ impl Interpreter {
         } else {
             self.break_paragraph();
         }
+        // The shape belongs to the paragraph that just ended, so the next
+        // one starts full width again (tex.web:20756).
+        self.normal_paragraph();
+    }
+
+    /// `normal_paragraph` (tex.web:20756): the parameters that revert to
+    /// their defaults after every paragraph and when internal vertical mode
+    /// is entered.  `\looseness` is not a parameter here yet.
+    fn normal_paragraph(&mut self) {
+        let e = self.ex.eqtb_mut();
+        if e.dimen_par(DimenPar::HangIndent) != 0 {
+            e.set_dimen_par(DimenPar::HangIndent, 0, false);
+        }
+        if e.int_par(IntPar::HangAfter) != 1 {
+            e.set_int_par(IntPar::HangAfter, 1, false);
+        }
+        if !e.par_shape().is_empty() {
+            e.set_par_shape(Vec::new(), false);
+        }
     }
 
     /// The end of an `\output` routine: TeX ends the paragraph it may have
@@ -2655,13 +2775,13 @@ impl Interpreter {
         self.end_graf();
         // Whatever the routine left open inside its group is dropped.
         while !self.groups.is_empty() && !matches!(self.groups.last(), Some(Group::Output)) {
-            self.groups.pop();
+            self.pop_group();
             self.pop_level();
             self.close_group();
         }
         let mut contributed = Vec::new();
         if matches!(self.groups.last(), Some(Group::Output)) {
-            self.groups.pop();
+            self.pop_group();
             if let Some(level) = self.pop_level() {
                 contributed = level.list;
             }
@@ -2711,7 +2831,16 @@ impl Interpreter {
             hyphen,
             metrics: Some(&metrics),
         });
-        let lines = prelum_par::break_lines(&list, &params, hyphenator.as_ref());
+        // The shape is copied out of the eqtb because packing the lines
+        // needs the interpreter mutably.  It is one entry for the shape
+        // LaTeX's lists set, so the copy is small.
+        let shape_lines = self.ex.eqtb().par_shape().to_vec();
+        let shape = prelum_par::Shape {
+            lines: &shape_lines,
+            hang_after: self.ex.eqtb().int_par(IntPar::HangAfter),
+            hang_indent: self.ex.eqtb().dimen_par(DimenPar::HangIndent),
+        };
+        let lines = prelum_par::break_lines(&list, &params, shape, hyphenator.as_ref());
 
         let count = lines.len();
         // \prevgraf is the number of lines the paragraph made, and it
@@ -2724,8 +2853,13 @@ impl Interpreter {
             true,
         );
         for (i, line) in lines.into_iter().enumerate() {
-            let (line_box, hoisted) =
-                HList::packed_detaching(line.nodes, Target::To(params.width), self.overfull());
+            // Each line is packed to its own width and shifted right by its
+            // own indent (tex.web:17433); with no shape both come from
+            // \hsize and zero.
+            let (indent, width) = shape.at(i as i32 + 1, params.width);
+            let (mut line_box, hoisted) =
+                HList::packed_detaching(line.nodes, Target::To(width), self.overfull());
+            line_box.shift = indent;
             self.append_to_vlist(Node::HList(line_box));
             // The insertions, marks and adjustments the line held follow it
             // on the vertical list, without interline glue of their own
@@ -3892,7 +4026,7 @@ impl Interpreter {
         }
         self.push_level(Mode::InternalVertical, self.ex.lexer().line() as i32);
         self.ex.begin_group();
-        self.groups.push(Group::Box {
+        self.push_group(Group::Box {
             target: BoxTarget::Insert {
                 class,
                 spec: Target::Natural,
