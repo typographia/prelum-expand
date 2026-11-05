@@ -99,6 +99,8 @@ prelum_macros::named_enum! {
         String => b"string",
         Meaning => b"meaning",
         Romannumeral => b"romannumeral",
+        /// `\jobname` (tex.web:9238): the name of the run, as characters.
+        Jobname => b"jobname",
         /// Assignments and definitions.
         Catcode => b"catcode",
         Endlinechar => b"endlinechar",
@@ -107,6 +109,9 @@ prelum_macros::named_enum! {
         Edef => b"edef",
         Xdef => b"xdef",
         Let => b"let",
+        /// `\futurelet` (tex.web:22832): a `\let` that looks one token
+        /// further ahead and puts both tokens back.
+        Futurelet => b"futurelet",
         Global => b"global",
         Long => b"long",
         Outer => b"outer",
@@ -124,6 +129,11 @@ prelum_macros::named_enum! {
         Dimendef => b"dimendef",
         Chardef => b"chardef",
         Mathchardef => b"mathchardef",
+        /// `\radical<24-bit code>` (tex.web:23036): a radical atom.  It has
+        /// no meaning outside math mode, but it must exist as a primitive:
+        /// `\DeclareMathRadical` does `\let\sqrtsign\radical` and then looks
+        /// for `radical` in the resulting `\meaning` (latex.ltx:13650).
+        Radical => b"radical",
         Toks => b"toks",
         Toksdef => b"toksdef",
         Skip => b"skip",
@@ -155,12 +165,17 @@ prelum_macros::named_enum! {
         Vtop => b"vtop",
         /// `\vsplit<n> to <dimen>` (tex.web:19047).
         Vsplit => b"vsplit",
+        /// `\lastbox`: the last box on the current list, taken off it
+        /// (tex.web:20954).
+        Lastbox => b"lastbox",
         /// `\leaders`, `\cleaders` and `\xleaders` (tex.web:20902).
         Leaders => b"leaders",
         Cleaders => b"cleaders",
         Xleaders => b"xleaders",
         /// `\mark{...}` (tex.web:21245).
         Mark => b"mark",
+        /// `\marks<n>{...}` (etex.ch): `\mark` for mark class `n`.
+        Marks => b"marks",
         /// `\\vadjust{...}`: vertical material for the page, written
         /// in a line (tex.web:21191).
         Vadjust => b"vadjust",
@@ -169,10 +184,16 @@ prelum_macros::named_enum! {
         Discretionary => b"discretionary",
         /// `\\unkern`: the tail kern is removed (remove_item, tex.web:21256).
         Unkern => b"unkern",
+        /// `\\unskip`: the tail glue is removed (remove_item, tex.web:21256).
+        Unskip => b"unskip",
+        /// `\\lastskip`: the width of the tail glue (tex.web:8431).
+        Lastskip => b"lastskip",
         /// `\\lastkern`: the width of the tail kern (tex.web:8431).
         Lastkern => b"lastkern",
         /// `\\ ` (the control space, tex.web:5657): a normal inter-word space.
         ExSpace => b" ",
+        /// `\\ignorespaces` (tex.web:5694): skip the spaces that follow.
+        Ignorespaces => b"ignorespaces",
         /// `\\special{...}`: a whatsit for the output driver
         /// (tex.web:13500).
         Special => b"special",
@@ -254,6 +275,9 @@ prelum_macros::named_enum! {
         Openin => b"openin",
         Closein => b"closein",
         Read => b"read",
+        /// `\readline<n>` (pdftex.web:38603): the same command as `\read`,
+        /// with the line taken literally instead of being tokenized.
+        Readline => b"readline",
         Ifeof => b"ifeof",
         /// `\end`: finish the run (tex.web:20490).
         End => b"end",
@@ -264,6 +288,8 @@ prelum_macros::named_enum! {
         /// scan_something_internal (tex.web:8431).  It is read by \the and
         /// \number, and cannot be assigned.
         Inputlineno => b"inputlineno",
+        /// `\currentgrouplevel` (etex.ch): how many groups are open.
+        Currentgrouplevel => b"currentgrouplevel",
         /// The eight page quantities (set_page_dimen, tex.web:19240).  There is no
         /// page builder, so the page is empty and they have its initial values.
         Pagegoal => b"pagegoal",
@@ -296,6 +322,14 @@ prelum_macros::named_enum! {
         Ifhbox => b"ifhbox",
         Ifvbox => b"ifvbox",
         Ifodd => b"ifodd",
+        /// The four mode tests (tex.web:9885).  `\ifmmode` is always false
+        /// until math mode exists.
+        Ifvmode => b"ifvmode",
+        Ifhmode => b"ifhmode",
+        Ifmmode => b"ifmmode",
+        Ifinner => b"ifinner",
+        /// `\ifincsname` (pdftex.web:38626): is a `\csname` being read?
+        Ifincsname => b"ifincsname",
         Ifcase => b"ifcase",
         Iftrue => b"iftrue",
         Iffalse => b"iffalse",
@@ -422,6 +456,18 @@ pub struct Macro {
 }
 
 impl Macro {
+    /// The placeholder a freed slot holds: no parameters, no body.  Writing it
+    /// drops the vectors the definition owned.
+    fn empty() -> Self {
+        Self {
+            param_text: Vec::new(),
+            body: Vec::new(),
+            long: false,
+            outer: false,
+            protected: false,
+        }
+    }
+
     /// How many parameters the macro takes.
     #[must_use]
     pub fn parameter_count(&self) -> usize {
@@ -867,7 +913,8 @@ enum Save {
     /// stays on the stack so that the indices in `boundaries` keep pointing
     /// at the right places, but `end_group` has nothing to restore for it.
     Nothing,
-    Meaning(Cs, Meaning),
+    /// The meaning, and the level it was set at (`eq_level`, tex.web:5975).
+    Meaning(Cs, Meaning, u16),
     Catcode(u8, Catcode),
     Endlinechar(Option<u8>),
     Count(u16, i32),
@@ -886,7 +933,16 @@ enum Save {
 }
 
 /// How many registers of each kind exist (`tex.web:4091`).
-pub const REGISTERS: usize = 256;
+///
+/// iniTeX has 256 of each, but e-TeX widens the *accepted code* to 32767
+/// when it runs in extended mode (`max_reg_num`, pdftex.web:39416).  LaTeX
+/// depends on that: its allocation scheme starts at register 256
+/// (`\e@alloc` keeps its counter in `\count256`), so a 256-slot table would
+/// reject `\newmarks` and everything allocated after it.  The tables are
+/// sparse enough in practice — a register costs one slot whether it is used
+/// or not — that allocating the full e-TeX range is the simpler reading of
+/// the format.
+pub const REGISTERS: usize = 32768;
 
 /// A font, as far as L1 needs one.
 ///
@@ -1069,8 +1125,19 @@ pub struct Eqtb {
     save: Vec<Save>,
     boundaries: Vec<usize>,
     macros: Vec<Macro>,
-    counts: [i32; REGISTERS],
-    dimens: [i32; REGISTERS],
+    /// `token_ref_count` (tex.web:5962): how many eqtb slots and save entries
+    /// point at each macro.  A macro whose count falls to zero is freed, so
+    /// the arena holds the live definitions rather than every definition the
+    /// run ever made.
+    macro_refs: Vec<u32>,
+    /// The macro slots whose last reference went away, ready to be reused.
+    free_macros: Vec<MacroId>,
+    /// `eq_level` (tex.web:5993): the group level each meaning slot was set
+    /// at.  `eq_define` needs it to tell "already saved at this level" from
+    /// "set in an outer group".
+    levels: Vec<u16>,
+    counts: Vec<i32>,
+    dimens: Vec<i32>,
     int_pars: [i32; INT_PARS],
     dimen_pars: [i32; DIMEN_PARS],
     glue_pars: [Glue; GLUE_PARS],
@@ -1097,6 +1164,11 @@ pub struct Eqtb {
     /// (tex.web:8543).  It is not part of the format: `\dump` needs an empty
     /// list, so there is never a kern to remember.
     last_kern: i32,
+    /// `last_glue` (tex.web:8543): the glue at the tail of the current list,
+    /// or zero.  It is kept beside `last_kern` because both describe the
+    /// tail, and it is a whole glue specification because `\lastskip` is one:
+    /// `\@tempskipa\lastskip` keeps the stretch and the shrink.
+    last_skip: Glue,
 }
 
 /// The initial code tables (`tex.web:4838`): every character maps to itself,
@@ -1156,13 +1228,17 @@ impl Eqtb {
             save: Vec::new(),
             boundaries: Vec::new(),
             macros: Vec::new(),
-            counts: [0; REGISTERS],
-            dimens: [0; REGISTERS],
+            macro_refs: Vec::new(),
+            free_macros: Vec::new(),
+            levels: Vec::new(),
+            counts: vec![0; REGISTERS],
+            dimens: vec![0; REGISTERS],
             int_pars,
             dimen_pars,
             glue_pars,
             toks_pars: vec![Vec::new(); TOKS_PARS],
             last_kern: 0,
+            last_skip: Glue::default(),
             codes: initial_codes(),
             // 256 token registers, all undefined: an undefined list and an
             // empty one read the same, which is why one Vec is enough.
@@ -1214,10 +1290,19 @@ impl Eqtb {
     /// save-stack indices: dropping one below a boundary would make
     /// `end_group` pop past the group's own entries.
     fn supersede(&mut self, same: impl Fn(&Save) -> bool) {
+        let mut dropped = Vec::new();
         for entry in &mut self.save {
             if same(entry) {
+                if let Save::Meaning(_, old, _) = entry {
+                    dropped.push(*old);
+                }
                 *entry = Save::Nothing;
             }
+        }
+        // The values that were waiting to be restored owned their references;
+        // voiding the entry hands them back.
+        for meaning in dropped {
+            self.release(meaning);
         }
     }
 
@@ -1231,19 +1316,76 @@ impl Eqtb {
         !global && !self.boundaries.is_empty()
     }
 
+    /// The level of the group being defined in: `cur_level` (tex.web:5993),
+    /// which is 1 at top level and one more for every open group.
+    fn current_level(&self) -> u16 {
+        u16::try_from(self.boundaries.len())
+            .unwrap_or(u16::MAX - 1)
+            .saturating_add(1)
+    }
+
     /// Assign a meaning.  A local assignment saves the old value, which is what
     /// `\endgroup` restores.
+    ///
+    /// This is `eq_define` (tex.web:5992): the old value is destroyed only
+    /// when it is not already on the save stack, which is why the level each
+    /// slot was set at has to be remembered.  Redefining the same control
+    /// sequence again and again inside one group therefore keeps one save
+    /// entry and one live macro, not one of each per definition -- the
+    /// difference between a format that loads in a few megabytes and one that
+    /// does not.
+    ///
+    /// The meaning passed in is *shared*, not transferred: the eqtb takes its
+    /// own reference, and a caller that made the value (a `\def`, a `\read`)
+    /// releases its reference after the call, as `delete_token_ref(def_ref)`
+    /// does (tex.web:22824).
     pub fn set(&mut self, cs: Cs, meaning: Meaning, global: bool) {
         let slot = cs.index() as usize;
         if slot >= self.meanings.len() {
             self.meanings.resize(slot + 1, Meaning::Undefined);
+            self.levels.resize(slot + 1, 0);
         }
+        if let Meaning::Macro(id) = meaning {
+            self.macro_refs[id.0 as usize] += 1;
+        }
+        let level = self.current_level();
         if global {
-            self.supersede(|entry| matches!(entry, Save::Meaning(other, _) if *other == cs));
-        } else if self.saves_locally(global) {
-            self.save.push(Save::Meaning(cs, self.meanings[slot]));
+            self.supersede(|entry| matches!(entry, Save::Meaning(other, ..) if *other == cs));
+            let old = std::mem::replace(&mut self.meanings[slot], Meaning::Undefined);
+            self.release(old);
+            self.levels[slot] = 1;
+        } else if self.levels[slot] == level {
+            let old = std::mem::replace(&mut self.meanings[slot], Meaning::Undefined);
+            self.release(old);
+        } else if level > 1 {
+            let old = std::mem::replace(&mut self.meanings[slot], Meaning::Undefined);
+            let old_level = self.levels[slot];
+            self.save.push(Save::Meaning(cs, old, old_level));
+            self.levels[slot] = level;
+        } else {
+            // Level one with a slot that was never set: nothing to destroy
+            // and nothing to save.
+            self.levels[slot] = 1;
         }
         self.meanings[slot] = meaning;
+    }
+
+    /// Drop one reference to a meaning.  A macro whose last reference goes
+    /// away returns to the free list, which is `delete_token_ref`
+    /// (tex.web:5962).
+    fn release(&mut self, meaning: Meaning) {
+        let Meaning::Macro(id) = meaning else {
+            return;
+        };
+        let at = id.0 as usize;
+        let Some(refs) = self.macro_refs.get_mut(at) else {
+            return;
+        };
+        *refs = refs.saturating_sub(1);
+        if *refs == 0 {
+            self.macros[at] = Macro::empty();
+            self.free_macros.push(id);
+        }
     }
 
     /// Record a `\catcode` assignment.  The caller writes the table; this only
@@ -1476,6 +1618,17 @@ impl Eqtb {
         self.last_kern = value;
     }
 
+    /// The glue node at the tail (`\lastskip`), or zero glue.
+    #[must_use]
+    pub fn last_skip(&self) -> Glue {
+        self.last_skip
+    }
+
+    /// Remember the tail glue, or forget it when something else is appended.
+    pub fn set_last_skip(&mut self, value: Glue) {
+        self.last_skip = value;
+    }
+
     /// Assign a glue parameter.
     pub fn set_glue_par(&mut self, p: GluePar, value: Glue, global: bool) {
         let slot = p.index();
@@ -1548,10 +1701,12 @@ impl Eqtb {
         while self.save.len() > boundary {
             match self.save.pop().expect("length checked") {
                 Save::Nothing => {}
-                Save::Meaning(cs, old) => {
+                Save::Meaning(cs, old, level) => {
                     let slot = cs.index() as usize;
                     if slot < self.meanings.len() {
-                        self.meanings[slot] = old;
+                        let current = std::mem::replace(&mut self.meanings[slot], old);
+                        self.release(current);
+                        self.levels[slot] = level;
                     }
                 }
                 Save::Catcode(ch, old) => undos.push(Undo::Catcode(ch, old)),
@@ -1682,17 +1837,39 @@ impl Eqtb {
         &self.macros
     }
 
-    /// How many macros have been defined.  Definitions are never collected:
-    /// that is what a fixed-point iteration needs to stay cheap.
+    /// How many slots the macro arena has, freed ones included.  This is the
+    /// high-water mark of live definitions, and the range of ids a meaning can
+    /// name.
     #[must_use]
     pub fn macro_count(&self) -> usize {
         self.macros.len()
     }
 
     pub fn add_macro(&mut self, m: Macro) -> MacroId {
+        if let Some(id) = self.free_macros.pop() {
+            self.macros[id.0 as usize] = m;
+            self.macro_refs[id.0 as usize] = 1;
+            return id;
+        }
         let id = MacroId(u32::try_from(self.macros.len()).expect("macro arena overflow"));
         self.macros.push(m);
+        self.macro_refs.push(1);
         id
+    }
+
+    /// Give up the reference `add_macro` returned.  The caller of `set` owns
+    /// one reference of its own, and `\def` drops it right after the
+    /// assignment, as `\def` does with `def_ref` (tex.web:22824).
+    pub fn release_macro(&mut self, id: MacroId) {
+        self.release(Meaning::Macro(id));
+    }
+
+    /// How many macros are live.  Definitions are freed when the last
+    /// reference goes away, so this is the size of the live set, not of the
+    /// arena.
+    #[must_use]
+    pub fn live_macro_count(&self) -> usize {
+        self.macro_refs.iter().filter(|refs| **refs > 0).count()
     }
 
     /// # Panics

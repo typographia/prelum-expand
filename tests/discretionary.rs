@@ -222,3 +222,49 @@ fn rule_failure_the_last_kern_is_the_tail_kern_1() {
         .expect("a showthe line");
     assert_eq!(shown, "> 0.0pt.");
 }
+
+// ----------------------------------------------------------------
+// rule-success.TheLastSkipIsTheTailGlue
+// rule-failure.TheLastSkipIsTheTailGlue.1
+// rule-success.TheLastSkipOfANonGlueTailIsZero
+// rule-failure.TheLastSkipOfANonGlueTailIsZero.1
+// ----------------------------------------------------------------
+
+fn shown(it: &Interpreter) -> String {
+    it.transcript()
+        .lines()
+        .find(|l| l.starts_with("> "))
+        .unwrap_or_else(|| panic!("a showthe line in {:?}", it.transcript()))
+        .to_string()
+}
+
+#[test]
+fn rule_success_the_last_skip_is_the_tail_glue() {
+    // \lastskip is the whole glue specification of the tail node, not just its
+    // width (tex.web:8535).  latex.ltx stores it in \@tempskipa and puts it
+    // back unchanged, so the stretch and shrink have to survive the round
+    // trip.  Checked against pdfTeX.
+    let it = run(r"\setbox0=\hbox{\hskip3pt plus2pt minus1pt\showthe\lastskip}");
+    assert_eq!(shown(&it), "> 3.0pt plus 2.0pt minus 1.0pt.");
+}
+
+#[test]
+fn rule_failure_the_last_skip_is_the_tail_glue_1() {
+    // A tail that is not glue leaves the value at zero glue (tex.web:8529).
+    let it = run(r"\setbox0=\hbox{\kern2pt\showthe\lastskip}");
+    assert_eq!(shown(&it), "> 0.0pt.");
+}
+
+#[test]
+fn rule_success_the_last_skip_of_a_non_glue_tail_is_zero() {
+    // The zero is `zero_glue`, so it carries no stretch and no shrink.
+    let it = run(r"\setbox0=\hbox{\kern2pt\showthe\lastskip}");
+    assert_eq!(shown(&it), "> 0.0pt.");
+}
+
+#[test]
+fn rule_failure_the_last_skip_of_a_non_glue_tail_is_zero_1() {
+    // Glue at the tail is what makes the value non-zero.
+    let it = run(r"\setbox0=\hbox{\hskip1pt\showthe\lastskip}");
+    assert_eq!(shown(&it), "> 1.0pt.");
+}

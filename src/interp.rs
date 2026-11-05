@@ -132,6 +132,26 @@ fn void_box() -> Node {
     Node::HList(HList::default())
 }
 
+/// The kern width and glue width at the tail of a list: what `\lastkern`
+/// and `\lastskip` read (`tex.web:8543`).  A node that is neither clears
+/// both.
+fn tail_measure(tail: Option<&Node>) -> (i32, Glue) {
+    match tail {
+        Some(Node::Kern(w)) => (*w, Glue::default()),
+        Some(Node::Glue(g)) => (
+            0,
+            Glue {
+                width: g.width,
+                stretch: g.stretch,
+                shrink: g.shrink,
+                stretch_order: g.stretch_order.index() as u8,
+                shrink_order: g.shrink_order.index() as u8,
+            },
+        ),
+        _ => (0, Glue::default()),
+    }
+}
+
 /// The box crate's glue, from the eqtb's.
 fn box_glue(g: Glue) -> BoxGlue {
     BoxGlue {
@@ -668,6 +688,13 @@ impl Interpreter {
         self.ex.set_file_source(source);
     }
 
+    /// The name `\jobname` reports.  TeX takes it from the first file it
+    /// opens, or from `-jobname`, and falls back to `texput`
+    /// (tex.web:10319).
+    pub fn set_jobname(&mut self, name: &str) {
+        self.ex.set_jobname(name);
+    }
+
     /// Where `\openout` writes: the host's file system, or a test's map.
     pub fn set_file_sink(&mut self, sink: Box<dyn FileSink>) {
         self.sink = Some(sink);
@@ -903,6 +930,7 @@ impl Interpreter {
                     | Primitive::Edef
                     | Primitive::Xdef
                     | Primitive::Let
+                    | Primitive::Futurelet
                     | Primitive::Count
                     | Primitive::Dimen
                     | Primitive::Countdef
@@ -1070,6 +1098,14 @@ impl Interpreter {
             Primitive::Dimendef => self.do_dimendef(),
             Primitive::Chardef => self.do_chardef(),
             Primitive::Mathchardef => self.do_mathchardef(),
+            // `\radical<24-bit code>` starts a radical atom in math mode
+            // (tex.web:23036).  There is no math list to put it in yet, so
+            // the code is scanned and dropped, the way a math character is
+            // (see `Meaning::MathChar` above).  The primitive has to exist
+            // regardless: `\DeclareMathRadical` copies its meaning.
+            Primitive::Radical => {
+                let _ = self.ex.scan_int();
+            }
             Primitive::Toks => self.do_toks(),
             Primitive::Toksdef => self.do_toksdef(),
             Primitive::Skip => self.do_skip(),
@@ -1102,6 +1138,7 @@ impl Interpreter {
             Primitive::Edef => self.ex.define(DefKind::Edef),
             Primitive::Xdef => self.ex.define(DefKind::Xdef),
             Primitive::Let => self.ex.let_(),
+            Primitive::Futurelet => self.ex.future_let(),
             Primitive::Global => self.ex.set_global(true),
             Primitive::Long => self.ex.set_long(true),
             Primitive::Outer => self.ex.set_outer(true),
@@ -1166,6 +1203,9 @@ impl Interpreter {
                     },
                 );
             }
+            Primitive::Lastbox => self.last_box(BoxTarget::Append {
+                spec: Target::Natural,
+            }),
             Primitive::Setbox => self.do_setbox(),
             Primitive::Shipout => self.scan_box(BoxTarget::Ship {
                 spec: Target::Natural,
@@ -1210,11 +1250,15 @@ impl Interpreter {
             Primitive::Hrule => self.append_rule(false),
             Primitive::Vrule => self.append_rule(true),
             Primitive::Mark => self.do_mark(),
+            Primitive::Marks => self.do_marks(),
             Primitive::Vadjust => self.do_vadjust(),
             Primitive::Discretionary => self.do_discretionary(),
             Primitive::ExSpace => self.do_control_space(),
+            Primitive::Ignorespaces => self.do_ignorespaces(),
             Primitive::Unkern => self.do_unkern(),
+            Primitive::Unskip => self.do_unskip(),
             Primitive::Lastkern => self.cant_use_last_item("lastkern"),
+            Primitive::Lastskip => self.cant_use_last_item("lastskip"),
             Primitive::Special => self.do_special(),
             Primitive::Leaders => self.leader_ship(LeaderKind::Normal),
             Primitive::Cleaders => self.leader_ship(LeaderKind::Centered),
@@ -1278,6 +1322,11 @@ impl Interpreter {
                     name: "inputlineno",
                 });
             }
+            Primitive::Currentgrouplevel => {
+                self.diag(DiagnosticKind::CantUseInVerticalMode {
+                    name: "currentgrouplevel",
+                });
+            }
             // \immediate modifies \write and \special; there is nothing to do
             // until those exist.
             Primitive::Immediate => self.immediate = true,
@@ -1288,7 +1337,8 @@ impl Interpreter {
             Primitive::Input => self.do_input(),
             Primitive::Openin => self.do_openin(),
             Primitive::Closein => self.do_closein(),
-            Primitive::Read => self.do_read(),
+            Primitive::Read => self.do_read(false),
+            Primitive::Readline => self.do_read(true),
             Primitive::Endinput => self.ex.lexer_mut().end_input(),
             // `\end` finishes the run (tex.web:20490).  The page is shipped by
             // whatever the document said before it, as in TeX.
@@ -1320,12 +1370,14 @@ impl Interpreter {
             | Primitive::String
             | Primitive::Meaning
             | Primitive::Romannumeral
+            | Primitive::Jobname
             | Primitive::EtexVersion
             | Primitive::If
             | Primitive::Ifcat
             | Primitive::Ifx
             | Primitive::Ifdefined
             | Primitive::Ifcsname
+            | Primitive::Ifincsname
             | Primitive::Ifeof
             | Primitive::Ifnum
             | Primitive::Ifdim
@@ -1333,6 +1385,10 @@ impl Interpreter {
             | Primitive::Ifhbox
             | Primitive::Ifvbox
             | Primitive::Ifodd
+            | Primitive::Ifvmode
+            | Primitive::Ifhmode
+            | Primitive::Ifmmode
+            | Primitive::Ifinner
             | Primitive::Ifcase
             | Primitive::Or
             | Primitive::Iftrue
@@ -1386,12 +1442,10 @@ impl Interpreter {
                     // list after the discretionary, so the tail — and what
                     // `\lastkern` reads — is its last node.
                     _ => {
-                        let kern = match list.last() {
-                            Some(Node::Kern(w)) => *w,
-                            _ => 0,
-                        };
+                        let (kern, skip) = tail_measure(list.last());
                         self.push_node(Node::disc(pre, post, list));
                         self.ex.eqtb_mut().set_last_kern(kern);
+                        self.ex.eqtb_mut().set_last_skip(skip);
                         return;
                     }
                 }
@@ -1602,6 +1656,9 @@ impl Interpreter {
             saved_prevdepth: saved,
             saved_prev_graf,
         });
+        // The mode tests are expandable, so the expander has to see the
+        // change (`tex.web:9885` reads the global `mode`).
+        self.ex.set_mode(mode);
         self.ex
             .eqtb_mut()
             .set_dimen_par(DimenPar::Prevdepth, IGNORE_DEPTH, true);
@@ -1613,6 +1670,11 @@ impl Interpreter {
     /// `\prevgraf` return.
     fn pop_level(&mut self) -> Option<Level> {
         let level = self.levels.pop()?;
+        self.ex.set_mode(
+            self.levels
+                .last()
+                .map_or(Mode::Vertical, |level| level.mode),
+        );
         self.ex
             .eqtb_mut()
             .set_dimen_par(DimenPar::Prevdepth, level.saved_prevdepth, true);
@@ -1623,13 +1685,11 @@ impl Interpreter {
     }
 
     fn push_node(&mut self, node: Node) {
-        // `\lastkern` reads the tail, so it is kept here, where every node
-        // joins its list (tex.web:19235).
-        let kern = match &node {
-            Node::Kern(w) => *w,
-            _ => 0,
-        };
+        // `\lastkern` and `\lastskip` read the tail, so they are kept here,
+        // where every node joins its list (tex.web:19235).
+        let (kern, skip) = tail_measure(Some(&node));
         self.ex.eqtb_mut().set_last_kern(kern);
+        self.ex.eqtb_mut().set_last_skip(skip);
         // The outermost vertical list is the page, so what is appended to it
         // is also a contribution the page builder measures (tex.web:19460).
         if self.levels.len() == 1 {
@@ -1827,6 +1887,7 @@ impl Interpreter {
                     self.box_end(target, node);
                 }
             }
+            Meaning::Primitive(Primitive::Lastbox) => self.last_box(target),
             Meaning::Primitive(Primitive::Box) => self.insert_box(target, false),
             Meaning::Primitive(Primitive::Copy) => self.insert_box(target, true),
             // A rule after \leaders is scanned where it stands, with no mode
@@ -1945,6 +2006,49 @@ impl Interpreter {
             global,
             spec: Target::Natural,
         });
+    }
+
+    /// `\lastbox` (tex.web:20954): take the last box off the current list
+    /// and use it as the box this command found.
+    ///
+    /// TeX refuses it on an empty page -- "I usually can't take things from
+    /// the current page" -- and otherwise takes the tail only when it is an
+    /// hlist or a vlist.  Anything else leaves the box void, which matters
+    /// for `\setbox0=\lastbox`: the register becomes empty.
+    fn last_box(&mut self, target: BoxTarget) {
+        if self.mode() == Mode::Vertical && self.list().is_empty() {
+            self.diag(DiagnosticKind::LastboxFromPage);
+            self.box_end_void(target);
+            return;
+        }
+        match self.take_last_box() {
+            Some(node) => self.box_end(target, node),
+            None => self.box_end_void(target),
+        }
+    }
+
+    /// Remove the last box from the current list, with its shift cleared
+    /// (tex.web:20984).
+    fn take_last_box(&mut self) -> Option<Node> {
+        let level = self.levels.last_mut()?;
+        let mut node = match level.list.last() {
+            Some(Node::HList(_) | Node::VList(_)) => level.list.pop()?,
+            _ => return None,
+        };
+        match &mut node {
+            Node::HList(b) => b.shift = 0,
+            Node::VList(b) => b.shift = 0,
+            _ => {}
+        }
+        Some(node)
+    }
+
+    /// `box_end` with a null box: only a register is affected, and it
+    /// becomes void (tex.web:20954, `box_end(null)`).
+    fn box_end_void(&mut self, target: BoxTarget) {
+        if let BoxTarget::Register { index, global, .. } = target {
+            self.ex.eqtb_mut().set_box_register(index, None, global);
+        }
     }
 
     /// `\box` and `\copy` (tex.web:20942): insert a register's box.  `\box`
@@ -2180,6 +2284,23 @@ impl Interpreter {
         }
     }
 
+    /// `\ignorespaces` (tex.web:20384): skip the space tokens that follow,
+    /// expanding as it looks, and leave the first token that is not a space
+    /// for the main loop.
+    ///
+    /// TeX's loop is `repeat get_x_token until cur_cmd<>spacer`, and the
+    /// token it stops on is then executed without being put back.  Reading
+    /// with `next_expanded_spanned` and pushing the token back is the same
+    /// thing here: the main loop reads it again and executes it.
+    fn do_ignorespaces(&mut self) {
+        while let Some((token, span)) = self.ex.next_expanded_spanned() {
+            if !matches!(token, Token::Char(b' ', Catcode::Space)) {
+                self.ex.push_back((token, span));
+                return;
+            }
+        }
+    }
+
     /// `\discretionary{pre}{post}{no}` (tex.web:21388): a place a line may
     /// break, with what goes before the break, what goes after it, and what
     /// stands in its place when no break is taken.
@@ -2218,12 +2339,25 @@ impl Interpreter {
             return;
         }
         level.list.pop();
-        // `\lastkern` describes whatever the tail is now.
-        let width = match level.list.last() {
-            Some(Node::Kern(w)) => *w,
-            _ => 0,
+        // `\lastkern` and `\lastskip` describe whatever the tail is now.
+        let (kern, skip) = tail_measure(level.list.last());
+        self.ex.eqtb_mut().set_last_kern(kern);
+        self.ex.eqtb_mut().set_last_skip(skip);
+    }
+
+    /// `\unskip` (tex.web:21256, `remove_item(glue_node)`): the tail of the
+    /// list goes if it is glue, and nothing happens otherwise.
+    fn do_unskip(&mut self) {
+        let Some(level) = self.levels.last_mut() else {
+            return;
         };
-        self.ex.eqtb_mut().set_last_kern(width);
+        if !matches!(level.list.last(), Some(Node::Glue(_))) {
+            return;
+        }
+        level.list.pop();
+        let (kern, skip) = tail_measure(level.list.last());
+        self.ex.eqtb_mut().set_last_kern(kern);
+        self.ex.eqtb_mut().set_last_skip(skip);
     }
 
     /// `\special{...}` (tex.web:13500): a whatsit for whatever reads the
@@ -2249,6 +2383,20 @@ impl Interpreter {
         // paragraph line's marks are moved to the vertical list when the line
         // is packed (tex.web:12956).
         self.push_node(Node::mark(text));
+    }
+
+    /// `\marks<n>{...}` (etex.ch): the same text as `\mark`, in mark class
+    /// `n`.  LaTeX's mark classes (`2e-left` and the like) are built on it.
+    fn do_marks(&mut self) {
+        let class = self.ex.scan_int();
+        let class = u8::try_from(class).unwrap_or(0);
+        let text = self
+            .ex
+            .scan_tokens(true)
+            .into_iter()
+            .map(|(token, _)| token)
+            .collect();
+        self.push_node(Node::mark_class(class, text));
     }
 
     /// `append_glue` for the infinite shorthands (tex.web:20596): the
@@ -3376,7 +3524,11 @@ impl Interpreter {
     /// stream becomes the body of a macro with no parameters.  The line is
     /// stored unexpanded, so a macro on it is not called until the
     /// definition is used.
-    fn do_read(&mut self) {
+    ///
+    /// `\readline` is the same command with `chr_code=1`
+    /// (pdftex.web:31850): the line is taken literally, character by
+    /// character, which is how expl3 reads a data file.
+    fn do_read(&mut self, raw: bool) {
         // \read takes any integer (tex.web:22937): a number that is not a
         // stream reads the terminal, which this engine does not have, and TeX
         // makes that fatal in the nonstop modes.  latex.ltx relies on it: the
@@ -3395,7 +3547,7 @@ impl Interpreter {
         if !self.ex.scan_keyword(b"to") {
             self.diag(DiagnosticKind::MissingTo);
         }
-        let Some((token, _)) = self.ex.next_nonspace() else {
+        let Some((token, _)) = self.ex.next_r_token() else {
             self.diag(DiagnosticKind::MissingToken);
             return;
         };
@@ -3403,7 +3555,11 @@ impl Interpreter {
             self.diag(DiagnosticKind::NotACommand);
             return;
         };
-        let body = self.ex.read_line(at);
+        let body = if raw {
+            self.ex.read_line_raw(at)
+        } else {
+            self.ex.read_line(at)
+        };
         self.ex.define_read(cs, body);
     }
     /// `\errmessage{text}` (tex.web:1315): the text is expanded, printed
@@ -3465,8 +3621,11 @@ impl Interpreter {
     ///
     /// Streams 0 to 15 are files; a number below zero, and 16 and up, are the
     /// log and the terminal, which this engine has as one transcript
-    /// (tex.web:24856).  A file that is not open is the terminal, with a
-    /// diagnostic, as TeX's "No file ..." is.
+    /// (tex.web:24856).  A file that is not open is the terminal too, and TeX
+    /// says nothing about it: `write_out` (tex.web:24852) only checks
+    /// `write_open` and falls through to the terminal.  LaTeX depends on
+    /// that -- its `\immediate\write` to a stream it never opened is meant to
+    /// be a message, not an error.
     fn write_to(&mut self, number: i32, text: &str) {
         if let Some(at) = stream_index(number) {
             if let Some(stream) = &mut self.streams[at] {
@@ -3474,7 +3633,6 @@ impl Interpreter {
                 stream.text.push('\n');
                 return;
             }
-            self.diag(DiagnosticKind::StreamNotOpen { number });
         }
         self.write_out(text);
     }

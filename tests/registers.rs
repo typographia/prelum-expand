@@ -169,9 +169,21 @@ fn rule_failure_dimen_is_clamped_when_too_large_1() {
 #[test]
 fn rule_success_bad_register_code_becomes_zero() {
     // "I changed this one to zero": the assignment lands on \count0.
-    let it = run("\\count300=5");
+    // 32767 is the largest register e-TeX accepts (pdftex.web:39416).
+    let it = run("\\count40000=5");
     assert_eq!(count(&it, 0), 5);
     assert_eq!(it.diagnostics().len(), 1);
+}
+
+#[test]
+fn the_e_tex_register_range_is_accepted() {
+    // 256 is past classic TeX's 255 but inside e-TeX's 32767, and LaTeX's
+    // allocation scheme starts there (`\count256`).
+    for number in [256u16, 300, 32767] {
+        let it = run(&format!("\\count{number}=5"));
+        assert_eq!(count(&it, number), 5, "\\count{number}");
+        assert!(it.diagnostics().is_empty(), "\\count{number}");
+    }
 }
 
 #[test]

@@ -311,8 +311,19 @@ pub fn meaning(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
             }
         }
         Meaning::Font(f) => {
-            let name = String::from_utf8_lossy(&eqtb.font(f).name).into_owned();
-            format!("select font {name}")
+            let font = eqtb.font(f);
+            let name = String::from_utf8_lossy(&font.name).into_owned();
+            // `print_cmd_chr` (tex.web:23423) appends the size when the font
+            // is used at one other than its design size.  expl3's intarray is
+            // a font used at a few scaled points, and it recognises its own
+            // tables by looking for this suffix, so the distinction is load
+            // bearing rather than cosmetic.
+            match font.metrics.as_ref() {
+                Some(metrics) if font.size != metrics.design_size() => {
+                    format!("select font {name} at {}pt", print_scaled(font.size))
+                }
+                _ => format!("select font {name}"),
+            }
         }
     }
 }

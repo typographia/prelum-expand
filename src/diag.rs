@@ -36,6 +36,9 @@ pub enum DiagnosticKind {
     MissingTo,
     /// `\vsplit` on a box that is not a `\vbox` (tex.web:19073).
     VsplitNeedsVbox,
+    /// `\lastbox` on an empty page (tex.web:20970): TeX's "Sorry...I
+    /// usually can't take things from the current page".
+    LastboxFromPage,
     /// `\leaders` not followed by the skip that says how much room it
     /// fills (tex.web:20925).
     LeadersNeedGlue,
@@ -154,9 +157,6 @@ pub enum DiagnosticKind {
     BadStream(i32),
     /// `\openout` on a stream that is already a file.
     StreamAlreadyOpen { number: i32 },
-    /// `\write` or `\closeout` on a stream that is not open: TeX writes
-    /// to the terminal and says "No file ...".
-    StreamNotOpen { number: i32 },
     /// The host could not write a file a stream closed.
     WriteFailed { name: String },
     /// "Missing character: There is no character in the current font": a
@@ -217,6 +217,12 @@ impl std::fmt::Display for DiagnosticKind {
             Self::MissingToken => write!(f, "Missing token inserted"),
             Self::MissingTo => write!(f, "Missing `to' inserted"),
             Self::VsplitNeedsVbox => write!(f, "\\vsplit needs a \\vbox"),
+            Self::LastboxFromPage => {
+                write!(
+                    f,
+                    "Sorry, I usually can't take things from the current page"
+                )
+            }
             Self::LeadersNeedGlue => write!(f, "Leaders not followed by proper glue"),
             Self::NotACharacter(t) => write!(f, "Missing character inserted, found {t:?}"),
             Self::ExpansionLimit => write!(f, "Expansion limit exceeded"),
@@ -299,7 +305,6 @@ impl std::fmt::Display for DiagnosticKind {
             Self::StreamAlreadyOpen { number } => {
                 write!(f, "Stream {number} is already open")
             }
-            Self::StreamNotOpen { number } => write!(f, "No stream {number} is open"),
             Self::WriteFailed { name } => write!(f, "I can't write `{name}'"),
             Self::MissingCharacter(n) => write!(
                 f,

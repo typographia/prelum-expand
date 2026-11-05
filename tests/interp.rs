@@ -851,12 +851,15 @@ fn trip_dumps_at_line_92() {
     }
 
     // Every diagnostic before the wall is one trip.tex asks for: two
-    // out-of-range codes on line 26, the zero a bare \countdef inserts on
-    // line 29, and on lines 72-75 the three that the pattern scanner is meant
-    // to produce.  Line 74's \the\skip8 expands to 0.01015pt, whose "1"s
-    // are letters because line 72 gave them an \lccode; line 75's \? is a
-    // character command, which \patterns refuses, and 0B2B0 is the same
-    // pattern as bb1 because \lccode`B is b.
+    // out-of-range codes on line 26, and on lines 72-75 the three that the
+    // pattern scanner is meant to produce.  Line 74's \the\skip8 expands to
+    // 0.01015pt, whose "1"s are letters because line 72 gave them an
+    // \lccode; line 75's \? is a character command, which \patterns refuses,
+    // and 0B2B0 is the same pattern as bb1 because \lccode`B is b.
+    //
+    // Line 29's `\countdef\counta=256` is *not* a diagnostic here: trip was
+    // written for classic TeX's 256 registers, and e-TeX accepts 32767
+    // (pdftex.web:39416).  The register exists and the definition succeeds.
     let kinds: Vec<String> = it
         .diagnostics()
         .iter()
@@ -871,7 +874,6 @@ fn trip_dumps_at_line_92() {
             // legal magnification (tex.web:23358).
             "Illegal magnification has been changed to 1000",
             "Missing number, treated as zero",
-            "Bad register code (256)",
             // Line 32 writes `5fil\ifdim...\fi lll`, which is four l's: TeX
             // clamps the unit to filll and says so (tex.web:8930).
             "Illegal unit of measure (replaced by filll)",
@@ -1117,4 +1119,74 @@ fn nested_conditionals_in_an_operand_scan_stay_balanced() {
     ));
     assert_eq!(it.transcript(), "Tnn Fvn FNn Fxn Tnn DONE");
     assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+}
+
+// ----------------------------------------------------------------
+// rule-success.IgnorespacesSkipsSpaceTokens
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_ignorespaces_skips_space_tokens() {
+    // `repeat get_x_token until cur_cmd<>spacer` (tex.web:20384): the spaces
+    // after the command are consumed, and a macro that expands to one is
+    // expanded as the look goes.
+    let it = run(r"a\ignorespaces   b");
+    assert_eq!(text(&it).trim_end(), "ab");
+    let it = run(r"\def\s{ }\ignorespaces\s x");
+    assert_eq!(text(&it).trim_end(), "x");
+}
+
+// ----------------------------------------------------------------
+// rule-success.JobnameIsTheNameOfTheRun
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_jobname_is_the_name_of_the_run() {
+    let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.set_jobname("trip");
+    it.push_source(Box::new(BytesSource::new(
+        "test",
+        b"\\message{[\\jobname]}".to_vec(),
+    )));
+    it.run();
+    assert_eq!(it.transcript(), "[trip]");
+    // TeX's fallback when the host never named the run (tex.web:10319).
+    let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.push_source(Box::new(BytesSource::new(
+        "test",
+        b"\\message{[\\jobname]}".to_vec(),
+    )));
+    it.run();
+    assert_eq!(it.transcript(), "[texput]");
+}
+
+// ----------------------------------------------------------------
+// rule-success.UnskipRemovesTheTailGlue
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_unskip_removes_the_tail_glue() {
+    // `\hskip3pt` leaves one node, `\unskip` takes it away again, and
+    // `\lastskip` reads the new tail, which is not glue (tex.web:21250).
+    let it = run(r"\setbox0=\hbox{\hskip3pt\unskip\message{[\the\lastskip]}}");
+    let box0 = it.expander().eqtb().box_register(0).expect("box 0");
+    let Node::HList(h) = box0 else {
+        panic!("box 0 should be an hbox, got {box0:?}");
+    };
+    assert!(h.list.is_empty(), "the glue should be gone: {:?}", h.list);
+    assert_eq!(it.transcript(), "[0.0pt]");
+
+    let it = run(r"\setbox0=\hbox{\hskip3pt}");
+    let box0 = it.expander().eqtb().box_register(0).expect("box 0");
+    let Node::HList(h) = box0 else {
+        panic!("box 0 should be an hbox, got {box0:?}");
+    };
+    assert_eq!(h.list.len(), 1, "the glue is there before \\unskip");
+}
+
+#[test]
+fn a_group_restores_the_outer_definition() {
+    let it = run(r"\def\a{one}{\def\a{two}\message{\a}}\message{\a}");
+    assert_eq!(it.transcript(), "two one");
+    assert_eq!(it.expander().eqtb().live_macro_count(), 1);
 }

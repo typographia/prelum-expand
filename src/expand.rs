@@ -14,7 +14,7 @@ use crate::eqtb::{
     Code, DimenPar, Eqtb, Glue, GluePar, IntPar, Macro, MacroId, Meaning, Primitive, ToksPar, Undo,
     MATH_FAMILIES, REGISTERS,
 };
-use crate::interp::FileSource;
+use crate::interp::{FileSource, Mode};
 use crate::print::{print_glue, print_int, print_mu_glue, print_roman_int};
 use prelum_box::{print_scaled, Node};
 use prelum_input::{Catcode, CatcodeTable, Cs, Lexer, Source, SourceSpan, Spanned, Token};
@@ -157,6 +157,21 @@ pub struct Expander {
     reads: [Option<ReadStream>; 16],
     /// Where `\input`, `\openin` and `\pdffilesize` read their files.
     file_source: Option<Box<dyn FileSource>>,
+    /// The mode the current list is being built in (`tex.web:20320`).
+    ///
+    /// The interpreter owns the list stack, but the four mode tests
+    /// (`\ifvmode`, `\ifhmode`, `\ifmmode`, `\ifinner`) are expandable, so
+    /// the expander has to be able to answer them.  The interpreter copies
+    /// the mode here whenever it pushes or pops a list, and the value starts
+    /// at vertical mode, which is where a run begins.
+    mode: Mode,
+    /// `\csname` is being read, which is what `\ifincsname` reports
+    /// (pdftex.web:9109).
+    in_csname: bool,
+    /// `\jobname` (tex.web:9273): the name of the run, as the host set it.
+    /// TeX falls back to `texput` when it was never given one
+    /// (tex.web:10319).
+    jobname: Vec<u8>,
 }
 
 /// One open read stream: the file's lines and how many have been read.
@@ -260,6 +275,9 @@ impl Expander {
             unless_at: None,
             reads: std::array::from_fn(|_| None),
             file_source: None,
+            mode: Mode::Vertical,
+            in_csname: false,
+            jobname: b"texput".to_vec(),
         }
     }
 
@@ -317,6 +335,23 @@ impl Expander {
 
     pub fn eqtb_mut(&mut self) -> &mut Eqtb {
         &mut self.eqtb
+    }
+
+    /// The mode the four mode tests answer about.
+    #[must_use]
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// Record the mode the interpreter is building its current list in.
+    /// Every `push_nest` and `pop_nest` comes through here.
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+    }
+
+    /// Record the name `\jobname` reports.
+    pub fn set_jobname(&mut self, name: &str) {
+        self.jobname = name.as_bytes().to_vec();
     }
 
     #[must_use]
@@ -405,10 +440,15 @@ impl Expander {
             Meaning::Primitive(Primitive::Noexpand) => {
                 if let Some((token, span)) = self.next_spanned() {
                     self.push_back((token, span));
-                    // Only a control sequence is marked (tex.web:7716):
-                    // a character has nothing to suppress, so
-                    // `\ifx\noexpand a a` is true.
-                    if matches!(token, Token::Cs(_)) {
+                    // Only something that can expand is marked
+                    // (tex.web:7716).  An active character is marked as
+                    // well, because TeX stores it as a control sequence
+                    // (`cur_tok>=cs_token_flag`, tex.web:7302), and
+                    // `\ifcat\noexpand~a` has to see category 13 rather
+                    // than whatever `~` expands to.  A plain character
+                    // has nothing to suppress, so `\ifx\noexpand a a`
+                    // is true.
+                    if matches!(token, Token::Cs(_) | Token::Char(_, Catcode::Active)) {
                         self.push_back((Token::DontExpand, span));
                     }
                 }
@@ -454,6 +494,17 @@ impl Expander {
             Meaning::Primitive(Primitive::String) => self.string(),
             Meaning::Primitive(Primitive::Meaning) => self.meaning(),
             Meaning::Primitive(Primitive::Romannumeral) => self.romannumeral(),
+            // `\jobname` is a `convert` too (tex.web:9273): the name as
+            // characters, spaces as spaces and everything else as "other".
+            Meaning::Primitive(Primitive::Jobname) => {
+                let span = self.lexer.span();
+                let tokens: Vec<Spanned> = self
+                    .jobname
+                    .iter()
+                    .map(|&b| string_token(b, span))
+                    .collect();
+                self.push_back_all(tokens);
+            }
             Meaning::Primitive(Primitive::EtexVersion) => self.etex_version(),
             // Conditionals are expandable: `expand` has a case for
             // `if_test` and for `fi_or_else` (tex.web:7690), which is
@@ -465,6 +516,7 @@ impl Expander {
                 | Primitive::Ifx
                 | Primitive::Ifdefined
                 | Primitive::Ifcsname
+                | Primitive::Ifincsname
                 | Primitive::Ifeof
                 | Primitive::Ifnum
                 | Primitive::Ifdim
@@ -472,6 +524,10 @@ impl Expander {
                 | Primitive::Ifhbox
                 | Primitive::Ifvbox
                 | Primitive::Ifodd
+                | Primitive::Ifvmode
+                | Primitive::Ifhmode
+                | Primitive::Ifmmode
+                | Primitive::Ifinner
                 | Primitive::Ifcase
                 | Primitive::Iftrue
                 | Primitive::Iffalse
@@ -507,6 +563,7 @@ impl Expander {
                 | Primitive::String
                 | Primitive::Meaning
                 | Primitive::Romannumeral
+                | Primitive::Jobname
                 | Primitive::EtexVersion
                 | Primitive::Pdftexrevision
                 | Primitive::Pdfstrcmp
@@ -516,6 +573,7 @@ impl Expander {
                 | Primitive::Ifx
                 | Primitive::Ifdefined
                 | Primitive::Ifcsname
+                | Primitive::Ifincsname
                 | Primitive::Ifeof
                 | Primitive::Ifnum
                 | Primitive::Ifdim
@@ -523,6 +581,10 @@ impl Expander {
                 | Primitive::Ifhbox
                 | Primitive::Ifvbox
                 | Primitive::Ifodd
+                | Primitive::Ifvmode
+                | Primitive::Ifhmode
+                | Primitive::Ifmmode
+                | Primitive::Ifinner
                 | Primitive::Ifcase
                 | Primitive::Iftrue
                 | Primitive::Iffalse
@@ -585,7 +647,7 @@ impl Expander {
 
     /// The next token, which must be a control sequence (`get_r_token`).
     pub fn scan_cs(&mut self) -> Option<Cs> {
-        let (token, span) = self.next_nonspace()?;
+        let (token, span) = self.next_r_token()?;
         match token {
             Token::Cs(cs) => Some(cs),
             _ => {
@@ -732,6 +794,10 @@ impl Expander {
     /// (tex.web:9245).  `\csname` interns the name and defines it as
     /// `\relax` when it was undefined; `\ifcsname` only asks.
     fn scan_csname(&mut self) -> Vec<u8> {
+        // The name is read with the flag on, so `\ifincsname` is true for
+        // every token of it, and the enclosing state comes back after the
+        // `\endcsname` (pdftex.web:9109).
+        let outer = std::mem::replace(&mut self.in_csname, true);
         let mut name = Vec::new();
         loop {
             let Some((token, span)) = self.next_expanded_spanned() else {
@@ -768,6 +834,7 @@ impl Expander {
                 }),
             }
         }
+        self.in_csname = outer;
         name
     }
 
@@ -827,6 +894,47 @@ impl Expander {
             .collect()
     }
 
+    /// `\readline<n>` (pdftex.web:38609): the next line, with every character
+    /// taken as it stands.
+    ///
+    /// The line is not tokenized.  A space stays a space, every other
+    /// character -- including the endline character TeX appends to the line
+    /// -- becomes catcode 12, and no comment, brace group or macro has any
+    /// meaning.  expl3 reads its data files this way, which is why the
+    /// endline character is part of the result: `\read` would hide it as
+    /// catcode 5, and the reader needs a character to stop at.
+    ///
+    /// At the end of the file the stream closes and the result is the
+    /// endline character alone, which is TeX's empty line at end of file.
+    pub fn read_line_raw(&mut self, n: usize) -> Vec<Spanned> {
+        let Some(Some(stream)) = self.reads.get_mut(n) else {
+            return Vec::new();
+        };
+        let line = if stream.at < stream.lines.len() {
+            let line = stream.lines[stream.at].clone();
+            stream.at += 1;
+            line
+        } else {
+            self.reads[n] = None;
+            Vec::new()
+        };
+        let span = SourceSpan::SYNTHETIC;
+        // `end_line_char_inactive` (pdftex.web:11614) removes the character
+        // from the line when there is none to add.
+        let end = self.lexer.endlinechar();
+        line.into_iter()
+            .chain(end)
+            .map(|b| {
+                let token = if b == b' ' {
+                    Token::Char(b' ', Catcode::Space)
+                } else {
+                    Token::Char(b, Catcode::Other)
+                };
+                (token, span)
+            })
+            .collect()
+    }
+
     /// `\read` makes its control sequence a macro with the line as its body
     /// and no parameters (`tex.web:9448`).
     pub fn define_read(&mut self, cs: Cs, body: Vec<Spanned>) {
@@ -838,6 +946,7 @@ impl Expander {
             protected: false,
         });
         self.eqtb.set(cs, Meaning::Macro(id), false);
+        self.eqtb.release_macro(id);
     }
 
     fn csname(&mut self) {
@@ -935,6 +1044,25 @@ impl Expander {
                 continue;
             }
             return Some(token);
+        }
+    }
+
+    /// `get_r_token` (tex.web:8168): the next token that is not a space
+    /// *token*.
+    ///
+    /// It stops at a control sequence even when that control sequence means
+    /// a space.  `\let\a= ` makes `\a` a spacer as far as `cur_cmd` is
+    /// concerned, but `cur_cs` is still its own, and the loop is
+    /// `repeat get_token until cur_cs<>0`.  `\futurelet\@let@token\@ifnch`
+    /// depends on it: once `\@let@token` has been set to a space by an
+    /// earlier look-ahead, the name is still read as a control sequence.
+    pub fn next_r_token(&mut self) -> Option<Spanned> {
+        loop {
+            let (token, span) = self.next_spanned()?;
+            if matches!(token, Token::Char(b' ', Catcode::Space)) {
+                continue;
+            }
+            return Some((token, span));
         }
     }
 
@@ -2064,8 +2192,12 @@ impl Expander {
         false
     }
 
-    /// `scan_eight_bit_int` (`tex.web:8618`): a register number.  Out of
-    /// range is reported and becomes zero, as in TeX.
+    /// `scan_register_num` (pdftex.web:39416): a register number.  Out of
+    /// range is reported and becomes zero, as `scan_eight_bit_int` does
+    /// (tex.web:8618).
+    ///
+    /// The range is `max_reg_num`: 255 in compatibility mode and 32767 in
+    /// extended mode, which is the one this engine implements.
     pub fn scan_register(&mut self) -> u16 {
         let n = self.scan_int();
         if !(0..REGISTERS as i32).contains(&n) {
@@ -2220,6 +2352,7 @@ impl Expander {
                         | Primitive::Ifx
                         | Primitive::Ifdefined
                         | Primitive::Ifcsname
+                        | Primitive::Ifincsname
                         | Primitive::Ifeof
                         | Primitive::Ifnum
                         | Primitive::Ifdim
@@ -2227,6 +2360,10 @@ impl Expander {
                         | Primitive::Ifhbox
                         | Primitive::Ifvbox
                         | Primitive::Ifodd
+                        | Primitive::Ifvmode
+                        | Primitive::Ifhmode
+                        | Primitive::Ifmmode
+                        | Primitive::Ifinner
                         | Primitive::Iftrue
                         | Primitive::Iffalse
                 )
@@ -2330,6 +2467,30 @@ impl Expander {
                 let v = self.scan_int();
                 self.condition(at, v & 1 == 1);
             }
+            // `\ifincsname` (pdftex.web:38723): true while the tokens of a
+            // `\csname` name are being read.
+            Primitive::Ifincsname => {
+                let at = self.push_cond();
+                self.condition(at, self.in_csname);
+            }
+            // The four mode tests (`tex.web:9885`): `\ifvmode` and `\ifhmode`
+            // ask what kind of list is open, and `\ifinner` asks whether it
+            // is the inside of a box.  TeX compares `abs(mode)`, which is
+            // why the inner modes answer their outer test too.  There is no
+            // math mode yet, so `\ifmmode` is always false.
+            Primitive::Ifvmode | Primitive::Ifhmode | Primitive::Ifmmode | Primitive::Ifinner => {
+                let at = self.push_cond();
+                let mode = self.mode;
+                let taken = match p {
+                    Primitive::Ifvmode => {
+                        matches!(mode, Mode::Vertical | Mode::InternalVertical)
+                    }
+                    Primitive::Ifhmode => mode.is_horizontal(),
+                    Primitive::Ifmmode => false,
+                    _ => matches!(mode, Mode::InternalVertical | Mode::RestrictedHorizontal),
+                };
+                self.condition(at, taken);
+            }
             Primitive::Ifcase => self.do_ifcase(),
             Primitive::Or => self.do_or(token, span),
             // \iftrue and \iffalse scan nothing, so they go through the
@@ -2389,8 +2550,22 @@ impl Expander {
     /// is true and `\ifx\noexpand\a\a` is false.
     fn ifx_operand(&mut self) -> Option<(Token, bool)> {
         let (token, _, frozen) = self.next_raw()?;
-        let frozen = frozen && matches!(&token, Token::Cs(cs) if self.would_expand(*cs));
+        let frozen = frozen && self.would_expand_token(token);
         Some((token, frozen))
+    }
+
+    /// Whether `expand` would have acted on this token.  An active character
+    /// is a control sequence in disguise, so a `\noexpand` marker freezes it
+    /// the same way (tex.web:7302, 9821).
+    fn would_expand_token(&mut self, token: Token) -> bool {
+        match token {
+            Token::Cs(cs) => self.would_expand(cs),
+            Token::Char(c, Catcode::Active) => {
+                let cs = self.lexer.interner_mut().intern_single(c);
+                self.would_expand(cs)
+            }
+            _ => false,
+        }
     }
 
     /// Two operands of `\ifx` are equal when they are the same token, and
@@ -2696,6 +2871,7 @@ impl Expander {
                     | Primitive::Ifx
                     | Primitive::Ifdefined
                     | Primitive::Ifcsname
+                    | Primitive::Ifincsname
                     | Primitive::Ifeof
                     | Primitive::Ifnum
                     | Primitive::Ifdim
@@ -2703,6 +2879,10 @@ impl Expander {
                     | Primitive::Ifhbox
                     | Primitive::Ifvbox
                     | Primitive::Ifodd
+                    | Primitive::Ifvmode
+                    | Primitive::Ifhmode
+                    | Primitive::Ifmmode
+                    | Primitive::Ifinner
                     | Primitive::Ifcase
                     | Primitive::Iftrue
                     | Primitive::Iffalse
@@ -2792,6 +2972,7 @@ impl Expander {
                     | Primitive::Dp
                     | Primitive::Inputlineno
                     | Primitive::Lastkern
+                    | Primitive::Lastskip
                     | Primitive::Pagegoal
                     | Primitive::Pagetotal
                     | Primitive::Pagestretch
@@ -3046,6 +3227,11 @@ impl Expander {
             // `last_item` (`tex.web:8431`): `\inputlineno` is the line the
             // innermost file has read, so it is 1 on the first line.
             Primitive::Inputlineno => Value::Int(self.lexer.line() as i32),
+            // `\currentgrouplevel` (etex.ch): the number of groups open.
+            // `\socket_new:nn` refuses to declare a socket anywhere else
+            // than at the top level, so a stray open group here would stop
+            // a format load.
+            Primitive::Currentgrouplevel => Value::Int(self.eqtb.depth() as i32),
             // `\lastkern` is a `last_item` with dimen_val: the width of the
             // kern node at the tail, or zero when the tail is something else
             // (tex.web:8543).
@@ -3056,6 +3242,12 @@ impl Expander {
                 } else {
                     Value::Dimen(v)
                 }
+            }
+            // `\lastskip` is the same kind of `last_item`, for glue: it is a
+            // whole specification, not a width (tex.web:8543).
+            Primitive::Lastskip => {
+                let g = self.eqtb.last_skip();
+                self.glue_value(g, false, level)
             }
             // `@<Fetch a font integer@>` (`tex.web:8575`).
             Primitive::Hyphenchar => {
@@ -3487,6 +3679,9 @@ impl Expander {
             protected,
         });
         self.eqtb.set(cs, Meaning::Macro(id), global);
+        // `set` took its own reference; the one `add_macro` handed out is
+        // dropped now, as `\def` does with `def_ref` (tex.web:22824).
+        self.eqtb.release_macro(id);
     }
 
     /// Scan a macro body.  `expand` is true for `\xdef`, whose body is
@@ -3575,7 +3770,7 @@ impl Expander {
     /// `\let` (`tex.web:12435`).
     pub fn let_(&mut self) {
         let global = std::mem::take(&mut self.global);
-        let Some((name, span)) = self.next_nonspace() else {
+        let Some((name, span)) = self.next_r_token() else {
             self.diag(DiagnosticKind::NotACommand);
             return;
         };
@@ -3602,7 +3797,47 @@ impl Expander {
             self.diag(DiagnosticKind::MissingToken);
             return;
         };
-        let meaning = match token {
+        let meaning = self.meaning_of(token, span);
+        self.eqtb.set(target, meaning, global);
+    }
+
+    /// `\futurelet` (`tex.web:22842`): `\futurelet\cs a b` gives `\cs`
+    /// the meaning `b` has now, then puts `a` and `b` back, in that order.
+    ///
+    /// Two tokens are read because the one that is looked at is the one
+    /// *after* the next: `\futurelet\@let@token\@ifnch` defines
+    /// `\@let@token` from whatever follows `\@ifnch` and leaves both for
+    /// the scanner.  Neither read expands.
+    pub fn future_let(&mut self) {
+        let global = std::mem::take(&mut self.global);
+        let Some((name, span)) = self.next_r_token() else {
+            self.diag(DiagnosticKind::NotACommand);
+            return;
+        };
+        let Some(target) = self.control_sequence_of(name) else {
+            self.diag_at(DiagnosticKind::NotACommand, span);
+            return;
+        };
+        let Some(first) = self.next_spanned() else {
+            self.diag(DiagnosticKind::MissingToken);
+            return;
+        };
+        let Some((second, span)) = self.next_spanned() else {
+            self.push_back(first);
+            self.diag(DiagnosticKind::MissingToken);
+            return;
+        };
+        let meaning = self.meaning_of(second, span);
+        // The stack is read last-in first-out, so the later token goes back
+        // first.
+        self.push_back((second, span));
+        self.push_back(first);
+        self.eqtb.set(target, meaning, global);
+    }
+
+    /// The meaning a token has now, as `\let` and `\futurelet` copy it.
+    fn meaning_of(&mut self, token: Token, span: SourceSpan) -> Meaning {
+        match token {
             Token::Cs(cs) => self.eqtb.get(cs),
             // An active character is a control sequence in disguise: `get_next`
             // turns it into the one that names it before `\let` sees it
@@ -3624,8 +3859,7 @@ impl Expander {
             // Unreachable: the read that produced this token consumed the
             // marker, so `\let` never has one to copy.
             Token::DontExpand => Meaning::Undefined,
-        };
-        self.eqtb.set(target, meaning, global);
+        }
     }
 
     /// The control sequence a `\def` or `\let` names.

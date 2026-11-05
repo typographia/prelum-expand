@@ -256,12 +256,27 @@ fn rule_success_an_unbox_scans_an_eight_bit_number() {
 
 #[test]
 fn rule_success_an_out_of_range_box_number_becomes_zero() {
-    // scan_eight_bit_int rejects 256 and carries on with box 0.
-    let Some(it) = run_with_cmr10(r"\font\a=cmr10 \a \setbox0=\hbox{A}\setbox1=\hbox{\unhbox256}")
+    // scan_register_num rejects 40000 -- past e-TeX's 32767
+    // (pdftex.web:39416) -- and carries on with box 0.
+    let Some(it) =
+        run_with_cmr10(r"\font\a=cmr10 \a \setbox0=\hbox{A}\setbox1=\hbox{\unhbox40000}")
     else {
         return;
     };
-    assert_eq!(diagnostics(&it), ["Bad register code (256)"]);
+    assert_eq!(diagnostics(&it), ["Bad register code (40000)"]);
     assert!(it.expander().eqtb().box_register(0).is_none());
     assert_eq!(glyphs_of(&it, 1), [u32::from(b'A')]);
+}
+
+#[test]
+fn box_256_is_a_box() {
+    // The e-TeX range: 256 is a real box, so `\unhbox256` empties it.
+    let Some(it) =
+        run_with_cmr10(r"\font\a=cmr10 \a \setbox256=\hbox{A}\setbox0=\hbox{\unhbox256}")
+    else {
+        return;
+    };
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    assert!(it.expander().eqtb().box_register(256).is_none());
+    assert_eq!(glyphs_of(&it, 0), [u32::from(b'A')]);
 }

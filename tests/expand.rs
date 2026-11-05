@@ -432,6 +432,50 @@ fn rule_failure_definition_is_local_to_its_group_1() {
 }
 
 // ----------------------------------------------------------------
+// rule-success.ARedefinitionAtTheSameLevelReplacesTheMeaning
+// rule-failure.ARedefinitionAtTheSameLevelReplacesTheMeaning.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_redefinition_at_the_same_level_replaces_the_meaning() {
+    // `eq_define` saves only when the level differs (tex.web:5994), so the
+    // second `\def` destroys the first body instead of leaving it on the save
+    // stack.  Without this a format load keeps every definition it ever made.
+    let r = run("\\def\\a{one}\\def\\a{two}");
+    assert_eq!(r.ex.eqtb().live_macro_count(), 1);
+}
+
+#[test]
+fn rule_failure_a_redefinition_at_the_same_level_replaces_the_meaning_1() {
+    // In a group the levels differ, so the outer body survives on the save
+    // stack and comes back at `\endgroup`.
+    let r = run("\\def\\a{one}\\begingroup\\def\\a{two}\\endgroup\\a");
+    assert_eq!(r.out.concat(), "one");
+    assert_eq!(r.ex.eqtb().live_macro_count(), 1);
+}
+
+// ----------------------------------------------------------------
+// rule-success.ALetSharesTheMacroBody
+// rule-failure.ALetSharesTheMacroBody.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_let_shares_the_macro_body() {
+    // `\let\b\a` makes both names hold one body (tex.web:6017 adds a
+    // reference), so redefining \a must not free what \b still uses.
+    let r = run("\\def\\a{one}\\let\\b\\a\\def\\a{two}\\b");
+    assert_eq!(r.out.concat(), "one");
+    assert_eq!(r.ex.eqtb().live_macro_count(), 2);
+}
+
+#[test]
+fn rule_failure_a_let_shares_the_macro_body_1() {
+    // A `\let` of something that is not a macro adds no reference.
+    let r = run("\\let\\b\\relax");
+    assert_eq!(r.ex.eqtb().live_macro_count(), 0);
+}
+
+// ----------------------------------------------------------------
 // rule-success.GlobalDefinitionSurvivesTheGroup
 // rule-success.GlobalDefinitionSurvivesTheGroup.2
 // rule-success.GlobalDefinitionSurvivesTheGroup.3

@@ -372,13 +372,9 @@ fn rule_success_a_closed_stream_is_a_file_no_more() {
         run_to_files(r"\openout0=aux \immediate\write0{one}\closeout0 \immediate\write0{two}");
     assert_eq!(files["aux.tex"], "one\n");
     assert_eq!(it.transcript(), "two\n", "a closed stream is the terminal");
-    assert!(
-        it.diagnostics()
-            .iter()
-            .any(|d| d.kind == DiagnosticKind::StreamNotOpen { number: 0 }),
-        "{:?}",
-        it.diagnostics()
-    );
+    // TeX does not report it: write_out only checks write_open and prints on
+    // the terminal when it is false (tex.web:24852).
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
     // Closing it again is not an error: TeX closes only a stream that is open
     // and says nothing otherwise (tex.web:24923).  latex.ltx closes stream 15
     // twice for that reason.
@@ -464,17 +460,12 @@ fn a_stream_cannot_be_opened_twice() {
 #[test]
 fn rule_failure_a_write_goes_to_its_stream_1() {
     // A stream that was never opened is not a file: its text is the
-    // terminal's, and the diagnostic says why.
+    // terminal's, and nothing is reported -- write_out falls through to the
+    // terminal when write_open is false (tex.web:24852).
     let (it, files) = run_to_files(r"\immediate\write0{nowhere}");
     assert!(files.is_empty());
     assert_eq!(it.transcript(), "nowhere\n");
-    assert!(
-        it.diagnostics()
-            .iter()
-            .any(|d| d.kind == DiagnosticKind::StreamNotOpen { number: 0 }),
-        "{:?}",
-        it.diagnostics()
-    );
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
 }
 
 // ----------------------------------------------------------------
@@ -526,4 +517,34 @@ fn a_read_from_the_terminal_is_fatal() {
         .diagnostics()
         .iter()
         .any(|d| d.kind == DiagnosticKind::CannotReadFromTerminal));
+}
+
+// ----------------------------------------------------------------
+// rule-success.AReadLineTakesTheLineLiterally
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_read_line_takes_the_line_literally() {
+    // \readline is \read with chr_code=1 (pdftex.web:31850): the line is not
+    // tokenized, so a comment is text and a brace is a character, and the
+    // endline character is part of the result (pdftex.web:38609).
+    let it = run_with(
+        r"\openin0=cfg \readline0 to\line \message{[\meaning\line]}
+          \readline0 to\line \message{[\meaning\line]}",
+        &[("cfg", "a% b {c}\nnext\n")],
+    );
+    assert_eq!(it.transcript(), "[macro:->a% b {c}^^M] [macro:->next^^M]");
+}
+
+#[test]
+fn rule_failure_a_read_line_takes_the_line_literally_1() {
+    // A plain \read does tokenize.  The comment swallows the rest of the
+    // line, and the endline character becomes the space token that ends the
+    // read (`read_toks`, tex.web:31850): the space is the terminator and is
+    // not stored, so the body is just `a`.  Checked against pdfTeX.
+    let it = run_with(
+        r"\openin0=cfg \read0 to\line \message{[\meaning\line]}",
+        &[("cfg", "a% b {c}\n")],
+    );
+    assert_eq!(it.transcript(), "[macro:->a]");
 }
