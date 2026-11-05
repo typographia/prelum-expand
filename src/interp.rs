@@ -263,8 +263,11 @@ enum BoxKind {
 /// Where a finished box goes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BoxTarget {
-    /// Append it to the enclosing list, packed to this size.
-    Append { spec: Target },
+    /// Append it to the enclosing list, packed to this size and moved by
+    /// `shift`.  The shift is part of the box context, not a property of the
+    /// list: `box_end` stores it in the box it is about to append
+    /// (tex.web:20882).
+    Append { spec: Target, shift: i32 },
     /// Store it in a box register, packed to this size.
     Register {
         index: u16,
@@ -294,9 +297,17 @@ enum BoxTarget {
 }
 
 impl BoxTarget {
+    /// A box that joins the current list where it stands.
+    fn append() -> BoxTarget {
+        BoxTarget::Append {
+            spec: Target::Natural,
+            shift: 0,
+        }
+    }
+
     fn spec(self) -> Target {
         match self {
-            BoxTarget::Append { spec }
+            BoxTarget::Append { spec, .. }
             | BoxTarget::Register { spec, .. }
             | BoxTarget::Ship { spec }
             | BoxTarget::Insert { spec, .. }
@@ -307,7 +318,7 @@ impl BoxTarget {
 
     fn with_spec(self, spec: Target) -> BoxTarget {
         match self {
-            BoxTarget::Append { .. } => BoxTarget::Append { spec },
+            BoxTarget::Append { shift, .. } => BoxTarget::Append { spec, shift },
             BoxTarget::Register { index, global, .. } => BoxTarget::Register {
                 index,
                 global,
@@ -370,6 +381,10 @@ enum Group {
     },
     /// The body of `\halign` or `\valign` (tex.web:15345).
     Align,
+    /// The `\output` routine, which TeX runs in a nest of its own
+    /// (output_group, tex.web:19926).  What the routine leaves behind is
+    /// discarded when the group ends.
+    Output,
 }
 
 /// Which register command is running.
@@ -527,12 +542,25 @@ pub struct Interpreter {
     page_pending: Vec<Node>,
     /// The pages that have been fired, oldest first.
     pages: Vec<Node>,
+    /// The ten counters each page recorded when it was shipped, in step with
+    /// `pages` (tex.web:12650).
+    page_counts: Vec<[i32; 10]>,
     /// An `\output` routine is running: the page builder waits (tex.web:1009).
     output_active: bool,
     /// What the page builder has still to contribute when the routine ends:
     /// the remainder of a fired page, ahead of anything an earlier fire left
     /// (tex.web:19937).
     resume: VecDeque<Node>,
+    /// The insertions the fired page could not hold.  They are contributed
+    /// again before the remainder once the output routine ends
+    /// (tex.web:19766).
+    held: Vec<Node>,
+    /// A contribution is being appended without driving the page builder,
+    /// the way `tail_append` does (tex.web:21120).  The breakpoint it leaves
+    /// behind waits in `deferred_break` until the caller builds the page.
+    defer_page: bool,
+    /// The index of that breakpoint in the page list, once it is costed.
+    deferred_break: Option<usize>,
     /// The `\prelum@endoutput` sentinel that ends an output routine.
     end_output: Cs,
     /// The one token saved by `\afterassignment` (tex.web:23464).  It is a
@@ -554,9 +582,6 @@ pub struct Interpreter {
     sink: Option<Box<dyn FileSink>>,
     /// `\immediate` was seen: the next command is not deferred.
     immediate: bool,
-    /// The shift a `\moveleft`, `\moveright`, `\raise` or `\lower`
-    /// asked for, waiting for the next box (tex.web:21035).
-    shift: i32,
     /// The insertion classes the current page has taken, and how full each
     /// one is (tex.web:19199).
     page_inserts: Vec<PageInsert>,
@@ -602,15 +627,18 @@ impl Interpreter {
             cancel_boundary: false,
             page_pending: Vec::new(),
             pages: Vec::new(),
+            page_counts: Vec::new(),
             output_active: false,
             resume: VecDeque::new(),
+            held: Vec::new(),
+            defer_page: false,
+            deferred_break: None,
             end_output,
             after_token: None,
             font_source: None,
             streams: Default::default(),
             sink: None,
             immediate: false,
-            shift: 0,
             pending_leader: None,
             page_inserts: Vec::new(),
             levels: vec![Level {
@@ -808,6 +836,12 @@ impl Interpreter {
     #[must_use]
     pub fn pages(&self) -> &[Node] {
         &self.pages
+    }
+
+    /// The ten counters each shipped page recorded, in step with `pages`.
+    #[must_use]
+    pub fn page_counts(&self) -> &[[i32; 10]] {
+        &self.page_counts
     }
 
     /// Conditionals opened and not yet closed.
@@ -1206,77 +1240,37 @@ impl Interpreter {
             | Primitive::Pagedepth => self.do_page_dimen(p),
             // Lists and boxes.
             Primitive::Hbox => {
-                self.make_box(
-                    BoxKind::Hbox,
-                    BoxTarget::Append {
-                        spec: Target::Natural,
-                    },
-                );
+                self.make_box(BoxKind::Hbox, BoxTarget::append());
             }
             Primitive::Vbox => {
-                self.make_box(
-                    BoxKind::Vbox,
-                    BoxTarget::Append {
-                        spec: Target::Natural,
-                    },
-                );
+                self.make_box(BoxKind::Vbox, BoxTarget::append());
             }
             // \vsplit is a box command, so it is reached through scan_box
             // (as the right-hand side of \setbox, or as the whole command).
             Primitive::Vsplit => {
                 if let Some(node) = self.do_vsplit() {
-                    self.box_end(
-                        BoxTarget::Append {
-                            spec: Target::Natural,
-                        },
-                        node,
-                    );
+                    self.box_end(BoxTarget::append(), node);
                 }
             }
             Primitive::Vtop => {
-                self.make_box(
-                    BoxKind::Vtop,
-                    BoxTarget::Append {
-                        spec: Target::Natural,
-                    },
-                );
+                self.make_box(BoxKind::Vtop, BoxTarget::append());
             }
-            Primitive::Lastbox => self.last_box(BoxTarget::Append {
-                spec: Target::Natural,
-            }),
+            Primitive::Lastbox => self.last_box(BoxTarget::append()),
             Primitive::Setbox => self.do_setbox(),
             Primitive::Shipout => self.scan_box(BoxTarget::Ship {
                 spec: Target::Natural,
             }),
             // The end of an output routine: the page builder resumes.
-            Primitive::EndOutput => {
-                self.output_active = false;
-                // The held-over insertions belonged to the page the routine
-                // just handled (tex.web:19930).
-                self.ex
-                    .eqtb_mut()
-                    .set_int_par(crate::eqtb::IntPar::InsertPenalties, 0, true);
-                self.resume_page_builder();
-            }
+            Primitive::EndOutput => self.end_output_routine(),
             Primitive::Box => {
-                self.insert_box(
-                    BoxTarget::Append {
-                        spec: Target::Natural,
-                    },
-                    false,
-                );
+                self.insert_box(BoxTarget::append(), false);
             }
             Primitive::Unhbox => self.unbox(BoxKind::Hbox, false),
             Primitive::Unhcopy => self.unbox(BoxKind::Hbox, true),
             Primitive::Unvbox => self.unbox(BoxKind::Vbox, false),
             Primitive::Unvcopy => self.unbox(BoxKind::Vbox, true),
             Primitive::Copy => {
-                self.insert_box(
-                    BoxTarget::Append {
-                        spec: Target::Natural,
-                    },
-                    true,
-                );
+                self.insert_box(BoxTarget::append(), true);
             }
             Primitive::Moveleft => self.do_shift("moveleft", -1, true),
             Primitive::Moveright => self.do_shift("moveright", 1, true),
@@ -1455,8 +1449,14 @@ impl Interpreter {
 
     /// A `}`: close the innermost group.  A box group packs its list first.
     fn end_group(&mut self) {
+        if matches!(self.groups.last(), Some(Group::Output)) {
+            self.end_output_routine();
+            return;
+        }
         match self.groups.pop() {
             None => self.diag(DiagnosticKind::ExtraBrace),
+            // The output group is closed above, before the pop.
+            Some(Group::Output) => unreachable!("the output group closes early"),
             Some(Group::Plain) => self.close_group(),
             Some(Group::Align) => self.close_group(),
             Some(Group::Disc {
@@ -1753,12 +1753,12 @@ impl Interpreter {
         match target {
             // On a vertical list a box takes the interline glue box_end asks
             // for with append_to_vlist (tex.web:20889).
-            BoxTarget::Append { .. } if !self.mode().is_horizontal() => {
-                self.apply_shift(&mut node);
+            BoxTarget::Append { shift, .. } if !self.mode().is_horizontal() => {
+                self.apply_shift(&mut node, shift);
                 self.append_to_vlist(node);
             }
-            BoxTarget::Append { .. } => {
-                self.apply_shift(&mut node);
+            BoxTarget::Append { shift, .. } => {
+                self.apply_shift(&mut node, shift);
                 self.push_node(node);
             }
             BoxTarget::Register { index, global, .. } => {
@@ -1818,7 +1818,6 @@ impl Interpreter {
                 self.push_node(Node::Adjust(list));
             }
             BoxTarget::Ship { .. } => {
-                self.apply_shift(&mut node);
                 if matches!(node, Node::HList(_) | Node::VList(_)) {
                     self.ship(node);
                     self.ex.eqtb_mut().set_int_par(IntPar::DeadCycles, 0, true);
@@ -1828,9 +1827,9 @@ impl Interpreter {
     }
 
     /// `\moveleft`, `\moveright`, `\raise` and `\lower`
-    /// (tex.web:21035): a dimension the next box is shifted by when it joins
-    /// the list.  The two pairs belong to different modes, and the sign is the
-    /// direction the box moves.
+    /// (tex.web:21035): a dimension the box that follows is shifted by when it
+    /// joins the list.  The two pairs belong to different modes, and the sign
+    /// is the direction the box moves.
     fn do_shift(&mut self, name: &'static str, sign: i32, vertical: bool) {
         let dimension = self.ex.scan_dimen();
         let vertical_mode = matches!(self.mode(), Mode::Vertical | Mode::InternalVertical);
@@ -1842,18 +1841,26 @@ impl Interpreter {
             self.diag(DiagnosticKind::CantUseInVerticalMode { name });
             return;
         }
-        self.shift = dimension.saturating_mul(sign);
+        // TeX reads the box here, with the shift as its box context
+        // (tex.web:20858).  The shift therefore belongs to the box this
+        // command scans, not to the first box that finishes inside it: in
+        // `\moveright20pt\vbox{\hbox{x}}` it is the `\vbox` that moves.
+        self.scan_box(BoxTarget::Append {
+            spec: Target::Natural,
+            shift: dimension.saturating_mul(sign),
+        });
     }
 
-    /// Give a box the shift the last shift command asked for, and forget it.
-    fn apply_shift(&mut self, node: &mut Node) {
-        let shift = std::mem::take(&mut self.shift);
+    /// Give a box the shift its context asked for.  `box_end` assigns the
+    /// shift rather than adding it (tex.web:20882), so a box copied out of a
+    /// register takes the new one.
+    fn apply_shift(&self, node: &mut Node, shift: i32) {
         if shift == 0 {
             return;
         }
         match node {
-            Node::HList(b) => b.shift = b.shift.saturating_add(shift),
-            Node::VList(b) => b.shift = b.shift.saturating_add(shift),
+            Node::HList(b) => b.shift = shift,
+            Node::VList(b) => b.shift = shift,
             _ => {}
         }
     }
@@ -2565,9 +2572,22 @@ impl Interpreter {
     fn new_graf(&mut self, indented: bool) {
         // \parskip separates this paragraph from the one before it, except
         // at the very start of a \vbox (tex.web:21120).
+        //
+        // On the page it is appended first and costed afterwards: TeX puts it
+        // on the contribution list with `tail_append` and builds the page only
+        // once the paragraph has a nest of its own (tex.web:21128).  Letting
+        // the append drive the page builder would fire a page whose output
+        // routine then runs *below* the paragraph, and the routine's own
+        // `\par` would end the document's paragraph -- leaving an empty line
+        // at the top of the next page.
+        let mut deferred = false;
         if self.mode() == Mode::Vertical || !self.list().is_empty() {
             let g = self.ex.eqtb().glue_par(GluePar::ParSkip);
-            self.push_node(Node::glue(box_glue(g).named(b"parskip")));
+            let glue = Node::glue(box_glue(g).named(b"parskip"));
+            self.defer_page = self.levels.len() == 1;
+            deferred = self.defer_page;
+            self.push_node(glue);
+            self.defer_page = false;
         }
         self.push_level(Mode::Horizontal, self.ex.lexer().line() as i32);
         // TeX packs the hyphenation minima and the language into this
@@ -2596,6 +2616,14 @@ impl Interpreter {
         // was waiting for a box, so \pagetotal already includes the
         // \parskip it just appended (tex.web:21128).
         if self.levels.len() == 2 {
+            if deferred {
+                // The \parskip is a breakpoint, and it is costed now that the
+                // paragraph's level exists.  TeX tests the break before it
+                // measures the glue (tex.web:19496), so the order matters.
+                if let Some(at) = self.deferred_break.take() {
+                    self.break_at(at, 0);
+                }
+            }
             self.flush_page_pending();
         }
     }
@@ -2611,6 +2639,43 @@ impl Interpreter {
         } else {
             self.break_paragraph();
         }
+    }
+
+    /// The end of an `\output` routine: TeX ends the paragraph it may have
+    /// left open, unwinds to the output group and keeps the routine's own
+    /// list (tex.web:19920).  A routine that opened a group and never closed
+    /// it is recovered the same way.
+    ///
+    /// What the routine contributed but did not ship is not thrown away: it
+    /// goes after the insertions the fired page could not hold and before the
+    /// contributions that were already waiting, so the routine can put
+    /// material at the top of the next page (tex.web:19944).
+    fn end_output_routine(&mut self) {
+        self.output_active = false;
+        self.end_graf();
+        // Whatever the routine left open inside its group is dropped.
+        while !self.groups.is_empty() && !matches!(self.groups.last(), Some(Group::Output)) {
+            self.groups.pop();
+            self.pop_level();
+            self.close_group();
+        }
+        let mut contributed = Vec::new();
+        if matches!(self.groups.last(), Some(Group::Output)) {
+            self.groups.pop();
+            if let Some(level) = self.pop_level() {
+                contributed = level.list;
+            }
+            self.close_group();
+        }
+        for node in contributed.into_iter().rev() {
+            self.resume.push_front(node);
+        }
+        // The held-over insertions belonged to the page the routine just
+        // handled (tex.web:19930).
+        self.ex
+            .eqtb_mut()
+            .set_int_par(crate::eqtb::IntPar::InsertPenalties, 0, true);
+        self.resume_page_builder();
     }
 
     /// `line_break` (tex.web:16054) and `post_line_break` (tex.web:17260):
@@ -3695,6 +3760,16 @@ impl Interpreter {
             let text = String::from_utf8_lossy(&text).into_owned();
             self.write_to(stream, &text);
         }
+        // \count0 through \count9 are read now, not when the file is written:
+        // an output routine sets them per page (tex.web:12650).
+        let mut counts = [0i32; 10];
+        for (index, slot) in counts.iter_mut().enumerate() {
+            *slot = self
+                .ex
+                .eqtb()
+                .count(u16::try_from(index).expect("ten counters"));
+        }
+        self.page_counts.push(counts);
         self.pages.push(node);
     }
 

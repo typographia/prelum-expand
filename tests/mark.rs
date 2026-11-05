@@ -66,7 +66,11 @@ fn rule_success_a_page_with_no_marks_keeps_the_last_ones() {
 fn rule_success_the_top_mark_is_the_previous_bot_mark() {
     // Each fire reports \topmark and \botmark: the first page has no mark
     // before it, and the second sees the first page's.
-    let line = run(r"\output={\showthe\topmark\showthe\botmark\shipout\box255}
+    // \vsize is set so that neither page is overfull: an overfull page has
+    // awful badness at every break, and TeX then keeps the break it found
+    // earlier rather than the eject penalty that asked for the page.
+    let line = run(r"\vsize=200pt
+          \output={\showthe\topmark\showthe\botmark\shipout\box255}
           \mark{alpha}\hbox{A}\penalty-10000
           \mark{beta}\hbox{B}\penalty-10000")
     .transcript()

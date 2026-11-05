@@ -68,6 +68,21 @@ fn rule_success_a_shift_is_forgotten_after_one_box() {
 }
 
 #[test]
+fn rule_success_a_shift_belongs_to_the_box_it_scans() {
+    // \moveright reads the box that follows, so the shift belongs to that
+    // \vbox and not to the \hbox inside it.  A vertical box is as wide as the
+    // shifted box, so the outer box is 20pt plus the inner width.
+    let line = shown(r"\setbox0=\vbox{\moveright20pt\vbox{\hbox{\vrule width 5pt}}}\showbox0");
+    assert!(line.contains("\\vbox(0.0+0.0)x5.0, shifted 20.0"), "{line}");
+    assert!(line.contains("\\vbox(0.0+0.0)x25.0"), "{line}");
+    assert_eq!(
+        line.matches("shifted").count(),
+        1,
+        "only the scanned box moves: {line}"
+    );
+}
+
+#[test]
 fn rule_success_a_shift_needs_its_mode() {
     // \moveleft in horizontal mode, and \raise in vertical mode, are both
     // reported and neither shifts anything.

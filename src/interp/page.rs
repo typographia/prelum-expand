@@ -23,7 +23,7 @@ use crate::diag::DiagnosticKind;
 use crate::eqtb::{DimenPar, GluePar, IntPar, PageContents, ToksPar};
 use prelum_input::Token;
 
-use super::Interpreter;
+use super::{Group, Interpreter, Mode};
 
 /// What happens to one insertion when the page fires.
 #[derive(Clone, Copy)]
@@ -95,7 +95,11 @@ impl Interpreter {
                 self.levels[0].list.push(node.clone());
                 self.page_pending.push(node);
                 if breakpoint {
-                    self.break_at(at, 0);
+                    if self.defer_page {
+                        self.deferred_break = Some(at);
+                    } else {
+                        self.break_at(at, 0);
+                    }
                 }
             }
             Node::Kern(_) => {
@@ -535,7 +539,7 @@ impl Interpreter {
 
     /// A legal breakpoint: cost the break, remember it if it is the cheapest,
     /// and fire the page when it is awful or ejects (tex.web:19552).
-    fn break_at(&mut self, at: usize, penalty: i32) -> bool {
+    pub(super) fn break_at(&mut self, at: usize, penalty: i32) -> bool {
         let page = self.ex.eqtb().page().clone();
         let badness = if page.total < page.goal {
             // Any infinite stretch makes the page as good as it can be.
@@ -647,9 +651,9 @@ impl Interpreter {
         if let Some(Node::Penalty(p)) = rest.front_mut() {
             *p = INF_PENALTY;
         }
-        let held = self.take_insertions();
         // The insertions leave the page; the ones that did not fit head the
         // contribution list so that they are seen again first (tex.web:19766).
+        self.held = self.take_insertions();
         let body = std::mem::take(&mut self.levels[0].list)
             .into_iter()
             .filter(|node| !matches!(node, Node::Ins(_)))
@@ -679,19 +683,17 @@ impl Interpreter {
         }
         *self.ex.eqtb_mut().page_mut() = crate::eqtb::PageSoFar::default();
         self.page_pending.clear();
-        // The new page has no box on it yet, so the first one takes \topskip
-        // and not the interline glue of the page that just ended.
-        self.ex.eqtb_mut().set_dimen_par(
-            crate::eqtb::DimenPar::Prevdepth,
-            super::IGNORE_DEPTH,
-            true,
-        );
+        // \prevdepth is *not* reset here.  The first box on the new page takes
+        // \topskip because the page is empty, not because prevdepth is
+        // ignored; the box that ended the last page still sets the baseline
+        // distance for whatever follows it, which is what pdftex does with
+        // `\vsize` small enough to break between two paragraphs.  Only the
+        // output routine's own nest starts at ignore_depth (tex.web:19927).
         // The remainder is contributed again after the routine, ahead of
-        // anything an earlier fire left waiting (tex.web:19937).
+        // anything an earlier fire left waiting (tex.web:19937).  The
+        // insertions that did not fit wait in `held` and go in front of it
+        // once the routine has ended.
         rest.append(&mut self.resume);
-        for node in held.into_iter().rev() {
-            rest.push_front(node);
-        }
         self.resume = rest;
 
         // The routine is handed the page in `\box255` and the penalty that
@@ -727,6 +729,12 @@ impl Interpreter {
             .eqtb_mut()
             .set_int_par(IntPar::DeadCycles, cycles + 1, true);
         self.output_active = true;
+        // The routine runs in its own nest, in internal vertical mode, with a
+        // group around it: what it builds and does not ship is thrown away
+        // when it ends (tex.web:19926).
+        self.push_level(Mode::InternalVertical, self.ex.lexer().line() as i32);
+        self.ex.begin_group();
+        self.groups.push(Group::Output);
         let mut tokens = routine;
         tokens.push((Token::Cs(self.end_output), SourceSpan::SYNTHETIC));
         self.ex.push_tokens(tokens);
@@ -744,6 +752,11 @@ impl Interpreter {
     /// A contribution that fires another page stops the walk, and the rest
     /// waits for that routine (tex.web:19937).
     pub(super) fn resume_page_builder(&mut self) {
+        // The insertions the fired page could not hold are seen again first
+        // (tex.web:19766).
+        while let Some(node) = self.held.pop() {
+            self.resume.push_front(node);
+        }
         while let Some(node) = self.resume.pop_front() {
             self.contribute(node);
             if self.output_active {

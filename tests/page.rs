@@ -472,6 +472,23 @@ fn rule_success_a_shipped_page_clears_the_dead_cycles() {
 }
 
 // ----------------------------------------------------------------
+// rule-success.AShippedPageRecordsTheCounts
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_shipped_page_records_the_counts() {
+    // \count0 is the page number: each page keeps the value it had when it
+    // was shipped, and a later assignment does not reach back to it.
+    let it = run(&page(
+        r"\count0=1 \shipout\vbox{} \count0=2 \shipout\vbox{} \count0=3",
+    ));
+    let counts = it.page_counts();
+    assert_eq!(counts.len(), 2, "{counts:?}");
+    assert_eq!(counts[0][0], 1, "{counts:?}");
+    assert_eq!(counts[1][0], 2, "{counts:?}");
+}
+
+// ----------------------------------------------------------------
 // rule-success.TooManyDeadCyclesShipThePage
 // ----------------------------------------------------------------
 
@@ -506,7 +523,7 @@ fn rule_success_the_remainder_waits_for_the_routine() {
     // to neither the page nor the remainder (tex.web:19734).
     let it = run(&page(
         r"\vsize=10pt
-          \output={\shipout\box255 \vsize=40pt
+          \output={\shipout\box255 \global\vsize=40pt
                    \setbox5=\hbox{\vrule height 2pt width 1pt}\box5}
           \setbox0=\hbox{\vrule height 6pt width 1pt}\box0
           \setbox1=\hbox{\vrule height 6pt width 1pt}\box1
@@ -667,4 +684,25 @@ fn the_end_penalty_is_far_below_any_eject() {
     ));
     assert_eq!(it.transcript(), "> -1073741824.\n");
     assert!(it.pages().is_empty());
+}
+
+#[test]
+fn rule_success_the_routine_runs_above_the_paragraph_it_fires_at() {
+    // A page can fire at the \parskip that starts a paragraph.  TeX appends
+    // that glue with `tail_append` and builds the page only after the
+    // paragraph has a nest of its own (tex.web:21120, 21128), so the routine
+    // runs in internal vertical mode.  Driving the page builder from the
+    // append instead puts the routine's nest *below* the paragraph, and the
+    // routine's own \par then ends the document's paragraph -- an empty
+    // line at the top of the next page, which is what the article run did.
+    let it = run(&page(
+        r"\vsize=20pt \parskip=5pt \parindent=0pt
+          \output={\global\count0=0 \ifvmode\global\count0=1 \fi \shipout\box255}
+          \noindent\vrule height 6pt width 1pt\par
+          \noindent\vrule height 6pt width 1pt\par
+          \noindent\vrule height 6pt width 1pt\par
+          \showthe\count0",
+    ));
+    assert!(!it.pages().is_empty(), "the page did not fire");
+    assert_eq!(it.transcript(), "> 1.\n");
 }
