@@ -105,3 +105,36 @@ fn rule_success_the_split_depth_is_split_max_depth() {
     );
     assert!(line.contains("\\vbox(100.0+5.0)x0.4"), "{line}");
 }
+
+#[test]
+fn rule_success_a_whatsit_before_a_glue_still_allows_a_break() {
+    // `precedes_break` is `type(p)<math_node`, so a whatsit is a node a glue
+    // may follow (tex.web:3109).  The break before the 10pt of \splittopskip
+    // is legal, and a box of height zero takes only the whatsit: the glue and
+    // the empty \vbox stay in the register.  Checked against pdfTeX.
+    let line = shown(
+        r"\setbox0=\vbox to 1000pt{\write16{}\vskip\topskip\vbox{}}
+          \setbox1=\vsplit0 to 0pt \showbox1\showbox0",
+    );
+    assert!(line.contains("\\vbox(0.0+0.0)x0.0\n.\\write*{}"), "{line}");
+    assert!(
+        line.contains("\\vbox(10.0+0.0)x0.0\n.\\glue(\\splittopskip) 10.0"),
+        "{line}"
+    );
+}
+
+#[test]
+fn rule_failure_a_whatsit_before_a_glue_still_allows_a_break_1() {
+    // Without the glue there is no breakpoint before the box, so the
+    // artificial break at the end of the list wins and the split takes both
+    // nodes; the register is left void.  Checked against pdfTeX.
+    let line = shown(
+        r"\setbox0=\vbox to 1000pt{\write16{}\vbox{}}
+          \setbox1=\vsplit0 to 0pt \showbox1\showbox0",
+    );
+    assert!(
+        line.contains("\\vbox(0.0+0.0)x0.0\n.\\write*{}\n.\\vbox(0.0+0.0)x0.0"),
+        "{line}"
+    );
+    assert!(line.contains("\\box0=void"), "{line}");
+}

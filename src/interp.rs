@@ -36,7 +36,7 @@ mod align;
 mod lig;
 mod page;
 
-use page::PageInsert;
+use page::{PageInsert, END_PENALTY};
 
 /// Where `\font` finds a metric file.
 ///
@@ -132,23 +132,52 @@ fn void_box() -> Node {
     Node::HList(HList::default())
 }
 
-/// The kern width and glue width at the tail of a list: what `\lastkern`
-/// and `\lastskip` read (`tex.web:8543`).  A node that is neither clears
-/// both.
-fn tail_measure(tail: Option<&Node>) -> (i32, Glue) {
+/// The type `\lastnodetype` reports for a node (pdftex.web:10057): TeX's
+/// node type plus one, with a character node as zero.
+fn node_type(node: &Node) -> i32 {
+    match node {
+        Node::Glyph(_) => 0,
+        Node::HList(_) => 1,
+        Node::VList(_) => 2,
+        Node::Rule(_) => 3,
+        Node::Ins(_) => 4,
+        Node::Mark(_) => 5,
+        Node::Adjust(_) => 6,
+        Node::Ligature(_) => 7,
+        Node::Discretionary(_) => 8,
+        Node::Special(_) | Node::Write(_) => 9,
+        // A leaders node is a glue node with the leaders subtype in TeX, so
+        // both report 11.  There are no math nodes yet: 10.
+        Node::Glue(_) | Node::Leaders(_) => 11,
+        Node::Kern(_) => 12,
+        Node::Penalty(_) => 13,
+    }
+}
+
+/// The kern width, the glue specification and the node type at the tail of a
+/// list: what `\lastkern`, `\lastskip` and `\lastnodetype` read
+/// (`tex.web:8543`, pdftex.web:10057).  An empty list has no tail, so the
+/// type is -1 and the other two are zero.
+fn tail_measure(tail: Option<&Node>) -> (i32, Glue, i32) {
     match tail {
-        Some(Node::Kern(w)) => (*w, Glue::default()),
-        Some(Node::Glue(g)) => (
-            0,
-            Glue {
-                width: g.width,
-                stretch: g.stretch,
-                shrink: g.shrink,
-                stretch_order: g.stretch_order.index() as u8,
-                shrink_order: g.shrink_order.index() as u8,
-            },
-        ),
-        _ => (0, Glue::default()),
+        Some(node) => {
+            let (kern, skip) = match node {
+                Node::Kern(w) => (*w, Glue::default()),
+                Node::Glue(g) => (
+                    0,
+                    Glue {
+                        width: g.width,
+                        stretch: g.stretch,
+                        shrink: g.shrink,
+                        stretch_order: g.stretch_order.index() as u8,
+                        shrink_order: g.shrink_order.index() as u8,
+                    },
+                ),
+                _ => (0, Glue::default()),
+            };
+            (kern, skip, node_type(node))
+        }
+        None => (0, Glue::default(), -1),
     }
 }
 
@@ -848,9 +877,13 @@ impl Interpreter {
     /// output was not a dead cycle.
     ///
     /// When something is left, TeX appends `\hbox to \hsize{}`, `\vfill`
-    /// and `\penalty-10000` to the current list, builds the page, and puts
-    /// the command back on the input so that it tries again.  This is what
-    /// ships the last page of a document that never says `\eject`.
+    /// and `\penalty-1073741824` to the current list, builds the page, and
+    /// puts the command back on the input so that it tries again.  This is
+    /// what ships the last page of a document that never says `\eject`.
+    ///
+    /// The penalty is `-@'10000000000`, not `-10000`: LaTeX's output routine
+    /// treats anything below `-\@MM` as "hold this page", which is how a
+    /// document that ends with nothing on the page produces no page at all.
     ///
     /// The return value says whether the command was deferred, in which case
     /// the caller must not execute it.
@@ -888,7 +921,7 @@ impl Interpreter {
             shrink_order: Order::Normal,
             name: None,
         }));
-        self.push_node(Node::penalty(-10_000));
+        self.push_node(Node::penalty(END_PENALTY));
         true
     }
 
@@ -1124,6 +1157,11 @@ impl Interpreter {
             Primitive::Scrollmode => self.do_interaction(Interaction::Scroll),
             Primitive::Nonstopmode => self.do_interaction(Interaction::Nonstop),
             Primitive::Batchmode => self.do_interaction(Interaction::Batch),
+            Primitive::Interactionmode => self.do_interaction_mode(),
+            // `\pdfshellescape` is a `last_item` (pdftex.web:9889): it is a
+            // value, not a place, so using it as a command is an error and
+            // reads nothing.
+            Primitive::Pdfshellescape => self.cant_use_last_item("pdfshellescape"),
             Primitive::Lccode => self.do_code(Code::Lower),
             Primitive::Uccode => self.do_code(Code::Upper),
             Primitive::Sfcode => self.do_code(Code::SpaceFactor),
@@ -1259,6 +1297,11 @@ impl Interpreter {
             Primitive::Unskip => self.do_unskip(),
             Primitive::Lastkern => self.cant_use_last_item("lastkern"),
             Primitive::Lastskip => self.cant_use_last_item("lastskip"),
+            Primitive::Lastnodetype => self.cant_use_last_item("lastnodetype"),
+            Primitive::Gluestretch => self.cant_use_last_item("gluestretch"),
+            Primitive::Glueshrink => self.cant_use_last_item("glueshrink"),
+            Primitive::Gluestretchorder => self.cant_use_last_item("gluestretchorder"),
+            Primitive::Glueshrinkorder => self.cant_use_last_item("glueshrinkorder"),
             Primitive::Special => self.do_special(),
             Primitive::Leaders => self.leader_ship(LeaderKind::Normal),
             Primitive::Cleaders => self.leader_ship(LeaderKind::Centered),
@@ -1442,10 +1485,11 @@ impl Interpreter {
                     // list after the discretionary, so the tail — and what
                     // `\lastkern` reads — is its last node.
                     _ => {
-                        let (kern, skip) = tail_measure(list.last());
+                        let (kern, skip, kind) = tail_measure(list.last());
                         self.push_node(Node::disc(pre, post, list));
                         self.ex.eqtb_mut().set_last_kern(kern);
                         self.ex.eqtb_mut().set_last_skip(skip);
+                        self.ex.eqtb_mut().set_last_node_type(kind);
                         return;
                     }
                 }
@@ -1687,9 +1731,10 @@ impl Interpreter {
     fn push_node(&mut self, node: Node) {
         // `\lastkern` and `\lastskip` read the tail, so they are kept here,
         // where every node joins its list (tex.web:19235).
-        let (kern, skip) = tail_measure(Some(&node));
+        let (kern, skip, kind) = tail_measure(Some(&node));
         self.ex.eqtb_mut().set_last_kern(kern);
         self.ex.eqtb_mut().set_last_skip(skip);
+        self.ex.eqtb_mut().set_last_node_type(kind);
         // The outermost vertical list is the page, so what is appended to it
         // is also a contribution the page builder measures (tex.web:19460).
         if self.levels.len() == 1 {
@@ -1832,7 +1877,7 @@ impl Interpreter {
     fn scan_left_brace(&mut self) -> bool {
         loop {
             match self.ex.next_expanded_nonspace() {
-                Some((Token::Char(_, Catcode::BeginGroup), _)) => return true,
+                Some((token, _)) if self.is_begin_group(&token) => return true,
                 // TeX allows `\relax` before the brace (tex.web:8190).
                 Some((Token::Cs(cs), _)) if matches!(self.ex.eqtb().get(cs), Meaning::Relax) => {}
                 Some((token, span)) => {
@@ -1845,6 +1890,23 @@ impl Interpreter {
                     return false;
                 }
             }
+        }
+    }
+
+    /// Whether a token opens a group.  `{` does, and so does a control
+    /// sequence that means one: TeX compares the command code with
+    /// `begin_group` (tex.web:8194), which is why `\vbox\bgroup` is a box.
+    fn is_begin_group(&self, token: &Token) -> bool {
+        match token {
+            Token::Char(_, Catcode::BeginGroup) => true,
+            Token::Cs(cs) => matches!(
+                self.ex.eqtb().get(*cs),
+                Meaning::CharToken {
+                    ch: b'{',
+                    cat: Catcode::BeginGroup
+                }
+            ),
+            _ => false,
         }
     }
 
@@ -2340,9 +2402,10 @@ impl Interpreter {
         }
         level.list.pop();
         // `\lastkern` and `\lastskip` describe whatever the tail is now.
-        let (kern, skip) = tail_measure(level.list.last());
+        let (kern, skip, kind) = tail_measure(level.list.last());
         self.ex.eqtb_mut().set_last_kern(kern);
         self.ex.eqtb_mut().set_last_skip(skip);
+        self.ex.eqtb_mut().set_last_node_type(kind);
     }
 
     /// `\unskip` (tex.web:21256, `remove_item(glue_node)`): the tail of the
@@ -2355,9 +2418,10 @@ impl Interpreter {
             return;
         }
         level.list.pop();
-        let (kern, skip) = tail_measure(level.list.last());
+        let (kern, skip, kind) = tail_measure(level.list.last());
         self.ex.eqtb_mut().set_last_kern(kern);
         self.ex.eqtb_mut().set_last_skip(skip);
+        self.ex.eqtb_mut().set_last_node_type(kind);
     }
 
     /// `\special{...}` (tex.web:13500): a whatsit for whatever reads the
@@ -3046,6 +3110,11 @@ impl Interpreter {
         self.maybe_equals();
         let v = self.ex.scan_int();
         let global = self.ex.take_global();
+        // \deadcycles and \insertpenalties are not kept in the table of
+        // equivalents: `set_page_int` writes the program's own variables
+        // (tex.web:23259), so a group cannot undo the assignment.  That is
+        // what lets an output routine clear \deadcycles and end the loop.
+        let global = global || matches!(p, IntPar::DeadCycles | IntPar::InsertPenalties);
         self.ex.eqtb_mut().set_int_par(p, v, global);
     }
 
@@ -3476,6 +3545,18 @@ impl Interpreter {
     fn do_interaction(&mut self, mode: Interaction) {
         self.transcript.push('\n');
         self.ex.eqtb_mut().set_interaction(mode);
+    }
+
+    /// `\interactionmode<number>` (pdftex.web:37739): the same setting, as a
+    /// number.  A value outside 0 to 3 is reported and ignored, and the mode
+    /// keeps the value it had (pdftex.web:37753).
+    fn do_interaction_mode(&mut self) {
+        self.maybe_equals();
+        let n = self.ex.scan_int();
+        match Interaction::from_index(n) {
+            Some(mode) => self.do_interaction(mode),
+            None => self.diag(DiagnosticKind::BadInteractionMode(n)),
+        }
     }
 
     // ------------------------------------------------------------

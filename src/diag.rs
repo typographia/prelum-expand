@@ -157,6 +157,9 @@ pub enum DiagnosticKind {
     BadStream(i32),
     /// `\openout` on a stream that is already a file.
     StreamAlreadyOpen { number: i32 },
+    /// `\interactionmode` with a value outside 0 to 3 (pdftex.web:37753).
+    /// The mode keeps the value it had.
+    BadInteractionMode(i32),
     /// The host could not write a file a stream closed.
     WriteFailed { name: String },
     /// "Missing character: There is no character in the current font": a
@@ -302,6 +305,9 @@ impl std::fmt::Display for DiagnosticKind {
                 "Insertions can only be added to a vbox; \\box{class} is an \\hbox"
             ),
             Self::BadStream(n) => write!(f, "Bad stream number ({n})"),
+            Self::BadInteractionMode(n) => {
+                write!(f, "Bad interaction mode ({n}); modes are 0 to 3")
+            }
             Self::StreamAlreadyOpen { number } => {
                 write!(f, "Stream {number} is already open")
             }

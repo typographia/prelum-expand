@@ -268,3 +268,24 @@ fn rule_failure_the_last_skip_of_a_non_glue_tail_is_zero_1() {
     let it = run(r"\setbox0=\hbox{\hskip1pt\showthe\lastskip}");
     assert_eq!(shown(&it), "> 1.0pt.");
 }
+
+#[test]
+fn rule_success_the_last_node_type_names_the_tail() {
+    // \lastnodetype is `type(tail)+1`, with -1 for an empty list
+    // (pdftex.web:10057).  The numbers are pdfTeX's, checked against
+    // `pdftex -output-format=dvi`.
+    let it = run(r"\showthe\lastnodetype");
+    assert_eq!(shown(&it), "> -1.");
+    for (src, want) in [
+        (r"\hbox{}", "1"),
+        (r"\hrule width1pt", "3"),
+        (r"\mark{abc}", "5"),
+        (r"\write16{}", "9"),
+        (r"\vskip2pt", "11"),
+        (r"\kern2pt", "12"),
+        (r"\penalty5", "13"),
+    ] {
+        let it = run(&format!("{src}\\showthe\\lastnodetype"));
+        assert_eq!(shown(&it), format!("> {want}."), "{src}");
+    }
+}

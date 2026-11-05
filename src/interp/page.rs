@@ -66,6 +66,10 @@ const INF_BAD: i32 = 10_000;
 const EJECT_PENALTY: i32 = -10_000;
 /// The penalty TeX reports when the break was at a glue (inf_penalty).
 const INF_PENALTY: i32 = 10_000;
+/// The break `its_all_over` appends when `\end` finds a page
+/// (`-@'10000000000`, tex.web:20496).  It is far below `-\@MM`, so LaTeX
+/// holds the page instead of shipping it.
+pub(super) const END_PENALTY: i32 = -1_073_741_824;
 /// The cost of a break whose badness is infinite (deplorable).
 const DEPLORABLE: i32 = 100_000;
 

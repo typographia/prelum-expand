@@ -101,6 +101,21 @@ prelum_macros::named_enum! {
         Romannumeral => b"romannumeral",
         /// `\jobname` (tex.web:9238): the name of the run, as characters.
         Jobname => b"jobname",
+        /// `\pdfshellescape` (pdftex.web:9889): 0 when a shell may not be
+        /// run, 1 when it may, 2 when only restricted commands may.
+        Pdfshellescape => b"pdfshellescape",
+        /// `\interactionmode` (pdftex.web:37739): the interaction mode as a
+        /// number, 0 to 3.
+        Interactionmode => b"interactionmode",
+        /// `\lastnodetype` (pdftex.web:37203): the type of the last node of
+        /// the current list, or -1 when there is none.
+        Lastnodetype => b"lastnodetype",
+        /// e-TeX's glue components (pdftex.web:39317): the stretch and
+        /// shrink of a glue specification, and their orders of infinity.
+        Gluestretch => b"gluestretch",
+        Glueshrink => b"glueshrink",
+        Gluestretchorder => b"gluestretchorder",
+        Glueshrinkorder => b"glueshrinkorder",
         /// Assignments and definitions.
         Catcode => b"catcode",
         Endlinechar => b"endlinechar",
@@ -891,6 +906,33 @@ pub enum Interaction {
     ErrorStop,
 }
 
+impl Interaction {
+    /// The number `\interactionmode` reads and writes: 0 is batch, 1 is
+    /// nonstop, 2 is scroll and 3 is errorstop (pdftex.web:37756).
+    #[must_use]
+    pub const fn index(self) -> u8 {
+        match self {
+            Self::Batch => 0,
+            Self::Nonstop => 1,
+            Self::Scroll => 2,
+            Self::ErrorStop => 3,
+        }
+    }
+
+    /// The mode a `\interactionmode` value names, or `None` when it is
+    /// outside 0 to 3.
+    #[must_use]
+    pub const fn from_index(n: i32) -> Option<Self> {
+        match n {
+            0 => Some(Self::Batch),
+            1 => Some(Self::Nonstop),
+            2 => Some(Self::Scroll),
+            3 => Some(Self::ErrorStop),
+            _ => None,
+        }
+    }
+}
+
 impl MathSize {
     /// The three sizes, in `text_size`, `script_size`,
     /// `script_script_size` order.
@@ -1169,6 +1211,11 @@ pub struct Eqtb {
     /// tail, and it is a whole glue specification because `\lastskip` is one:
     /// `\@tempskipa\lastskip` keeps the stretch and the shrink.
     last_skip: Glue,
+    /// `last_node_type` (pdftex.web:10057): the type of the tail node, in
+    /// e-TeX's numbering, and -1 when the list is empty.  It is kept up to
+    /// date with `last_kern` and `last_skip`, because all three describe the
+    /// same node.
+    last_node_type: i32,
 }
 
 /// The initial code tables (`tex.web:4838`): every character maps to itself,
@@ -1239,6 +1286,7 @@ impl Eqtb {
             toks_pars: vec![Vec::new(); TOKS_PARS],
             last_kern: 0,
             last_skip: Glue::default(),
+            last_node_type: -1,
             codes: initial_codes(),
             // 256 token registers, all undefined: an undefined list and an
             // empty one read the same, which is why one Vec is enough.
@@ -1627,6 +1675,19 @@ impl Eqtb {
     /// Remember the tail glue, or forget it when something else is appended.
     pub fn set_last_skip(&mut self, value: Glue) {
         self.last_skip = value;
+    }
+
+    /// The type of the tail node (`\lastnodetype`), or -1 when the list is
+    /// empty.
+    #[must_use]
+    pub fn last_node_type(&self) -> i32 {
+        self.last_node_type
+    }
+
+    /// Remember the type of the node that just joined the list, or -1 when
+    /// the list became empty.
+    pub fn set_last_node_type(&mut self, value: i32) {
+        self.last_node_type = value;
     }
 
     /// Assign a glue parameter.

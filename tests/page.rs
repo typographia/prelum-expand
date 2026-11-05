@@ -546,6 +546,23 @@ fn rule_success_the_last_page_is_shipped_at_end() {
     assert!(it.pages().is_empty());
 }
 
+#[test]
+fn rule_success_the_dead_cycles_are_not_restored_by_a_group() {
+    // \deadcycles and \insertpenalties are program variables, so a group
+    // cannot undo the assignment (tex.web:23259).  Checked against pdfTeX.
+    let it = run(r"\deadcycles=5 {\deadcycles=0}\showthe\deadcycles");
+    assert_eq!(it.transcript(), "> 0.\n");
+    let it = run(r"\insertpenalties=4 {\insertpenalties=1}\showthe\insertpenalties");
+    assert_eq!(it.transcript(), "> 1.\n");
+}
+
+#[test]
+fn rule_failure_the_dead_cycles_are_not_restored_by_a_group_1() {
+    // The value is the one that was set, not the one from before the group.
+    let it = run(r"\deadcycles=5 {\deadcycles=0}\showthe\deadcycles");
+    assert_ne!(it.transcript(), "> 5.\n");
+}
+
 // ----------------------------------------------------------------
 // rule-success.GlueOnAPageWithOnlyInsertionsIsDiscarded
 // ----------------------------------------------------------------
@@ -635,4 +652,19 @@ fn rule_failure_the_break_trace_names_its_cost_1() {
     let it = run(r"\vsize=100pt \topskip=10pt \maxdepth=5pt \tracingpages=0
           \setbox0=\hbox{\vrule height 6pt width 1pt}\box0 \penalty-10000");
     assert!(!it.transcript().contains("% t="), "{}", it.transcript());
+}
+
+#[test]
+fn the_end_penalty_is_far_below_any_eject() {
+    // `its_all_over` appends `\penalty-1073741824` (`-@'10000000000`,
+    // tex.web:20496), not `\penalty-10000`.  LaTeX's output routine holds
+    // every page whose penalty is below `-\@MM` (20000), so the last page is
+    // dropped instead of shipped when nothing is on it.  Checked against
+    // pdfTeX.
+    let it = run(&page(
+        r"\output={\showthe\outputpenalty \deadcycles=0}
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0\end",
+    ));
+    assert_eq!(it.transcript(), "> -1073741824.\n");
+    assert!(it.pages().is_empty());
 }

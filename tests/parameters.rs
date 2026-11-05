@@ -4,7 +4,7 @@
 //! obligation id, snake-cased, is a test name here.  tools/check-obligations.py
 //! fails when one is missing.
 
-use prelum_expand::{DiagnosticKind, Interpreter};
+use prelum_expand::{DiagnosticKind, FontSource, Interpreter};
 use prelum_input::{BytesSource, CatcodeTable};
 
 fn run(src: &str) -> Interpreter {
@@ -12,6 +12,35 @@ fn run(src: &str) -> Interpreter {
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     it.run();
     it
+}
+
+/// cmr10, read from the reference tree, as a font source.
+struct Cmr10;
+
+impl FontSource for Cmr10 {
+    fn read(&mut self, name: &[u8]) -> Option<Vec<u8>> {
+        if name != b"cmr10" {
+            return None;
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../refs/engines/texlive-source/texk/dvipdfm-x/tests/cmr10.tfm");
+        std::fs::read(path).ok()
+    }
+}
+
+/// A run with cmr10 as the current font, or `None` when the reference tree is
+/// not checked out.
+fn run_with_cmr10(src: &str) -> Option<Interpreter> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../refs/engines/texlive-source/texk/dvipdfm-x/tests/cmr10.tfm");
+    if !path.exists() {
+        return None;
+    }
+    let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.set_font_source(Box::new(Cmr10));
+    it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    it.run();
+    Some(it)
 }
 
 fn has(it: &Interpreter, kind: &DiagnosticKind) -> bool {
@@ -347,4 +376,29 @@ fn rule_failure_a_parameter_is_not_a_register_name_1() {
     let it = run("\\parskip=3pt \\skipdef\\x=\\parskip \\show\\x");
     assert_eq!(it.transcript(), "> \\x=\\skip0.\n");
     assert!(has(&it, &DiagnosticKind::BadRegisterCode(196_608)));
+}
+
+#[test]
+fn rule_success_a_dimension_may_be_given_in_em_or_ex() {
+    // `em` is the quad of the current font and `ex` its x-height
+    // (tex.web:8977).  cmr10's are 10.00002pt and 4.30554pt, so 2em is
+    // 20.00003pt; checked against pdfTeX.
+    let Some(it) = run_with_cmr10("\\font\\x=cmr10 \\x \\dimen0=2em \\showthe\\dimen0") else {
+        return;
+    };
+    assert_eq!(it.transcript(), "> 20.00003pt.\n");
+}
+
+#[test]
+fn rule_failure_a_dimension_may_be_given_in_em_or_ex_1() {
+    // A mu scan skips `em` and `ex`: a mu is not a font dimension, so the
+    // unit is illegal there (tex.web:8977).
+    let Some(it) = run_with_cmr10("\\font\\x=cmr10 \\x \\muskip0=2em \\showthe\\muskip0") else {
+        return;
+    };
+    assert!(
+        has(&it, &DiagnosticKind::IllegalUnit),
+        "{}",
+        it.transcript()
+    );
 }

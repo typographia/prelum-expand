@@ -137,3 +137,11 @@ fn rule_failure_the_size_of_a_file_is_its_length_1() {
     let it = run(r"\message{[\pdffilesize{nope}]}");
     assert_eq!(it.transcript(), "[]");
 }
+
+#[test]
+fn rule_success_the_shell_is_never_available() {
+    // The engine does no I/O of its own, so \pdfshellescape is 0: there is
+    // no shell to run (pdftex.web:9889).
+    let it = run(r"\showthe\pdfshellescape");
+    assert_eq!(it.transcript(), "> 0.\n");
+}

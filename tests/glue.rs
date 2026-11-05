@@ -244,3 +244,17 @@ fn rule_failure_an_integer_is_read_as_units_of_glue_1() {
     assert_eq!(it.transcript(), "> 2.0pt.\n");
     assert_eq!(it.diagnostics().len(), 0);
 }
+
+#[test]
+fn rule_success_the_stretch_of_a_glue_is_its_stretch() {
+    // \gluestretch and friends scan a whole glue specification and answer
+    // with one part of it (pdftex.web:39333).  Checked against
+    // `pdftex -output-format=dvi`.
+    let it = run(r"\skip0=3pt plus2pt minus1pt
+        \showthe\gluestretch\skip0 \showthe\glueshrink\skip0
+        \showthe\gluestretchorder\skip0 \showthe\glueshrinkorder\skip0");
+    assert_eq!(it.transcript(), "> 2.0pt.\n> 1.0pt.\n> 0.\n> 0.\n");
+    // The order is the one the specification names, not a count.
+    let it = run(r"\skip0=3pt plus2fil \showthe\gluestretchorder\skip0");
+    assert_eq!(it.transcript(), "> 1.\n");
+}

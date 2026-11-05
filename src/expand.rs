@@ -2126,6 +2126,18 @@ impl Expander {
                 self.push_back((token, span));
             }
         }
+        // `em` and `ex` (tex.web:8977): the quad and the x-height of the
+        // current font.  They are looked for after the internal dimensions
+        // and before `mu`, and a mu scan skips them entirely (`if mu then
+        // goto not_found`), because a mu is not a font dimension.
+        if !mu {
+            if self.scan_keyword(b"em") {
+                return Unit::Internal(self.font_quad());
+            }
+            if self.scan_keyword(b"ex") {
+                return Unit::Internal(self.font_x_height());
+            }
+        }
         // `@<Scan for mu units@>` (tex.web:8969): only a muglue scan knows
         // the unit, and one mu is stored as one unit of 65536, which is what
         // makes 1mu print as "1.0mu".
@@ -2151,6 +2163,24 @@ impl Expander {
         }
         self.diag(DiagnosticKind::IllegalUnit);
         Unit::Ratio(1, 1)
+    }
+
+    /// `quad(cur_font)` (`tex.web:8977`): the em width of the current font,
+    /// which is its sixth parameter.  The null font has seven zero
+    /// parameters, so `1em` before a font is chosen is `0pt`.
+    fn font_quad(&self) -> i64 {
+        self.font_param(5)
+    }
+
+    /// `x_height(cur_font)`: the fifth parameter.
+    fn font_x_height(&self) -> i64 {
+        self.font_param(4)
+    }
+
+    /// One of the seven font parameters, zero when the font has fewer.
+    fn font_param(&self, slot: usize) -> i64 {
+        let font = self.eqtb.font(self.eqtb.cur_font());
+        i64::from(font.params.get(slot).copied().unwrap_or(0))
     }
 
     /// scan_keyword (`tex.web:8239`): match a keyword made of characters,
@@ -2990,6 +3020,13 @@ impl Expander {
                     | Primitive::Delcode
                     | Primitive::Catcode
                     | Primitive::Endlinechar
+                    | Primitive::Pdfshellescape
+                    | Primitive::Interactionmode
+                    | Primitive::Lastnodetype
+                    | Primitive::Gluestretch
+                    | Primitive::Glueshrink
+                    | Primitive::Gluestretchorder
+                    | Primitive::Glueshrinkorder
             ),
             _ => false,
         }
@@ -3257,6 +3294,33 @@ impl Expander {
             Primitive::Skewchar => {
                 let f = self.scan_font_ident();
                 Value::Int(self.eqtb.font(f).skew_char)
+            }
+            // `\pdfshellescape` (pdftex.web:10029) answers 1 when a shell may
+            // be run, 2 when only restricted commands may, and 0 when none
+            // may.  Prelum never runs a shell, so the answer is 0 -- which is
+            // what makes expl3's `\sys_if_shell:F` true.
+            Primitive::Pdfshellescape => Value::Int(0),
+            // `\interactionmode` (pdftex.web:37743): the mode as 0 to 3.
+            Primitive::Interactionmode => Value::Int(self.eqtb.interaction().index() as i32),
+            // `\lastnodetype` (pdftex.web:10057): the tail node's type, in
+            // e-TeX's numbering, or -1 when the list is empty.  The
+            // interpreter keeps the field beside `\lastskip`.
+            Primitive::Lastnodetype => Value::Int(self.eqtb.last_node_type()),
+            // e-TeX's glue components (pdftex.web:39333): each reads a glue
+            // specification and reports one part of it.  `\gluestretch`
+            // and `\glueshrink` are dimensions, the two `order` readers are
+            // the orders of infinity as integers.
+            Primitive::Gluestretch
+            | Primitive::Glueshrink
+            | Primitive::Gluestretchorder
+            | Primitive::Glueshrinkorder => {
+                let g = self.scan_glue();
+                match p {
+                    Primitive::Gluestretch => Value::Dimen(g.stretch),
+                    Primitive::Glueshrink => Value::Dimen(g.shrink),
+                    Primitive::Gluestretchorder => Value::Int(i32::from(g.stretch_order)),
+                    _ => Value::Int(i32::from(g.shrink_order)),
+                }
             }
             _ => return None,
         };

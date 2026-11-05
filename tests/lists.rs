@@ -209,6 +209,32 @@ fn rule_failure_a_vbox_is_internal_vertical_1() {
 }
 
 #[test]
+fn rule_success_a_bgroup_opens_the_box() {
+    // scan_left_brace compares the command code with begin_group
+    // (tex.web:8194), so \bgroup -- a control sequence whose meaning is `{`
+    // -- opens the box just as a literal brace does.  Checked against pdfTeX.
+    let it = run("\\let\\bgroup={\\let\\egroup=}
+         \\setbox0=\\vbox\\bgroup\\hrule width 5pt height 2pt\\egroup");
+    assert!(matches!(
+        it.expander().eqtb().box_register(0),
+        Some(Node::VList(_))
+    ));
+    assert_eq!(dims_of(&it, 0), Dimensions::new(5 * 65_536, 2 * 65_536, 0));
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+}
+
+#[test]
+fn rule_failure_a_bgroup_opens_the_box_1() {
+    // A control sequence that only looks like a brace does not open a box:
+    // \bgroup must mean the begin-group character itself.
+    let it = run("\\setbox0=\\vbox\\relax");
+    assert!(it
+        .diagnostics()
+        .iter()
+        .any(|d| matches!(d.kind, prelum_expand::DiagnosticKind::MissingLeftBrace)));
+}
+
+#[test]
 fn rule_success_a_box_group_restores_its_assignments() {
     let it = run("\\count0=1 \\setbox0=\\hbox{\\count0=2}\\showthe\\count0");
     assert_eq!(it.expander().eqtb().count(0), 1);

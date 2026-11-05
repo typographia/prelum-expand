@@ -2,7 +2,7 @@
 //!
 //! Test names follow the obligations in spec/interaction.allium.
 
-use prelum_expand::{Interaction, Interpreter};
+use prelum_expand::{DiagnosticKind, Interaction, Interpreter};
 use prelum_input::{BytesSource, CatcodeTable};
 
 fn run(src: &str) -> Interpreter {
@@ -49,6 +49,50 @@ fn rule_success_the_interaction_is_not_restored_by_a_group() {
 fn rule_failure_the_interaction_is_not_restored_by_a_group_1() {
     // A group that sets no mode leaves the value alone.
     assert_eq!(mode(&run("\\scrollmode{x}")), Interaction::Scroll);
+}
+
+#[test]
+fn rule_success_the_mode_number_is_the_mode() {
+    // \interactionmode is the mode as a number: 0 batch, 1 nonstop,
+    // 2 scroll, 3 errorstop (pdftex.web:37739).
+    assert_eq!(run("\\showthe\\interactionmode").transcript(), "> 3.\n");
+    // The mode primitives print a newline first (new_interaction).
+    assert_eq!(
+        run("\\batchmode\\showthe\\interactionmode").transcript(),
+        "\n> 0.\n"
+    );
+    assert_eq!(mode(&run("\\interactionmode=2")), Interaction::Scroll);
+}
+
+#[test]
+fn rule_failure_the_mode_number_is_the_mode_1() {
+    // Reading the number does not set the mode.
+    assert_eq!(
+        mode(&run("\\scrollmode\\showthe\\interactionmode")),
+        Interaction::Scroll
+    );
+}
+
+#[test]
+fn rule_success_a_bad_mode_number_is_reported() {
+    // A number outside 0 to 3 is reported and the mode keeps its value
+    // (pdftex.web:37753).
+    let it = run("\\scrollmode\\interactionmode=9");
+    assert!(
+        it.diagnostics()
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::BadInteractionMode(9)),
+        "{:?}",
+        it.diagnostics()
+    );
+    assert_eq!(mode(&it), Interaction::Scroll);
+}
+
+#[test]
+fn rule_failure_a_bad_mode_number_is_reported_1() {
+    // Three is inside the range, so it is not reported.
+    let it = run("\\interactionmode=3");
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
 }
 
 // ----------------------------------------------------------------
