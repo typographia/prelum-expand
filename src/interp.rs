@@ -2806,6 +2806,7 @@ impl Interpreter {
     /// the glue that keeps its baseline \baselineskip from the one before.
     fn append_to_vlist(&mut self, node: Node) {
         let prev = self.ex.eqtb().dimen_par(DimenPar::Prevdepth);
+        let depth = node.dims().depth;
         if prev > IGNORE_DEPTH {
             let baseline = self.ex.eqtb().glue_par(GluePar::BaselineSkip);
             let d = baseline.width - prev - node.dims().height;
@@ -2817,9 +2818,25 @@ impl Interpreter {
                 g.width = d;
                 g
             };
+            // TeX links the glue and the box into the list and sets
+            // \prevdepth before it calls build_page (tex.web:20896), so a page
+            // that fires at the glue above leaves the box on the contribution
+            // list, where the next page takes it.  Driving the page builder
+            // from the glue alone would put the box in the output routine's
+            // nest, and the routine's own \prevdepth would then be the box's
+            // depth instead of "ignored".
+            self.ex
+                .eqtb_mut()
+                .set_dimen_par(DimenPar::Prevdepth, depth, true);
+            let active = self.output_active;
             self.push_node(Node::glue(glue));
+            if !active && self.output_active {
+                self.resume.push_back(node);
+                return;
+            }
+            self.push_node(node);
+            return;
         }
-        let depth = node.dims().depth;
         self.ex
             .eqtb_mut()
             .set_dimen_par(DimenPar::Prevdepth, depth, true);
@@ -4108,11 +4125,12 @@ impl Interpreter {
         }
         let page = {
             let page = self.ex.eqtb().page();
-            if page.contents.is_empty() {
+            if self.levels[0].list.is_empty() {
                 None
             } else {
                 Some(show::PageView {
                     held_over: self.output_active,
+                    measured: !page.contents.is_empty(),
                     total: page.total,
                     stretch: page.stretch,
                     shrink: page.shrink,
@@ -4121,24 +4139,35 @@ impl Interpreter {
                 })
             }
         };
+        // The contributions are what a fire left over: while the output
+        // routine runs they are the only thing on the outermost level, since
+        // `fire_up` has already taken the page (tex.web:4415).
+        let contributions: Vec<&Node> = self.resume.iter().collect();
+        // show_activities prints the nest from the top down, so the output
+        // routine comes before the list it fired from (tex.web:4403).  A
+        // level's own \prevdepth and \prevgraf are the values the level above
+        // it saved when it was pushed, since the tables hold the innermost
+        // level's.
         let views: Vec<show::LevelView<'_>> = self
             .levels
             .iter()
             .enumerate()
+            .rev()
             .map(|(i, level)| show::LevelView {
                 mode: level.mode,
                 line: level.line,
                 prevdepth: if i == last {
                     current
                 } else {
-                    level.saved_prevdepth
+                    self.levels[i + 1].saved_prevdepth
                 },
                 prev_graf: if i == last {
                     prev_graf
                 } else {
-                    level.saved_prev_graf
+                    self.levels[i + 1].saved_prev_graf
                 },
                 list: &level.list,
+                contributions: if i == 0 { &contributions } else { &[] },
                 page: if i == 0 { page.clone() } else { None },
             })
             .collect();

@@ -367,12 +367,16 @@ fn rule_success_the_remainder_starts_the_next_page() {
 // rule-success.TheFiringNodeIsNotHeldOver
 // ----------------------------------------------------------------
 
+// ----------------------------------------------------------------
+// rule-success.TheFiringNodeIsNotOnThePage
+// ----------------------------------------------------------------
+
 #[test]
-fn rule_success_the_firing_node_is_not_held_over() {
+fn rule_success_the_firing_node_is_not_on_the_page() {
     // The \penalty-10000 is the break the page fires at, and it was not
-    // linked into the page yet, so it belongs to neither the page nor the
-    // remainder: \end finds nothing left to eject and ships one page
-    // (tex.web:19734).
+    // linked into the page yet: it heads the contribution list, where \end
+    // drops it as a penalty above an empty page, so nothing is left to eject
+    // and one page ships (tex.web:19738).
     let it = run(&page(
         r"\mark{alpha}\setbox0=\hbox{\vrule height 6pt width 1pt}\box0
           \mark{beta}\penalty-10000\end",
@@ -382,6 +386,49 @@ fn rule_success_the_firing_node_is_not_held_over() {
         kinds(&page_box(&it, 0).list),
         ["mark", "glue", "hbox", "mark"]
     );
+}
+
+// ----------------------------------------------------------------
+// rule-success.ABoxLinkedBeforeThePageIsBuiltIsNotOnIt
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_box_linked_before_the_page_is_built_is_not_on_it() {
+    // The interline glue before the third \copy fires the page at an earlier
+    // break, and the box behind the glue was linked into the list before the
+    // page builder ran, so it waits on the contribution list with the rest of
+    // the remainder.  The routine's own nest stays empty; pdftex's \showlists
+    // shows the same four nodes under "recent contributions".
+    let it = run(r"\vsize=20pt \topskip=10pt \maxdepth=5pt \baselineskip=0pt
+          \lineskip=0pt \lineskiplimit=0pt
+          \output={\showlists \shipout\box255}
+          \setbox0=\hbox{\vrule height 6pt width 1pt}
+          \copy0 \copy0 \copy0 \copy0");
+    assert_eq!(it.pages().len(), 1);
+    let text = it.transcript();
+    let routine = text
+        .split("\n### vertical mode entered at line 0")
+        .next()
+        .expect("the routine's level");
+    assert!(routine.contains("(\\output routine)"), "{text}");
+    // Only the header and \prevdepth: nothing was built in the routine.
+    assert!(routine.ends_with("\nprevdepth ignored"), "{text}");
+
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines
+        .iter()
+        .position(|line| *line == "### recent contributions:")
+        .expect("the contribution header");
+    let contributions: Vec<&str> = lines[at + 1..]
+        .iter()
+        .copied()
+        .take_while(|line| !line.starts_with("prevdepth"))
+        .collect();
+    assert_eq!(contributions.len(), 4, "{text}");
+    assert!(contributions[0].starts_with("\\glue(\\lineskip)"), "{text}");
+    assert!(contributions[1].starts_with("\\hbox("), "{text}");
+    assert!(contributions[2].starts_with("\\glue(\\lineskip)"), "{text}");
+    assert!(contributions[3].starts_with("\\hbox("), "{text}");
 }
 
 // ----------------------------------------------------------------
@@ -519,8 +566,9 @@ fn rule_success_the_remainder_waits_for_the_routine() {
     // The page overflows at the second box, so the interline glue and that
     // box are the remainder.  The routine ships the page and contributes a
     // 2pt box; the remainder follows that box, not the other way round.
-    // The \penalty 0 that fired the page is not linked in yet, so it belongs
-    // to neither the page nor the remainder (tex.web:19734).
+    // The \penalty 0 that fired the page was never linked into it, so it stays
+    // on the contribution list and lands on the next page with the remainder
+    // (tex.web:19738); pdftex's page 2 ends with it too.
     let it = run(&page(
         r"\vsize=10pt
           \output={\shipout\box255 \global\vsize=40pt
@@ -531,9 +579,10 @@ fn rule_success_the_remainder_waits_for_the_routine() {
     ));
     assert_eq!(it.pages().len(), 2);
     let second = page_box(&it, 1);
-    // The \penalty 0 is before the break, so it is on the page; the break
-    // node itself is not.
-    assert_eq!(kinds(&second.list), ["glue", "hbox", "glue", "hbox"]);
+    assert_eq!(
+        kinds(&second.list),
+        ["glue", "hbox", "glue", "hbox", "penalty"]
+    );
     assert_eq!(second.list[1].dims().height, 2 * 65_536);
     assert_eq!(second.list[3].dims().height, 6 * 65_536);
 }

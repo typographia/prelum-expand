@@ -119,10 +119,14 @@ impl Interpreter {
             }
             Node::HList(_) | Node::VList(_) | Node::Rule(_) => {
                 if self.start_page(&node) {
-                    // The page fired at the \topskip glue, which leaves with
-                    // it: the box belongs to the page after, ahead of what the
-                    // fire left over (tex.web:19509).
-                    self.resume.push_front(node);
+                    // The page fired at the \topskip glue, and the glue stays
+                    // at the head of the contribution list: the page builder
+                    // drops it, because a glue at the top of an empty page has
+                    // nothing to separate, and the box behind it starts the
+                    // page (tex.web:19509).  The box therefore goes directly
+                    // after that glue, ahead of the older remainder.
+                    debug_assert!(matches!(self.resume.front(), Some(Node::Glue(_))));
+                    self.resume.insert(1, node);
                     if !self.output_active {
                         self.resume_page_builder();
                     }
@@ -640,14 +644,16 @@ impl Interpreter {
             _ => INF_PENALTY,
         };
         let mut rest: VecDeque<Node> = self.levels[0].list.split_off(cut).into();
-        // The node that asked for the page is not linked in yet, so it
-        // belongs to neither the page nor the remainder: when it is the break
-        // itself TeX drops it, and when the break is earlier TeX drops it too
-        // (tex.web:19734).  It is always the last node, because a break is
-        // costed the moment the node is contributed.
-        rest.pop_back();
-        // Otherwise the break node heads the remainder, and a penalty there
-        // cannot fire the next page again (tex.web:19740).
+        // The node that asked for the page was never linked into it, so TeX
+        // leaves it at the head of the contribution list, where the page
+        // builder sees it again once the routine has ended (tex.web:19738).
+        // It is always the last node, because a break is costed the moment the
+        // node is contributed.
+        //
+        // A break at a penalty rewrites it to inf_penalty (tex.web:19725), so
+        // a penalty cannot fire the same page twice; the page builder then
+        // drops it as a penalty at the top of an empty page, and \showlists
+        // shows the rewritten value the way pdftex does.
         if let Some(Node::Penalty(p)) = rest.front_mut() {
             *p = INF_PENALTY;
         }
@@ -731,8 +737,10 @@ impl Interpreter {
         self.output_active = true;
         // The routine runs in its own nest, in internal vertical mode, with a
         // group around it: what it builds and does not ship is thrown away
-        // when it ends (tex.web:19926).
-        self.push_level(Mode::InternalVertical, self.ex.lexer().line() as i32);
+        // when it ends (tex.web:19926).  Its line is negative, which is how
+        // `\showlists` knows to mark it as the output routine
+        // (tex.web:19927).
+        self.push_level(Mode::InternalVertical, -(self.ex.lexer().line() as i32));
         self.ex.begin_group();
         self.groups.push(Group::Output);
         let mut tokens = routine;

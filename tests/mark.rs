@@ -42,10 +42,14 @@ fn rule_success_a_mark_in_a_paragraph_follows_its_lines() {
 
 #[test]
 fn rule_success_the_page_remembers_its_first_and_last_mark() {
-    let line =
-        run(r"\mark{alpha}\hbox{A}\mark{beta}\penalty-10000\showthe\firstmark\showthe\botmark")
-            .transcript()
-            .to_string();
+    // \vsize keeps the page from being overfull.  With the initial \vsize of
+    // zero the page is full at its \topskip, so the eject penalty fires the
+    // page at that earlier break: only \mark{alpha} is shipped and both marks
+    // belong to the page after, which pdftex shows too.
+    let line = run(r"\vsize=200pt
+          \mark{alpha}\hbox{A}\mark{beta}\penalty-10000\showthe\firstmark\showthe\botmark")
+    .transcript()
+    .to_string();
     assert!(line.contains("> alpha."), "{line}");
     assert!(line.contains("> beta."), "{line}");
 }

@@ -157,23 +157,60 @@ fn rule_success_a_shrunk_box_prints_its_glue_set() {
 
 #[test]
 fn rule_success_showlists_prints_every_level() {
-    // Every level from the page outwards, with the line it was entered on,
-    // and \prevdepth for a vertical one (show_activities, tex.web:4394).
+    // Every level from the top down, with the line it was entered on, and
+    // \prevdepth for a vertical one (show_activities, tex.web:4394).  The
+    // dump starts with a blank line, as print_nl(""); print_ln does
+    // (tex.web:4400).
     let Some(text) = show(r"A\showlists") else {
         return;
     };
     assert_eq!(
         lines(&text),
         [
+            r"",
+            r"### horizontal mode entered at line 1",
+            r"\hbox(0.0+0.0)x0.0",
+            r"\a A",
             r"### vertical mode entered at line 0",
             // The \parskip before the first paragraph is discarded by the
             // page builder, so pdftex prints no glue here either.
             r"prevdepth ignored",
-            r"### horizontal mode entered at line 1",
-            r"\hbox(0.0+0.0)x0.0",
-            r"\a A",
         ]
     );
+}
+
+// ----------------------------------------------------------------
+// rule-success.ShowlistsPrintsTheRecentContributions
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_showlists_prints_the_recent_contributions() {
+    // The page fires at the \penalty-10000, so the routine sees no page and,
+    // under the contribution header, the penalty it fired at rewritten to
+    // 10000.  pdftex prints the same three lines.
+    let Some(text) = show(
+        r"\vsize=200pt \topskip=10pt \maxdepth=5pt \baselineskip=0pt
+          \lineskip=0pt \lineskiplimit=0pt
+          \output={\showlists \shipout\box255}
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0 \penalty-10000",
+    ) else {
+        return;
+    };
+    let printed = lines(&text);
+    let at = printed
+        .iter()
+        .position(|line| *line == "### recent contributions:")
+        .expect("the contribution header");
+    assert_eq!(
+        &printed[at..],
+        [
+            r"### recent contributions:",
+            r"\penalty 10000",
+            r"prevdepth 0.0",
+        ]
+    );
+    // The page was taken before the routine ran, so there is no page header.
+    assert!(!printed.contains(&"### current page:"), "{text}");
 }
 
 // ----------------------------------------------------------------

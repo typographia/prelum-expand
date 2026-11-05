@@ -25,9 +25,16 @@ pub struct LevelView<'a> {
     pub prevdepth: i32,
     /// \prevgraf, printed after \prevdepth when it is not zero.
     pub prev_graf: i32,
-    /// The list itself.
+    /// The level's list.  For the outermost level this is the page, which
+    /// show_activities prints under `### current page:` (tex.web:19290).
     pub list: &'a [Node],
-    /// The page's running totals, for the outermost level (tex.web:19290).
+    /// `link(contrib_head)`: the contributions the page builder has not taken.
+    /// TeX keeps them on a list of their own and prints them after the page
+    /// under `### recent contributions:` (tex.web:4415); the output routine
+    /// sees the material the fired page left over here.
+    pub contributions: &'a [&'a Node],
+    /// The page's running totals, for the outermost level, when it has
+    /// measured something (tex.web:19290).
     pub page: Option<PageView>,
 }
 
@@ -36,6 +43,9 @@ pub struct LevelView<'a> {
 pub struct PageView {
     /// `output_active`: the page is waiting for the routine of the last fire.
     pub held_over: bool,
+    /// `page_contents>empty`: the page has been measured, so its totals and
+    /// its insertion classes are printed (tex.web:19296).
+    pub measured: bool,
     /// `page_total`.
     pub total: i32,
     /// `page_so_far[2..6]`, by order of infinity.
@@ -95,24 +105,39 @@ impl<'a> Printer<'a> {
         self.out
     }
 
-    /// \showlists (show_activities, tex.web:4394): every level, from the
-    /// page outwards, with the line it was entered on.
+    /// \showlists (show_activities, tex.web:4394): every level, from the top
+    /// of the nest down to the page, with the line it was entered on.
     #[must_use]
     pub fn show_lists(mut self, levels: &[LevelView<'_>]) -> String {
+        // show_activities starts with `print_nl(""); print_ln`
+        // (tex.web:4400), so the dump is always preceded by a blank line.
+        self.out.push('\n');
         for level in levels {
             self.out.push_str("### ");
             self.out.push_str(mode_name(level.mode));
             self.out.push_str(" entered at line ");
-            self.out.push_str(&level.line.to_string());
-            if let Some(page) = &level.page {
-                self.out.push_str("\n### current page:");
-                if page.held_over {
-                    self.out.push_str(" (held over for next output)");
-                }
+            // The output routine's nest is entered at a negative line
+            // (tex.web:19927), which is how show_activities marks it.
+            self.out.push_str(&level.line.abs().to_string());
+            if level.line < 0 {
+                self.out.push_str(" (\\output routine)");
             }
-            self.list(level.list, 0);
-            if let Some(page) = &level.page {
-                self.totals(page);
+            match &level.page {
+                Some(page) => {
+                    self.out.push_str("\n### current page:");
+                    if page.held_over {
+                        self.out.push_str(" (held over for next output)");
+                    }
+                    self.list(level.list, 0);
+                    if page.measured {
+                        self.totals(page);
+                    }
+                }
+                None => self.list(level.list, 0),
+            }
+            if !level.contributions.is_empty() {
+                self.out.push_str("\n### recent contributions:");
+                self.list(level.contributions, 0);
             }
             self.out.push('\n');
             if !level.mode.is_horizontal() {
@@ -170,7 +195,7 @@ impl<'a> Printer<'a> {
     }
 
     /// node_list_display: the prefix of periods, then the nodes.
-    fn list(&mut self, nodes: &[Node], level: i32) {
+    fn list<T: std::borrow::Borrow<Node>>(&mut self, nodes: &[T], level: i32) {
         if level > self.depth {
             if !nodes.is_empty() {
                 self.out.push_str(" []");
@@ -188,7 +213,7 @@ impl<'a> Printer<'a> {
                 self.out.push_str("etc.");
                 return;
             }
-            self.node(node, level);
+            self.node(node.borrow(), level);
         }
     }
 
