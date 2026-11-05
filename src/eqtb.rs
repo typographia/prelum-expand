@@ -362,10 +362,12 @@ prelum_macros::named_enum! {
         Or => b"or",
         Else => b"else",
         Fi => b"fi",
-        /// The e-TeX extensions.  `\eTeXversion` is a `convert`, so it
-        /// expands to digits like `\number`; a format tests it before it
-        /// uses anything the extensions add.
+        /// The e-TeX extensions.  `\eTeXversion` and `\eTeXrevision` are
+        /// `convert`s, so they expand to characters like `\number`; a format
+        /// tests them before it uses anything the extensions add.
         EtexVersion => b"eTeXversion",
+        /// `\eTeXrevision` (etex.ch:196): `.6` for e-TeX 2.6.
+        EtexRevision => b"eTeXrevision",
         /// pdfTeX's identity (`pdftex.web:10813`).  `\pdftexversion` is a
         /// `last_item` (pdftex.web:9867), so it is read with `\the` and does
         /// not expand; `\pdftexrevision` is a `convert` and expands to the
@@ -710,6 +712,9 @@ impl IntPar {
             Self::MaxDeadCycles => 25,
             Self::SpaceFactor => 1000,
             Self::EscapeChar => 92,
+            // `new_line_char` starts at -1 (`tex.web:1745`), so no character
+            // ends a line until a document says which one does.
+            Self::NewLineChar => -1,
             Self::Time => 720,
             Self::Day => 4,
             Self::Month => 7,

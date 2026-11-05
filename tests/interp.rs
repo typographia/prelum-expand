@@ -413,9 +413,37 @@ fn rule_success_ifx_compares_meanings_not_names() {
 
 #[test]
 fn rule_failure_ifx_compares_meanings_not_names_1() {
-    // A character and a control sequence are never the same meaning.
+    // An undefined control sequence is not a character: the two meanings
+    // differ.  A control sequence that was \let to a character is the
+    // exception, and it has a rule of its own.
     let it = run("\\ifx a\\a same\\else differ\\fi");
     assert_eq!(text(&it).trim_end(), "differ");
+}
+
+#[test]
+fn rule_success_ifx_compares_a_let_character() {
+    // \let\b=/ gives \b the meaning of the character, so \ifx\b/ is true
+    // even though one operand is a control sequence.
+    let it = run("\\let\\b=/\\ifx\\b/yes\\else no\\fi");
+    assert_eq!(text(&it).trim(), "yes");
+    // The code of the character is part of that meaning.
+    let it = run("\\let\\b=a\\ifx\\b ayes\\else no\\fi");
+    assert_eq!(text(&it).trim(), "yes");
+    // \futurelet is built on this: it \let's a scratch control sequence to
+    // the token that follows, and \ifx tells the caller what it was.  The
+    // token itself stays in the input, so the `/` is still typeset.
+    let it = run("\\def\\check{\\ifx\\x/slash\\else other\\fi}\\futurelet\\x\\check/");
+    assert_eq!(text(&it).trim(), "slash/");
+}
+
+#[test]
+fn rule_failure_ifx_compares_a_let_character_1() {
+    // The control sequence must mean that character, not another one.
+    let it = run("\\let\\b=x\\ifx\\b/yes\\else no\\fi");
+    assert_eq!(text(&it).trim(), "no");
+    // And a character is not a macro whose body is that character.
+    let it = run("\\let\\b=a\\def\\c{a}\\ifx\\b\\c yes\\else no\\fi");
+    assert_eq!(text(&it).trim(), "no");
 }
 
 #[test]
@@ -512,6 +540,25 @@ fn rule_failure_ifnum_compares_numbers_1() {
 }
 
 #[test]
+fn rule_success_ifnum_reads_its_relation_with_expansion() {
+    // Scanning the first integer stops as soon as it has one, so the inner
+    // \if of the taken case is still open and its \else is the next token.
+    // Only expanding gets past it, through the inner \fi, the \or of the
+    // \ifcase and the outer \fi, to the relation: pdftex reads `>0`.
+    let it = run("\\let\\iffoo\\iftrue\
+         \\ifnum\\ifcase0 \\iffoo1\\else0 \\fi \\or1 \\fi>0 yes\\else no\\fi");
+    assert_eq!(text(&it).trim_end(), "yes");
+    assert!(it.diagnostics().is_empty());
+}
+
+#[test]
+fn rule_failure_ifnum_reads_its_relation_with_expansion_1() {
+    // When the relation is the next token there is nothing to expand.
+    let it = run("\\ifnum1>0 yes\\else no\\fi");
+    assert_eq!(text(&it).trim_end(), "yes");
+}
+
+#[test]
 fn rule_success_a_control_space_is_not_a_blank() {
     // `spacer` is the space *character* (tex.web:4077).  The control space
     // `\ ` is `ex_space` (tex.web:4143), a command of its own, so a scanner
@@ -574,6 +621,27 @@ fn rule_failure_else_selects_the_other_branch_1() {
     let it = run("a\\else b\\fi");
     assert!(!it.diagnostics().is_empty());
     assert_eq!(text(&it).trim_end(), "ab");
+}
+
+#[test]
+fn rule_success_a_delimiter_met_twice_is_not_a_repeat() {
+    // The \else of the inner \if arrives while \ifnum is still scanning, so
+    // it is put back and read a second time once the conditional is
+    // recorded.  That second read is ordinary, and the same shape later at
+    // the same depth is ordinary too -- xcolor builds this pattern twice.
+    let body = "\\let\\iffoo\\iftrue\
+         \\ifnum\\ifcase0 \\iffoo1\\else0 \\fi \\or1 \\fi>0";
+    let it = run(&format!("{body} A\\else B\\fi {body} C\\else D\\fi"));
+    assert_eq!(text(&it).trim_end(), "AC");
+    assert!(it.diagnostics().is_empty());
+}
+
+#[test]
+fn rule_failure_a_delimiter_met_twice_is_not_a_repeat_1() {
+    // Without an earlier delimiter there is no record to confuse the second
+    // read, and the branch is chosen as usual.
+    let it = run("\\iftrue A\\else B\\fi");
+    assert_eq!(text(&it).trim_end(), "A");
 }
 
 // ----------------------------------------------------------------

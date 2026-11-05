@@ -160,6 +160,26 @@ fn rule_success_the_extensions_version_is_two() {
 }
 
 #[test]
+fn rule_success_the_extensions_revision_is_dot_six() {
+    // The other half of the e-TeX identity: pgf tests this one, so a missing
+    // revision stops the package even when \eTeXversion is 2.
+    let it = run("\\message{[\\eTeXrevision]}");
+    assert_eq!(it.transcript(), "[.6]");
+    let it = run("\\ifx\\eTeXrevision\\undefined\\message{no}\\else\\message{yes}\\fi");
+    assert_eq!(it.transcript(), "yes");
+}
+
+#[test]
+fn rule_success_the_newline_character_ends_the_line() {
+    // LaTeX sets \newlinechar to 10; ^^J in a message is that character.
+    let it = run("\\newlinechar=10 \\message{A^^JB}");
+    assert_eq!(it.transcript(), "A\nB");
+    // A character that is not the newline character keeps its ^^ notation.
+    let it = run("\\message{A^^AB}");
+    assert_eq!(it.transcript(), "A^^AB");
+}
+
+#[test]
 fn rule_success_roman_numeral_is_subtractive() {
     assert_eq!(inserted(&run("\\romannumeral9")), "ix");
     assert_eq!(inserted(&run("\\romannumeral40")), "xl");

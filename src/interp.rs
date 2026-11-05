@@ -1422,6 +1422,7 @@ impl Interpreter {
             | Primitive::Romannumeral
             | Primitive::Jobname
             | Primitive::EtexVersion
+            | Primitive::EtexRevision
             | Primitive::If
             | Primitive::Ifcat
             | Primitive::Ifx

@@ -187,8 +187,20 @@ pub fn show_token(lexer: &Lexer, eqtb: &Eqtb, token: Token) -> String {
             out.push(char::from(c));
             out
         }
-        Token::Char(c, _) => print_char(c),
+        Token::Char(c, _) => print_char_with(eqtb, c),
     }
+}
+
+/// `print_char` (tex.web:1483) with `\newlinechar` in view: a character
+/// equal to it ends the line instead of printing (tex.web:1485).  LaTeX sets
+/// `\newlinechar` to 10 and writes `^^J` in its error messages, which is how
+/// a one-line `\PackageError` becomes several lines in the log.
+#[must_use]
+pub fn print_char_with(eqtb: &Eqtb, c: u8) -> String {
+    if eqtb.int_par(IntPar::NewLineChar) == i32::from(c) {
+        return String::from("\n");
+    }
+    print_char(c)
 }
 
 /// `print_char` as the transcript shows it (tex.web:1483): a character with

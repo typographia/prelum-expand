@@ -230,7 +230,7 @@ impl<'a> Printer<'a> {
                     self.out.push('|');
                 }
                 for &c in &l.components {
-                    self.out.push_str(&print::print_char(c));
+                    self.out.push_str(&print::print_char_with(self.eqtb, c));
                 }
                 if l.boundaries % 2 == 1 {
                     self.out.push('|');
@@ -416,7 +416,8 @@ impl<'a> Printer<'a> {
                 .push_str(&print::sprint_cs(self.lexer, self.eqtb, cs));
         }
         self.out.push(' ');
-        self.out.push_str(&print::print_char(ch as u8));
+        self.out
+            .push_str(&print::print_char_with(self.eqtb, ch as u8));
     }
 }
 

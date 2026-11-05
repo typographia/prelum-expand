@@ -217,6 +217,10 @@ pub const PDFTEX_VERSION: i32 = 140;
 /// what the engine prints.
 pub const PDFTEX_REVISION: &str = "28";
 
+/// `eTeX_revision` (etex.ch:196): the other half of the e-TeX identity a
+/// format tests before it trusts the extensions.
+pub const ETEX_REVISION: &str = ".6";
+
 /// What `\pdfoutput` says (`pdftex.web:5683`): 0, DVI output.
 ///
 /// This is the one place the answer lives, the way `PDFTEX_VERSION` is for
@@ -518,6 +522,12 @@ impl Expander {
                 self.push_back_all(tokens);
             }
             Meaning::Primitive(Primitive::EtexVersion) => self.etex_version(),
+            // `\eTeXrevision` is a `convert` too (etex.ch:3211): the
+            // revision as characters.
+            Meaning::Primitive(Primitive::EtexRevision) => {
+                let span = self.lexer.span();
+                self.push_string(ETEX_REVISION, span);
+            }
             // Conditionals are expandable: `expand` has a case for
             // `if_test` and for `fi_or_else` (tex.web:7690), which is
             // why a conditional inside a scanned value is *executed*
@@ -577,6 +587,7 @@ impl Expander {
                 | Primitive::Romannumeral
                 | Primitive::Jobname
                 | Primitive::EtexVersion
+                | Primitive::EtexRevision
                 | Primitive::Pdftexrevision
                 | Primitive::Pdfstrcmp
                 | Primitive::Pdffilesize
@@ -1058,6 +1069,28 @@ impl Expander {
             let token = self.next_spanned()?;
             if self.is_blank(&token.0) {
                 continue;
+            }
+            return Some(token);
+        }
+    }
+
+    /// `@<Get the next non-blank non-call token@>` (tex.web:9870): expand,
+    /// then skip spaces and `\relax`es.
+    ///
+    /// `\ifnum` and `\ifdim` read their relation this way, and the
+    /// expansion matters: an `\ifcase` opened in the first operand leaves
+    /// its `\fi` in the input, and only expanding gets past it before the
+    /// relation is looked for.
+    fn next_nonblank_noncall(&mut self) -> Option<Token> {
+        loop {
+            let token = self.next_expanded()?;
+            if self.is_blank(&token) {
+                continue;
+            }
+            if let Token::Cs(cs) = token {
+                if matches!(self.eqtb.get(cs), Meaning::Relax | Meaning::Undefined) {
+                    continue;
+                }
             }
             return Some(token);
         }
@@ -2639,7 +2672,7 @@ impl Expander {
 
     fn do_ifnum(&mut self, at: usize) {
         let a = self.scan_int();
-        let rel = self.next_nonspace().map(|t| t.0);
+        let rel = self.next_nonblank_noncall();
         let b = self.scan_int();
         let equal = match rel {
             Some(Token::Char(op, _)) => match op {
@@ -2655,7 +2688,7 @@ impl Expander {
 
     fn do_ifdim(&mut self, at: usize) {
         let a = self.scan_dimen();
-        let rel = self.next_nonspace().map(|t| t.0);
+        let rel = self.next_nonblank_noncall();
         let b = self.scan_dimen();
         let equal = match rel {
             Some(Token::Char(op, _)) => match op {
@@ -2707,6 +2740,13 @@ impl Expander {
     /// `\or` (`tex.web:9901`): only meaningful in an `\ifcase` branch, where
     /// it ends the case that is executing.
     fn do_or(&mut self, token: Token, span: SourceSpan) {
+        // A delimiter that reaches a conditional which is no longer being
+        // scanned is progress: whatever `insert_relax` recorded before
+        // cannot repeat, and leaving the record in place would make the
+        // next `\else` at this depth look like a repeat of that one.
+        if !matches!(self.cond.last(), Some(Cond::Pending)) {
+            self.relax_guard = None;
+        }
         match self.cond.last() {
             Some(Cond::Pending) => self.insert_relax(token, span),
             Some(Cond::Case) => self.skip_to_fi(),
@@ -2840,6 +2880,9 @@ impl Expander {
     }
 
     fn do_else(&mut self, token: Token, span: SourceSpan) {
+        if !matches!(self.cond.last(), Some(Cond::Pending)) {
+            self.relax_guard = None;
+        }
         match self.cond.last() {
             // The condition is still being scanned: this `\else` is that
             // conditional's own, met too early by a scanner.
@@ -2858,6 +2901,9 @@ impl Expander {
     }
 
     fn do_fi(&mut self, token: Token, span: SourceSpan) {
+        if !matches!(self.cond.last(), Some(Cond::Pending)) {
+            self.relax_guard = None;
+        }
         match self.cond.last() {
             Some(Cond::Pending) => self.insert_relax(token, span),
             Some(_) => {
@@ -2952,6 +2998,13 @@ impl Expander {
     fn same_meaning(&self, a: Token, b: Token) -> bool {
         match (a, b) {
             (Token::Char(c1, k1), Token::Char(c2, k2)) => c1 == c2 && k1 == k2,
+            // A control sequence `\let` to a character has that character for
+            // its meaning, so it equals the character token itself.  This is
+            // what `\futurelet` is for: `\ifx\next/` asks what the next token
+            // is without removing it (tex.web:9840).
+            (Token::Cs(x), Token::Char(c, k)) | (Token::Char(c, k), Token::Cs(x)) => {
+                matches!(self.eqtb.get(x), Meaning::CharToken { ch, cat } if ch == c && cat == k)
+            }
             (Token::Cs(x), Token::Cs(y)) => {
                 let (x, y) = (self.eqtb.get(x), self.eqtb.get(y));
                 match (x, y) {
