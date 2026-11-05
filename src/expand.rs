@@ -141,6 +141,11 @@ pub struct Expander {
     /// to date by the interpreter because `\currentgrouptype` is read while
     /// tokens expand, where the group stack is not in reach.
     group_type: i32,
+    /// Where the last shipped `\pdfsavepos` sat, kept up to date by the
+    /// interpreter for the same reason as `group_type`: `\pdflastxpos` is
+    /// read while tokens expand, where the page list is not in reach.
+    last_x_pos: i32,
+    last_y_pos: i32,
     /// Expansions performed since the last token was returned.  TeX has no such
     /// limit — it runs until memory is exhausted — but a self-reproducing macro
     /// must not hang the process.
@@ -276,6 +281,8 @@ impl Expander {
             protected: false,
             relax_guard: None,
             group_type: 0,
+            last_x_pos: 0,
+            last_y_pos: 0,
             arith_error: false,
             expr_depth: 0,
             relax,
@@ -1074,7 +1081,8 @@ impl Expander {
         }
     }
 
-    /// `@<Get the next non-blank non-call token@>` (tex.web:9870): expand,
+    /// `@<Get the next non-blank non-call token@>` (tex.web:8220, used for the
+    /// relation at tex.web:9781): expand,
     /// then skip spaces and `\relax`es.
     ///
     /// `\ifnum` and `\ifdim` read their relation this way, and the
@@ -3112,6 +3120,8 @@ impl Expander {
                     | Primitive::Glueshrink
                     | Primitive::Gluestretchorder
                     | Primitive::Glueshrinkorder
+                    | Primitive::Pdflastxpos
+                    | Primitive::Pdflastypos
             ),
             _ => false,
         }
@@ -3374,6 +3384,11 @@ impl Expander {
             // `\lastpenalty` is the third: the tail's penalty, or zero when
             // the tail is something else (tex.web:8543).
             Primitive::Lastpenalty => Value::Int(self.eqtb.last_penalty()),
+            // `\pdflastxpos` and `\pdflastypos` (pdftex.web:9879) are
+            // `last_item`s of pdfTeX's own: where the last shipped
+            // `\pdfsavepos` sat, in scaled points from the page's corner.
+            Primitive::Pdflastxpos => Value::Int(self.last_x_pos),
+            Primitive::Pdflastypos => Value::Int(self.last_y_pos),
             // `\currentgrouptype` (etex.ch:4745): the innermost group's kind,
             // or 0 at the top level.  The interpreter keeps the number, since
             // the group stack lives there.
@@ -4038,6 +4053,12 @@ impl Expander {
     /// Record the innermost open group's kind, for `\currentgrouptype`.
     pub fn set_group_type(&mut self, kind: i32) {
         self.group_type = kind;
+    }
+
+    /// Record where the page just shipped put its `\pdfsavepos`.
+    pub fn set_last_position(&mut self, x: i32, y: i32) {
+        self.last_x_pos = x;
+        self.last_y_pos = y;
     }
 
     fn diag(&mut self, kind: DiagnosticKind) {

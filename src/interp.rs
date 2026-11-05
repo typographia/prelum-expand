@@ -27,7 +27,8 @@ use crate::expand::{
 use crate::print;
 use crate::show;
 use prelum_box::{
-    Dimensions, Glue as BoxGlue, HList, LeaderKind, Node, Order, Target, VList, NULL_DIMEN,
+    visit_positions, Dimensions, Glue as BoxGlue, HList, LeaderKind, Node, Order, Target, VList,
+    NULL_DIMEN,
 };
 use prelum_hyphen::{Hyphenation, MAX_PATTERN};
 use prelum_input::{BytesSource, Catcode, CatcodeTable, Cs, Source, SourceSpan, Spanned, Token};
@@ -145,7 +146,7 @@ fn node_type(node: &Node) -> i32 {
         Node::Adjust(_) => 6,
         Node::Ligature(_) => 7,
         Node::Discretionary(_) => 8,
-        Node::Special(_) | Node::Write(_) => 9,
+        Node::Special(_) | Node::Write(_) | Node::SavePos => 9,
         // A leaders node is a glue node with the leaders subtype in TeX, so
         // both report 11.  There are no math nodes yet: 10.
         Node::Glue(_) | Node::Leaders(_) => 11,
@@ -227,7 +228,8 @@ fn collect_writes(node: &Node, out: &mut Vec<(i32, Vec<u8>)>) {
         | Node::Penalty(_)
         | Node::Ins(_)
         | Node::Mark(_)
-        | Node::Special(_) => {}
+        | Node::Special(_)
+        | Node::SavePos => {}
     }
 }
 
@@ -596,6 +598,10 @@ pub struct Interpreter {
     /// `\endtemplate` and the end of a `u` template, interned once.
     end_template_cs: Cs,
     end_u_template_cs: Cs,
+    /// Where the last shipped `\pdfsavepos` sat, in scaled points from the
+    /// page's top-left corner (`\pdflastxpos`, `\pdflastypos`).
+    last_x_pos: i32,
+    last_y_pos: i32,
 }
 
 /// The metrics the paragraph builder reads when a hyphen falls inside a
@@ -656,6 +662,8 @@ impl Interpreter {
             aligns: Vec::new(),
             end_template_cs: ex_end_template,
             end_u_template_cs: ex_end_u_template,
+            last_x_pos: 0,
+            last_y_pos: 0,
         }
     }
 
@@ -688,6 +696,10 @@ impl Interpreter {
             ] {
                 eqtb.set_dimen_par(parameter, value, true);
             }
+            // iniTeX leaves `\newlinechar` at 0, which is the code of the
+            // null character, so nothing ends a line until plain.tex says
+            // which one does (plain.tex:326).
+            eqtb.set_int_par(IntPar::NewLineChar, -1, true);
             let normal = |width: i32, stretch: i32, shrink: i32| Glue {
                 width,
                 stretch,
@@ -1199,6 +1211,11 @@ impl Interpreter {
             // value, not a place, so using it as a command is an error and
             // reads nothing.
             Primitive::Pdfshellescape => self.cant_use_last_item("pdfshellescape"),
+            // `\pdflastxpos` and `\pdflastypos` are `last_item`s too: the
+            // position the last shipped page recorded.
+            Primitive::Pdflastxpos => self.cant_use_last_item("pdflastxpos"),
+            Primitive::Pdflastypos => self.cant_use_last_item("pdflastypos"),
+            Primitive::Pdfsavepos => self.do_save_pos(),
             Primitive::Lccode => self.do_code(Code::Lower),
             Primitive::Uccode => self.do_code(Code::Upper),
             Primitive::Sfcode => self.do_code(Code::SpaceFactor),
@@ -2540,6 +2557,13 @@ impl Interpreter {
         let tokens = self.ex.scan_tokens(true);
         let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens).into_bytes();
         self.push_node(Node::special(text));
+    }
+
+    /// `\pdfsavepos` (pdftex.web:35229): a whatsit that records where it
+    /// sits.  The position is read when the page is shipped, because that is
+    /// when the page's coordinates are final.
+    fn do_save_pos(&mut self) {
+        self.push_node(Node::SavePos);
     }
 
     /// `\mark{...}` (tex.web:21245): the text is scanned with expansion and
@@ -3912,6 +3936,7 @@ impl Interpreter {
             let text = String::from_utf8_lossy(&text).into_owned();
             self.write_to(stream, &text);
         }
+        self.record_save_positions(&node);
         // \count0 through \count9 are read now, not when the file is written:
         // an output routine sets them per page (tex.web:12650).
         let mut counts = [0i32; 10];
@@ -3923,6 +3948,37 @@ impl Interpreter {
         }
         self.page_counts.push(counts);
         self.pages.push(node);
+    }
+
+    /// `\pdfsavepos` in DVI mode (pdftex.web:36161): the position is read
+    /// while the page is shipped, in scaled points from the page's top-left
+    /// corner.  The DVI origin puts that corner one inch inside, so `x`
+    /// counts from there and `y` counts up from the bottom of the page.
+    fn record_save_positions(&mut self, page: &Node) {
+        /// `4736286 = 1in, the funny DVI origin offset` (pdftex.web:36175).
+        const INCH: i32 = 4_736_286;
+        let dims = page.dims();
+        let eqtb = self.ex.eqtb();
+        let h_offset = eqtb.dimen_par(DimenPar::HOffset);
+        let v_offset = eqtb.dimen_par(DimenPar::VOffset);
+        let page_height = match eqtb.dimen_par(DimenPar::PdfPageHeight) {
+            0 => dims
+                .height
+                .saturating_add(dims.depth)
+                .saturating_add(v_offset.saturating_mul(2))
+                .saturating_add(INCH.saturating_mul(2)),
+            height => height,
+        };
+        let (mut x, mut y) = (self.last_x_pos, self.last_y_pos);
+        visit_positions(page, &mut |node, h, v| {
+            if matches!(node, Node::SavePos) {
+                x = h.saturating_add(h_offset).saturating_add(INCH);
+                y = page_height.saturating_sub(v).saturating_sub(INCH);
+            }
+        });
+        self.last_x_pos = x;
+        self.last_y_pos = y;
+        self.ex.set_last_position(x, y);
     }
 
     /// One line to stream `number`.

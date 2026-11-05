@@ -374,6 +374,14 @@ prelum_macros::named_enum! {
         /// revision as characters.
         Pdftexversion => b"pdftexversion",
         Pdftexrevision => b"pdftexrevision",
+        /// pdfTeX's `\pdfsavepos` (pdftex.web:35229): a whatsit that records
+        /// where it sits when the page is shipped.
+        Pdfsavepos => b"pdfsavepos",
+        /// `\pdflastxpos` and `\pdflastypos` (pdftex.web:9879): `last_item`s,
+        /// so they are read as values and do not expand.  The number is in
+        /// scaled points from the page's top-left corner.
+        Pdflastxpos => b"pdflastxpos",
+        Pdflastypos => b"pdflastypos",
         /// pdfTeX's `\pdfstrcmp` (pdftex.web:34169): two general texts,
         /// compared byte by byte, as `-1`, `0` or `1`.
         Pdfstrcmp => b"pdfstrcmp",
@@ -712,9 +720,6 @@ impl IntPar {
             Self::MaxDeadCycles => 25,
             Self::SpaceFactor => 1000,
             Self::EscapeChar => 92,
-            // `new_line_char` starts at -1 (`tex.web:1745`), so no character
-            // ends a line until a document says which one does.
-            Self::NewLineChar => -1,
             Self::Time => 720,
             Self::Day => 4,
             Self::Month => 7,
@@ -761,6 +766,12 @@ prelum_macros::named_enum! {
         /// dimension parameter, and the interpreter saves it when it pushes a
         /// list and restores it when it pops one.
         Prevdepth => b"prevdepth",
+        /// `\pdfpagewidth` and `\pdfpageheight` (pdftex.web:6405): the page
+        /// size of the PDF output.  Zero means "the page box plus the
+        /// margins", and the DVI writer ignores them, but `\pdflastypos`
+        /// measures from the top of this page, so the value is read there.
+        PdfPageWidth => b"pdfpagewidth",
+        PdfPageHeight => b"pdfpageheight",
     }
 }
 
@@ -787,7 +798,7 @@ impl DimenPar {
 }
 
 /// How many dimension parameters exist (`dimen_pars`, `tex.web:5323`).
-pub const DIMEN_PARS: usize = 22;
+pub const DIMEN_PARS: usize = 24;
 
 prelum_macros::named_enum! {
     /// A glue parameter: the `glue_par` region (`tex.web:4600`), in the order of

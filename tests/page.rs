@@ -228,6 +228,7 @@ fn kinds(list: &[Node]) -> Vec<&'static str> {
             Node::Leaders(_) => "leaders",
             Node::Mark(_) => "mark",
             Node::Special(_) => "special",
+            Node::SavePos => "savepos",
             Node::Adjust(_) => "vadjust",
             Node::Write(_) => "write",
         })

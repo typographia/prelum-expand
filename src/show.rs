@@ -291,6 +291,11 @@ impl<'a> Printer<'a> {
                 self.out.push_str(&String::from_utf8_lossy(&s.text));
                 self.out.push('}');
             }
+            // The whatsit itself says nothing; pdfTeX lists its name.
+            Node::SavePos => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("pdfsavepos");
+            }
             // A leader is a glue node that knows what to repeat
             // (tex.web:22070).
             Node::Leaders(l) => {

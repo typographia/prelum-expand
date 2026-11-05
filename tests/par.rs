@@ -184,6 +184,9 @@ fn show(nodes: &[Node], depth: usize, out: &mut String) {
             Node::Special(_) => {
                 let _ = writeln!(out, "{pad}special");
             }
+            Node::SavePos => {
+                let _ = writeln!(out, "{pad}savepos");
+            }
             Node::Adjust(_) => {
                 let _ = writeln!(out, "{pad}vadjust");
             }
