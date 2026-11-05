@@ -418,7 +418,7 @@ impl Expander {
     fn active_to_cs(&mut self, token: Token) -> Token {
         match token {
             Token::Char(c, Catcode::Active) => {
-                Token::Cs(self.lexer.interner_mut().intern_single(c))
+                Token::Cs(self.lexer.interner_mut().intern_active(c))
             }
             other => other,
         }
@@ -2600,7 +2600,7 @@ impl Expander {
         match token {
             Token::Cs(cs) => self.would_expand(cs),
             Token::Char(c, Catcode::Active) => {
-                let cs = self.lexer.interner_mut().intern_single(c);
+                let cs = self.lexer.interner_mut().intern_active(c);
                 self.would_expand(cs)
             }
             _ => false,
@@ -3934,7 +3934,7 @@ impl Expander {
             // character with no meaning leaves the target undefined
             // (tex.web:22839).
             Token::Char(ch, Catcode::Active) => {
-                let cs = self.lexer.interner_mut().intern_single(ch);
+                let cs = self.lexer.interner_mut().intern_active(ch);
                 self.eqtb.get(cs)
             }
             // `\let\x=a` copies the token, not a meaning: `\x` becomes a
@@ -3954,7 +3954,8 @@ impl Expander {
     fn control_sequence_of(&mut self, token: Token) -> Option<Cs> {
         match token {
             Token::Cs(cs) => Some(cs),
-            Token::Char(c, Catcode::Letter | Catcode::Other | Catcode::Active) => {
+            Token::Char(c, Catcode::Active) => Some(self.lexer.interner_mut().intern_active(c)),
+            Token::Char(c, Catcode::Letter | Catcode::Other) => {
                 Some(self.lexer.interner_mut().intern_single(c))
             }
             _ => None,

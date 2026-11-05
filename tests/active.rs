@@ -91,3 +91,22 @@ fn rule_failure_get_token_keeps_an_active_character_1() {
     let it = run("\\string\\~");
     assert_eq!(text(&it), "\\~");
 }
+
+#[test]
+fn rule_success_an_active_character_has_its_own_namespace() {
+    // An active z is active_base+"z" and the control symbol \z is
+    // single_base+"z" (tex.web:7430, 7436).  Both names are one character,
+    // which is where a shared namespace shows: defining one would replace
+    // the other.
+    let it = run("\\def\\z{S}\\catcode\u{60}z=13 \\def z{A}\\message{[\\z][z]}");
+    assert_eq!(it.transcript(), "[S][A]");
+
+    // The other order, and \let reads the active meaning rather than
+    // writing through to the control symbol.
+    let it = run("\\catcode\u{60}z=13 \\def z{A}\\let\\z=z\\message{[z][\\z]}");
+    assert_eq!(it.transcript(), "[A][A]");
+
+    // Redefining the active character leaves the control symbol alone.
+    let it = run("\\def\\z{S}\\catcode\u{60}z=13 \\def z{A}\\def z{B}\\message{[\\z][z]}");
+    assert_eq!(it.transcript(), "[S][B]");
+}
