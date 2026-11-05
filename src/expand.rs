@@ -529,6 +529,10 @@ impl Expander {
                 self.push_back_all(tokens);
             }
             Meaning::Primitive(Primitive::EtexVersion) => self.etex_version(),
+            // `\fontname` is a `convert` (tex.web:9236): the name the font
+            // was loaded under, then ` at <size>pt` when that is not its
+            // design size.
+            Meaning::Primitive(Primitive::Fontname) => self.font_name(),
             // `\eTeXrevision` is a `convert` too (etex.ch:3211): the
             // revision as characters.
             Meaning::Primitive(Primitive::EtexRevision) => {
@@ -593,6 +597,7 @@ impl Expander {
                 | Primitive::Meaning
                 | Primitive::Romannumeral
                 | Primitive::Jobname
+                | Primitive::Fontname
                 | Primitive::EtexVersion
                 | Primitive::EtexRevision
                 | Primitive::Pdftexrevision
@@ -3624,6 +3629,28 @@ impl Expander {
     fn etex_version(&mut self) {
         let span = self.lexer.span();
         self.push_string("2", span);
+    }
+
+    /// `\fontname` (tex.web:9283): the name, and the size when the font is
+    /// used at a size other than the one it was designed at.
+    fn font_name(&mut self) {
+        let font = self.scan_font_ident();
+        let (name, size, design) = {
+            let def = self.eqtb.font(font);
+            let design = def
+                .metrics
+                .as_ref()
+                .map_or(def.size, prelum_font_tfm::Tfm::design_size);
+            (def.name.to_vec(), def.size, design)
+        };
+        let mut bytes = name;
+        if size != design {
+            bytes.extend_from_slice(b" at ");
+            bytes.extend_from_slice(print_scaled(size).as_bytes());
+            bytes.extend_from_slice(b"pt");
+        }
+        let span = self.lexer.span();
+        self.push_bytes(&bytes, span);
     }
 
     /// Push a string as tokens; `push_bytes` does the work.

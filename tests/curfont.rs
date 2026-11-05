@@ -137,3 +137,37 @@ fn selecting_a_font_is_an_assignment() {
     };
     assert_eq!(it.transcript(), "after");
 }
+
+#[test]
+fn rule_success_fontname_names_the_font() {
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\message{[\\fontname\\a]}") else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    assert_eq!(it.transcript(), "[cmr10]");
+    // The null font has a name too, and it is what \font means before any
+    // font is selected.
+    assert_eq!(
+        run("\\message{[\\fontname\\font]}").transcript(),
+        "[nullfont]"
+    );
+}
+
+#[test]
+fn rule_success_a_font_used_at_another_size_says_so() {
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 at 7pt \\message{[\\fontname\\a]}") else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    assert_eq!(it.transcript(), "[cmr10 at 7.0pt]");
+}
+
+#[test]
+fn rule_failure_a_font_used_at_another_size_says_so_1() {
+    // At the design size there is nothing to add.
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\message{[\\fontname\\a]}") else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    assert_eq!(it.transcript(), "[cmr10]");
+}

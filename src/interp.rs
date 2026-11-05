@@ -1440,6 +1440,7 @@ impl Interpreter {
             | Primitive::Jobname
             | Primitive::EtexVersion
             | Primitive::EtexRevision
+            | Primitive::Fontname
             | Primitive::If
             | Primitive::Ifcat
             | Primitive::Ifx

@@ -372,6 +372,9 @@ prelum_macros::named_enum! {
         /// `last_item` (pdftex.web:9867), so it is read with `\the` and does
         /// not expand; `\pdftexrevision` is a `convert` and expands to the
         /// revision as characters.
+        /// `\fontname` (tex.web:9236): a `convert` that prints the name the
+        /// font was loaded under.
+        Fontname => b"fontname",
         Pdftexversion => b"pdftexversion",
         Pdftexrevision => b"pdftexrevision",
         /// pdfTeX's `\pdfsavepos` (pdftex.web:35229): a whatsit that records
