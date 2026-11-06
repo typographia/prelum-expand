@@ -1317,3 +1317,40 @@ fn rule_success_a_family_switch_changes_the_family() {
     glyphs(&nodes, &mut found);
     assert_eq!(found.len(), 1, "family zero is cmr10: {found:?}");
 }
+
+#[test]
+fn rule_success_a_math_symbol_comes_from_plain() {
+    // plain.tex's symbol table (plain.tex:929 and around) is a list of
+    // `\mathchardef`s, so `\alpha` and `\beta` are ordinary math characters.
+    let Some(nodes) = set(r"$\alpha+\beta$") else {
+        return;
+    };
+    let mut found = Vec::new();
+    glyphs(&nodes, &mut found);
+    assert_eq!(found.len(), 3, "alpha, plus and beta: {found:?}");
+}
+
+#[test]
+fn rule_success_an_overbrace_is_one_atom() {
+    // `\overbrace` (plain.tex:957) is a `\mathop` around a `\vbox` of a
+    // brace fill, so the formula holds one atom.
+    let Some(nodes) = set(r"$\overbrace{x}$") else {
+        return;
+    };
+    let list = &formula(&nodes).list;
+    assert_eq!(list.len(), 1, "one atom: {list:?}");
+    let mut found = Vec::new();
+    glyphs(list, &mut found);
+    assert!(!found.is_empty(), "the brace and its body are set");
+}
+
+#[test]
+fn a_not_keeps_the_symbol_it_precedes() {
+    // `\not` is a symbol of its own (plain.tex:896), classed as a relation.
+    let Some(nodes) = set(r"$\not=$") else {
+        return;
+    };
+    let mut found = Vec::new();
+    glyphs(&nodes, &mut found);
+    assert_eq!(found.len(), 2, "the slash and the equals: {found:?}");
+}
