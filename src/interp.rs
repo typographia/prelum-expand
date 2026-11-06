@@ -35,6 +35,7 @@ use prelum_input::{BytesSource, Catcode, CatcodeTable, Cs, Source, SourceSpan, S
 
 mod align;
 mod lig;
+mod math;
 mod page;
 
 use page::{PageInsert, END_PENALTY};
@@ -602,6 +603,8 @@ pub struct Interpreter {
     /// page's top-left corner (`\pdflastxpos`, `\pdflastypos`).
     last_x_pos: i32,
     last_y_pos: i32,
+    /// The formula being read between `$` and `$`, if any.
+    math: Option<math::MathState>,
 }
 
 /// The metrics the paragraph builder reads when a hyphen falls inside a
@@ -664,6 +667,7 @@ impl Interpreter {
             end_u_template_cs: ex_end_u_template,
             last_x_pos: 0,
             last_y_pos: 0,
+            math: None,
         }
     }
 
@@ -675,9 +679,9 @@ impl Interpreter {
     /// Until there is a format to load, this constructor stands in for it:
     /// [`Interpreter::new`] plus the parameters plain.tex assigns.
     ///
-    /// The values are the ones the engine has always started with, not yet
-    /// all of plain.tex's: `\abovedisplayskip` and its three relatives, and
-    /// the three `mu` skips, still start at zero.
+    /// The values are the ones the engine has always started with, plus the
+    /// math parameters plain.tex assigns: `\delimiterfactor=901`, the three
+    /// `mu` skips, and the display skips.
     #[must_use]
     pub fn plain(catcodes: CatcodeTable) -> Self {
         /// One point, in scaled points.
@@ -700,6 +704,7 @@ impl Interpreter {
             // null character, so nothing ends a line until plain.tex says
             // which one does (plain.tex:326).
             eqtb.set_int_par(IntPar::NewLineChar, -1, true);
+            eqtb.set_int_par(IntPar::DelimiterFactor, 901, true);
             let normal = |width: i32, stretch: i32, shrink: i32| Glue {
                 width,
                 stretch,
@@ -728,6 +733,12 @@ impl Interpreter {
                 ),
                 (GluePar::TopSkip, normal(10 * UNITY, 0, 0)),
                 (GluePar::SplitTopSkip, normal(10 * UNITY, 0, 0)),
+                // The three mu skips of plain.tex: 3mu, 4mu plus 2mu minus
+                // 4mu, and 5mu plus 5mu.  A muskip stores 65536 as one mu,
+                // which is what `mu_mult` expects (tex.web:14091).
+                (GluePar::ThinMuSkip, normal(3 * UNITY, 0, 0)),
+                (GluePar::MedMuSkip, normal(4 * UNITY, 2 * UNITY, 4 * UNITY)),
+                (GluePar::ThickMuSkip, normal(5 * UNITY, 5 * UNITY, 0)),
                 // 0pt plus 1fil: what pushes the last line of a paragraph.
                 (
                     GluePar::ParFillSkip,
@@ -1061,6 +1072,14 @@ impl Interpreter {
     }
 
     fn dispatch(&mut self, cs: Cs) -> bool {
+        // Inside a formula a control sequence is a math character or a
+        // style command; anything else is a command as usual.
+        if self.math.is_some() {
+            if let Some(item) = self.math_command(cs) {
+                self.math_push(item);
+                return true;
+            }
+        }
         // `\immediate` applies to the command that follows it, and only to
         // that one (tex.web:24600).
         let immediate = std::mem::take(&mut self.immediate);
@@ -1634,9 +1653,17 @@ impl Interpreter {
     /// takes it.  A character copied by `\let` comes here too, so it behaves
     /// exactly as the original token would.
     fn execute_token(&mut self, token: Token) {
+        if self.math.is_some() {
+            match &token {
+                Token::Char(_, Catcode::MathShift) => self.math_shift(),
+                _ => self.math_token(token),
+            }
+            return;
+        }
         match token {
             Token::Char(_, Catcode::BeginGroup) => self.begin_plain_group(),
             Token::Char(_, Catcode::EndGroup) => self.end_group(),
+            Token::Char(_, Catcode::MathShift) => self.math_shift(),
             other => self.append_token(other),
         }
     }

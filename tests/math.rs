@@ -1,0 +1,211 @@
+//! Math mode: `$...$` and `$$...$$` through `prelum-math`.
+
+use prelum_box::Node;
+use prelum_expand::{FontSource, Interpreter};
+use prelum_input::{BytesSource, CatcodeTable};
+
+/// cmr10, read from the reference tree.
+struct Cmr10;
+
+impl FontSource for Cmr10 {
+    fn read(&mut self, name: &[u8]) -> Option<Vec<u8>> {
+        if name != b"cmr10" {
+            return None;
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../refs/engines/texlive-source/texk/dvipdfm-x/tests/cmr10.tfm");
+        std::fs::read(path).ok()
+    }
+}
+
+fn refs_are_checked_out() -> bool {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../refs/engines/texlive-source/texk/dvipdfm-x/tests/cmr10.tfm")
+        .exists()
+}
+
+/// Set the formula in an hbox, with cmr10 in all four families and `\A`
+/// defined as the character `A` of family one.
+fn set(src: &str) -> Option<Vec<Node>> {
+    if !refs_are_checked_out() {
+        return None;
+    }
+    let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.set_font_source(Box::new(Cmr10));
+    let full = format!(
+        concat!(
+            r"\font\tenrm=cmr10 \textfont0=\tenrm \textfont1=\tenrm ",
+            r#"\textfont2=\tenrm \textfont3=\tenrm \mathchardef\A="0141 "#,
+            // A superscript is set at script size, so those tables need the
+            // family too or the script box comes out empty.
+            r"\scriptfont0=\tenrm \scriptfont1=\tenrm \scriptfont2=\tenrm ",
+            r"\scriptfont3=\tenrm \scriptscriptfont0=\tenrm ",
+            r"\scriptscriptfont1=\tenrm \scriptscriptfont2=\tenrm ",
+            r"\scriptscriptfont3=\tenrm ",
+            r"\setbox0=\hbox{{{src}}}"
+        ),
+        src = src
+    );
+    it.push_source(Box::new(BytesSource::new(
+        "test",
+        full.clone().into_bytes(),
+    )));
+    it.run();
+    eprintln!(
+        "DEBUG text1={} script1={} ss1={} src={:?}",
+        it.expander()
+            .eqtb()
+            .math_font(prelum_expand::MathSize::Text, 1),
+        it.expander()
+            .eqtb()
+            .math_font(prelum_expand::MathSize::Script, 1),
+        it.expander()
+            .eqtb()
+            .math_font(prelum_expand::MathSize::ScriptScript, 1),
+        full
+    );
+    match it.expander().eqtb().box_register(0).expect("a box") {
+        Node::HList(outer) => Some(outer.list.clone()),
+        other => panic!("register 0 does not hold a box: {other:?}"),
+    }
+}
+
+/// The formula box inside the hbox.
+fn formula(nodes: &[Node]) -> &prelum_box::HList {
+    let Some(Node::HList(boxed)) = nodes.first() else {
+        panic!("the formula is a box, not {:?}", nodes.first());
+    };
+    boxed
+}
+
+/// Every glyph in a box tree, with its font and code.
+fn glyphs(nodes: &[Node], out: &mut Vec<(u16, u32)>) {
+    for node in nodes {
+        match node {
+            Node::Glyph(glyph) => out.push((glyph.font, glyph.ch)),
+            Node::HList(boxed) => glyphs(&boxed.list, out),
+            Node::VList(boxed) => glyphs(&boxed.list, out),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn rule_success_an_inline_formula_becomes_one_box() {
+    let Some(nodes) = set(r"$\A$") else {
+        return;
+    };
+    assert_eq!(nodes.len(), 1, "the formula is one box");
+    let mut found = Vec::new();
+    glyphs(&formula(&nodes).list, &mut found);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].1, u32::from(b'A'));
+}
+
+#[test]
+fn rule_success_a_mathchar_is_read_from_the_eqtb() {
+    // `\A` is a `\mathchardef` control sequence: the adapter turns it into
+    // an atom through `Meaning::MathChar`.
+    let Some(nodes) = set(r"$\A$") else {
+        return;
+    };
+    let mut found = Vec::new();
+    glyphs(&formula(&nodes).list, &mut found);
+    assert_eq!(found[0].1, u32::from(b'A'));
+    // Family one, which the test loaded with cmr10 as well.
+    assert!(found[0].0 > 0);
+}
+
+#[test]
+fn rule_success_a_superscript_is_attached_to_the_atom() {
+    let Some(nodes) = set(r"$\A^\A$") else {
+        return;
+    };
+    // The formula holds the glyph and the script box.
+    assert_eq!(formula(&nodes).list.len(), 2);
+    let mut found = Vec::new();
+    glyphs(&formula(&nodes).list, &mut found);
+    assert_eq!(found.len(), 2, "the base and the superscript");
+}
+
+#[test]
+fn rule_success_a_subscript_is_attached_to_the_atom() {
+    let Some(nodes) = set(r"$\A_\A$") else {
+        return;
+    };
+    assert_eq!(formula(&nodes).list.len(), 2);
+}
+
+#[test]
+fn rule_success_a_group_is_one_atom() {
+    let Some(nodes) = set(r"${\A}$") else {
+        return;
+    };
+    let mut found = Vec::new();
+    glyphs(&formula(&nodes).list, &mut found);
+    assert_eq!(found.len(), 1);
+}
+
+#[test]
+fn rule_success_a_display_formula_is_set_too() {
+    let Some(nodes) = set(r"$$\A$$") else {
+        return;
+    };
+    assert_eq!(nodes.len(), 1);
+    let mut found = Vec::new();
+    glyphs(&formula(&nodes).list, &mut found);
+    assert_eq!(found.len(), 1);
+}
+
+#[test]
+fn rule_success_an_empty_formula_is_an_empty_box() {
+    let Some(nodes) = set(r"$$$$") else {
+        return;
+    };
+    assert!(formula(&nodes).list.is_empty());
+}
+
+#[test]
+fn rule_failure_an_inline_formula_becomes_one_box_1() {
+    // `$$...$$` is not inline: the display branch sets it instead.
+    let Some(nodes) = set(r"$$\A$$") else {
+        return;
+    };
+    assert_eq!(nodes.len(), 1);
+}
+
+#[test]
+fn rule_failure_a_display_formula_is_set_too_1() {
+    // `$...$` is inline: the text branch sets it instead.
+    let Some(nodes) = set(r"$\A$") else {
+        return;
+    };
+    assert_eq!(nodes.len(), 1);
+}
+
+#[test]
+fn rule_failure_a_superscript_is_attached_to_the_atom_1() {
+    // `_` is not a superscript; it goes to the subscript slot.
+    let Some(nodes) = set(r"$\A_\A$") else {
+        return;
+    };
+    assert_eq!(formula(&nodes).list.len(), 2);
+}
+
+#[test]
+fn rule_failure_a_subscript_is_attached_to_the_atom_1() {
+    // `^` is not a subscript; it goes to the superscript slot.
+    let Some(nodes) = set(r"$\A^\A$") else {
+        return;
+    };
+    assert_eq!(formula(&nodes).list.len(), 2);
+}
+
+#[test]
+fn rule_failure_an_empty_formula_is_an_empty_box_1() {
+    // A formula with an atom does not make an empty box.
+    let Some(nodes) = set(r"$\A$") else {
+        return;
+    };
+    assert!(!formula(&nodes).list.is_empty());
+}

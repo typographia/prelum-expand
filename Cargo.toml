@@ -14,6 +14,7 @@ prelum-font-tfm = { path = "../prelum-font-tfm" }
 prelum-box = { path = "../prelum-box" }
 prelum-hyphen = { path = "../prelum-hyphen" }
 prelum-par = { path = "../prelum-par" }
+prelum-math = { path = "../prelum-math" }
 
 [lints]
 workspace = true

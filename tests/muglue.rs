@@ -12,6 +12,14 @@ fn run(src: &str) -> Interpreter {
     it
 }
 
+/// iniTeX before any format: every parameter is zero.
+fn run_initex(src: &str) -> Interpreter {
+    let mut it = Interpreter::new(CatcodeTable::plain());
+    it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    it.run();
+    it
+}
+
 fn has(it: &Interpreter, kind: &DiagnosticKind) -> bool {
     it.diagnostics().iter().any(|d| &d.kind == kind)
 }
@@ -198,13 +206,16 @@ fn rule_failure_the_mu_unit_exists_only_in_mu_context_1() {
 
 #[test]
 fn rule_success_mu_glue_starts_at_zero() {
-    let it = run("\\showthe\\thinmuskip");
+    // iniTeX zeroes the whole glue region.  `Interpreter::plain` has
+    // plain.tex's values (3mu, 4mu and 5mu), so this asks the constructor
+    // the rule is about.
+    let it = run_initex("\\showthe\\thinmuskip");
     assert_eq!(it.transcript(), "> 0.0mu.\n");
 
-    let it = run("\\showthe\\muskip0");
+    let it = run_initex("\\showthe\\muskip0");
     assert_eq!(it.transcript(), "> 0.0mu.\n");
 
-    let it = run("\\show\\thickmuskip");
+    let it = run_initex("\\show\\thickmuskip");
     assert_eq!(it.transcript(), "> \\thickmuskip=0.0mu.\n");
 }
 

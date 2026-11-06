@@ -1,0 +1,314 @@
+//! Math mode: the adapter from the interpreter's tokens to `prelum-math`.
+//!
+//! TeX builds an mlist in `scan_math` (tex.web:21884) and turns it into an
+//! hlist in `mlist_to_hlist` (tex.web:14256).  The second half lives in
+//! `prelum-math`; this file is the first half: it reads tokens, makes
+//! `prelum_math::Item`s, and lays the list out when the closing `$` comes.
+//!
+//! The font table and the math parameters come from the eqtb, so a
+//! document's `\textfont3`, `\thickmuskip`, `\scriptspace` and the rest are
+//! what the formula sees.  That is the whole adapter: `prelum-math` itself
+//! never reads a token or an eqtb entry.
+//!
+//! Not modelled yet: `\over`/`\atop`/`\above`, `\left`/`\right`, the four
+//! style commands, `\radical`, `\eqno`, `\limits` and `\mathchoice`.  They
+//! need primitives the interpreter does not have yet; a formula that uses
+//! one of them reports it as an unhandled control sequence, not a wrong
+//! picture.
+
+use prelum_box::Node;
+use prelum_font_tfm::Tfm;
+use prelum_input::{Catcode, Cs, SourceSpan, Token};
+use prelum_math::{
+    mlist_to_hlist, Atom, Class, Item, MathChar, MathFonts, Nucleus, Parameters, Script, Size,
+    Style,
+};
+
+use crate::eqtb::{Code, DimenPar, Eqtb, GluePar, IntPar, MathSize, Meaning};
+
+use super::{box_glue, Interpreter};
+
+/// A formula being read.
+pub(super) struct MathState {
+    /// `$$` rather than `$`.
+    display: bool,
+    /// The atoms read so far.
+    items: Vec<Item>,
+    /// The length of `items` when each `{` was read.
+    groups: Vec<usize>,
+}
+
+impl MathState {
+    fn new(display: bool) -> MathState {
+        MathState {
+            display,
+            items: Vec::new(),
+            groups: Vec::new(),
+        }
+    }
+}
+
+/// The three `\textfont`/`\scriptfont`/`\scriptscriptfont` tables as
+/// [`MathFonts`].
+struct EqtbFonts<'a>(&'a Eqtb);
+
+impl MathFonts for EqtbFonts<'_> {
+    fn font(&self, size: Size, family: u8) -> Option<(u16, &Tfm)> {
+        let id = self.0.math_font(math_size(size), family);
+        self.0.font(id).metrics.as_ref().map(|tfms| (id, tfms))
+    }
+
+    fn skew_char(&self, size: Size, family: u8) -> i32 {
+        let id = self.0.math_font(math_size(size), family);
+        self.0.font(id).skew_char
+    }
+}
+
+const fn math_size(size: Size) -> MathSize {
+    match size {
+        Size::Text => MathSize::Text,
+        Size::Script => MathSize::Script,
+        Size::ScriptScript => MathSize::ScriptScript,
+    }
+}
+
+/// The parameters a formula reads from the eqtb (tex.web:13815).
+fn parameters(eqtb: &Eqtb) -> Parameters {
+    Parameters {
+        thin: box_glue(eqtb.glue_par(GluePar::ThinMuSkip)),
+        med: box_glue(eqtb.glue_par(GluePar::MedMuSkip)),
+        thick: box_glue(eqtb.glue_par(GluePar::ThickMuSkip)),
+        script_space: eqtb.dimen_par(DimenPar::ScriptSpace),
+        null_delimiter_space: eqtb.dimen_par(DimenPar::NullDelimiterSpace),
+        delimiter_factor: eqtb.int_par(IntPar::DelimiterFactor),
+        delimiter_shortfall: eqtb.dimen_par(DimenPar::DelimiterShortfall),
+    }
+}
+
+/// The class a packed math code names (`set_math_char`, tex.web:13537).
+fn class_of(code: u16) -> Class {
+    match (code >> 12) & 0x0F {
+        1 => Class::Op,
+        2 => Class::Bin,
+        3 => Class::Rel,
+        4 => Class::Open,
+        5 => Class::Close,
+        6 => Class::Punct,
+        // 0 is ordinary and 7 is the variable class of a letter.
+        _ => Class::Ord,
+    }
+}
+
+impl Interpreter {
+    /// The `$` that opens or closes a formula.
+    pub(super) fn math_shift(&mut self) {
+        if self.math.is_some() {
+            self.close_math();
+            return;
+        }
+        // TeX looks at the token after `$` with `get_token`, so an expanded
+        // `$` does not start a display formula.  The second `$` is consumed
+        // here: it belongs to this formula's opening, not to its body.
+        let display = self.take_display_shift();
+        self.math = Some(MathState::new(display));
+    }
+
+    /// Whether the token after the opening `$` is another `$`, consuming it.
+    fn take_display_shift(&mut self) -> bool {
+        let Some(token) = self.ex.next_token() else {
+            return false;
+        };
+        if matches!(token, Token::Char(_, Catcode::MathShift)) {
+            return true;
+        }
+        self.ex.push_back((token, SourceSpan::SYNTHETIC));
+        false
+    }
+
+    /// One token of a formula.
+    pub(super) fn math_token(&mut self, token: Token) {
+        match &token {
+            Token::Char(_, Catcode::BeginGroup) => {
+                let at = self.math.as_ref().map_or(0, |state| state.items.len());
+                if let Some(state) = self.math.as_mut() {
+                    state.groups.push(at);
+                }
+            }
+            Token::Char(_, Catcode::EndGroup) => self.math_end_group(),
+            Token::Char(_, Catcode::Superscript) => self.math_script(true),
+            Token::Char(_, Catcode::Subscript) => self.math_script(false),
+            // A space in a formula is ignored; `\ ` is the way to ask for one.
+            Token::Char(b' ', Catcode::Space) => {}
+            Token::Char(ch, Catcode::Letter | Catcode::Other) => {
+                let code = self.ex.eqtb().code(Code::Math, *ch) as u16;
+                let item = self.math_item(code);
+                self.math_push(item);
+            }
+            Token::Cs(cs) => {
+                if let Some(item) = self.math_command(*cs) {
+                    self.math_push(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A control sequence inside a formula: a `\mathchardef` character, or
+    /// a `\chardef` one read through its `\mathcode`.
+    pub(super) fn math_command(&mut self, cs: Cs) -> Option<Item> {
+        match self.ex.eqtb().get(cs) {
+            Meaning::MathChar(code) => Some(self.math_item(code)),
+            Meaning::Char(ch) => {
+                let code = self.ex.eqtb().code(Code::Math, ch) as u16;
+                Some(self.math_item(code))
+            }
+            _ => None,
+        }
+    }
+
+    /// The atom a packed math code makes.
+    fn math_item(&mut self, code: u16) -> Item {
+        let family = ((code >> 8) & 0x0F) as u8;
+        let ch = u32::from(code & 0xFF);
+        Item::Atom(Atom::new(
+            class_of(code),
+            Nucleus::Char(MathChar::new(family, ch)),
+        ))
+    }
+
+    pub(super) fn math_push(&mut self, item: Item) {
+        if let Some(state) = self.math.as_mut() {
+            state.items.push(item);
+        }
+    }
+
+    /// `}`: the items since the matching `{` become one group atom.
+    fn math_end_group(&mut self) {
+        let Some(state) = self.math.as_mut() else {
+            return;
+        };
+        let Some(at) = state.groups.pop() else {
+            return;
+        };
+        let inner = state.items.split_off(at);
+        state
+            .items
+            .push(Item::Atom(Atom::new(Class::Ord, Nucleus::List(inner))));
+    }
+
+    /// `^` or `_`: read one field and attach it to the atom at the tail.
+    fn math_script(&mut self, superscript: bool) {
+        let field = self.read_math_field();
+        let Some(state) = self.math.as_mut() else {
+            return;
+        };
+        if !matches!(state.items.last(), Some(Item::Atom(_))) {
+            state
+                .items
+                .push(Item::Atom(Atom::new(Class::Ord, Nucleus::Empty)));
+        }
+        if let Some(Item::Atom(atom)) = state.items.last_mut() {
+            let slot = if superscript {
+                &mut atom.sup
+            } else {
+                &mut atom.sub
+            };
+            if slot.is_none() {
+                *slot = Some(field);
+            }
+        }
+    }
+
+    /// One script field: a braced group, a character, or a command that is
+    /// a character (`scan_math`, tex.web:21884).
+    fn read_math_field(&mut self) -> Script {
+        loop {
+            let Some(token) = self.ex.next_expanded() else {
+                return Script::List(Vec::new());
+            };
+            match token {
+                Token::Char(_, Catcode::BeginGroup) => {
+                    let items = self.read_math_group();
+                    if let [Item::Atom(atom)] = items.as_slice() {
+                        if atom.sub.is_none() && atom.sup.is_none() {
+                            if let Nucleus::Char(ch) = atom.nucleus {
+                                return Script::Char(ch);
+                            }
+                        }
+                    }
+                    return Script::List(items);
+                }
+                Token::Char(_, Catcode::EndGroup) | Token::Char(_, Catcode::MathShift) => {
+                    self.ex.push_back((token, SourceSpan::SYNTHETIC));
+                    return Script::List(Vec::new());
+                }
+                Token::Char(ch, Catcode::Letter | Catcode::Other) => {
+                    let code = self.ex.eqtb().code(Code::Math, ch) as u16;
+                    let item = self.math_item(code);
+                    return Self::as_char(item);
+                }
+                Token::Cs(cs) => {
+                    if let Some(item) = self.math_command(cs) {
+                        return Self::as_char(item);
+                    }
+                    return Script::List(Vec::new());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A field that is one character keeps the character, so that
+    /// `make_scripts` can test `is_char_node`.
+    fn as_char(item: Item) -> Script {
+        if let Item::Atom(atom) = &item {
+            if atom.sub.is_none() && atom.sup.is_none() {
+                if let Nucleus::Char(ch) = atom.nucleus {
+                    return Script::Char(ch);
+                }
+            }
+        }
+        Script::List(vec![item])
+    }
+
+    /// The items up to the `}` that closes the group just read.
+    fn read_math_group(&mut self) -> Vec<Item> {
+        let saved = self.math.take();
+        self.math = Some(MathState::new(false));
+        while let Some(token) = self.ex.next_expanded() {
+            if matches!(token, Token::Char(_, Catcode::EndGroup)) {
+                break;
+            }
+            self.math_token(token);
+        }
+        let state = self.math.take().expect("a state was set");
+        self.math = saved;
+        state.items
+    }
+
+    /// The closing `$`: lay the list out and put the box in the current list.
+    fn close_math(&mut self) {
+        let Some(state) = self.math.take() else {
+            return;
+        };
+        if state.display {
+            // The closing `$$` has a second `$`.
+            let _ = self.ex.next_token();
+        }
+        if !self.mode().is_horizontal() {
+            self.new_graf(true);
+        }
+        let style = if state.display {
+            Style::Display
+        } else {
+            Style::Text
+        };
+        let boxed = {
+            let eqtb = self.ex.eqtb();
+            let fonts = EqtbFonts(eqtb);
+            let params = parameters(eqtb);
+            mlist_to_hlist(&state.items, style, &fonts, &params)
+        };
+        self.push_node(Node::HList(boxed));
+    }
+}
