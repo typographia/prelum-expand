@@ -43,7 +43,7 @@ fn last_non_space(it: &Interpreter) -> Option<&Token> {
 #[test]
 fn enum_comparable_stop_reason() {
     assert_eq!(Stop::EndOfInput, Stop::EndOfInput);
-    let it = run("\\vcenter");
+    let it = run("\\frobnicate");
     let stop = it.stop().expect("the run stops");
     assert_ne!(stop, Stop::EndOfInput);
     assert_eq!(stop, it.stop().expect("and stays stopped"));
@@ -652,12 +652,12 @@ fn rule_failure_a_delimiter_met_twice_is_not_a_repeat_1() {
 fn rule_success_an_unimplemented_primitive_stops_the_run() {
     // A command the engine has no case for stops the run rather than
     // guessing what it would do.
-    let it = run("\\vcenter");
+    let it = run("\\frobnicate");
     match it.stop() {
         Some(Stop::Unsupported(cs)) => {
-            assert_eq!(it.expander().lexer().interner().name(cs), b"vcenter");
+            assert_eq!(it.expander().lexer().interner().name(cs), b"frobnicate");
         }
-        other => panic!("expected a stop at \\vcenter, got {other:?}"),
+        other => panic!("expected a stop at \\frobnicate, got {other:?}"),
     }
 }
 

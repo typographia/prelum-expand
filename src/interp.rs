@@ -301,6 +301,9 @@ enum BoxTarget {
     /// The material of a `\vadjust`: vertical material that joins the
     /// list after the line it was written in (tex.web:21191).
     Vadjust { spec: Target },
+    /// The body of a `\vcenter` (tex.web:22112): a vertical list that
+    /// becomes a box centered on the axis of the formula.
+    Vcenter { spec: Target },
 }
 
 impl BoxTarget {
@@ -319,7 +322,8 @@ impl BoxTarget {
             | BoxTarget::Ship { spec }
             | BoxTarget::Insert { spec, .. }
             | BoxTarget::Leader { spec, .. }
-            | BoxTarget::Vadjust { spec } => spec,
+            | BoxTarget::Vadjust { spec }
+            | BoxTarget::Vcenter { spec } => spec,
         }
     }
 
@@ -347,6 +351,7 @@ impl BoxTarget {
             },
             BoxTarget::Leader { kind, .. } => BoxTarget::Leader { kind, spec },
             BoxTarget::Vadjust { .. } => BoxTarget::Vadjust { spec },
+            BoxTarget::Vcenter { .. } => BoxTarget::Vcenter { spec },
         }
     }
 }
@@ -1346,6 +1351,16 @@ impl Interpreter {
             Primitive::Mbox => {
                 self.make_box(BoxKind::Hbox, BoxTarget::append());
             }
+            // `\vcenter<spec>{...}` (tex.web:22112): the body is vertical
+            // material, and the box it makes is centered on the axis.
+            Primitive::Vcenter => {
+                self.make_box(
+                    BoxKind::Vbox,
+                    BoxTarget::Vcenter {
+                        spec: Target::Natural,
+                    },
+                );
+            }
             Primitive::Vbox => {
                 self.make_box(BoxKind::Vbox, BoxTarget::append());
             }
@@ -1698,10 +1713,14 @@ impl Interpreter {
                     // the formula is read again once the box is closed.
                     Some(state) => {
                         self.math = Some(state);
-                        if matches!(target, BoxTarget::Append { .. }) {
-                            self.math_push(Item::Atom(Atom::new(Class::Ord, Nucleus::Node(node))));
-                        } else {
-                            self.box_end(target, node);
+                        match target {
+                            BoxTarget::Append { .. } => self
+                                .math_push(Item::Atom(Atom::new(Class::Ord, Nucleus::Node(node)))),
+                            BoxTarget::Vcenter { .. } => self.math_push(Item::Atom(Atom::new(
+                                Class::Ord,
+                                Nucleus::VCenter(node),
+                            ))),
+                            _ => self.box_end(target, node),
                         }
                     }
                     None => self.box_end(target, node),
@@ -1957,6 +1976,10 @@ impl Interpreter {
                     .eqtb_mut()
                     .set_box_register(index, Some(node), global);
             }
+            // A `\vcenter` box becomes a math nucleus before it gets here
+            // when a formula is open; outside one there is no axis to center
+            // it on, so it joins the list as the box it is.
+            BoxTarget::Vcenter { .. } => self.push_node(node),
             // `\shipout` puts the box on the shipped list and says the output
             // routine did its work (tex.web:1283).  A page is a box: a rule is
             // the one other node that reaches here, and it has no list that

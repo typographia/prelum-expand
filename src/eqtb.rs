@@ -170,6 +170,9 @@ prelum_macros::named_enum! {
         /// `\mathaccent<15-bit code>` (tex.web:5700): an accent over the
         /// nucleus that follows.
         Mathaccent => b"mathaccent",
+        /// `\vcenter<spec>` (tex.web:5741): a box centered on the axis of the
+        /// formula it is written in.
+        Vcenter => b"vcenter",
         /// `\mbox` (plain.tex:1074): `\leavevmode\hbox`.  A primitive here
         /// because no format's macros are loaded; inside a formula it is the
         /// same box as `\hbox` (tex.web:21883).

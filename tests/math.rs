@@ -855,3 +855,19 @@ fn a_mbox_is_the_same_box_in_a_formula() {
     };
     assert!(boxed.list.iter().any(|node| matches!(node, Node::Glue(_))));
 }
+
+#[test]
+fn rule_success_a_vcenter_centers_its_box() {
+    // `\vcenter{\hbox{a}}` packs the body as a vertical list and puts it
+    // back around the axis (tex.web:22112, 14455).  cmr10 has no axis-height
+    // parameter, so the box ends up half above and half below the baseline.
+    let Some(nodes) = set(r"$x\vcenter{\hbox{a}}$") else {
+        return;
+    };
+    let list = &formula(&nodes).list;
+    let Some(Node::VList(boxed)) = list.last() else {
+        panic!("the vcenter is a vertical list: {list:?}");
+    };
+    assert!(boxed.dims.height > 0, "the box was raised");
+    assert_eq!(boxed.dims.height, boxed.dims.depth);
+}
