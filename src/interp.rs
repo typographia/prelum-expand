@@ -1218,7 +1218,10 @@ impl Interpreter {
             | Primitive::DisplayStyle
             | Primitive::TextStyle
             | Primitive::ScriptStyle
-            | Primitive::ScriptScriptStyle => {}
+            | Primitive::ScriptScriptStyle
+            | Primitive::Left
+            | Primitive::Right
+            | Primitive::Delimiter => {}
             Primitive::Toks => self.do_toks(),
             Primitive::Toksdef => self.do_toksdef(),
             Primitive::Skip => self.do_skip(),

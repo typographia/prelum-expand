@@ -155,6 +155,12 @@ prelum_macros::named_enum! {
         Over => b"over",
         Atop => b"atop",
         Above => b"above",
+        /// `\left` and `\right` (tex.web:22369): a delimiter pair around a
+        /// math list of its own.
+        Left => b"left",
+        Right => b"right",
+        /// `\delimiter<27-bit code>` (tex.web:22040): a delimiter by value.
+        Delimiter => b"delimiter",
         /// The four style commands inside a formula (tex.web:21884).
         DisplayStyle => b"displaystyle",
         TextStyle => b"textstyle",

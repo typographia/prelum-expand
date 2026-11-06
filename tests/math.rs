@@ -38,7 +38,7 @@ fn set(src: &str) -> Option<Vec<Node>> {
         concat!(
             r"\font\tenrm=cmr10 \font\tenex=cmex10 \textfont0=\tenrm ",
             r"\textfont1=\tenrm \textfont2=\tenrm \textfont3=\tenex ",
-            r#"\mathchardef\A="0141 "#,
+            r#"\mathchardef\A="0141 \delcode`(="028300 \delcode`)="029301 "#,
             // A superscript is set at script size, so those tables need the
             // family too or the script box comes out empty.
             r"\scriptfont0=\tenrm \scriptfont1=\tenrm \scriptfont2=\tenrm ",
@@ -54,19 +54,6 @@ fn set(src: &str) -> Option<Vec<Node>> {
         full.clone().into_bytes(),
     )));
     it.run();
-    eprintln!(
-        "DEBUG text1={} script1={} ss1={} src={:?}",
-        it.expander()
-            .eqtb()
-            .math_font(prelum_expand::MathSize::Text, 1),
-        it.expander()
-            .eqtb()
-            .math_font(prelum_expand::MathSize::Script, 1),
-        it.expander()
-            .eqtb()
-            .math_font(prelum_expand::MathSize::ScriptScript, 1),
-        full
-    );
     match it.expander().eqtb().box_register(0).expect("a box") {
         Node::HList(outer) => Some(outer.list.clone()),
         other => panic!("register 0 does not hold a box: {other:?}"),
@@ -311,4 +298,51 @@ fn rule_failure_an_atop_has_no_line_1() {
         return;
     };
     assert!(rule_thickness(&formula(&nodes).list).is_some());
+}
+
+#[test]
+fn rule_success_a_left_right_pair_is_one_atom() {
+    let Some(nodes) = set(r"$\left(\A\right)$") else {
+        return;
+    };
+    let outer = &formula(&nodes).list;
+    assert_eq!(outer.len(), 1, "the pair is one atom");
+    let Node::HList(pair) = &outer[0] else {
+        panic!("the pair is a box");
+    };
+    assert_eq!(
+        pair.list.len(),
+        3,
+        "the left delimiter, the body, the right"
+    );
+}
+
+#[test]
+fn rule_success_a_null_delimiter_is_read_as_null() {
+    let Some(nodes) = set(r"$\left.\A\right.$") else {
+        return;
+    };
+    let outer = &formula(&nodes).list;
+    let Node::HList(pair) = &outer[0] else {
+        panic!("the pair is a box");
+    };
+    let Some(Node::HList(left)) = pair.list.first() else {
+        panic!("a left delimiter");
+    };
+    assert!(left.list.is_empty(), "the null delimiter draws nothing");
+}
+
+#[test]
+fn rule_failure_a_null_delimiter_is_read_as_null_1() {
+    // `(` names a character, so its box is not empty.
+    let Some(nodes) = set(r"$\left(\A\right)$") else {
+        return;
+    };
+    let Node::HList(pair) = &formula(&nodes).list[0] else {
+        panic!("the pair is a box");
+    };
+    let Some(Node::HList(left)) = pair.list.first() else {
+        panic!("a left delimiter");
+    };
+    assert!(!left.list.is_empty());
 }

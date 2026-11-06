@@ -19,8 +19,8 @@ use prelum_box::Node;
 use prelum_font_tfm::Tfm;
 use prelum_input::{Catcode, Cs, SourceSpan, Token};
 use prelum_math::{
-    mlist_to_hlist, Atom, Bar, Class, Delimiter, Fraction, Item, MathChar, MathFonts, Nucleus,
-    Parameters, Script, Size, Style,
+    mlist_to_hlist, Atom, Bar, Class, Delimiter, Fraction, Item, LeftRight, MathChar, MathFonts,
+    Nucleus, Parameters, Script, Size, Style,
 };
 
 use crate::eqtb::{Code, DimenPar, Eqtb, GluePar, IntPar, MathSize, Meaning, Primitive};
@@ -99,6 +99,15 @@ fn class_of(code: u16) -> Class {
         // 0 is ordinary and 7 is the variable class of a letter.
         _ => Class::Ord,
     }
+}
+
+/// The two variants a 27-bit delimiter code packs
+/// (tex.web:22052).
+fn delimiter_of(code: u32) -> Delimiter {
+    Delimiter::new(
+        MathChar::new(((code >> 20) & 0x0F) as u8, (code >> 12) & 0xFF),
+        MathChar::new(((code >> 8) & 0x0F) as u8, code & 0xFF),
+    )
 }
 
 /// Close one math list: a bar that took the list turns the atoms on both
@@ -212,7 +221,68 @@ impl Interpreter {
                 self.math_bar(Bar::Thickness(thickness));
                 true
             }
+            Meaning::Primitive(Primitive::Left) => {
+                self.math_left();
+                true
+            }
+            // A `\right` is consumed by the `\left` that opened the list.
+            Meaning::Primitive(Primitive::Right) => true,
+            // `\delimiter` is only read by `\left`, `\right` and `\radical`.
+            Meaning::Primitive(Primitive::Delimiter) => {
+                let _ = self.ex.scan_int();
+                true
+            }
             _ => false,
+        }
+    }
+
+    /// `\left`: read a delimiter, the body up to `\right`, and that
+    /// delimiter, then make one inner atom of the pair (tex.web:22369).
+    fn math_left(&mut self) {
+        let left = self.scan_math_delimiter();
+        let saved = self.math.take();
+        self.math = Some(MathState::new(false));
+        while let Some(token) = self.ex.next_expanded() {
+            if let Token::Cs(cs) = token {
+                if matches!(self.ex.eqtb().get(cs), Meaning::Primitive(Primitive::Right)) {
+                    break;
+                }
+                self.math_control_sequence(cs);
+            } else {
+                self.math_token(token);
+            }
+        }
+        let state = self.math.take().expect("a state was set");
+        self.math = saved;
+        let right = self.scan_math_delimiter();
+        let body = finish_math(state.items, state.numerator, state.bar);
+        self.math_push(Item::Atom(Atom::new(
+            Class::Inner,
+            Nucleus::LeftRight(Box::new(LeftRight { left, right, body })),
+        )));
+    }
+
+    /// `scan_delimiter` (tex.web:22040): a character with a `\delcode`, or
+    /// `\delimiter<27-bit code>`.  A character without one is the null
+    /// delimiter, as TeX's error recovery does.
+    fn scan_math_delimiter(&mut self) -> Delimiter {
+        let Some(token) = self.ex.next_expanded() else {
+            return Delimiter::NULL;
+        };
+        match token {
+            Token::Char(ch, _) => {
+                let code = self.ex.eqtb().code(Code::Delimiter, ch);
+                if code < 0 {
+                    Delimiter::NULL
+                } else {
+                    delimiter_of(code as u32)
+                }
+            }
+            Token::Cs(cs) => match self.ex.eqtb().get(cs) {
+                Meaning::Primitive(Primitive::Delimiter) => delimiter_of(self.ex.scan_int() as u32),
+                _ => Delimiter::NULL,
+            },
+            _ => Delimiter::NULL,
         }
     }
 
