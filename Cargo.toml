@@ -16,5 +16,13 @@ prelum-hyphen = { path = "../prelum-hyphen" }
 prelum-par = { path = "../prelum-par" }
 prelum-math = { path = "../prelum-math" }
 
+[features]
+default = []
+# The commands plain.tex and latex.ltx define in TeX, but that once had a
+# native implementation here.  They are deprecated: the TeX definitions in
+# `plain.tex` are what run by default, and this flag keeps the old Rust
+# versions reachable for a caller whose input never runs a format.
+native-plain = []
+
 [lints]
 workspace = true

@@ -244,6 +244,13 @@ impl Expander {
         // (`primitive`, `tex.web:12480`), so `\let` copies behaviour rather
         // than a name.
         for &primitive in Primitive::ALL {
+            // `\mbox` is plain.tex's `\leavevmode\hbox`, not a primitive:
+            // without the deprecated `native-plain` feature it is left
+            // undefined here and comes from `plain.tex` when a plain engine
+            // starts.
+            if primitive == Primitive::Mbox && !cfg!(feature = "native-plain") {
+                continue;
+            }
             // `\ ` is a control symbol, so the name goes to the single-character
             // namespace; every other primitive name is longer.
             let cs = lexer.interner_mut().intern(primitive.name());

@@ -20,6 +20,13 @@
 \def\leavevmode{\ifvmode\noindent\fi}
 \def\mbox{\leavevmode\hbox}
 \def\mathstrut{\vcenter{\hbox to0pt{(\hss}}}
+\def\strut{\vrule height8.5pt depth3.5pt width0pt\relax}
+% plain's \ialign is \everycr{}\tabskip\z@skip\halign; \z@skip is a
+% register plain allocates, so the zero is written out.
+\def\ialign{\everycr{}\tabskip0pt \halign}
+% \eqalign is plain's next definition, but its cells are a template the
+% alignment scanner has to read before this engine can run it: it is left
+% to a format for now.
 \def\cases#1{\left\{\,\vcenter{\mathsurround0pt
   \halign{$##\hfil$&\quad##\hfil\crcr#1\crcr}}\right.}
 \def\matrix#1{\null\,\vcenter{\mathsurround0pt

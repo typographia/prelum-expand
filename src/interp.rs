@@ -1395,6 +1395,13 @@ impl Interpreter {
             }
             // `\vcenter<spec>{...}` (tex.web:22112): the body is vertical
             // material, and the box it makes is centered on the axis.
+            // Deprecated native `\mbox`: plain.tex defines it as a macro and
+            // that is what runs; this arm is only entered with the
+            // `native-plain` feature on.
+            Primitive::Mbox => {
+                #[cfg(feature = "native-plain")]
+                self.make_box(BoxKind::Hbox, BoxTarget::append());
+            }
             Primitive::Vcenter => {
                 self.make_box(
                     BoxKind::Vbox,

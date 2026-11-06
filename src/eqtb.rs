@@ -173,6 +173,11 @@ prelum_macros::named_enum! {
         /// `\vcenter<spec>` (tex.web:5741): a box centered on the axis of the
         /// formula it is written in.
         Vcenter => b"vcenter",
+        /// Deprecated: plain.tex defines `\mbox` as `\leavevmode\hbox`, and
+        /// that definition is what runs.  The name is kept so that the eqtb's
+        /// primitive table does not change shape; it is only entered with the
+        /// `native-plain` feature on.
+        Mbox => b"mbox",
         /// `\mathchar<15-bit code>` (tex.web:5702): one math character,
         /// class, family and code in one number.
         Mathchar => b"mathchar",
