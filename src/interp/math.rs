@@ -590,8 +590,7 @@ impl Interpreter {
     /// delimiter, then make one inner atom of the pair (tex.web:22369).
     fn math_left(&mut self) {
         let left = self.scan_math_delimiter();
-        let saved = self.math.take();
-        self.math = Some(MathState::new(false));
+        self.push_math_state(MathState::new(false));
         while let Some(token) = self.ex.next_expanded() {
             let token = self.as_brace(token);
             if self.align_intercept(&token) {
@@ -616,8 +615,7 @@ impl Interpreter {
                 self.math_token(token);
             }
         }
-        let state = self.math.take().expect("a state was set");
-        self.math = saved;
+        let state = self.pop_math_state().expect("a state was set");
         let right = self.scan_math_delimiter();
         let body = finish_math(state.items, state.numerator, state.bar, state.delims);
         self.math_push(Item::Atom(Atom::new(
@@ -818,8 +816,7 @@ impl Interpreter {
 
     /// The items up to the `}` that closes the group just read.
     fn read_math_group(&mut self) -> Vec<Item> {
-        let saved = self.math.take();
-        self.math = Some(MathState::new(false));
+        self.push_math_state(MathState::new(false));
         while let Some(token) = self.ex.next_expanded() {
             let token = self.as_brace(token);
             // A cell's template ends with a marker only the alignment knows,
@@ -846,9 +843,23 @@ impl Interpreter {
                 break;
             }
         }
-        let state = self.math.take().expect("a state was set");
-        self.math = saved;
+        let state = self.pop_math_state().expect("a state was set");
         finish_math(state.items, state.numerator, state.bar, state.delims)
+    }
+
+    /// Start the formula of a nested list, keeping the enclosing one.
+    fn push_math_state(&mut self, state: MathState) {
+        if let Some(current) = self.math.take() {
+            self.math_stack.push(current);
+        }
+        self.math = Some(state);
+    }
+
+    /// Finish a nested list and put the enclosing formula back.
+    fn pop_math_state(&mut self) -> Option<MathState> {
+        let state = self.math.take();
+        self.math = self.math_stack.pop();
+        state
     }
 
     /// The `$$` that closes a display (tex.web:22473): the second `$` is

@@ -111,6 +111,9 @@ pub enum Mode {
     Horizontal,
     /// The inside of an `\hbox`.
     RestrictedHorizontal,
+    /// A formula.  The list a math level holds is an mlist, not a list of
+    /// nodes: `Level::math` carries it (see `docs/notes/math-architecture.md`).
+    Math,
 }
 
 impl Mode {
@@ -621,6 +624,11 @@ pub struct Interpreter {
     /// Set when a `\egroup` reaches `math_token`: a reader of its own has to
     /// stop, since it cannot see the group it closes.
     math_closed: bool,
+    /// The formulas enclosing the one being read.  A subformula — a braced
+    /// group or a `\left` body — is a list of its own, so the reader puts the
+    /// enclosing formula here while it reads one.  This is the first step of
+    /// the nest in `docs/notes/math-architecture.md`.
+    math_stack: Vec<math::MathState>,
 }
 
 /// The metrics the paragraph builder reads when a hyphen falls inside a
@@ -685,6 +693,7 @@ impl Interpreter {
             last_y_pos: 0,
             math: None,
             math_closed: false,
+            math_stack: Vec::new(),
         }
     }
 

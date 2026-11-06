@@ -457,5 +457,6 @@ fn mode_name(mode: Mode) -> &'static str {
         Mode::InternalVertical => "internal vertical mode",
         Mode::Horizontal => "horizontal mode",
         Mode::RestrictedHorizontal => "restricted horizontal mode",
+        Mode::Math => "math mode",
     }
 }
