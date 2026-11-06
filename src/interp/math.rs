@@ -1138,7 +1138,13 @@ impl Interpreter {
             if surround != 0 {
                 self.push_node(Node::glue(Glue::new(surround, 0, 0).named(b"mathsurround")));
             }
-            self.push_node(Node::HList(boxed));
+            // `Finish math in text` (tex.web:22461) splices the hlist's nodes
+            // into the paragraph: an inline formula is not a box, so the line
+            // breaker can break in it, and the DVI shows its glyphs at the
+            // line's own level.
+            for node in boxed.list {
+                self.push_node(node);
+            }
             if surround != 0 {
                 self.push_node(Node::glue(Glue::new(surround, 0, 0).named(b"mathsurround")));
             }

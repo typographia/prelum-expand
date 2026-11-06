@@ -89,11 +89,11 @@ fn run_in(src: &str, wrapper: &str) -> Option<Interpreter> {
 }
 
 /// The formula box inside the hbox.
-fn formula(nodes: &[Node]) -> &prelum_box::HList {
-    let Some(Node::HList(boxed)) = nodes.first() else {
-        panic!("the formula is a box, not {:?}", nodes.first());
-    };
-    boxed
+fn formula(nodes: &[Node]) -> &[Node] {
+    // An inline formula is spliced into the list it is set in, as
+    // `mlist_to_hlist` output is in TeX (tex.web:22461), so the nodes are
+    // the formula.
+    nodes
 }
 
 /// Every glyph in a box tree, with its font and code.
@@ -109,15 +109,34 @@ fn glyphs(nodes: &[Node], out: &mut Vec<(u16, u32)>) {
 }
 
 #[test]
-fn rule_success_an_inline_formula_becomes_one_box() {
+fn rule_success_an_inline_formula_is_spliced_into_the_list() {
     let Some(nodes) = set(r"$\A$") else {
         return;
     };
-    assert_eq!(nodes.len(), 1, "the formula is one box");
+    assert_eq!(nodes.len(), 1, "the atom is spliced into the list");
     let mut found = Vec::new();
-    glyphs(&formula(&nodes).list, &mut found);
+    glyphs(formula(&nodes), &mut found);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].1, u32::from(b'A'));
+}
+
+#[test]
+fn rule_failure_an_inline_formula_is_spliced_into_the_list_1() {
+    // A formula in vertical mode starts a paragraph first, and its atoms are
+    // spliced into that paragraph's line, not into a box of their own.
+    let Some(nodes) = vbox(r"$x$") else {
+        return;
+    };
+    let Some(Node::HList(line)) = nodes.first() else {
+        panic!("a line");
+    };
+    assert!(
+        line.list
+            .iter()
+            .any(|node| matches!(node, Node::Glyph(_))),
+        "the glyph is directly in the line: {:?}",
+        line.list
+    );
 }
 
 #[test]
@@ -128,7 +147,7 @@ fn rule_success_a_mathchar_is_read_from_the_eqtb() {
         return;
     };
     let mut found = Vec::new();
-    glyphs(&formula(&nodes).list, &mut found);
+    glyphs(formula(&nodes), &mut found);
     assert_eq!(found[0].1, u32::from(b'A'));
     // Family one, which the test loaded with cmr10 as well.
     assert!(found[0].0 > 0);
@@ -140,9 +159,9 @@ fn rule_success_a_superscript_is_attached_to_the_atom() {
         return;
     };
     // The formula holds the glyph and the script box.
-    assert_eq!(formula(&nodes).list.len(), 2);
+    assert_eq!(formula(&nodes).len(), 2);
     let mut found = Vec::new();
-    glyphs(&formula(&nodes).list, &mut found);
+    glyphs(formula(&nodes), &mut found);
     assert_eq!(found.len(), 2, "the base and the superscript");
 }
 
@@ -151,7 +170,7 @@ fn rule_success_a_subscript_is_attached_to_the_atom() {
     let Some(nodes) = set(r"$\A_\A$") else {
         return;
     };
-    assert_eq!(formula(&nodes).list.len(), 2);
+    assert_eq!(formula(&nodes).len(), 2);
 }
 
 #[test]
@@ -160,7 +179,7 @@ fn rule_success_a_group_is_one_atom() {
         return;
     };
     let mut found = Vec::new();
-    glyphs(&formula(&nodes).list, &mut found);
+    glyphs(formula(&nodes), &mut found);
     assert_eq!(found.len(), 1);
 }
 
@@ -217,7 +236,7 @@ fn rule_failure_a_superscript_is_attached_to_the_atom_1() {
     let Some(nodes) = set(r"$\A_\A$") else {
         return;
     };
-    assert_eq!(formula(&nodes).list.len(), 2);
+    assert_eq!(formula(&nodes).len(), 2);
 }
 
 #[test]
@@ -226,7 +245,7 @@ fn rule_failure_a_subscript_is_attached_to_the_atom_1() {
     let Some(nodes) = set(r"$\A^\A$") else {
         return;
     };
-    assert_eq!(formula(&nodes).list.len(), 2);
+    assert_eq!(formula(&nodes).len(), 2);
 }
 
 #[test]
@@ -235,7 +254,7 @@ fn rule_failure_an_empty_formula_is_an_empty_box_1() {
     let Some(nodes) = set(r"$\A$") else {
         return;
     };
-    assert!(!formula(&nodes).list.is_empty());
+    assert!(!formula(&nodes).is_empty());
 }
 
 /// Whether a rule appears anywhere in the box tree.
@@ -253,8 +272,8 @@ fn rule_success_a_bar_takes_the_list_so_far() {
     let Some(nodes) = set(r"$\A\over\A$") else {
         return;
     };
-    assert_eq!(formula(&nodes).list.len(), 1, "the fraction is one atom");
-    assert!(contains_rule(&formula(&nodes).list), "\\over draws a line");
+    assert_eq!(formula(&nodes).len(), 1, "the fraction is one atom");
+    assert!(contains_rule(formula(&nodes)), "\\over draws a line");
 }
 
 #[test]
@@ -262,8 +281,8 @@ fn rule_success_an_atop_has_no_line() {
     let Some(nodes) = set(r"$\A\atop\A$") else {
         return;
     };
-    assert_eq!(formula(&nodes).list.len(), 1);
-    assert!(!contains_rule(&formula(&nodes).list));
+    assert_eq!(formula(&nodes).len(), 1);
+    assert!(!contains_rule(formula(&nodes)));
 }
 
 #[test]
@@ -271,8 +290,8 @@ fn rule_success_an_above_reads_its_thickness() {
     let Some(nodes) = set(r"$\A\above 1pt\A$") else {
         return;
     };
-    assert_eq!(formula(&nodes).list.len(), 1);
-    assert!(contains_rule(&formula(&nodes).list));
+    assert_eq!(formula(&nodes).len(), 1);
+    assert!(contains_rule(formula(&nodes)));
 }
 
 #[test]
@@ -282,7 +301,7 @@ fn rule_success_a_style_command_changes_the_style() {
         return;
     };
     let mut found = Vec::new();
-    glyphs(&formula(&nodes).list, &mut found);
+    glyphs(formula(&nodes), &mut found);
     assert_eq!(found.len(), 1);
 }
 
@@ -293,7 +312,7 @@ fn rule_success_a_group_keeps_its_own_bar() {
     let Some(nodes) = set(r"$x{\A\over\A}$") else {
         return;
     };
-    let outer = &formula(&nodes).list;
+    let outer = formula(&nodes);
     assert_eq!(outer.len(), 2, "the x and the group");
     assert!(!contains_rule(&outer[..1]), "the x is not part of it");
 }
@@ -325,7 +344,7 @@ fn rule_failure_an_above_reads_its_thickness_1() {
     let Some(nodes) = set(r"$\A\over\A$") else {
         return;
     };
-    let thickness = rule_thickness(&formula(&nodes).list).expect("a rule");
+    let thickness = rule_thickness(formula(&nodes)).expect("a rule");
     assert_ne!(thickness, 65_536);
 }
 
@@ -335,7 +354,7 @@ fn rule_failure_an_atop_has_no_line_1() {
     let Some(nodes) = set(r"$\A\over\A$") else {
         return;
     };
-    assert!(rule_thickness(&formula(&nodes).list).is_some());
+    assert!(rule_thickness(formula(&nodes)).is_some());
 }
 
 #[test]
@@ -343,7 +362,7 @@ fn rule_success_a_left_right_pair_is_one_atom() {
     let Some(nodes) = set(r"$\left(\A\right)$") else {
         return;
     };
-    let outer = &formula(&nodes).list;
+    let outer = formula(&nodes);
     assert_eq!(outer.len(), 1, "the pair is one atom");
     let Node::HList(pair) = &outer[0] else {
         panic!("the pair is a box");
@@ -360,7 +379,7 @@ fn rule_success_a_null_delimiter_is_read_as_null() {
     let Some(nodes) = set(r"$\left.\A\right.$") else {
         return;
     };
-    let outer = &formula(&nodes).list;
+    let outer = formula(&nodes);
     let Node::HList(pair) = &outer[0] else {
         panic!("the pair is a box");
     };
@@ -376,7 +395,7 @@ fn rule_failure_a_null_delimiter_is_read_as_null_1() {
     let Some(nodes) = set(r"$\left(\A\right)$") else {
         return;
     };
-    let Node::HList(pair) = &formula(&nodes).list[0] else {
+    let Node::HList(pair) = &formula(&nodes)[0] else {
         panic!("the pair is a box");
     };
     let Some(Node::HList(left)) = pair.list.first() else {
@@ -392,7 +411,7 @@ fn rule_success_a_radical_reads_its_nucleus() {
     let Some(nodes) = set(r#"$\radical"270370\A$"#) else {
         return;
     };
-    let outer = &formula(&nodes).list;
+    let outer = formula(&nodes);
     assert_eq!(outer.len(), 1, "the radical is one atom");
     assert!(matches!(outer[0], Node::HList(_)));
 }
@@ -404,7 +423,7 @@ fn rule_success_a_limits_control_places_the_scripts() {
     let Some(nodes) = set(r"$\sum\limits_\A$") else {
         return;
     };
-    let outer = &formula(&nodes).list;
+    let outer = formula(&nodes);
     assert_eq!(outer.len(), 1);
     assert!(matches!(outer[0], Node::VList(_)));
 }
@@ -416,7 +435,7 @@ fn rule_success_a_mathaccent_covers_its_nucleus() {
     let Some(nodes) = set(r#"$\mathaccent"705E\A$"#) else {
         return;
     };
-    let outer = &formula(&nodes).list;
+    let outer = formula(&nodes);
     assert_eq!(outer.len(), 1, "the accent is one atom");
 }
 
@@ -427,7 +446,7 @@ fn rule_success_a_mathchoice_takes_the_branch_of_the_style() {
         return;
     };
     let mut found = Vec::new();
-    glyphs(&formula(&nodes).list, &mut found);
+    glyphs(formula(&nodes), &mut found);
     assert_eq!(found.len(), 1);
 }
 
@@ -449,8 +468,8 @@ fn rule_success_a_math_comp_sets_the_class_of_one_field() {
     let Some(ord) = set(r"$a\mathord\A b$") else {
         return;
     };
-    assert_eq!(spaces(&formula(&rel).list), 2);
-    assert_eq!(spaces(&formula(&ord).list), 0);
+    assert_eq!(spaces(formula(&rel)), 2);
+    assert_eq!(spaces(formula(&ord)), 0);
 }
 
 #[test]
@@ -463,10 +482,10 @@ fn rule_success_an_overline_marks_one_field() {
     let Some(under) = set(r"$\underline\A$") else {
         return;
     };
-    assert_eq!(formula(&over).list.len(), 1, "the line is one atom");
-    assert!(matches!(formula(&over).list[0], Node::VList(_)));
-    assert_eq!(formula(&under).list.len(), 1);
-    assert!(matches!(formula(&under).list[0], Node::VList(_)));
+    assert_eq!(formula(&over).len(), 1, "the line is one atom");
+    assert!(matches!(formula(&over)[0], Node::VList(_)));
+    assert_eq!(formula(&under).len(), 1);
+    assert!(matches!(formula(&under)[0], Node::VList(_)));
 }
 
 #[test]
@@ -479,8 +498,8 @@ fn rule_success_a_display_limits_is_the_operators_own_placement() {
     let Some(normal) = set(r"$\sum\limits\displaylimits_\A$") else {
         return;
     };
-    assert!(matches!(formula(&limited).list[0], Node::VList(_)));
-    assert!(matches!(formula(&normal).list[0], Node::HList(_)));
+    assert!(matches!(formula(&limited)[0], Node::VList(_)));
+    assert!(matches!(formula(&normal)[0], Node::HList(_)));
 }
 
 /// The character code of the one glyph in a box.
@@ -555,7 +574,10 @@ fn rule_failure_an_eq_no_numbers_the_display_1() {
     let mut found = Vec::new();
     glyphs(&outer.list, &mut found);
     assert_eq!(found.len(), 2, "both characters are in the formula");
-    assert!(!outer.list.iter().any(|node| matches!(node, Node::Kern(_))));
+    assert!(
+        !outer.list.iter().any(|node| matches!(node, Node::Penalty(_))),
+        "nothing was laid out as a numbered line"
+    );
 }
 
 #[test]
@@ -676,7 +698,7 @@ fn rule_success_a_math_char_number_is_read() {
         return;
     };
     let mut found = Vec::new();
-    glyphs(&formula(&nodes).list, &mut found);
+    glyphs(formula(&nodes), &mut found);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].1, u32::from(b'A'));
 }
@@ -688,7 +710,7 @@ fn rule_success_a_formula_is_surrounded_by_math_surround() {
     let Some(nodes) = set(r"\mathsurround=3pt $a$b") else {
         return;
     };
-    let [Node::Glue(before), Node::HList(_), Node::Glue(after), Node::Glyph(_)] = nodes.as_slice()
+    let [Node::Glue(before), Node::Glyph(_), Node::Glue(after), Node::Glyph(_)] = nodes.as_slice()
     else {
         panic!("the formula between its surround: {nodes:?}");
     };
@@ -706,10 +728,10 @@ fn rule_success_a_delimited_fraction_carries_its_pair() {
     let Some(delimited) = set(r"$a\overwithdelims()b$") else {
         return;
     };
-    let Node::HList(plain) = &formula(&plain).list[0] else {
+    let Node::HList(plain) = &formula(&plain)[0] else {
         panic!("the fraction is a box");
     };
-    let Node::HList(delimited) = &formula(&delimited).list[0] else {
+    let Node::HList(delimited) = &formula(&delimited)[0] else {
         panic!("the fraction is a box");
     };
     let Node::HList(plain_left) = &plain.list[0] else {
@@ -748,7 +770,6 @@ fn rule_success_a_mkern_is_read_in_math_units() {
         return;
     };
     let kerns: Vec<i32> = formula(&nodes)
-        .list
         .iter()
         .filter_map(|node| match node {
             Node::Kern(width) => Some(*width),
@@ -764,7 +785,6 @@ fn rule_success_a_mkern_is_read_in_math_units() {
         return;
     };
     let widths: Vec<i32> = formula(&nodes)
-        .list
         .iter()
         .filter_map(|node| match node {
             Node::Glue(glue) => Some(glue.width),
@@ -787,8 +807,8 @@ fn rule_success_a_nonscript_drops_the_next_glue() {
     let Some(suppressed) = set(r"$\scriptstyle a\nonscript\mskip\thickmuskip b$") else {
         return;
     };
-    assert_eq!(spaces(&formula(&normal).list), 1);
-    assert_eq!(spaces(&formula(&suppressed).list), 0);
+    assert_eq!(spaces(formula(&normal)), 1);
+    assert_eq!(spaces(formula(&suppressed)), 0);
 }
 
 #[test]
@@ -832,7 +852,7 @@ fn rule_success_a_box_in_a_formula_is_one_atom() {
     let Some(nodes) = set(r"$a\hbox{b c}d$") else {
         return;
     };
-    let list = &formula(&nodes).list;
+    let list = formula(&nodes);
     assert_eq!(list.len(), 3, "a, the box, d: {list:?}");
     let Node::HList(boxed) = &list[1] else {
         panic!("the box is in the middle: {list:?}");
@@ -848,7 +868,7 @@ fn a_mbox_is_the_same_box_in_a_formula() {
     let Some(nodes) = set(r"$a\mbox{b c}d$") else {
         return;
     };
-    let list = &formula(&nodes).list;
+    let list = formula(&nodes);
     assert_eq!(list.len(), 3, "a, the box, d: {list:?}");
     let Node::HList(boxed) = &list[1] else {
         panic!("the box is in the middle: {list:?}");
@@ -864,7 +884,7 @@ fn rule_success_a_vcenter_centers_its_box() {
     let Some(nodes) = set(r"$x\vcenter{\hbox{a}}$") else {
         return;
     };
-    let list = &formula(&nodes).list;
+    let list = formula(&nodes);
     let Some(Node::VList(boxed)) = list.last() else {
         panic!("the vcenter is a vertical list: {list:?}");
     };
@@ -904,7 +924,7 @@ fn rule_success_a_halign_in_a_formula_is_one_atom() {
     let Some(nodes) = set(r"$\halign{a#\cr b\cr}$") else {
         return;
     };
-    let list = &formula(&nodes).list;
+    let list = formula(&nodes);
     assert_eq!(list.len(), 1, "one atom: {list:?}");
     assert!(
         matches!(list[0], Node::VList(_)),
@@ -941,7 +961,7 @@ fn rule_failure_a_display_alignment_is_the_display_1() {
     let Some(nodes) = set(r"$\halign{a#\cr b\cr}$") else {
         return;
     };
-    let list = &formula(&nodes).list;
+    let list = formula(&nodes);
     assert_eq!(list.len(), 1, "one atom: {list:?}");
     assert!(matches!(list[0], Node::VList(_)));
 }
@@ -975,7 +995,7 @@ fn rule_success_a_matrix_is_an_alignment_in_a_vcenter() {
     let Some(nodes) = set(r"$\matrix{a&b\cr c&d\cr}$") else {
         return;
     };
-    let list = &formula(&nodes).list;
+    let list = formula(&nodes);
     assert_eq!(list.len(), 4, "\\null, \\,, the box and \\,: {list:?}");
     assert!(matches!(list[2], Node::VList(_)), "a matrix is a vcenter");
     let mut found = Vec::new();
@@ -997,7 +1017,7 @@ fn rule_success_a_cases_is_a_brace_around_its_alignment() {
     let Some(nodes) = set(r"$\cases{x&y\cr}$") else {
         return;
     };
-    let list = &formula(&nodes).list;
+    let list = formula(&nodes);
     assert!(has_vlist(list), "the alignment is there: {list:?}");
     let mut found = Vec::new();
     glyphs(list, &mut found);
@@ -1011,7 +1031,7 @@ fn a_delimited_matrix_keeps_its_parentheses() {
         return;
     };
     let mut found = Vec::new();
-    glyphs(&formula(&nodes).list, &mut found);
+    glyphs(formula(&nodes), &mut found);
     assert!(found.len() > 2, "the pair and the entries: {found:?}");
 }
 
@@ -1032,7 +1052,7 @@ fn rule_success_a_box_inside_a_left_right_pair_keeps_its_text() {
     let Some(nodes) = set(r"$\left\{\hbox{a b}\right.$") else {
         return;
     };
-    let list = &formula(&nodes).list;
+    let list = formula(&nodes);
     assert_eq!(list.len(), 1, "the pair is one atom: {list:?}");
     assert!(has_glue(list), "the space inside the box survived");
     let mut found = Vec::new();
@@ -1052,7 +1072,7 @@ fn rule_success_a_box_inside_a_braced_group_is_one_atom() {
     let Some(nodes) = set(r"$a{\hbox{b c}}d$") else {
         return;
     };
-    let list = &formula(&nodes).list;
+    let list = formula(&nodes);
     assert_eq!(list.len(), 3, "a, the group, d: {list:?}");
     assert!(has_glue(list), "the space inside the box survived");
 }
@@ -1067,7 +1087,7 @@ fn rule_success_an_eqalign_is_a_vcenter_of_its_rows() {
     let Some(nodes) = set(r"$\eqalign{a&=b\cr c&=d\cr}$") else {
         return;
     };
-    let list = &formula(&nodes).list;
+    let list = formula(&nodes);
     assert_eq!(list.len(), 4, "\\null, \\,, the box and \\,: {list:?}");
     assert!(matches!(list[2], Node::VList(_)), "an eqalign is a vcenter");
     let mut found = Vec::new();
@@ -1192,7 +1212,7 @@ fn rule_success_the_phantom_family_hides_its_body() {
         return;
     };
     let mut found = Vec::new();
-    glyphs(&formula(&nodes).list, &mut found);
+    glyphs(formula(&nodes), &mut found);
     assert_eq!(found.len(), 1, "only `y` is drawn: {found:?}");
 }
 
@@ -1204,7 +1224,7 @@ fn rule_success_a_smash_keeps_its_body() {
         return;
     };
     let mut found = Vec::new();
-    glyphs(&formula(&nodes).list, &mut found);
+    glyphs(formula(&nodes), &mut found);
     assert_eq!(found.len(), 2, "both are drawn: {found:?}");
 }
 
@@ -1215,7 +1235,7 @@ fn rule_success_a_sqrt_is_a_radical() {
     let Some(nodes) = set(r"$\sqrt{x}$") else {
         return;
     };
-    let list = &formula(&nodes).list;
+    let list = formula(&nodes);
     assert_eq!(list.len(), 1, "the radical is one atom: {list:?}");
     let mut found = Vec::new();
     glyphs(list, &mut found);
@@ -1337,7 +1357,7 @@ fn rule_success_an_overbrace_is_one_atom() {
     let Some(nodes) = set(r"$\overbrace{x}$") else {
         return;
     };
-    let list = &formula(&nodes).list;
+    let list = formula(&nodes);
     assert_eq!(list.len(), 1, "one atom: {list:?}");
     let mut found = Vec::new();
     glyphs(list, &mut found);
@@ -1382,10 +1402,10 @@ fn rule_success_a_math_code_gives_the_character_its_class() {
         return;
     };
     assert_eq!(
-        spaces(&formula(&nodes).list),
+        spaces(formula(&nodes)),
         2,
         "{:?}",
-        formula(&nodes).list
+        formula(&nodes)
     );
 }
 
@@ -1396,7 +1416,7 @@ fn rule_success_a_bgroup_is_a_brace_in_a_formula() {
     let Some(nodes) = set(r"$\bgroup a\egroup b$") else {
         return;
     };
-    let list = &formula(&nodes).list;
+    let list = formula(&nodes);
     assert_eq!(list.len(), 2, "the group and `b`: {list:?}");
     let mut found = Vec::new();
     glyphs(list, &mut found);
@@ -1414,7 +1434,7 @@ fn rule_success_a_prime_is_a_superscript() {
         return;
     };
     let mut found = Vec::new();
-    glyphs(&formula(&nodes).list, &mut found);
+    glyphs(formula(&nodes), &mut found);
     let chars: Vec<u32> = found.iter().map(|(_, ch)| *ch).collect();
     assert_eq!(
         chars,
@@ -1434,7 +1454,7 @@ fn rule_success_two_primes_are_two_fields() {
         return;
     };
     let mut found = Vec::new();
-    glyphs(&formula(&nodes).list, &mut found);
+    glyphs(formula(&nodes), &mut found);
     let primes = found.iter().filter(|(_, ch)| *ch == 0x30).count();
     assert_eq!(primes, 2, "both primes are set: {found:?}");
 }
