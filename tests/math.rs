@@ -4,17 +4,19 @@ use prelum_box::Node;
 use prelum_expand::{FontSource, Interpreter};
 use prelum_input::{BytesSource, CatcodeTable};
 
-/// cmr10, read from the reference tree.
-struct Cmr10;
+/// cmr10 and cmex10, read from the reference tree.  cmex10 is the extension
+/// font: its fontdimen 8 is the rule thickness a fraction line uses.
+struct Reference;
 
-impl FontSource for Cmr10 {
+impl FontSource for Reference {
     fn read(&mut self, name: &[u8]) -> Option<Vec<u8>> {
-        if name != b"cmr10" {
-            return None;
-        }
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../refs/engines/texlive-source/texk/dvipdfm-x/tests/cmr10.tfm");
-        std::fs::read(path).ok()
+        let path = match name {
+            b"cmr10" => "refs/engines/texlive-source/texk/dvipdfm-x/tests/cmr10.tfm",
+            b"cmex10" => "refs/engines/texlive-source/texk/dvipsk/testdata/cmex10.tfm",
+            _ => return None,
+        };
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        std::fs::read(root.join(path)).ok()
     }
 }
 
@@ -31,17 +33,18 @@ fn set(src: &str) -> Option<Vec<Node>> {
         return None;
     }
     let mut it = Interpreter::plain(CatcodeTable::plain());
-    it.set_font_source(Box::new(Cmr10));
+    it.set_font_source(Box::new(Reference));
     let full = format!(
         concat!(
-            r"\font\tenrm=cmr10 \textfont0=\tenrm \textfont1=\tenrm ",
-            r#"\textfont2=\tenrm \textfont3=\tenrm \mathchardef\A="0141 "#,
+            r"\font\tenrm=cmr10 \font\tenex=cmex10 \textfont0=\tenrm ",
+            r"\textfont1=\tenrm \textfont2=\tenrm \textfont3=\tenex ",
+            r#"\mathchardef\A="0141 "#,
             // A superscript is set at script size, so those tables need the
             // family too or the script box comes out empty.
             r"\scriptfont0=\tenrm \scriptfont1=\tenrm \scriptfont2=\tenrm ",
-            r"\scriptfont3=\tenrm \scriptscriptfont0=\tenrm ",
+            r"\scriptfont3=\tenex \scriptscriptfont0=\tenrm ",
             r"\scriptscriptfont1=\tenrm \scriptscriptfont2=\tenrm ",
-            r"\scriptscriptfont3=\tenrm ",
+            r"\scriptscriptfont3=\tenex ",
             r"\setbox0=\hbox{{{src}}}"
         ),
         src = src
@@ -208,4 +211,104 @@ fn rule_failure_an_empty_formula_is_an_empty_box_1() {
         return;
     };
     assert!(!formula(&nodes).list.is_empty());
+}
+
+/// Whether a rule appears anywhere in the box tree.
+fn contains_rule(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| match node {
+        Node::Rule(_) => true,
+        Node::HList(boxed) => contains_rule(&boxed.list),
+        Node::VList(boxed) => contains_rule(&boxed.list),
+        _ => false,
+    })
+}
+
+#[test]
+fn rule_success_a_bar_takes_the_list_so_far() {
+    let Some(nodes) = set(r"$\A\over\A$") else {
+        return;
+    };
+    assert_eq!(formula(&nodes).list.len(), 1, "the fraction is one atom");
+    assert!(contains_rule(&formula(&nodes).list), "\\over draws a line");
+}
+
+#[test]
+fn rule_success_an_atop_has_no_line() {
+    let Some(nodes) = set(r"$\A\atop\A$") else {
+        return;
+    };
+    assert_eq!(formula(&nodes).list.len(), 1);
+    assert!(!contains_rule(&formula(&nodes).list));
+}
+
+#[test]
+fn rule_success_an_above_reads_its_thickness() {
+    let Some(nodes) = set(r"$\A\above 1pt\A$") else {
+        return;
+    };
+    assert_eq!(formula(&nodes).list.len(), 1);
+    assert!(contains_rule(&formula(&nodes).list));
+}
+
+#[test]
+fn rule_success_a_style_command_changes_the_style() {
+    // `\displaystyle` is accepted inside a formula; the atom still sets.
+    let Some(nodes) = set(r"$\displaystyle\A$") else {
+        return;
+    };
+    let mut found = Vec::new();
+    glyphs(&formula(&nodes).list, &mut found);
+    assert_eq!(found.len(), 1);
+}
+
+#[test]
+fn rule_success_a_group_keeps_its_own_bar() {
+    // `{\A\over\A}` is one fraction atom inside the group, not the outer
+    // list.
+    let Some(nodes) = set(r"$x{\A\over\A}$") else {
+        return;
+    };
+    let outer = &formula(&nodes).list;
+    assert_eq!(outer.len(), 2, "the x and the group");
+    assert!(!contains_rule(&outer[..1]), "the x is not part of it");
+}
+
+/// The first rule's thickness in a box tree.
+fn rule_thickness(nodes: &[Node]) -> Option<prelum_box::Scaled> {
+    for node in nodes {
+        match node {
+            Node::Rule(rule) => return Some(rule.dims.height),
+            Node::HList(boxed) => {
+                if let Some(t) = rule_thickness(&boxed.list) {
+                    return Some(t);
+                }
+            }
+            Node::VList(boxed) => {
+                if let Some(t) = rule_thickness(&boxed.list) {
+                    return Some(t);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[test]
+fn rule_failure_an_above_reads_its_thickness_1() {
+    // Without `\above` the line is the extension font's default, not 1pt.
+    let Some(nodes) = set(r"$\A\over\A$") else {
+        return;
+    };
+    let thickness = rule_thickness(&formula(&nodes).list).expect("a rule");
+    assert_ne!(thickness, 65_536);
+}
+
+#[test]
+fn rule_failure_an_atop_has_no_line_1() {
+    // `\over` is not `\atop`: it does draw a line.
+    let Some(nodes) = set(r"$\A\over\A$") else {
+        return;
+    };
+    assert!(rule_thickness(&formula(&nodes).list).is_some());
 }

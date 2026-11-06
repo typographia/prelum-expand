@@ -10,21 +10,20 @@
 //! what the formula sees.  That is the whole adapter: `prelum-math` itself
 //! never reads a token or an eqtb entry.
 //!
-//! Not modelled yet: `\over`/`\atop`/`\above`, `\left`/`\right`, the four
-//! style commands, `\radical`, `\eqno`, `\limits` and `\mathchoice`.  They
-//! need primitives the interpreter does not have yet; a formula that uses
-//! one of them reports it as an unhandled control sequence, not a wrong
-//! picture.
+//! Not modelled yet: `\left`/`\right`, `\radical`, `\eqno`/`\leqno`,
+//! `\limits`, `\mathchoice` and `\mathaccent`.  They need more primitives
+//! and, for `\eqno`, the display-math paragraph the interpreter has not
+//! built.
 
 use prelum_box::Node;
 use prelum_font_tfm::Tfm;
 use prelum_input::{Catcode, Cs, SourceSpan, Token};
 use prelum_math::{
-    mlist_to_hlist, Atom, Class, Item, MathChar, MathFonts, Nucleus, Parameters, Script, Size,
-    Style,
+    mlist_to_hlist, Atom, Bar, Class, Delimiter, Fraction, Item, MathChar, MathFonts, Nucleus,
+    Parameters, Script, Size, Style,
 };
 
-use crate::eqtb::{Code, DimenPar, Eqtb, GluePar, IntPar, MathSize, Meaning};
+use crate::eqtb::{Code, DimenPar, Eqtb, GluePar, IntPar, MathSize, Meaning, Primitive};
 
 use super::{box_glue, Interpreter};
 
@@ -34,8 +33,10 @@ pub(super) struct MathState {
     display: bool,
     /// The atoms read so far.
     items: Vec<Item>,
-    /// The length of `items` when each `{` was read.
-    groups: Vec<usize>,
+    /// The numerator taken by `\over`, `\atop` or `\above`, if one came.
+    numerator: Option<Vec<Item>>,
+    /// Its bar.
+    bar: Option<Bar>,
 }
 
 impl MathState {
@@ -43,7 +44,8 @@ impl MathState {
         MathState {
             display,
             items: Vec::new(),
-            groups: Vec::new(),
+            numerator: None,
+            bar: None,
         }
     }
 }
@@ -99,6 +101,24 @@ fn class_of(code: u16) -> Class {
     }
 }
 
+/// Close one math list: a bar that took the list turns the atoms on both
+/// sides into a fraction (tex.web:22210).
+fn finish_math(items: Vec<Item>, numerator: Option<Vec<Item>>, bar: Option<Bar>) -> Vec<Item> {
+    match (numerator, bar) {
+        (Some(numerator), Some(bar)) => vec![Item::Atom(Atom::new(
+            Class::Inner,
+            Nucleus::Fraction(Box::new(Fraction {
+                numerator,
+                denominator: items,
+                bar,
+                left: Delimiter::NULL,
+                right: Delimiter::NULL,
+            })),
+        ))],
+        _ => items,
+    }
+}
+
 impl Interpreter {
     /// The `$` that opens or closes a formula.
     pub(super) fn math_shift(&mut self) {
@@ -129,12 +149,9 @@ impl Interpreter {
     pub(super) fn math_token(&mut self, token: Token) {
         match &token {
             Token::Char(_, Catcode::BeginGroup) => {
-                let at = self.math.as_ref().map_or(0, |state| state.items.len());
-                if let Some(state) = self.math.as_mut() {
-                    state.groups.push(at);
-                }
+                let inner = self.read_math_group();
+                self.math_push(Item::Atom(Atom::new(Class::Ord, Nucleus::List(inner))));
             }
-            Token::Char(_, Catcode::EndGroup) => self.math_end_group(),
             Token::Char(_, Catcode::Superscript) => self.math_script(true),
             Token::Char(_, Catcode::Subscript) => self.math_script(false),
             // A space in a formula is ignored; `\ ` is the way to ask for one.
@@ -144,13 +161,73 @@ impl Interpreter {
                 let item = self.math_item(code);
                 self.math_push(item);
             }
-            Token::Cs(cs) => {
-                if let Some(item) = self.math_command(*cs) {
-                    self.math_push(item);
-                }
-            }
+            Token::Cs(cs) => self.math_control_sequence(*cs),
             _ => {}
         }
+    }
+
+    /// A control sequence: a math primitive first, then a character.
+    fn math_control_sequence(&mut self, cs: Cs) {
+        if self.math_primitive(cs) {
+            return;
+        }
+        if let Some(item) = self.math_command(cs) {
+            self.math_push(item);
+        }
+    }
+
+    /// A math primitive: one of the four style commands, or a fraction bar.
+    ///
+    /// Returns true when the command was handled here.  A bar takes the list
+    /// so far as the numerator; the atoms that follow are the denominator
+    /// and `finish_math` joins them when the list closes.
+    pub(super) fn math_primitive(&mut self, cs: Cs) -> bool {
+        match self.ex.eqtb().get(cs) {
+            Meaning::Primitive(Primitive::DisplayStyle) => {
+                self.math_push(Item::Style(Style::Display));
+                true
+            }
+            Meaning::Primitive(Primitive::TextStyle) => {
+                self.math_push(Item::Style(Style::Text));
+                true
+            }
+            Meaning::Primitive(Primitive::ScriptStyle) => {
+                self.math_push(Item::Style(Style::Script));
+                true
+            }
+            Meaning::Primitive(Primitive::ScriptScriptStyle) => {
+                self.math_push(Item::Style(Style::ScriptScript));
+                true
+            }
+            Meaning::Primitive(Primitive::Over) => {
+                self.math_bar(Bar::Default);
+                true
+            }
+            Meaning::Primitive(Primitive::Atop) => {
+                self.math_bar(Bar::None);
+                true
+            }
+            Meaning::Primitive(Primitive::Above) => {
+                let thickness = self.ex.scan_dimen();
+                self.math_bar(Bar::Thickness(thickness));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `\over` and its two relatives: the list so far becomes the
+    /// numerator.  A second bar in one list is TeX's "Ambiguous" case; the
+    /// first one wins and the rest stays in the denominator.
+    fn math_bar(&mut self, bar: Bar) {
+        let Some(state) = self.math.as_mut() else {
+            return;
+        };
+        if state.numerator.is_some() {
+            return;
+        }
+        state.numerator = Some(std::mem::take(&mut state.items));
+        state.bar = Some(bar);
     }
 
     /// A control sequence inside a formula: a `\mathchardef` character, or
@@ -180,20 +257,6 @@ impl Interpreter {
         if let Some(state) = self.math.as_mut() {
             state.items.push(item);
         }
-    }
-
-    /// `}`: the items since the matching `{` become one group atom.
-    fn math_end_group(&mut self) {
-        let Some(state) = self.math.as_mut() else {
-            return;
-        };
-        let Some(at) = state.groups.pop() else {
-            return;
-        };
-        let inner = state.items.split_off(at);
-        state
-            .items
-            .push(Item::Atom(Atom::new(Class::Ord, Nucleus::List(inner))));
     }
 
     /// `^` or `_`: read one field and attach it to the atom at the tail.
@@ -248,6 +311,11 @@ impl Interpreter {
                     return Self::as_char(item);
                 }
                 Token::Cs(cs) => {
+                    if self.math_primitive(cs) {
+                        // A style command or a bar in a one-token field; the
+                        // bar has no list to take, so it does nothing.
+                        continue;
+                    }
                     if let Some(item) = self.math_command(cs) {
                         return Self::as_char(item);
                     }
@@ -283,7 +351,7 @@ impl Interpreter {
         }
         let state = self.math.take().expect("a state was set");
         self.math = saved;
-        state.items
+        finish_math(state.items, state.numerator, state.bar)
     }
 
     /// The closing `$`: lay the list out and put the box in the current list.
@@ -298,6 +366,7 @@ impl Interpreter {
         if !self.mode().is_horizontal() {
             self.new_graf(true);
         }
+        let items = finish_math(state.items, state.numerator, state.bar);
         let style = if state.display {
             Style::Display
         } else {
@@ -307,7 +376,7 @@ impl Interpreter {
             let eqtb = self.ex.eqtb();
             let fonts = EqtbFonts(eqtb);
             let params = parameters(eqtb);
-            mlist_to_hlist(&state.items, style, &fonts, &params)
+            mlist_to_hlist(&items, style, &fonts, &params)
         };
         self.push_node(Node::HList(boxed));
     }

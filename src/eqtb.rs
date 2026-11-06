@@ -149,6 +149,17 @@ prelum_macros::named_enum! {
         /// `\DeclareMathRadical` does `\let\sqrtsign\radical` and then looks
         /// for `radical` in the resulting `\meaning` (latex.ltx:13650).
         Radical => b"radical",
+        /// `\over`, `\atop` and `\above` (tex.web:22210): the infix
+        /// fraction bar.  They take the list so far as the numerator and the
+        /// rest of the list as the denominator.
+        Over => b"over",
+        Atop => b"atop",
+        Above => b"above",
+        /// The four style commands inside a formula (tex.web:21884).
+        DisplayStyle => b"displaystyle",
+        TextStyle => b"textstyle",
+        ScriptStyle => b"scriptstyle",
+        ScriptScriptStyle => b"scriptscriptstyle",
         Toks => b"toks",
         Toksdef => b"toksdef",
         Skip => b"skip",

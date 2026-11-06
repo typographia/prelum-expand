@@ -1075,6 +1075,9 @@ impl Interpreter {
         // Inside a formula a control sequence is a math character or a
         // style command; anything else is a command as usual.
         if self.math.is_some() {
+            if self.math_primitive(cs) {
+                return true;
+            }
             if let Some(item) = self.math_command(cs) {
                 self.math_push(item);
                 return true;
@@ -1207,6 +1210,15 @@ impl Interpreter {
             Primitive::Radical => {
                 let _ = self.ex.scan_int();
             }
+            // The math commands are handled by `math_primitive` before this
+            // match; outside a formula they are misplaced and do nothing.
+            Primitive::Over
+            | Primitive::Atop
+            | Primitive::Above
+            | Primitive::DisplayStyle
+            | Primitive::TextStyle
+            | Primitive::ScriptStyle
+            | Primitive::ScriptScriptStyle => {}
             Primitive::Toks => self.do_toks(),
             Primitive::Toksdef => self.do_toksdef(),
             Primitive::Skip => self.do_skip(),
