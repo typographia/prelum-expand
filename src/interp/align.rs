@@ -114,13 +114,14 @@ impl Interpreter {
         // formula when it closes (`mmode+halign`, tex.web:21680).  In a
         // display it is the whole formula: anything already set there is
         // deleted (tex.web:15350).
-        let math = if halign { self.math.take() } else { None };
-        if let Some(state) = &math {
-            if state.display && (!state.items.is_empty() || state.numerator.is_some()) {
-                self.diag(crate::diag::DiagnosticKind::ImproperHalignInDisplay);
+        if halign {
+            if let Some(state) = self.math() {
+                if state.display && (!state.items.is_empty() || state.numerator.is_some()) {
+                    self.diag(crate::diag::DiagnosticKind::ImproperHalignInDisplay);
+                }
             }
         }
-        self.groups.push(super::Group::Align { math });
+        self.groups.push(super::Group::Align);
         self.ex.set_align_state(-1_000_000);
         let preamble = self.scan_preamble();
         let trailing = box_glue(self.ex.eqtb().glue_par(GluePar::TabSkip)).named(b"tabskip");
@@ -547,37 +548,38 @@ impl Interpreter {
         } else {
             Node::HList(HList::packed(level.list, spec))
         };
-        let math = match self.groups.pop() {
-            Some(super::Group::Align { math }) => math,
-            _ => None,
-        };
+        // The alignment's group is the innermost one here.  Whether the
+        // alignment belongs to a formula is not a property of the group but
+        // of the level under it: the formula keeps its own level, and the
+        // packed alignment joins its mlist (tex.web:21680).
+        self.groups.pop();
         self.close_group();
-        match math {
-            // `<Finish an alignment in a display>` (tex.web:22622): the
-            // alignment is the display, so the `$$` is read here, and the
-            // skips and penalties of a display go around the alignment
-            // itself rather than around a formula that holds it.
-            Some(state) if state.display => {
-                self.math = None;
-                self.close_display_shift();
-                let pre = self.ex.eqtb().int_par(IntPar::PreDisplayPenalty);
-                let post = self.ex.eqtb().int_par(IntPar::PostDisplayPenalty);
-                self.push_node(Node::Penalty(pre));
-                self.push_display_glue(GluePar::AboveDisplaySkip);
-                self.push_node(boxed);
-                self.push_node(Node::Penalty(post));
-                self.push_display_glue(GluePar::BelowDisplaySkip);
-                self.resume_after_display();
-            }
-            Some(state) => {
-                self.math = Some(state);
-                self.math_push(prelum_math::Item::Atom(prelum_math::Atom::new(
-                    prelum_math::Class::Ord,
-                    prelum_math::Nucleus::Node(boxed),
-                )));
-            }
-            None if vertical => self.append_to_vlist(boxed),
-            None => self.push_node(boxed),
+        let in_math = self.math().is_some();
+        // `<Finish an alignment in a display>` (tex.web:22622): the
+        // alignment is the display, so the `$$` is read here, and the
+        // skips and penalties of a display go around the alignment
+        // itself rather than around a formula that holds it.
+        let display = in_math && self.math().is_some_and(|state| state.display);
+        if display {
+            self.pop_math_level();
+            self.close_display_shift();
+            let pre = self.ex.eqtb().int_par(IntPar::PreDisplayPenalty);
+            let post = self.ex.eqtb().int_par(IntPar::PostDisplayPenalty);
+            self.push_node(Node::Penalty(pre));
+            self.push_display_glue(GluePar::AboveDisplaySkip);
+            self.push_node(boxed);
+            self.push_node(Node::Penalty(post));
+            self.push_display_glue(GluePar::BelowDisplaySkip);
+            self.resume_after_display();
+        } else if in_math {
+            self.math_push(prelum_math::Item::Atom(prelum_math::Atom::new(
+                prelum_math::Class::Ord,
+                prelum_math::Nucleus::Node(boxed),
+            )));
+        } else if vertical {
+            self.append_to_vlist(boxed);
+        } else {
+            self.push_node(boxed);
         }
     }
 

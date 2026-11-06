@@ -204,6 +204,37 @@ fn box_glue(g: Glue) -> BoxGlue {
     }
 }
 
+/// The glue `\hfil` and its seven relatives append (tex.web:3359): one
+/// point of stretch, and the order that says how infinite it is.
+fn infinite_glue(p: Primitive) -> (bool, prelum_box::Glue) {
+    /// One point, in scaled points.
+    const UNITY: i32 = 65_536;
+    let (vskip, stretch, order, shrink) = match p {
+        Primitive::Hfil => (false, UNITY, Order::Fil, 0),
+        Primitive::Hfill => (false, UNITY, Order::Fill, 0),
+        Primitive::Hss => (false, UNITY, Order::Fil, UNITY),
+        Primitive::Hfilneg => (false, -UNITY, Order::Fil, 0),
+        Primitive::Vfil => (true, UNITY, Order::Fil, 0),
+        Primitive::Vfill => (true, UNITY, Order::Fill, 0),
+        Primitive::Vss => (true, UNITY, Order::Fil, UNITY),
+        // \vfilneg, the only one left.
+        _ => (true, -UNITY, Order::Fil, 0),
+    };
+    let glue = prelum_box::Glue {
+        width: 0,
+        stretch,
+        shrink,
+        stretch_order: order,
+        shrink_order: if shrink == 0 {
+            Order::Normal
+        } else {
+            Order::Fil
+        },
+        name: None,
+    };
+    (vskip, glue)
+}
+
 /// `norm_min` (tex.web:21113): \lefthyphenmin and \righthyphenmin are
 /// clamped to 1..=63 before hyphenation sees them.
 fn norm_min(h: i32) -> u8 {
@@ -366,6 +397,11 @@ pub(crate) const IGNORE_DEPTH: i32 = -65_536_000;
 struct Level {
     mode: Mode,
     list: Vec<Node>,
+    /// The formula a math level builds.  `Some` exactly when `mode` is
+    /// `Mode::Math`: the mlist lives on the level, as `cur_list` does in TeX,
+    /// so a subformula is a level of the same nest as a box (see
+    /// `docs/notes/math-architecture.md`).
+    math: Option<math::MathState>,
     /// The input line the level was entered on, which `\showlists` prints.
     line: i32,
     /// The `\prevdepth` of the enclosing list, which comes back when this
@@ -382,13 +418,10 @@ struct Level {
 enum Group {
     /// A `{` in the input, or `\begingroup`.
     Plain,
-    /// The body of a box command.  `math` holds the formula the box was
-    /// opened in, which is read again when the box closes (tex.web:21883).
-    Box {
-        target: BoxTarget,
-        kind: BoxKind,
-        math: Option<math::MathState>,
-    },
+    /// The body of a box command.  A formula the box interrupts stays on its
+    /// own level below, so nothing has to be set aside here
+    /// (tex.web:21883).
+    Box { target: BoxTarget, kind: BoxKind },
     /// The material `\noalign` contributes between two rows (tex.web:15514).
     AlignNoAlign,
     /// One of the three lists of a `\discretionary` (disc_group,
@@ -399,10 +432,10 @@ enum Group {
         pre: Vec<Node>,
         post: Vec<Node>,
     },
-    /// The body of `\halign` or `\valign` (tex.web:15345).  `math` holds
-    /// the formula a `\halign` interrupted: the rows are not math, and the
-    /// packed alignment becomes one atom of that formula.
-    Align { math: Option<math::MathState> },
+    /// The body of `\halign` or `\valign` (tex.web:15345).  The rows are not
+    /// math, and the packed alignment becomes one atom of the formula that
+    /// stands on its own level below.
+    Align,
     /// The `\output` routine, which TeX runs in a nest of its own
     /// (output_group, tex.web:19926).  What the routine leaves behind is
     /// discarded when the group ends.
@@ -619,16 +652,9 @@ pub struct Interpreter {
     /// page's top-left corner (`\pdflastxpos`, `\pdflastypos`).
     last_x_pos: i32,
     last_y_pos: i32,
-    /// The formula being read between `$` and `$`, if any.
-    math: Option<math::MathState>,
     /// Set when a `\egroup` reaches `math_token`: a reader of its own has to
     /// stop, since it cannot see the group it closes.
     math_closed: bool,
-    /// The formulas enclosing the one being read.  A subformula — a braced
-    /// group or a `\left` body — is a list of its own, so the reader puts the
-    /// enclosing formula here while it reads one.  This is the first step of
-    /// the nest in `docs/notes/math-architecture.md`.
-    math_stack: Vec<math::MathState>,
 }
 
 /// The metrics the paragraph builder reads when a hyphen falls inside a
@@ -680,6 +706,7 @@ impl Interpreter {
             levels: vec![Level {
                 mode: Mode::Vertical,
                 list: Vec::new(),
+                math: None,
                 line: 0,
                 saved_prevdepth: IGNORE_DEPTH,
                 saved_prev_graf: 0,
@@ -691,9 +718,7 @@ impl Interpreter {
             end_u_template_cs: ex_end_u_template,
             last_x_pos: 0,
             last_y_pos: 0,
-            math: None,
             math_closed: false,
-            math_stack: Vec::new(),
         }
     }
 
@@ -1150,8 +1175,11 @@ impl Interpreter {
     fn dispatch(&mut self, cs: Cs) -> bool {
         // Inside a formula a control sequence is a math character or a
         // style command; anything else is a command as usual.
-        if self.math.is_some() {
+        if self.math().is_some() {
             if self.math_primitive(cs) {
+                return true;
+            }
+            if self.math_list_primitive(cs) {
                 return true;
             }
             if let Some(item) = self.math_command(cs) {
@@ -1509,10 +1537,9 @@ impl Interpreter {
             // horizontal mode (tex.web:21624); the other combinations are
             // misplaced and are ignored.
             Primitive::Halign => {
-                // `vmode+halign` and `mmode+halign` (tex.web:21626); in a
-                // formula the engine's mode is horizontal, so the open math
-                // list is what says the alignment may start.
-                if self.math.is_some()
+                // `vmode+halign` and `mmode+halign` (tex.web:21626); a math
+                // level of the nest is what says the alignment may start.
+                if self.math().is_some()
                     || self.mode() == Mode::Vertical
                     || self.mode() == Mode::InternalVertical
                 {
@@ -1523,7 +1550,7 @@ impl Interpreter {
             Primitive::Valign => {
                 // `hmode+valign` (tex.web:21626) only: a formula is not
                 // horizontal mode, whatever the engine's mode says.
-                if self.math.is_none() && self.mode().is_horizontal() {
+                if self.math().is_none() && self.mode().is_horizontal() {
                     self.init_align(false);
                 }
             }
@@ -1659,7 +1686,7 @@ impl Interpreter {
             // The output group is closed above, before the pop.
             Some(Group::Output) => unreachable!("the output group closes early"),
             Some(Group::Plain) => self.close_group(),
-            Some(Group::Align { .. }) => self.close_group(),
+            Some(Group::Align) => self.close_group(),
             Some(Group::Disc {
                 which,
                 mut pre,
@@ -1713,11 +1740,7 @@ impl Interpreter {
                 self.close_group();
                 self.finish_noalign(level.list);
             }
-            Some(Group::Box {
-                mut target,
-                kind,
-                math,
-            }) => {
+            Some(Group::Box { mut target, kind }) => {
                 // A paragraph still open when the brace arrives ends here
                 // (tex.web:21157).
                 self.end_graf();
@@ -1777,23 +1800,22 @@ impl Interpreter {
                         v.dims.height = h;
                     }
                 }
-                match math {
-                    // A box set inside a formula is one ordinary atom of the
-                    // mlist (`scan_math`'s `hbox` case, tex.web:21883), and
-                    // the formula is read again once the box is closed.
-                    Some(state) => {
-                        self.math = Some(state);
-                        match target {
-                            BoxTarget::Append { .. } => self
-                                .math_push(Item::Atom(Atom::new(Class::Ord, Nucleus::Node(node)))),
-                            BoxTarget::Vcenter { .. } => self.math_push(Item::Atom(Atom::new(
-                                Class::Ord,
-                                Nucleus::VCenter(node),
-                            ))),
-                            _ => self.box_end(target, node),
-                        }
+                // A box set inside a formula is one ordinary atom of the
+                // mlist (`scan_math`'s `hbox` case, tex.web:21883): the
+                // formula's level is on top again once the box level is
+                // popped, so the box joins its mlist.
+                if self.math().is_some() {
+                    match target {
+                        BoxTarget::Append { .. } => self
+                            .math_push(Item::Atom(Atom::new(Class::Ord, Nucleus::Node(node)))),
+                        BoxTarget::Vcenter { .. } => self.math_push(Item::Atom(Atom::new(
+                            Class::Ord,
+                            Nucleus::VCenter(node),
+                        ))),
+                        _ => self.box_end(target, node),
                     }
-                    None => self.box_end(target, node),
+                } else {
+                    self.box_end(target, node);
                 }
                 for node in hoisted {
                     self.push_node(node);
@@ -1824,7 +1846,7 @@ impl Interpreter {
     /// takes it.  A character copied by `\let` comes here too, so it behaves
     /// exactly as the original token would.
     fn execute_token(&mut self, token: Token) {
-        if self.math.is_some() {
+        if self.math().is_some() {
             match &token {
                 Token::Char(_, Catcode::MathShift) => self.math_shift(),
                 _ => self.math_token(token),
@@ -1924,6 +1946,7 @@ impl Interpreter {
         self.levels.push(Level {
             mode,
             list: Vec::new(),
+            math: None,
             line,
             saved_prevdepth: saved,
             saved_prev_graf,
@@ -1977,7 +2000,7 @@ impl Interpreter {
                 BoxKind::Vbox => VBOX,
                 BoxKind::Vtop => VTOP,
             },
-            Some(Group::Align { .. }) => ALIGN,
+            Some(Group::Align) => ALIGN,
             Some(Group::AlignNoAlign) => NO_ALIGN,
             Some(Group::Output) => OUTPUT,
             Some(Group::Disc { .. }) => DISC,
@@ -2031,17 +2054,19 @@ impl Interpreter {
     /// Put a finished box where its context asked for it.
     fn box_end(&mut self, target: BoxTarget, mut node: Node) {
         match target {
+            // A box put into a formula is one ordinary atom of the mlist
+            // (`scan_math` reads `\box` as a field, tex.web:21883).  A math
+            // level is not a horizontal one, so this test has to come before
+            // the vertical one.
+            BoxTarget::Append { shift, .. } if self.math().is_some() => {
+                self.apply_shift(&mut node, shift);
+                self.math_push(Item::Atom(Atom::new(Class::Ord, Nucleus::Node(node))));
+            }
             // On a vertical list a box takes the interline glue box_end asks
             // for with append_to_vlist (tex.web:20889).
             BoxTarget::Append { shift, .. } if !self.mode().is_horizontal() => {
                 self.apply_shift(&mut node, shift);
                 self.append_to_vlist(node);
-            }
-            BoxTarget::Append { shift, .. } if self.math.is_some() => {
-                // A box put into a formula is one ordinary atom of the mlist
-                // (`scan_math` reads `\box` as a field, tex.web:21883).
-                self.apply_shift(&mut node, shift);
-                self.math_push(Item::Atom(Atom::new(Class::Ord, Nucleus::Node(node))));
             }
             BoxTarget::Append { shift, .. } => {
                 self.apply_shift(&mut node, shift);
@@ -2220,13 +2245,11 @@ impl Interpreter {
         };
         self.push_level(mode, self.ex.lexer().line() as i32);
         self.ex.begin_group();
-        // A box set inside a formula holds text, not math, so the formula is
-        // set aside until the box closes (tex.web:21883).
-        let math = self.math.take();
+        // A box set inside a formula holds text, not math; the formula stays
+        // on its own level below until the box closes (tex.web:21883).
         self.push_group(Group::Box {
             target: target.with_spec(spec),
             kind,
-            math,
         });
     }
 
@@ -2634,7 +2657,6 @@ impl Interpreter {
                 spec: Target::Natural,
             },
             kind: BoxKind::Vbox,
-            math: None,
         });
     }
 
@@ -2815,18 +2837,7 @@ impl Interpreter {
     fn append_infinite_glue(&mut self, p: Primitive) {
         // `unity` is 1pt, so `1fil` is one point of stretch of that order
         // (tex.web:3359).
-        const UNITY: i32 = 65_536;
-        let (vskip, stretch, order, shrink) = match p {
-            Primitive::Hfil => (false, UNITY, Order::Fil, 0),
-            Primitive::Hfill => (false, UNITY, Order::Fill, 0),
-            Primitive::Hss => (false, UNITY, Order::Fil, UNITY),
-            Primitive::Hfilneg => (false, -UNITY, Order::Fil, 0),
-            Primitive::Vfil => (true, UNITY, Order::Fil, 0),
-            Primitive::Vfill => (true, UNITY, Order::Fill, 0),
-            Primitive::Vss => (true, UNITY, Order::Fil, UNITY),
-            // \vfilneg, the only one left.
-            _ => (true, -UNITY, Order::Fil, 0),
-        };
+        let (vskip, glue) = infinite_glue(p);
         // The mode rules are \vskip's and \hskip's.
         if vskip && self.mode() == Mode::Horizontal {
             self.end_graf();
@@ -2840,18 +2851,6 @@ impl Interpreter {
         if !vskip && !self.mode().is_horizontal() {
             self.new_graf(true);
         }
-        let glue = prelum_box::Glue {
-            width: 0,
-            stretch,
-            shrink,
-            stretch_order: order,
-            shrink_order: if shrink == 0 {
-                Order::Normal
-            } else {
-                Order::Fil
-            },
-            name: None,
-        };
         let node = self.leader_or_glue(glue);
         self.push_node(node);
     }
@@ -4316,7 +4315,6 @@ impl Interpreter {
                 float_cost: self.ex.eqtb().int_par(IntPar::FloatingPenalty),
             },
             kind: BoxKind::Vbox,
-            math: None,
         });
     }
 

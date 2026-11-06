@@ -24,7 +24,7 @@ use prelum_math::{
 use crate::diag::DiagnosticKind;
 use crate::eqtb::{Code, DimenPar, Eqtb, GluePar, IntPar, MathSize, Meaning, Primitive};
 
-use super::{box_glue, Interpreter, Mode};
+use super::{box_glue, infinite_glue, Interpreter, Mode};
 
 /// A formula being read.
 pub(super) struct MathState {
@@ -146,7 +146,7 @@ fn finish_math(
 impl Interpreter {
     /// The `$` that opens or closes a formula.
     pub(super) fn math_shift(&mut self) {
-        if self.math.is_some() {
+        if self.math().is_some() {
             self.close_math();
             return;
         }
@@ -166,7 +166,7 @@ impl Interpreter {
         if display {
             self.start_display();
         }
-        self.math = Some(MathState::new(display));
+        self.push_math_level(MathState::new(display));
     }
 
     /// `Go into display math mode` (tex.web:21760): the paragraph so far is
@@ -298,6 +298,45 @@ impl Interpreter {
         // itself, and running one would take the tokens it wants.
         if matches!(self.ex.eqtb().get(cs), Meaning::Undefined) {
             self.diag(DiagnosticKind::UndefinedControlSequence);
+        }
+    }
+
+    /// The primitives that append to an mlist rather than to a list of
+    /// nodes: `\hskip`, the four horizontal shorthands, `\kern` and
+    /// `\penalty` all have an `mmode` case in `main_control`
+    /// (tex.web:20530).
+    pub(super) fn math_list_primitive(&mut self, cs: Cs) -> bool {
+        let Meaning::Primitive(p) = self.ex.eqtb().get(cs) else {
+            return false;
+        };
+        match p {
+            Primitive::Hskip => {
+                let glue = self.ex.scan_glue();
+                self.math_push_glue(box_glue(glue));
+            }
+            Primitive::Hfil | Primitive::Hfill | Primitive::Hss | Primitive::Hfilneg => {
+                let (_, glue) = infinite_glue(p);
+                self.math_push_glue(glue);
+            }
+            Primitive::Kern => {
+                let width = self.ex.scan_dimen();
+                self.math_push(Item::Kern(width));
+            }
+            Primitive::Penalty => {
+                let value = self.ex.scan_int();
+                self.math_push(Item::Penalty(value));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Append glue to the mlist, keeping the `\leaders` that asked for it.
+    fn math_push_glue(&mut self, glue: prelum_box::Glue) {
+        match self.leader_or_glue(glue) {
+            Node::Glue(glue) => self.math_push(Item::Glue(glue)),
+            Node::Leaders(leaders) => self.math_push(Item::Leaders(leaders)),
+            other => self.math_push(Item::Atom(Atom::new(Class::Ord, Nucleus::Node(other)))),
         }
     }
 
@@ -495,7 +534,7 @@ impl Interpreter {
     /// that closes it.
     fn math_eqno(&mut self, left: bool) {
         let misplaced = {
-            let Some(state) = self.math.as_mut() else {
+            let Some(state) = self.math_mut() else {
                 return;
             };
             // Only a display formula at its own level has a line to number
@@ -521,7 +560,7 @@ impl Interpreter {
     /// `\limits` and `\nolimits`: where the operator at the tail puts its
     /// scripts.  A command with no operator in front of it does nothing.
     fn math_limits(&mut self, limits: Limits) {
-        let Some(state) = self.math.as_mut() else {
+        let Some(state) = self.math_mut() else {
             return;
         };
         if let Some(Item::Atom(atom)) = state.items.last_mut() {
@@ -590,7 +629,7 @@ impl Interpreter {
     /// delimiter, then make one inner atom of the pair (tex.web:22369).
     fn math_left(&mut self) {
         let left = self.scan_math_delimiter();
-        self.push_math_state(MathState::new(false));
+        self.push_math_level(MathState::new(false));
         while let Some(token) = self.ex.next_expanded() {
             let token = self.as_brace(token);
             if self.align_intercept(&token) {
@@ -615,7 +654,7 @@ impl Interpreter {
                 self.math_token(token);
             }
         }
-        let state = self.pop_math_state().expect("a state was set");
+        let state = self.pop_math_level().expect("a state was set");
         let right = self.scan_math_delimiter();
         let body = finish_math(state.items, state.numerator, state.bar, state.delims);
         self.math_push(Item::Atom(Atom::new(
@@ -662,7 +701,7 @@ impl Interpreter {
     /// numerator.  A second bar in one list is TeX's "Ambiguous" case; the
     /// first one wins and the rest stays in the denominator.
     fn math_bar(&mut self, bar: Bar, delims: (Delimiter, Delimiter)) {
-        let Some(state) = self.math.as_mut() else {
+        let Some(state) = self.math_mut() else {
             return;
         };
         if state.numerator.is_some() {
@@ -715,7 +754,7 @@ impl Interpreter {
     }
 
     pub(super) fn math_push(&mut self, item: Item) {
-        if let Some(state) = self.math.as_mut() {
+        if let Some(state) = self.math_mut() {
             state.items.push(item);
         }
     }
@@ -723,7 +762,7 @@ impl Interpreter {
     /// `^` or `_`: read one field and attach it to the atom at the tail.
     fn math_script(&mut self, superscript: bool) {
         let field = self.read_math_field();
-        let Some(state) = self.math.as_mut() else {
+        let Some(state) = self.math_mut() else {
             return;
         };
         if !matches!(state.items.last(), Some(Item::Atom(_))) {
@@ -816,7 +855,7 @@ impl Interpreter {
 
     /// The items up to the `}` that closes the group just read.
     fn read_math_group(&mut self) -> Vec<Item> {
-        self.push_math_state(MathState::new(false));
+        self.push_math_level(MathState::new(false));
         while let Some(token) = self.ex.next_expanded() {
             let token = self.as_brace(token);
             // A cell's template ends with a marker only the alignment knows,
@@ -843,23 +882,35 @@ impl Interpreter {
                 break;
             }
         }
-        let state = self.pop_math_state().expect("a state was set");
+        let state = self.pop_math_level().expect("a state was set");
         finish_math(state.items, state.numerator, state.bar, state.delims)
     }
 
-    /// Start the formula of a nested list, keeping the enclosing one.
-    fn push_math_state(&mut self, state: MathState) {
-        if let Some(current) = self.math.take() {
-            self.math_stack.push(current);
-        }
-        self.math = Some(state);
+    /// The formula of the innermost level, when that level is a formula.
+    /// A box or an alignment inside one pushes a level of its own, and what
+    /// is under it stays where it is.
+    pub(super) fn math(&self) -> Option<&MathState> {
+        self.levels.last().and_then(|level| level.math.as_ref())
     }
 
-    /// Finish a nested list and put the enclosing formula back.
-    fn pop_math_state(&mut self) -> Option<MathState> {
-        let state = self.math.take();
-        self.math = self.math_stack.pop();
-        state
+    /// The same, to append an atom to.
+    fn math_mut(&mut self) -> Option<&mut MathState> {
+        self.levels.last_mut().and_then(|level| level.math.as_mut())
+    }
+
+    /// `push_math` (tex.web:21923): a subformula is a level of the nest, so
+    /// the enclosing formula needs no saving.
+    fn push_math_level(&mut self, state: MathState) {
+        self.push_level(Mode::Math, self.ex.lexer().line() as i32);
+        if let Some(level) = self.levels.last_mut() {
+            level.math = Some(state);
+        }
+    }
+
+    /// `pop_nest` for a formula: the mlist the level was building.
+    pub(super) fn pop_math_level(&mut self) -> Option<MathState> {
+        let level = self.pop_level();
+        level.and_then(|level| level.math)
     }
 
     /// The `$$` that closes a display (tex.web:22473): the second `$` is
@@ -884,7 +935,7 @@ impl Interpreter {
 
     /// The closing `$`: lay the list out and put the box in the current list.
     fn close_math(&mut self) {
-        let Some(state) = self.math.take() else {
+        let Some(state) = self.pop_math_level() else {
             return;
         };
         let MathState {
