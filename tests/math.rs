@@ -1492,3 +1492,4 @@ fn rule_success_a_display_closes_with_two_dollars() {
     };
     assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
 }
+
