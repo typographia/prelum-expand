@@ -1354,3 +1354,22 @@ fn a_not_keeps_the_symbol_it_precedes() {
     glyphs(&nodes, &mut found);
     assert_eq!(found.len(), 2, "the slash and the equals: {found:?}");
 }
+
+#[test]
+fn rule_success_a_text_symbol_is_a_math_char_in_a_box() {
+    // plain.tex's `\mathhexbox` (plain.tex:671): `\dag` is `\mathchar"279`
+    // set in a box, so it works in a formula too.
+    let Some(nodes) = set(r"$\dag$") else {
+        return;
+    };
+    let mut found = Vec::new();
+    glyphs(&nodes, &mut found);
+    assert_eq!(found.len(), 1, "one glyph: {found:?}");
+
+    let Some(nodes) = set(r"\copyright") else {
+        return;
+    };
+    let mut found = Vec::new();
+    glyphs(&nodes, &mut found);
+    assert!(!found.is_empty(), "the c and its ring: {found:?}");
+}
