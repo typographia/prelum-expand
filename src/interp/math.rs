@@ -10,9 +10,8 @@
 //! what the formula sees.  That is the whole adapter: `prelum-math` itself
 //! never reads a token or an eqtb entry.
 //!
-//! Not modelled yet: the display line is always `\hsize` and starts at the
-//! margin, because `\parshape` is not read here, and the environments, whose
-//! `\begin` is a format-level macro expanding to an `\halign`.
+//! Not modelled yet: the environments, whose `\begin` is a format-level
+//! macro expanding to an `\halign`.
 
 use prelum_box::{Glue, GlueSetting, HList, Node, Order, Sign, Target, MAX_DIMEN};
 use prelum_font_tfm::Tfm;
@@ -173,8 +172,8 @@ impl Interpreter {
     /// `Go into display math mode` (tex.web:21760): the paragraph so far is
     /// cut into lines and the display gets a line of its own.
     ///
-    /// There is no `\parshape` here, so the line is `\hsize` wide and starts
-    /// at the margin.
+    /// The display counts as three lines, so its width and indent are those
+    /// `\parshape` or `\hangindent` give line `\prevgraf+2` (tex.web:21836).
     fn start_display(&mut self) {
         let last_line = if self.list().is_empty() {
             // `\noindent$$` or a display that opens a paragraph: there is
@@ -195,10 +194,20 @@ impl Interpreter {
                 _ => -MAX_DIMEN,
             }
         });
+        // The display is three lines long, so `\parshape` and `\hangindent`
+        // are asked for line `\prevgraf+2` (tex.web:21836).
         let hsize = self.ex.eqtb().dimen_par(DimenPar::HSize);
+        let prev_graf = self.ex.eqtb().int_par(IntPar::PrevGraf);
+        let shape_lines = self.ex.eqtb().par_shape().to_vec();
+        let shape = prelum_par::Shape {
+            lines: &shape_lines,
+            hang_after: self.ex.eqtb().int_par(IntPar::HangAfter),
+            hang_indent: self.ex.eqtb().dimen_par(DimenPar::HangIndent),
+        };
+        let (indent, width) = shape.at(prev_graf + 2, hsize);
         let eqtb = self.ex.eqtb_mut();
-        eqtb.set_dimen_par(DimenPar::DisplayWidth, hsize, false);
-        eqtb.set_dimen_par(DimenPar::DisplayIndent, 0, false);
+        eqtb.set_dimen_par(DimenPar::DisplayWidth, width, false);
+        eqtb.set_dimen_par(DimenPar::DisplayIndent, indent, false);
         eqtb.set_dimen_par(DimenPar::PreDisplaySize, size, false);
     }
 

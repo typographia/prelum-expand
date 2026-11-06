@@ -790,3 +790,37 @@ fn rule_success_a_nonscript_drops_the_next_glue() {
     assert_eq!(spaces(&formula(&normal).list), 1);
     assert_eq!(spaces(&formula(&suppressed).list), 0);
 }
+
+#[test]
+fn rule_success_a_display_takes_its_line_from_the_shape() {
+    // The display counts as line `\prevgraf+2`, so `\hangindent=10pt` takes
+    // 10pt off its width and indents it by 10pt: the formula moves right by
+    // half of what it lost, 5pt (tex.web:21836).
+    let Some(plain) = vbox(r"ab$$\A$$") else {
+        return;
+    };
+    let Some(hanging) = vbox(r"\hangindent=10pt\hangafter=0 ab$$\A$$") else {
+        return;
+    };
+    let Some(Node::HList(plain)) = plain.get(3) else {
+        panic!("the display is the fourth node");
+    };
+    let Some(Node::HList(hanging)) = hanging.get(3) else {
+        panic!("the display is the fourth node");
+    };
+    assert_eq!(hanging.shift - plain.shift, 5 * 65_536);
+}
+
+#[test]
+fn rule_failure_a_display_takes_its_line_from_the_shape_1() {
+    // With no shape the line is `\hsize` wide and starts at the margin, so
+    // the formula is centered in the whole line.
+    let Some(nodes) = vbox(r"ab$$\A$$") else {
+        return;
+    };
+    let Some(Node::HList(display)) = nodes.get(3) else {
+        panic!("the display is the fourth node");
+    };
+    let half = (100 * 65_536 - display.dims.width + 1) / 2;
+    assert_eq!(display.shift, half);
+}
