@@ -173,10 +173,6 @@ prelum_macros::named_enum! {
         /// `\vcenter<spec>` (tex.web:5741): a box centered on the axis of the
         /// formula it is written in.
         Vcenter => b"vcenter",
-        /// `\mbox` (plain.tex:1074): `\leavevmode\hbox`.  A primitive here
-        /// because no format's macros are loaded; inside a formula it is the
-        /// same box as `\hbox` (tex.web:21883).
-        Mbox => b"mbox",
         /// `\mathchar<15-bit code>` (tex.web:5702): one math character,
         /// class, family and code in one number.
         Mathchar => b"mathchar",

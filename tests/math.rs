@@ -1014,3 +1014,45 @@ fn a_delimited_matrix_keeps_its_parentheses() {
     glyphs(&formula(&nodes).list, &mut found);
     assert!(found.len() > 2, "the pair and the entries: {found:?}");
 }
+
+/// Whether a box tree holds a glue node.
+fn has_glue(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| match node {
+        Node::Glue(_) => true,
+        Node::HList(boxed) => has_glue(&boxed.list),
+        Node::VList(boxed) => has_glue(&boxed.list),
+        _ => false,
+    })
+}
+
+#[test]
+fn rule_success_a_box_inside_a_left_right_pair_keeps_its_text() {
+    // `\left...\right` drives the interpreter's loop for a box it meets, so
+    // the box is set as text: the space inside it is a space (tex.web:22369).
+    let Some(nodes) = set(r"$\left\{\hbox{a b}\right.$") else {
+        return;
+    };
+    let list = &formula(&nodes).list;
+    assert_eq!(list.len(), 1, "the pair is one atom: {list:?}");
+    assert!(has_glue(list), "the space inside the box survived");
+    let mut found = Vec::new();
+    glyphs(list, &mut found);
+    for letter in *b"ab" {
+        assert!(
+            found.iter().any(|(_, ch)| *ch == u32::from(letter)),
+            "{letter} is set: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn rule_success_a_box_inside_a_braced_group_is_one_atom() {
+    // The same for a braced group: the box is read by the interpreter's loop
+    // and joins the group as one atom.
+    let Some(nodes) = set(r"$a{\hbox{b c}}d$") else {
+        return;
+    };
+    let list = &formula(&nodes).list;
+    assert_eq!(list.len(), 3, "a, the group, d: {list:?}");
+    assert!(has_glue(list), "the space inside the box survived");
+}

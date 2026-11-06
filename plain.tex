@@ -1,0 +1,33 @@
+% The plain.tex definitions a formula needs.
+%
+% These are TeX, not Rust: `\matrix` and its relatives are macros in
+% plain.tex (lines 1091 and 1093 of the copy under refs), and reimplementing
+% them in the interpreter would be a second, divergent definition.  A format
+% file is what normally supplies them; an interpreter built by
+% `Interpreter::plain` runs this file so that a caller with no format still
+% has them.
+%
+% The parentheses in the comments are TeX's, and `%` is a comment here too,
+% so nothing in this file is read as text.
+%
+% \normalbaselines and \m@th are left out: the first resets glue parameters
+% the engine never changes, and the second is `\mathsurround\z@`, written out
+% where it is needed because `@` is not a letter in this catcode table.
+
+\def\null{\hbox{}}
+\def\,{\mskip\thinmuskip}
+\def\quad{\hskip1em\relax}
+\def\leavevmode{\ifvmode\noindent\fi}
+\def\mbox{\leavevmode\hbox}
+\def\mathstrut{\vcenter{\hbox to0pt{(\hss}}}
+\def\cases#1{\left\{\,\vcenter{\mathsurround0pt
+  \halign{$##\hfil$&\quad##\hfil\crcr#1\crcr}}\right.}
+\def\matrix#1{\null\,\vcenter{\mathsurround0pt
+  \halign{\hfil$##$\hfil&&\quad\hfil$##$\hfil\crcr
+    \mathstrut\crcr\noalign{\kern-\baselineskip}
+    #1\crcr\mathstrut\crcr\noalign{\kern-\baselineskip}}}\,}
+\def\pmatrix#1{\left(\matrix{#1}\right)}
+\def\bmatrix#1{\left[\matrix{#1}\right]}
+\def\Bmatrix#1{\left\{\matrix{#1}\right\}}
+\def\vmatrix#1{\left|\matrix{#1}\right|}
+\def\Vmatrix#1{\left\|\matrix{#1}\right\|}

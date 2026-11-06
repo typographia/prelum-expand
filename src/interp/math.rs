@@ -779,10 +779,20 @@ impl Interpreter {
         let saved = self.math.take();
         self.math = Some(MathState::new(false));
         while let Some(token) = self.ex.next_expanded() {
-            if matches!(token, Token::Char(_, Catcode::EndGroup)) {
-                break;
+            match &token {
+                Token::Char(_, Catcode::EndGroup) => break,
+                Token::Cs(cs) if self.opens_a_box(*cs) => {
+                    // A box is read by the interpreter's own loop: it takes
+                    // the math list while its body is read, so this scanner
+                    // must not read those tokens.
+                    let cs = *cs;
+                    let depth = self.levels.len();
+                    if self.execute(cs) {
+                        self.run_until_level(depth);
+                    }
+                }
+                _ => self.math_token(token),
             }
-            self.math_token(token);
         }
         let state = self.math.take().expect("a state was set");
         self.math = saved;

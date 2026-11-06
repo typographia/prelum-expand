@@ -776,29 +776,10 @@ impl Interpreter {
         it
     }
 
-    /// The plain.tex definitions a matrix needs.
-    ///
-    /// `\matrix` and its relatives are macros, not primitives: plain.tex
-    /// defines them in terms of `\halign`, and a format file is what normally
-    /// supplies them.  A caller with no format still gets them, and only the
-    /// definitions on this path -- the ones a formula needs -- are here.
-    const PLAIN_MACROS: &'static str = r##"
-        \def\null{\hbox{}}
-        \def\,{\mskip\thinmuskip}
-        \def\quad{\hskip1em\relax}
-        \def\mathstrut{\vcenter{\hbox to0pt{(\hss}}}
-        \def\cases#1{\left\{\,\vcenter{\mathsurround0pt
-          \halign{$##\hfil$&\quad##\hfil\crcr#1\crcr}}\right.}
-        \def\matrix#1{\null\,\vcenter{\mathsurround0pt
-          \halign{\hfil$##$\hfil&&\quad\hfil$##$\hfil\crcr
-            \mathstrut\crcr\noalign{\kern-\baselineskip}
-            #1\crcr\mathstrut\crcr\noalign{\kern-\baselineskip}}}\,}
-        \def\pmatrix#1{\left(\matrix{#1}\right)}
-        \def\bmatrix#1{\left[\matrix{#1}\right]}
-        \def\Bmatrix#1{\left\{\matrix{#1}\right\}}
-        \def\vmatrix#1{\left|\matrix{#1}\right|}
-        \def\Vmatrix#1{\left\|\matrix{#1}\right\|}
-    "##;
+    /// The plain.tex definitions a formula needs, as TeX source: they are
+    /// macros in plain.tex, and a format file is what normally supplies them.
+    /// Running the file is the only definition of them this engine has.
+    const PLAIN_MACROS: &'static str = include_str!("../plain.tex");
 
     /// Run [`Self::PLAIN_MACROS`] as a document of its own, leaving the run
     /// state as it was.
@@ -1410,11 +1391,6 @@ impl Interpreter {
             | Primitive::Pagedepth => self.do_page_dimen(p),
             // Lists and boxes.
             Primitive::Hbox => {
-                self.make_box(BoxKind::Hbox, BoxTarget::append());
-            }
-            // plain.tex defines `\mbox` as `\leavevmode\hbox`; with no
-            // format's macros loaded, the engine provides it directly.
-            Primitive::Mbox => {
                 self.make_box(BoxKind::Hbox, BoxTarget::append());
             }
             // `\vcenter<spec>{...}` (tex.web:22112): the body is vertical
