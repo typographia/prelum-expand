@@ -705,6 +705,11 @@ impl Interpreter {
             // which one does (plain.tex:326).
             eqtb.set_int_par(IntPar::NewLineChar, -1, true);
             eqtb.set_int_par(IntPar::DelimiterFactor, 901, true);
+            // The penalties plain.tex sets for breaks around a display
+            // (plain.tex:294): a line is broken before a display off a
+            // widow's neck only reluctantly.
+            eqtb.set_int_par(IntPar::PreDisplayPenalty, 10_000, true);
+            eqtb.set_int_par(IntPar::DisplayWidowPenalty, 50, true);
             let normal = |width: i32, stretch: i32, shrink: i32| Glue {
                 width,
                 stretch,

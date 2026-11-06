@@ -10,12 +10,12 @@
 //! what the formula sees.  That is the whole adapter: `prelum-math` itself
 //! never reads a token or an eqtb entry.
 //!
-//! Not modelled yet: the display paragraph itself — the skips around a
-//! display, `\predisplaysize` and the page-break penalties — and the
-//! environments, whose `\begin` is a format-level macro expanding to an
-//! `\halign`.
+//! Not modelled yet: `\predisplaysize` is set to "no line above" instead of
+//! measuring the line the display interrupted, so the short display skips are
+//! never chosen, and the environments, whose `\begin` is a format-level macro
+//! expanding to an `\halign`.
 
-use prelum_box::{HList, Node, Order, Target};
+use prelum_box::{HList, Node, Order, Target, MAX_DIMEN};
 use prelum_font_tfm::Tfm;
 use prelum_input::{Catcode, Cs, SourceSpan, Token};
 use prelum_math::{
@@ -26,7 +26,7 @@ use prelum_math::{
 use crate::diag::DiagnosticKind;
 use crate::eqtb::{Code, DimenPar, Eqtb, GluePar, IntPar, MathSize, Meaning, Primitive};
 
-use super::{box_glue, Interpreter};
+use super::{box_glue, Interpreter, Mode};
 
 /// A formula being read.
 pub(super) struct MathState {
@@ -143,20 +143,45 @@ impl Interpreter {
             self.close_math();
             return;
         }
+        // A `$` in vertical mode starts a paragraph and is read again there
+        // (tex.web:21105): `back_input; new_graf(true)`.
+        if !self.mode().is_horizontal() {
+            self.new_graf(true);
+        }
         // TeX looks at the token after `$` with `get_token`, so an expanded
         // `$` does not start a display formula.  The second `$` is consumed
         // here: it belongs to this formula's opening, not to its body.
-        let display = self.take_display_shift();
+        //
+        // Only a paragraph has display math: in an `\hbox` the mode is
+        // restricted and `$$` is two empty inline formulas, as in TeX
+        // (tex.web:21715 tests `mode>0`).
+        let display = self.mode() == Mode::Horizontal && self.take_display_shift();
         if display {
-            // `Go into display math mode` (tex.web:21760) sets the line the
-            // display is set on.  There is no `\parshape` here, so the line
-            // is `\hsize` wide and starts at the margin.
-            let hsize = self.ex.eqtb().dimen_par(DimenPar::HSize);
-            let eqtb = self.ex.eqtb_mut();
-            eqtb.set_dimen_par(DimenPar::DisplayWidth, hsize, false);
-            eqtb.set_dimen_par(DimenPar::DisplayIndent, 0, false);
+            self.start_display();
         }
         self.math = Some(MathState::new(display));
+    }
+
+    /// `Go into display math mode` (tex.web:21760): the paragraph so far is
+    /// cut into lines and the display gets a line of its own.
+    ///
+    /// There is no `\parshape` here, so the line is `\hsize` wide and starts
+    /// at the margin.
+    fn start_display(&mut self) {
+        if self.list().is_empty() {
+            // `\noindent$$` or a display that opens a paragraph: there is
+            // nothing to break, and TeX drops the empty level.
+            let _ = self.pop_level();
+        } else {
+            self.break_paragraph();
+        }
+        let hsize = self.ex.eqtb().dimen_par(DimenPar::HSize);
+        let eqtb = self.ex.eqtb_mut();
+        eqtb.set_dimen_par(DimenPar::DisplayWidth, hsize, false);
+        eqtb.set_dimen_par(DimenPar::DisplayIndent, 0, false);
+        // The line above the display is gone, so `\predisplaysize` says the
+        // display has no line before it (tex.web:21774).
+        eqtb.set_dimen_par(DimenPar::PreDisplaySize, -MAX_DIMEN, false);
     }
 
     /// Whether the token after the opening `$` is another `$`, consuming it.
@@ -668,9 +693,6 @@ impl Interpreter {
                 None => self.diag(DiagnosticKind::DisplayMathNotClosed),
             }
         }
-        if !self.mode().is_horizontal() {
-            self.new_graf(true);
-        }
         // With a number, the list read after `\eqno` is the number and the
         // list set aside is the body; without one the list is the formula.
         let (formula, number) = match body {
@@ -687,78 +709,142 @@ impl Interpreter {
             let params = parameters(eqtb);
             mlist_to_hlist(&formula, style, &fonts, &params)
         };
-        let Some((left, number)) = number else {
+        if !display {
             self.push_node(Node::HList(boxed));
             return;
-        };
-        let number = {
+        }
+        let number = number.map(|(left, items)| {
             let eqtb = self.ex.eqtb();
             let fonts = EqtbFonts(eqtb);
             let params = parameters(eqtb);
-            mlist_to_hlist(&number, Style::Text, &fonts, &params)
-        };
-        let line = self.display_line(boxed, left, number);
-        self.push_node(Node::HList(line));
+            (left, mlist_to_hlist(&items, Style::Text, &fonts, &params))
+        });
+        self.finish_display(boxed, number);
     }
 
-    /// One display line: the formula centered and the equation number at the
-    /// right or the left, in a box `\displaywidth` wide
-    /// (`Finish displayed math`, tex.web:22504).
+    /// `Finish displayed math` (tex.web:22504): the formula is set on a line
+    /// of its own, between the display skips and the pre/post penalties, with
+    /// the equation number beside it or on a line of its own.
     ///
-    /// The number is placed on a line of its own when the formula and the
-    /// number cannot share one; that needs the display paragraph, which this
-    /// interpreter does not build yet, so the line is left overfull instead.
-    fn display_line(&self, body: HList, left: bool, number: HList) -> HList {
-        let eqtb = self.ex.eqtb();
-        let width = eqtb.dimen_par(DimenPar::DisplayWidth);
-        let indent = eqtb.dimen_par(DimenPar::DisplayIndent);
-        let quad = EqtbFonts(eqtb)
+    /// The short skips are not chosen: that needs `\predisplaysize`, which
+    /// this interpreter sets to "no line above" instead of measuring the line
+    /// the display interrupted.
+    fn finish_display(&mut self, body: HList, number: Option<(bool, HList)>) {
+        let width = self.ex.eqtb().dimen_par(DimenPar::DisplayWidth);
+        let indent = self.ex.eqtb().dimen_par(DimenPar::DisplayIndent);
+        let quad = EqtbFonts(self.ex.eqtb())
             .font(Size::Text, 2)
             .and_then(|(_, tfm)| tfm.param(6))
             .unwrap_or(0);
-        if width <= 0 {
-            // No line was set up around the display: set the number after
-            // the formula rather than squeezing the formula to nothing.
-            let list = vec![Node::HList(body), Node::Kern(quad), Node::HList(number)];
-            return HList::packed(list, Target::Natural);
-        }
+        let pre = self.ex.eqtb().int_par(IntPar::PreDisplayPenalty);
+        let post = self.ex.eqtb().int_par(IntPar::PostDisplayPenalty);
+
         let mut body = body;
-        let e = number.dims.width;
-        let q = e + quad;
+        let mut number = number;
+        let mut e = number.as_ref().map_or(0, |(_, boxed)| boxed.dims.width);
+        let q = if number.is_some() { e + quad } else { 0 };
+        // Squeeze the formula before giving up the number, which goes on a
+        // line of its own when it cannot share this one (tex.web:22541).
         if body.dims.width + q > width {
             let shrink = total_shrink(&body.list);
-            if body.dims.width - shrink + q <= width || has_infinite_shrink(&body.list) {
+            if e != 0 && (body.dims.width - shrink + q <= width || has_infinite_shrink(&body.list))
+            {
                 body = HList::packed(std::mem::take(&mut body.list), Target::To(width - q));
-            } else if body.dims.width > width {
-                body = HList::packed(std::mem::take(&mut body.list), Target::To(width));
+            } else {
+                e = 0;
+                if body.dims.width > width {
+                    body = HList::packed(std::mem::take(&mut body.list), Target::To(width));
+                }
             }
         }
         let w = body.dims.width;
-        // The display is centered; when the number would come within its own
-        // width of the formula, the formula moves left of the number, unless
-        // it starts with glue the user set to place it (tex.web:22565).
-        let mut displacement = (width - w + 1) / 2;
-        if e > 0 && displacement < 2 * e {
-            displacement = (width - w - e + 1) / 2;
+        // The display is centered; when the number would come within twice
+        // its width of the formula, the formula moves left of it, unless it
+        // starts with glue the user set to place it precisely (tex.web:22565).
+        let mut d = (width - w + 1) / 2;
+        if e > 0 && d < 2 * e {
+            d = (width - w - e + 1) / 2;
             if matches!(body.list.first(), Some(Node::Glue(_))) {
-                displacement = 0;
+                d = 0;
             }
         }
-        let mut list = Vec::new();
-        if left {
-            list.push(Node::Kern(indent));
-            list.push(Node::HList(number));
-            list.push(Node::Kern(width - w - e));
-            list.push(Node::HList(body));
+        let left = number.as_ref().is_some_and(|(left, _)| *left);
+
+        self.push_node(Node::Penalty(pre));
+        if left && e == 0 {
+            // `\leqno` with no room: the number takes the line above.
+            if let Some((_, boxed)) = number.take() {
+                self.push_shifted(boxed, indent);
+            }
+            self.push_node(Node::Penalty(INF_PENALTY));
         } else {
-            list.push(Node::Kern(indent + displacement));
-            list.push(Node::HList(body));
-            list.push(Node::Kern(width - w - e - displacement));
-            list.push(Node::HList(number));
+            self.push_display_glue(GluePar::AboveDisplaySkip, b"abovedisplayskip");
         }
-        HList::packed(list, Target::Natural)
+
+        let mut line = if e > 0 {
+            let (left, boxed) = number.take().expect("the number was measured");
+            let mut list = Vec::new();
+            if left {
+                list.push(Node::HList(boxed));
+                list.push(Node::Kern(width - w - e));
+                list.push(Node::HList(body));
+            } else {
+                list.push(Node::HList(body));
+                list.push(Node::Kern(width - w - e - d));
+                list.push(Node::HList(boxed));
+            }
+            HList::packed(list, Target::Natural)
+        } else {
+            body
+        };
+        line.shift = indent + if left && e > 0 { 0 } else { d };
+        self.push_node(Node::HList(line));
+
+        let mut below = true;
+        if let Some((_, boxed)) = number.take() {
+            // `\eqno` with no room: the number takes the line below, and no
+            // glue follows it (tex.web:22604).
+            self.push_node(Node::Penalty(INF_PENALTY));
+            let x = indent + width - boxed.dims.width;
+            self.push_shifted(boxed, x);
+            below = false;
+        }
+        self.push_node(Node::Penalty(post));
+        if below {
+            self.push_display_glue(GluePar::BelowDisplaySkip, b"belowdisplayskip");
+        }
+        self.resume_after_display();
+    }
+
+    /// Append a box to the current vertical list, moved right by `shift`.
+    fn push_shifted(&mut self, mut boxed: HList, shift: i32) {
+        boxed.shift = shift;
+        self.push_node(Node::HList(boxed));
+    }
+
+    /// Append one of the two display skips.
+    fn push_display_glue(&mut self, par: GluePar, name: &'static [u8]) {
+        let glue = box_glue(self.ex.eqtb().glue_par(par)).named(name);
+        self.push_node(Node::glue(glue));
+    }
+
+    /// `resume_after_display` (tex.web:22527): text after a display starts a
+    /// new paragraph with no indent and no `\everypar`, one optional space
+    /// after the `$$` ignored.
+    fn resume_after_display(&mut self) {
+        self.push_level(Mode::Horizontal, self.ex.lexer().line() as i32);
+        let token = self.ex.next_token();
+        match token {
+            Some(Token::Char(b' ', Catcode::Space)) => {}
+            Some(token) => self.ex.push_back((token, SourceSpan::SYNTHETIC)),
+            None => {}
+        }
     }
 }
+
+/// `inf_penalty` (tex.web:3258): the penalty that forbids a break between a
+/// display and the number that could not share its line.
+const INF_PENALTY: i32 = 10_000;
 
 /// The shrink available in a list, which decides whether a display can be
 /// squeezed beside its equation number (tex.web:22541).

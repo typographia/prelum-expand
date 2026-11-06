@@ -36,9 +36,23 @@ fn set(src: &str) -> Option<Vec<Node>> {
     }
 }
 
+/// A display formula needs a paragraph, so those tests set the source in a
+/// `\vbox` and read its vertical list.
+fn vbox(src: &str) -> Option<Vec<Node>> {
+    let it = run_in(src, "vbox")?;
+    match it.expander().eqtb().box_register(0).expect("a box") {
+        Node::VList(outer) => Some(outer.list.clone()),
+        other => panic!("register 0 does not hold a vbox: {other:?}"),
+    }
+}
+
 /// The same run, for the tests that read the diagnostics or the eqtb rather
 /// than the box.
 fn run(src: &str) -> Option<Interpreter> {
+    run_in(src, "hbox")
+}
+
+fn run_in(src: &str, wrapper: &str) -> Option<Interpreter> {
     if !refs_are_checked_out() {
         return None;
     }
@@ -58,8 +72,12 @@ fn run(src: &str) -> Option<Interpreter> {
             r"\scriptfont3=\tenex \scriptscriptfont0=\tenrm ",
             r"\scriptscriptfont1=\tenrm \scriptscriptfont2=\tenrm ",
             r"\scriptscriptfont3=\tenex ",
-            r"\setbox0=\hbox{{{src}}}"
+            // Text outside a formula needs a font too: `ab` sets nothing if
+            // no font is current.
+            r"\tenrm ",
+            r"\setbox0=\{wrapper}{{{src}}}"
         ),
+        wrapper = wrapper,
         src = src
     );
     it.push_source(Box::new(BytesSource::new(
@@ -146,32 +164,42 @@ fn rule_success_a_group_is_one_atom() {
     assert_eq!(found.len(), 1);
 }
 
+/// The display box in a `\vbox`: a line, the pre-display penalty, the above
+/// skip, the box, the post-display penalty and the below skip.
+fn display_box(nodes: &[Node]) -> &prelum_box::HList {
+    let Some(Node::HList(boxed)) = nodes.get(3) else {
+        panic!("the display is the fourth node: {nodes:?}");
+    };
+    boxed
+}
+
 #[test]
 fn rule_success_a_display_formula_is_set_too() {
-    let Some(nodes) = set(r"$$\A$$") else {
+    let Some(nodes) = vbox(r"$$\A$$") else {
         return;
     };
-    assert_eq!(nodes.len(), 1);
     let mut found = Vec::new();
-    glyphs(&formula(&nodes).list, &mut found);
+    glyphs(&display_box(&nodes).list, &mut found);
     assert_eq!(found.len(), 1);
 }
 
 #[test]
 fn rule_success_an_empty_formula_is_an_empty_box() {
-    let Some(nodes) = set(r"$$$$") else {
+    let Some(nodes) = vbox(r"$$$$") else {
         return;
     };
-    assert!(formula(&nodes).list.is_empty());
+    assert!(display_box(&nodes).list.is_empty());
 }
 
 #[test]
 fn rule_failure_an_inline_formula_becomes_one_box_1() {
-    // `$$...$$` is not inline: the display branch sets it instead.
-    let Some(nodes) = set(r"$$\A$$") else {
+    // `$$...$$` is not inline: the display branch sets it instead, which in a
+    // `\vbox` is the box between the two skips.
+    let Some(nodes) = vbox(r"$$\A$$") else {
         return;
     };
-    assert_eq!(nodes.len(), 1);
+    assert!(matches!(nodes.get(3), Some(Node::HList(_))));
+    assert!(matches!(nodes.get(1), Some(Node::Penalty(_))));
 }
 
 #[test]
@@ -455,11 +483,8 @@ fn rule_success_a_display_limits_is_the_operators_own_placement() {
     assert!(matches!(formula(&normal).list[0], Node::HList(_)));
 }
 
-/// The character code of the one glyph in a box node.
-fn glyph_of(node: &Node) -> u32 {
-    let Node::HList(boxed) = node else {
-        panic!("not a box: {node:?}");
-    };
+/// The character code of the one glyph in a box.
+fn glyph_of(boxed: &prelum_box::HList) -> u32 {
     let mut found = Vec::new();
     glyphs(&boxed.list, &mut found);
     assert_eq!(found.len(), 1, "one glyph");
@@ -468,29 +493,50 @@ fn glyph_of(node: &Node) -> u32 {
 
 #[test]
 fn rule_success_an_eq_no_numbers_the_display() {
-    // The display is one box as wide as `\displaywidth` — the `\hsize` the
-    // preamble set — with the formula centered and the number at the right.
-    let Some(nodes) = set(r"$$\A\eqno C$$") else {
+    // Two characters make a line.  The display follows it, between the
+    // pre-display penalty and the above skip, and the below skip and the
+    // post-display penalty close it.
+    let Some(nodes) = vbox(r"ab$$\A\eqno C$$") else {
         return;
     };
-    let line = formula(&nodes);
-    assert_eq!(line.dims.width, 100 * 65_536, "the display line is \\hsize");
-    let [Node::Kern(_), body, Node::Kern(_), number] = line.list.as_slice() else {
-        panic!(
-            "a kern, the formula, a kern and the number: {:?}",
-            line.list
-        );
+    let [Node::HList(line), Node::Penalty(pre), Node::Glue(above), Node::HList(display), Node::Penalty(post), Node::Glue(below)] =
+        nodes.as_slice()
+    else {
+        panic!("a line, the skips and the display: {nodes:?}");
+    };
+    assert!(
+        !line.list.is_empty(),
+        "the paragraph was broken, not dropped"
+    );
+    assert_eq!(*pre, 10_000, "\\predisplaypenalty");
+    assert!(above.width > 0, "\\abovedisplayskip");
+    assert!(below.width > 0, "\\belowdisplayskip");
+    assert_eq!(*post, 0, "\\postdisplaypenalty");
+
+    // `\eqno`: the formula, a kern, the number, and the line shifted right
+    // by `d` so that the number ends at the margin.
+    assert_eq!(
+        display.shift + display.dims.width,
+        100 * 65_536,
+        "the right edge is the margin"
+    );
+    let [Node::HList(body), Node::Kern(_), Node::HList(number)] = display.list.as_slice() else {
+        panic!("the formula, a kern and the number: {:?}", display.list);
     };
     assert_eq!(glyph_of(body), u32::from(b'A'), "the formula comes first");
     assert_eq!(glyph_of(number), u32::from(b'C'), "the number follows it");
 
-    // `\leqno` puts the same box at the left edge instead.
-    let Some(nodes) = set(r"$$\A\leqno C$$") else {
+    // `\leqno` puts the same line at the left edge instead.
+    let Some(nodes) = vbox(r"ab$$\A\leqno C$$") else {
         return;
     };
-    let line = formula(&nodes);
-    let [Node::Kern(_), number, Node::Kern(_), body] = line.list.as_slice() else {
-        panic!("a kern, the number, a kern and the formula");
+    let Some(Node::HList(display)) = nodes.get(3) else {
+        panic!("the display is the fourth node: {nodes:?}");
+    };
+    assert_eq!(display.shift, 0, "no displacement");
+    assert_eq!(display.dims.width, 100 * 65_536, "the whole line");
+    let [Node::HList(number), Node::Kern(_), Node::HList(body)] = display.list.as_slice() else {
+        panic!("the number, a kern and the formula: {:?}", display.list);
     };
     assert_eq!(glyph_of(number), u32::from(b'C'));
     assert_eq!(glyph_of(body), u32::from(b'A'));
@@ -527,7 +573,7 @@ fn rule_success_an_eq_no_outside_a_display_is_an_error() {
 #[test]
 fn rule_failure_an_eq_no_outside_a_display_is_an_error_1() {
     // Inside a display the same command is the number, not an error.
-    let Some(it) = run(r"$$\A\eqno C$$") else {
+    let Some(it) = run_in(r"ab$$\A\eqno C$$", "vbox") else {
         return;
     };
     assert!(!it
@@ -539,11 +585,46 @@ fn rule_failure_an_eq_no_outside_a_display_is_an_error_1() {
 #[test]
 fn a_display_that_ends_with_one_dollar_is_an_error() {
     // trip.tex line 206: `$$\eqno^{}$` closes the number with a single `$`.
-    let Some(it) = run(r"$$\eqno^{}$") else {
+    let Some(it) = run_in(r"$$\eqno^{}$", "vbox") else {
         return;
     };
     assert!(it
         .diagnostics()
         .iter()
         .any(|d| d.kind == DiagnosticKind::DisplayMathNotClosed));
+}
+
+#[test]
+fn rule_success_a_display_breaks_the_paragraph() {
+    // Text, then the display on its own line, then the text again: the first
+    // paragraph is cut before `$$` and a fresh one holds what follows.
+    let Some(nodes) = vbox(r"ab$$\A$$cd") else {
+        return;
+    };
+    let Some(Node::HList(first)) = nodes.first() else {
+        panic!("the line above the display: {nodes:?}");
+    };
+    let Some(Node::HList(last)) = nodes.last() else {
+        panic!("the line below the display: {nodes:?}");
+    };
+    let mut found = Vec::new();
+    glyphs(&first.list, &mut found);
+    assert_eq!(found.len(), 2, "`ab` is the line above the display");
+    found.clear();
+    glyphs(&last.list, &mut found);
+    assert_eq!(found.len(), 2, "`cd` is the line below it");
+    // The display sits between the penalties and the display skips.
+    assert!(nodes
+        .windows(3)
+        .any(|w| matches!(w, [Node::Penalty(_), Node::Glue(_), Node::HList(_)])));
+}
+
+#[test]
+fn rule_failure_a_display_breaks_the_paragraph_1() {
+    // An inline formula joins the line; the paragraph is not cut.
+    let Some(nodes) = vbox(r"ab$\A$cd") else {
+        return;
+    };
+    assert_eq!(nodes.len(), 1, "one line: {nodes:?}");
+    assert!(matches!(nodes[0], Node::HList(_)));
 }
