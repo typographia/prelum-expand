@@ -233,6 +233,29 @@ impl Interpreter {
                 self.math_limits(Limits::Never);
                 true
             }
+            Meaning::Primitive(Primitive::Mathaccent) => {
+                let code = self.ex.scan_int() as u16;
+                let accent = MathChar::new(((code >> 8) & 0x0F) as u8, u32::from(code & 0xFF));
+                let body = self.read_math_nucleus();
+                self.math_push(Item::Atom(Atom::new(
+                    Class::Ord,
+                    Nucleus::Accent { accent, body },
+                )));
+                true
+            }
+            Meaning::Primitive(Primitive::Mathchoice) => {
+                let display = self.read_math_braced();
+                let text = self.read_math_braced();
+                let script = self.read_math_braced();
+                let script_script = self.read_math_braced();
+                self.math_push(Item::Choice {
+                    display,
+                    text,
+                    script,
+                    script_script,
+                });
+                true
+            }
             Meaning::Primitive(Primitive::Radical) => {
                 // The 27-bit delimiter names the sign; `prelum-math` uses the
                 // square root's, which is what `\sqrt` expands to.
@@ -468,6 +491,19 @@ impl Interpreter {
             }
         }
         Script::List(vec![item])
+    }
+
+    /// One braced field of `\mathchoice`: the `{` is consumed here, then
+    /// the list runs to its `}`.
+    fn read_math_braced(&mut self) -> Vec<Item> {
+        let Some(token) = self.ex.next_expanded() else {
+            return Vec::new();
+        };
+        if !matches!(token, Token::Char(_, Catcode::BeginGroup)) {
+            self.ex.push_back((token, SourceSpan::SYNTHETIC));
+            return Vec::new();
+        }
+        self.read_math_group()
     }
 
     /// The items up to the `}` that closes the group just read.

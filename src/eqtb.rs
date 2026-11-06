@@ -161,6 +161,11 @@ prelum_macros::named_enum! {
         Right => b"right",
         /// `\delimiter<27-bit code>` (tex.web:22040): a delimiter by value.
         Delimiter => b"delimiter",
+        /// `\mathaccent<15-bit code>` (tex.web:5700): an accent over the
+        /// nucleus that follows.
+        Mathaccent => b"mathaccent",
+        /// `\mathchoice` (tex.web:5704): four mlists, one per size.
+        Mathchoice => b"mathchoice",
         /// `\limits` and `\nolimits` (tex.web:21995): where an operator
         /// puts its scripts.
         Limits => b"limits",

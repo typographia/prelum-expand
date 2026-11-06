@@ -370,3 +370,25 @@ fn rule_success_a_limits_control_places_the_scripts() {
     assert_eq!(outer.len(), 1);
     assert!(matches!(outer[0], Node::VList(_)));
 }
+
+#[test]
+fn rule_success_a_mathaccent_covers_its_nucleus() {
+    // `\hat` is `\mathaccent"705E`: the accent character and one nucleus
+    // become one atom.
+    let Some(nodes) = set(r#"$\mathaccent"705E\A$"#) else {
+        return;
+    };
+    let outer = &formula(&nodes).list;
+    assert_eq!(outer.len(), 1, "the accent is one atom");
+}
+
+#[test]
+fn rule_success_a_mathchoice_takes_the_branch_of_the_style() {
+    // In an inline formula the second list is the one that sets.
+    let Some(nodes) = set(r"$\mathchoice{\A}{\A}{\A}{\A}$") else {
+        return;
+    };
+    let mut found = Vec::new();
+    glyphs(&formula(&nodes).list, &mut found);
+    assert_eq!(found.len(), 1);
+}

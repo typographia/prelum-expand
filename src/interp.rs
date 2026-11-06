@@ -1223,7 +1223,9 @@ impl Interpreter {
             | Primitive::Right
             | Primitive::Delimiter
             | Primitive::Limits
-            | Primitive::NoLimits => {}
+            | Primitive::NoLimits
+            | Primitive::Mathaccent
+            | Primitive::Mathchoice => {}
             Primitive::Toks => self.do_toks(),
             Primitive::Toksdef => self.do_toksdef(),
             Primitive::Skip => self.do_skip(),
