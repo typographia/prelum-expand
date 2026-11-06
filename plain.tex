@@ -80,6 +80,10 @@
 
 \def\m@th{\mathsurround\z@}
 
+% plain.tex:517 -- the braces by another name, which macros spell `\bgroup`
+% and `\egroup` so that a parameter can end a group.
+\let\bgroup={ \let\egroup=}
+
 \def\null{\hbox{}}
 \def\,{\mskip\thinmuskip}
 \def\>{\mskip\medmuskip}

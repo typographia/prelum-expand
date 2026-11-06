@@ -1388,3 +1388,17 @@ fn rule_success_a_math_code_gives_the_character_its_class() {
         formula(&nodes).list
     );
 }
+
+#[test]
+fn rule_success_a_bgroup_is_a_brace_in_a_formula() {
+    // plain.tex's `\let\bgroup={` (plain.tex:517) is what lets a macro end a
+    // group with `\egroup`, so a formula has to see both as braces.
+    let Some(nodes) = set(r"$\bgroup a\egroup b$") else {
+        return;
+    };
+    let list = &formula(&nodes).list;
+    assert_eq!(list.len(), 2, "the group and `b`: {list:?}");
+    let mut found = Vec::new();
+    glyphs(list, &mut found);
+    assert_eq!(found.len(), 2, "`a` and `b`: {found:?}");
+}
