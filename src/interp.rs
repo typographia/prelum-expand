@@ -1235,6 +1235,8 @@ impl Interpreter {
             | Primitive::MathInner
             | Primitive::Overline
             | Primitive::Underline
+            | Primitive::EqNo
+            | Primitive::LeqNo
             | Primitive::Mathaccent
             | Primitive::Mathchoice => {}
             Primitive::Toks => self.do_toks(),

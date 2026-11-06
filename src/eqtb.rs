@@ -188,6 +188,10 @@ prelum_macros::named_enum! {
         /// `math_comp` code with the noad that carries a rule.
         Overline => b"overline",
         Underline => b"underline",
+        /// `\eqno` and `\leqno` (tex.web:21730): the equation number of a
+        /// displayed formula, on the right or on the left.
+        EqNo => b"eqno",
+        LeqNo => b"leqno",
         /// The four style commands inside a formula (tex.web:21884).
         DisplayStyle => b"displaystyle",
         TextStyle => b"textstyle",

@@ -109,6 +109,13 @@ pub enum DiagnosticKind {
     /// "Misplaced alignment tab character &": a tab mark with no alignment
     /// open (tex.web:21600).
     MisplacedAlignmentTab,
+    /// "You can't use `\\eqno' outside a display formula": `\eqno` and
+    /// `\leqno` number a display line, and only there (tex.web:21730).
+    MisplacedEqNo,
+    /// "Display math should end with $$": a `$$` formula closed with a single
+    /// `$`, which TeX reads as the first of the pair it wanted
+    /// (tex.web:22473).
+    DisplayMathNotClosed,
     /// "Improper `at' size": TeX uses 10pt.
     ImproperAtSize,
     /// "Illegal magnification has been changed to 1000".
@@ -274,6 +281,12 @@ impl std::fmt::Display for DiagnosticKind {
             Self::MisplacedAlignCommand => write!(f, "Misplaced alignment command"),
             Self::MisplacedAlignmentTab => {
                 write!(f, "Misplaced alignment tab character &")
+            }
+            Self::MisplacedEqNo => {
+                write!(f, "You can't use `\\eqno' outside a display formula")
+            }
+            Self::DisplayMathNotClosed => {
+                write!(f, "Display math should end with $$")
             }
             Self::ImproperAtSize => {
                 write!(f, "Improper `at' size, replaced by 10pt")

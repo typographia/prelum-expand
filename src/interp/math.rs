@@ -10,11 +10,12 @@
 //! what the formula sees.  That is the whole adapter: `prelum-math` itself
 //! never reads a token or an eqtb entry.
 //!
-//! Not modelled yet: `\eqno`/`\leqno`, which need the display-math paragraph
-//! the interpreter has not built, and the environments, whose `\begin` is a
-//! format-level macro expanding to an `\halign`.
+//! Not modelled yet: the display paragraph itself — the skips around a
+//! display, `\predisplaysize` and the page-break penalties — and the
+//! environments, whose `\begin` is a format-level macro expanding to an
+//! `\halign`.
 
-use prelum_box::Node;
+use prelum_box::{HList, Node, Order, Target};
 use prelum_font_tfm::Tfm;
 use prelum_input::{Catcode, Cs, SourceSpan, Token};
 use prelum_math::{
@@ -22,6 +23,7 @@ use prelum_math::{
     MathFonts, Nucleus, Parameters, Radical, Script, Size, Style,
 };
 
+use crate::diag::DiagnosticKind;
 use crate::eqtb::{Code, DimenPar, Eqtb, GluePar, IntPar, MathSize, Meaning, Primitive};
 
 use super::{box_glue, Interpreter};
@@ -36,6 +38,11 @@ pub(super) struct MathState {
     numerator: Option<Vec<Item>>,
     /// Its bar.
     bar: Option<Bar>,
+    /// The body of a display formula, set aside when `\eqno` or `\leqno`
+    /// starts the number (tex.web:21745).
+    body: Option<Vec<Item>>,
+    /// Whether the number goes on the left (`\leqno`).
+    number_left: bool,
 }
 
 impl MathState {
@@ -45,6 +52,8 @@ impl MathState {
             items: Vec::new(),
             numerator: None,
             bar: None,
+            body: None,
+            number_left: false,
         }
     }
 }
@@ -138,6 +147,15 @@ impl Interpreter {
         // `$` does not start a display formula.  The second `$` is consumed
         // here: it belongs to this formula's opening, not to its body.
         let display = self.take_display_shift();
+        if display {
+            // `Go into display math mode` (tex.web:21760) sets the line the
+            // display is set on.  There is no `\parshape` here, so the line
+            // is `\hsize` wide and starts at the margin.
+            let hsize = self.ex.eqtb().dimen_par(DimenPar::HSize);
+            let eqtb = self.ex.eqtb_mut();
+            eqtb.set_dimen_par(DimenPar::DisplayWidth, hsize, false);
+            eqtb.set_dimen_par(DimenPar::DisplayIndent, 0, false);
+        }
         self.math = Some(MathState::new(display));
     }
 
@@ -236,6 +254,14 @@ impl Interpreter {
                 self.math_limits(Limits::Normal);
                 true
             }
+            Meaning::Primitive(Primitive::EqNo) => {
+                self.math_eqno(false);
+                true
+            }
+            Meaning::Primitive(Primitive::LeqNo) => {
+                self.math_eqno(true);
+                true
+            }
             Meaning::Primitive(Primitive::MathOrd) => {
                 self.math_comp(Class::Ord);
                 true
@@ -318,6 +344,33 @@ impl Interpreter {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// `\eqno` and `\leqno` (tex.web:21745): the list so far is the body of
+    /// the display and what follows is the equation number, up to the `$$`
+    /// that closes it.
+    fn math_eqno(&mut self, left: bool) {
+        let misplaced = {
+            let Some(state) = self.math.as_mut() else {
+                return;
+            };
+            // Only a display formula at its own level has a line to number
+            // (tex.web:21730); a second one would take the first away.
+            if !state.display || state.body.is_some() {
+                true
+            } else {
+                state.body = Some(finish_math(
+                    std::mem::take(&mut state.items),
+                    state.numerator.take(),
+                    state.bar.take(),
+                ));
+                state.number_left = left;
+                false
+            }
+        };
+        if misplaced {
+            self.diag(DiagnosticKind::MisplacedEqNo);
         }
     }
 
@@ -594,25 +647,136 @@ impl Interpreter {
         let Some(state) = self.math.take() else {
             return;
         };
-        if state.display {
-            // The closing `$$` has a second `$`.
-            let _ = self.ex.next_token();
+        let MathState {
+            display,
+            items,
+            numerator,
+            bar,
+            body,
+            number_left,
+        } = state;
+        if display {
+            // The closing `$$` has a second `$`.  A single one is TeX's
+            // "Display math should end with $$" (tex.web:22473), and the
+            // token that is not a `$` goes back into the input.
+            match self.ex.next_token() {
+                Some(Token::Char(_, Catcode::MathShift)) => {}
+                Some(token) => {
+                    self.ex.push_back((token, SourceSpan::SYNTHETIC));
+                    self.diag(DiagnosticKind::DisplayMathNotClosed);
+                }
+                None => self.diag(DiagnosticKind::DisplayMathNotClosed),
+            }
         }
         if !self.mode().is_horizontal() {
             self.new_graf(true);
         }
-        let items = finish_math(state.items, state.numerator, state.bar);
-        let style = if state.display {
-            Style::Display
-        } else {
-            Style::Text
+        // With a number, the list read after `\eqno` is the number and the
+        // list set aside is the body; without one the list is the formula.
+        let (formula, number) = match body {
+            Some(body) => (
+                body,
+                Some((number_left, finish_math(items, numerator, bar))),
+            ),
+            None => (finish_math(items, numerator, bar), None),
         };
+        let style = if display { Style::Display } else { Style::Text };
         let boxed = {
             let eqtb = self.ex.eqtb();
             let fonts = EqtbFonts(eqtb);
             let params = parameters(eqtb);
-            mlist_to_hlist(&items, style, &fonts, &params)
+            mlist_to_hlist(&formula, style, &fonts, &params)
         };
-        self.push_node(Node::HList(boxed));
+        let Some((left, number)) = number else {
+            self.push_node(Node::HList(boxed));
+            return;
+        };
+        let number = {
+            let eqtb = self.ex.eqtb();
+            let fonts = EqtbFonts(eqtb);
+            let params = parameters(eqtb);
+            mlist_to_hlist(&number, Style::Text, &fonts, &params)
+        };
+        let line = self.display_line(boxed, left, number);
+        self.push_node(Node::HList(line));
     }
+
+    /// One display line: the formula centered and the equation number at the
+    /// right or the left, in a box `\displaywidth` wide
+    /// (`Finish displayed math`, tex.web:22504).
+    ///
+    /// The number is placed on a line of its own when the formula and the
+    /// number cannot share one; that needs the display paragraph, which this
+    /// interpreter does not build yet, so the line is left overfull instead.
+    fn display_line(&self, body: HList, left: bool, number: HList) -> HList {
+        let eqtb = self.ex.eqtb();
+        let width = eqtb.dimen_par(DimenPar::DisplayWidth);
+        let indent = eqtb.dimen_par(DimenPar::DisplayIndent);
+        let quad = EqtbFonts(eqtb)
+            .font(Size::Text, 2)
+            .and_then(|(_, tfm)| tfm.param(6))
+            .unwrap_or(0);
+        if width <= 0 {
+            // No line was set up around the display: set the number after
+            // the formula rather than squeezing the formula to nothing.
+            let list = vec![Node::HList(body), Node::Kern(quad), Node::HList(number)];
+            return HList::packed(list, Target::Natural);
+        }
+        let mut body = body;
+        let e = number.dims.width;
+        let q = e + quad;
+        if body.dims.width + q > width {
+            let shrink = total_shrink(&body.list);
+            if body.dims.width - shrink + q <= width || has_infinite_shrink(&body.list) {
+                body = HList::packed(std::mem::take(&mut body.list), Target::To(width - q));
+            } else if body.dims.width > width {
+                body = HList::packed(std::mem::take(&mut body.list), Target::To(width));
+            }
+        }
+        let w = body.dims.width;
+        // The display is centered; when the number would come within its own
+        // width of the formula, the formula moves left of the number, unless
+        // it starts with glue the user set to place it (tex.web:22565).
+        let mut displacement = (width - w + 1) / 2;
+        if e > 0 && displacement < 2 * e {
+            displacement = (width - w - e + 1) / 2;
+            if matches!(body.list.first(), Some(Node::Glue(_))) {
+                displacement = 0;
+            }
+        }
+        let mut list = Vec::new();
+        if left {
+            list.push(Node::Kern(indent));
+            list.push(Node::HList(number));
+            list.push(Node::Kern(width - w - e));
+            list.push(Node::HList(body));
+        } else {
+            list.push(Node::Kern(indent + displacement));
+            list.push(Node::HList(body));
+            list.push(Node::Kern(width - w - e - displacement));
+            list.push(Node::HList(number));
+        }
+        HList::packed(list, Target::Natural)
+    }
+}
+
+/// The shrink available in a list, which decides whether a display can be
+/// squeezed beside its equation number (tex.web:22541).
+fn total_shrink(nodes: &[Node]) -> i32 {
+    nodes
+        .iter()
+        .map(|node| match node {
+            Node::Glue(glue) if glue.shrink_order == Order::Normal => glue.shrink,
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Whether a list holds glue of infinite shrink order, which lets a display
+/// shrink by any amount.
+fn has_infinite_shrink(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| match node {
+        Node::Glue(glue) => glue.shrink_order != Order::Normal,
+        _ => false,
+    })
 }

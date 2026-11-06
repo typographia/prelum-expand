@@ -1,7 +1,7 @@
 //! Math mode: `$...$` and `$$...$$` through `prelum-math`.
 
 use prelum_box::Node;
-use prelum_expand::{FontSource, Interpreter};
+use prelum_expand::{DiagnosticKind, FontSource, Interpreter};
 use prelum_input::{BytesSource, CatcodeTable};
 
 /// cmr10 and cmex10, read from the reference tree.  cmex10 is the extension
@@ -29,6 +29,16 @@ fn refs_are_checked_out() -> bool {
 /// Set the formula in an hbox, with cmr10 in all four families and `\A`
 /// defined as the character `A` of family one.
 fn set(src: &str) -> Option<Vec<Node>> {
+    let it = run(src)?;
+    match it.expander().eqtb().box_register(0).expect("a box") {
+        Node::HList(outer) => Some(outer.list.clone()),
+        other => panic!("register 0 does not hold a box: {other:?}"),
+    }
+}
+
+/// The same run, for the tests that read the diagnostics or the eqtb rather
+/// than the box.
+fn run(src: &str) -> Option<Interpreter> {
     if !refs_are_checked_out() {
         return None;
     }
@@ -39,6 +49,9 @@ fn set(src: &str) -> Option<Vec<Node>> {
             r"\font\tenrm=cmr10 \font\tenex=cmex10 \textfont0=\tenrm ",
             r"\textfont1=\tenrm \textfont2=\tenrm \textfont3=\tenex ",
             r#"\mathchardef\A="0141 \mathchardef\sum="1350 \delcode`(="028300 \delcode`)="029301 "#,
+            // A display formula is set on a line of `\hsize`, and `$$` takes
+            // its width from there.
+            r"\hsize=100pt ",
             // A superscript is set at script size, so those tables need the
             // family too or the script box comes out empty.
             r"\scriptfont0=\tenrm \scriptfont1=\tenrm \scriptfont2=\tenrm ",
@@ -54,10 +67,7 @@ fn set(src: &str) -> Option<Vec<Node>> {
         full.clone().into_bytes(),
     )));
     it.run();
-    match it.expander().eqtb().box_register(0).expect("a box") {
-        Node::HList(outer) => Some(outer.list.clone()),
-        other => panic!("register 0 does not hold a box: {other:?}"),
-    }
+    Some(it)
 }
 
 /// The formula box inside the hbox.
@@ -443,4 +453,97 @@ fn rule_success_a_display_limits_is_the_operators_own_placement() {
     };
     assert!(matches!(formula(&limited).list[0], Node::VList(_)));
     assert!(matches!(formula(&normal).list[0], Node::HList(_)));
+}
+
+/// The character code of the one glyph in a box node.
+fn glyph_of(node: &Node) -> u32 {
+    let Node::HList(boxed) = node else {
+        panic!("not a box: {node:?}");
+    };
+    let mut found = Vec::new();
+    glyphs(&boxed.list, &mut found);
+    assert_eq!(found.len(), 1, "one glyph");
+    found[0].1
+}
+
+#[test]
+fn rule_success_an_eq_no_numbers_the_display() {
+    // The display is one box as wide as `\displaywidth` — the `\hsize` the
+    // preamble set — with the formula centered and the number at the right.
+    let Some(nodes) = set(r"$$\A\eqno C$$") else {
+        return;
+    };
+    let line = formula(&nodes);
+    assert_eq!(line.dims.width, 100 * 65_536, "the display line is \\hsize");
+    let [Node::Kern(_), body, Node::Kern(_), number] = line.list.as_slice() else {
+        panic!(
+            "a kern, the formula, a kern and the number: {:?}",
+            line.list
+        );
+    };
+    assert_eq!(glyph_of(body), u32::from(b'A'), "the formula comes first");
+    assert_eq!(glyph_of(number), u32::from(b'C'), "the number follows it");
+
+    // `\leqno` puts the same box at the left edge instead.
+    let Some(nodes) = set(r"$$\A\leqno C$$") else {
+        return;
+    };
+    let line = formula(&nodes);
+    let [Node::Kern(_), number, Node::Kern(_), body] = line.list.as_slice() else {
+        panic!("a kern, the number, a kern and the formula");
+    };
+    assert_eq!(glyph_of(number), u32::from(b'C'));
+    assert_eq!(glyph_of(body), u32::from(b'A'));
+}
+
+#[test]
+fn rule_failure_an_eq_no_numbers_the_display_1() {
+    // Inline, the command is refused and the characters that follow are part
+    // of the formula; nothing is laid out as a numbered line.
+    let Some(it) = run(r"$\A\eqno C$") else {
+        return;
+    };
+    let Some(Node::HList(outer)) = it.expander().eqtb().box_register(0) else {
+        panic!("a box");
+    };
+    let mut found = Vec::new();
+    glyphs(&outer.list, &mut found);
+    assert_eq!(found.len(), 2, "both characters are in the formula");
+    assert!(!outer.list.iter().any(|node| matches!(node, Node::Kern(_))));
+}
+
+#[test]
+fn rule_success_an_eq_no_outside_a_display_is_an_error() {
+    // `\eqno` numbers a display line; an inline formula has none.
+    let Some(it) = run(r"$\A\eqno C$") else {
+        return;
+    };
+    assert!(it
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == DiagnosticKind::MisplacedEqNo));
+}
+
+#[test]
+fn rule_failure_an_eq_no_outside_a_display_is_an_error_1() {
+    // Inside a display the same command is the number, not an error.
+    let Some(it) = run(r"$$\A\eqno C$$") else {
+        return;
+    };
+    assert!(!it
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == DiagnosticKind::MisplacedEqNo));
+}
+
+#[test]
+fn a_display_that_ends_with_one_dollar_is_an_error() {
+    // trip.tex line 206: `$$\eqno^{}$` closes the number with a single `$`.
+    let Some(it) = run(r"$$\eqno^{}$") else {
+        return;
+    };
+    assert!(it
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == DiagnosticKind::DisplayMathNotClosed));
 }
