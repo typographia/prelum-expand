@@ -749,9 +749,17 @@ impl Expander {
         self.after_tokens.push((token, span));
     }
 
-    /// Consume a pending `\global`.
+    /// Consume a pending `\global`, and say whether the assignment it
+    /// prefixes is global.  `\globaldefs` overrides the prefix both ways
+    /// (tex.web:23200): positive makes every assignment global, negative
+    /// makes even `\global` local.
     pub fn take_global(&mut self) -> bool {
-        std::mem::take(&mut self.global)
+        let global = std::mem::take(&mut self.global);
+        match self.eqtb.int_par(IntPar::GlobalDefs) {
+            defs if defs > 0 => true,
+            defs if defs < 0 => false,
+            _ => global,
+        }
     }
 
     // ------------------------------------------------------------
@@ -3833,9 +3841,13 @@ impl Expander {
 
     /// `\def`, `\gdef`, `\xdef`: the primitive has already been read.
     pub fn define(&mut self, kind: DefKind) {
-        let global = match kind {
-            DefKind::Gdef | DefKind::Xdef => true,
-            DefKind::Def | DefKind::Edef => std::mem::take(&mut self.global),
+        let prefixed = std::mem::take(&mut self.global);
+        let forced = matches!(kind, DefKind::Gdef | DefKind::Xdef);
+        // `\globaldefs` overrides `\global` and `\gdef` both ways
+        // (tex.web:23200).
+        let global = match self.eqtb.int_par(IntPar::GlobalDefs) {
+            0 => forced || prefixed,
+            defs => defs > 0,
         };
         let expand = matches!(kind, DefKind::Edef | DefKind::Xdef);
         let long = std::mem::take(&mut self.long);
@@ -3985,7 +3997,7 @@ impl Expander {
 
     /// `\let` (`tex.web:12435`).
     pub fn let_(&mut self) {
-        let global = std::mem::take(&mut self.global);
+        let global = self.take_global();
         let Some((name, span)) = self.next_r_token() else {
             self.diag(DiagnosticKind::NotACommand);
             return;
@@ -4025,7 +4037,7 @@ impl Expander {
     /// `\@let@token` from whatever follows `\@ifnch` and leaves both for
     /// the scanner.  Neither read expands.
     pub fn future_let(&mut self) {
-        let global = std::mem::take(&mut self.global);
+        let global = self.take_global();
         let Some((name, span)) = self.next_r_token() else {
             self.diag(DiagnosticKind::NotACommand);
             return;

@@ -305,3 +305,24 @@ fn rule_failure_a_dimension_unit_may_be_an_internal_1() {
     let it = run("\\dimen0=3pt \\setbox0=\\vbox{\\vskip 0.5\\dimen0}");
     assert_eq!(glue_width(&it, 0), 98_304);
 }
+
+// ----------------------------------------------------------------
+// \globaldefs
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_globaldefs_makes_assignments_global() {
+    // A positive `\globaldefs` makes every assignment global, even inside a
+    // group (tex.web:23200).
+    let it = run("{\\globaldefs=1 \\count0=5}\\message{\\the\\count0}");
+    assert_eq!(count(&it, 0), 5);
+    assert_eq!(it.transcript(), "5");
+}
+
+#[test]
+fn rule_success_negative_globaldefs_makes_global_local() {
+    // A negative one makes even `\global` local.
+    let it = run("{\\globaldefs=-1 \\global\\count0=7}\\message{\\the\\count0}");
+    assert_eq!(count(&it, 0), 0);
+    assert_eq!(it.transcript(), "0");
+}

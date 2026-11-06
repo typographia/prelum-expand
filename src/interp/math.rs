@@ -304,6 +304,22 @@ impl Interpreter {
         if let Some(state) = self.math_mut() {
             state.display = display;
         }
+        // `Go into ordinary math mode` (tex.web:21720) and its display
+        // counterpart: `\fam` starts at -1, so a letter keeps the family its
+        // math code names, and `\everymath`/`\everydisplay` is read inside
+        // the formula.  LaTeX puts `\check@mathfonts` there.
+        self.ex
+            .eqtb_mut()
+            .set_int_par(IntPar::Fam, -1, false);
+        let every = if display {
+            crate::eqtb::ToksPar::EveryDisplay
+        } else {
+            crate::eqtb::ToksPar::EveryMath
+        };
+        let tokens = self.ex.eqtb().toks_par(every).to_vec();
+        if !tokens.is_empty() {
+            self.ex.push_tokens(tokens);
+        }
     }
 
     /// `Go into display math mode` (tex.web:21760): the paragraph so far is
