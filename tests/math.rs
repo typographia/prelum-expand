@@ -1373,3 +1373,18 @@ fn rule_success_a_text_symbol_is_a_math_char_in_a_box() {
     glyphs(&nodes, &mut found);
     assert!(!found.is_empty(), "the c and its ring: {found:?}");
 }
+
+#[test]
+fn rule_success_a_math_code_gives_the_character_its_class() {
+    // plain.tex's math-code table (plain.tex:30): `+` is class 2, so the
+    // spacing table puts a medium space on each side of it.
+    let Some(nodes) = set(r"$a+b$") else {
+        return;
+    };
+    assert_eq!(
+        spaces(&formula(&nodes).list),
+        2,
+        "{:?}",
+        formula(&nodes).list
+    );
+}

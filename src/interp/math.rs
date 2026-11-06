@@ -246,8 +246,17 @@ impl Interpreter {
             // A space in a formula is ignored; `\ ` is the way to ask for one.
             Token::Char(b' ', Catcode::Space) => {}
             Token::Char(ch, Catcode::Letter | Catcode::Other) => {
-                let code = self.ex.eqtb().code(Code::Math, *ch) as u16;
-                let item = self.math_item(code);
+                let code = self.ex.eqtb().code(Code::Math, *ch);
+                if code >= 0x8000 {
+                    // A math code that large says "use the character's active
+                    // meaning" (tex.web:21910), which is how plain.tex turns
+                    // `'` into a prime.  The token goes back in as an active
+                    // character and the expander takes it from there.
+                    self.ex
+                        .push_back((Token::Char(*ch, Catcode::Active), SourceSpan::SYNTHETIC));
+                    return;
+                }
+                let item = self.math_item(code as u16);
                 self.math_push(item);
             }
             Token::Cs(cs) => self.math_control_sequence(*cs),
