@@ -1224,6 +1224,17 @@ impl Interpreter {
             | Primitive::Delimiter
             | Primitive::Limits
             | Primitive::NoLimits
+            | Primitive::DisplayLimits
+            | Primitive::MathOrd
+            | Primitive::MathOp
+            | Primitive::MathBin
+            | Primitive::MathRel
+            | Primitive::MathOpen
+            | Primitive::MathClose
+            | Primitive::MathPunct
+            | Primitive::MathInner
+            | Primitive::Overline
+            | Primitive::Underline
             | Primitive::Mathaccent
             | Primitive::Mathchoice => {}
             Primitive::Toks => self.do_toks(),

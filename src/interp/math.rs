@@ -10,10 +10,9 @@
 //! what the formula sees.  That is the whole adapter: `prelum-math` itself
 //! never reads a token or an eqtb entry.
 //!
-//! Not modelled yet: `\left`/`\right`, `\radical`, `\eqno`/`\leqno`,
-//! `\limits`, `\mathchoice` and `\mathaccent`.  They need more primitives
-//! and, for `\eqno`, the display-math paragraph the interpreter has not
-//! built.
+//! Not modelled yet: `\eqno`/`\leqno`, which need the display-math paragraph
+//! the interpreter has not built, and the environments, whose `\begin` is a
+//! format-level macro expanding to an `\halign`.
 
 use prelum_box::Node;
 use prelum_font_tfm::Tfm;
@@ -233,6 +232,50 @@ impl Interpreter {
                 self.math_limits(Limits::Never);
                 true
             }
+            Meaning::Primitive(Primitive::DisplayLimits) => {
+                self.math_limits(Limits::Normal);
+                true
+            }
+            Meaning::Primitive(Primitive::MathOrd) => {
+                self.math_comp(Class::Ord);
+                true
+            }
+            Meaning::Primitive(Primitive::MathOp) => {
+                self.math_comp(Class::Op);
+                true
+            }
+            Meaning::Primitive(Primitive::MathBin) => {
+                self.math_comp(Class::Bin);
+                true
+            }
+            Meaning::Primitive(Primitive::MathRel) => {
+                self.math_comp(Class::Rel);
+                true
+            }
+            Meaning::Primitive(Primitive::MathOpen) => {
+                self.math_comp(Class::Open);
+                true
+            }
+            Meaning::Primitive(Primitive::MathClose) => {
+                self.math_comp(Class::Close);
+                true
+            }
+            Meaning::Primitive(Primitive::MathPunct) => {
+                self.math_comp(Class::Punct);
+                true
+            }
+            Meaning::Primitive(Primitive::MathInner) => {
+                self.math_comp(Class::Inner);
+                true
+            }
+            Meaning::Primitive(Primitive::Overline) => {
+                self.math_rule(true);
+                true
+            }
+            Meaning::Primitive(Primitive::Underline) => {
+                self.math_rule(false);
+                true
+            }
             Meaning::Primitive(Primitive::Mathaccent) => {
                 let code = self.ex.scan_int() as u16;
                 let accent = MathChar::new(((code >> 8) & 0x0F) as u8, u32::from(code & 0xFF));
@@ -287,6 +330,31 @@ impl Interpreter {
         if let Some(Item::Atom(atom)) = state.items.last_mut() {
             atom.limits = limits;
         }
+    }
+
+    /// `\mathord` and its seven relatives (tex.web:21968): one field becomes
+    /// the nucleus of an atom of the class the command names.
+    fn math_comp(&mut self, class: Class) {
+        let items = self.read_math_nucleus();
+        // A single character goes into the nucleus as it stands, so the box
+        // model sees the same atom `a` would have made.
+        let nucleus = match items.as_slice() {
+            [Item::Atom(atom)] if matches!(atom.nucleus, Nucleus::Char(_)) => atom.nucleus.clone(),
+            _ => Nucleus::List(items),
+        };
+        self.math_push(Item::Atom(Atom::new(class, nucleus)));
+    }
+
+    /// `\overline` and `\underline` (tex.web:21968): one field, with a rule
+    /// above or below it.
+    fn math_rule(&mut self, over: bool) {
+        let body = self.read_math_nucleus();
+        let nucleus = if over {
+            Nucleus::Over(body)
+        } else {
+            Nucleus::Under(body)
+        };
+        self.math_push(Item::Atom(Atom::new(Class::Ord, nucleus)));
     }
 
     /// The nucleus of `\radical`: a braced group, one character, or one

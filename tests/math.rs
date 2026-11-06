@@ -392,3 +392,55 @@ fn rule_success_a_mathchoice_takes_the_branch_of_the_style() {
     glyphs(&formula(&nodes).list, &mut found);
     assert_eq!(found.len(), 1);
 }
+
+/// The glue nodes at the top of a formula: the spacing between its atoms.
+fn spaces(nodes: &[Node]) -> usize {
+    nodes
+        .iter()
+        .filter(|node| matches!(node, Node::Glue(_)))
+        .count()
+}
+
+#[test]
+fn rule_success_a_math_comp_sets_the_class_of_one_field() {
+    // A relation takes a space on each side and an ordinary atom takes none,
+    // so the class the command names is the class the spacing table sees.
+    let Some(rel) = set(r"$a\mathrel\A b$") else {
+        return;
+    };
+    let Some(ord) = set(r"$a\mathord\A b$") else {
+        return;
+    };
+    assert_eq!(spaces(&formula(&rel).list), 2);
+    assert_eq!(spaces(&formula(&ord).list), 0);
+}
+
+#[test]
+fn rule_success_an_overline_marks_one_field() {
+    // `\overline` and `\underline` put a rule above or below the field, which
+    // is a vertical list of the rule and the body.
+    let Some(over) = set(r"$\overline\A$") else {
+        return;
+    };
+    let Some(under) = set(r"$\underline\A$") else {
+        return;
+    };
+    assert_eq!(formula(&over).list.len(), 1, "the line is one atom");
+    assert!(matches!(formula(&over).list[0], Node::VList(_)));
+    assert_eq!(formula(&under).list.len(), 1);
+    assert!(matches!(formula(&under).list[0], Node::VList(_)));
+}
+
+#[test]
+fn rule_success_a_display_limits_is_the_operators_own_placement() {
+    // In text style `\sum` sets its subscript beside it; `\limits` moves it
+    // below, and `\displaylimits` puts it back.
+    let Some(limited) = set(r"$\sum\limits_\A$") else {
+        return;
+    };
+    let Some(normal) = set(r"$\sum\limits\displaylimits_\A$") else {
+        return;
+    };
+    assert!(matches!(formula(&limited).list[0], Node::VList(_)));
+    assert!(matches!(formula(&normal).list[0], Node::HList(_)));
+}

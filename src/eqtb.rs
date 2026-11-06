@@ -170,6 +170,24 @@ prelum_macros::named_enum! {
         /// puts its scripts.
         Limits => b"limits",
         NoLimits => b"nolimits",
+        /// `\displaylimits` (tex.web:21968): the placement the operator's
+        /// class already names, which undoes a `\limits`.
+        DisplayLimits => b"displaylimits",
+        /// `\mathord` and its seven relatives (tex.web:21968): one field
+        /// whose class is the command.  They are `math_comp`, a command
+        /// code that carries the noad type it makes.
+        MathOrd => b"mathord",
+        MathOp => b"mathop",
+        MathBin => b"mathbin",
+        MathRel => b"mathrel",
+        MathOpen => b"mathopen",
+        MathClose => b"mathclose",
+        MathPunct => b"mathpunct",
+        MathInner => b"mathinner",
+        /// `\overline` and `\underline` (tex.web:21968): the same
+        /// `math_comp` code with the noad that carries a rule.
+        Overline => b"overline",
+        Underline => b"underline",
         /// The four style commands inside a formula (tex.web:21884).
         DisplayStyle => b"displaystyle",
         TextStyle => b"textstyle",
