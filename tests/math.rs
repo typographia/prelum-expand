@@ -1163,3 +1163,25 @@ fn rule_success_the_allocators_hand_out_plain_numbers() {
         assert_eq!(it.transcript(), want, "{src}");
     }
 }
+
+#[test]
+fn rule_success_newif_and_loop_are_plain_tex() {
+    // plain.tex's `\newif` (plain.tex:264) through `\csname`/`\string`, and
+    // `\loop`/`\repeat` (plain.tex:527) through a delimited parameter.
+    let Some(it) = run(r"\newif\iffoo \foofalse \message{\iffoo true\else false\fi}") else {
+        return;
+    };
+    assert_eq!(it.transcript(), "false");
+
+    let Some(it) = run(r"\newif\iffoo \footrue \message{\iffoo true\else false\fi}") else {
+        return;
+    };
+    assert_eq!(it.transcript(), "true");
+
+    let Some(it) =
+        run(r"\count@=0 \loop\ifnum\count@<3 \advance\count@ by1 \message{\the\count@}\repeat")
+    else {
+        return;
+    };
+    assert_eq!(it.transcript(), "1 2 3");
+}

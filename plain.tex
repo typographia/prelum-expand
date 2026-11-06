@@ -91,12 +91,23 @@
 \def\eqalign#1{\null\,\vcenter{\openup\jot\m@th
   \ialign{\strut\hfil$\displaystyle{##}$&$\displaystyle{{}##}$\hfil
       \crcr#1\crcr}}\,}
+% plain's \newif (plain.tex:264) and the \loop macro (plain.tex:527).
+\outer\def\newif#1{\count@\escapechar \escapechar\m@ne
+  \expandafter\expandafter\expandafter
+   \def\@if#1{true}{\let#1=\iftrue}%
+  \expandafter\expandafter\expandafter
+   \def\@if#1{false}{\let#1=\iffalse}%
+  \@if#1{false}\escapechar\count@}
+\def\@if#1#2{\csname\expandafter\if@\string#1#2\endcsname}
+{\uccode`1=`i \uccode`2=`f \uppercase{\gdef\if@12{}}}
+\def\loop#1\repeat{\def\body{#1}\iterate}
+\def\iterate{\body \let\next\iterate \else\let\next\relax\fi \next}
+\let\repeat=\fi
+
 % The display macros (plain.tex:1121): \displ@y spaces the lines of a
 % display alignment, and the three that use it put the equation number in
 % the third column.  \newif is plain's, written out for the one switch.
-\def\dt@ptrue{\global\let\ifdt@p\iftrue}
-\def\dt@pfalse{\let\ifdt@p\iffalse}
-\let\ifdt@p\iffalse
+\newif\ifdt@p
 \def\displ@y{\global\dt@ptrue\openup\jot\m@th
   \everycr{\noalign{\ifdt@p \global\dt@pfalse
       \ifdim\prevdepth>-1000\p@ \vskip-\lineskiplimit
