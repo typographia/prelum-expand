@@ -10,12 +10,11 @@
 //! what the formula sees.  That is the whole adapter: `prelum-math` itself
 //! never reads a token or an eqtb entry.
 //!
-//! Not modelled yet: `\predisplaysize` is set to "no line above" instead of
-//! measuring the line the display interrupted, so the short display skips are
-//! never chosen, and the environments, whose `\begin` is a format-level macro
-//! expanding to an `\halign`.
+//! Not modelled yet: the display line is always `\hsize` and starts at the
+//! margin, because `\parshape` is not read here, and the environments, whose
+//! `\begin` is a format-level macro expanding to an `\halign`.
 
-use prelum_box::{HList, Node, Order, Target, MAX_DIMEN};
+use prelum_box::{Glue, GlueSetting, HList, Node, Order, Sign, Target, MAX_DIMEN};
 use prelum_font_tfm::Tfm;
 use prelum_input::{Catcode, Cs, SourceSpan, Token};
 use prelum_math::{
@@ -168,20 +167,41 @@ impl Interpreter {
     /// There is no `\parshape` here, so the line is `\hsize` wide and starts
     /// at the margin.
     fn start_display(&mut self) {
-        if self.list().is_empty() {
+        let last_line = if self.list().is_empty() {
             // `\noindent$$` or a display that opens a paragraph: there is
             // nothing to break, and TeX drops the empty level.
             let _ = self.pop_level();
+            None
         } else {
-            self.break_paragraph();
-        }
+            self.break_paragraph()
+        };
+        // `\predisplaysize` (tex.web:21781): the natural width the last line
+        // of the paragraph reaches, plus two ems, or `\maxdimen` when that
+        // line was stretched or shrunk.  The short display skips are chosen
+        // from it in `finish_display`.
+        let size = last_line.map_or(-MAX_DIMEN, |index| {
+            let quad = self.current_quad();
+            match &self.list()[index] {
+                Node::HList(line) => natural_width(line, quad),
+                _ => -MAX_DIMEN,
+            }
+        });
         let hsize = self.ex.eqtb().dimen_par(DimenPar::HSize);
         let eqtb = self.ex.eqtb_mut();
         eqtb.set_dimen_par(DimenPar::DisplayWidth, hsize, false);
         eqtb.set_dimen_par(DimenPar::DisplayIndent, 0, false);
-        // The line above the display is gone, so `\predisplaysize` says the
-        // display has no line before it (tex.web:21774).
-        eqtb.set_dimen_par(DimenPar::PreDisplaySize, -MAX_DIMEN, false);
+        eqtb.set_dimen_par(DimenPar::PreDisplaySize, size, false);
+    }
+
+    /// `\quad` of the current text font: fontdimen 6, which is the em a
+    /// `\predisplaysize` adds two of (tex.web:21782).
+    fn current_quad(&self) -> i32 {
+        let eqtb = self.ex.eqtb();
+        eqtb.font(eqtb.cur_font())
+            .params
+            .get(5)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Whether the token after the opening `$` is another `$`, consuming it.
@@ -769,6 +789,19 @@ impl Interpreter {
             }
         }
         let left = number.as_ref().is_some_and(|(left, _)| *left);
+        // The short skips are for a display that has room above it: when the
+        // paragraph's last line reaches past the display's left edge, or the
+        // number itself is on the left, the full skips are used
+        // (tex.web:22580).
+        let pre_size = self.ex.eqtb().dimen_par(DimenPar::PreDisplaySize);
+        let (above, below_par) = if d + indent <= pre_size || left {
+            (GluePar::AboveDisplaySkip, GluePar::BelowDisplaySkip)
+        } else {
+            (
+                GluePar::AboveDisplayShortSkip,
+                GluePar::BelowDisplayShortSkip,
+            )
+        };
 
         self.push_node(Node::Penalty(pre));
         if left && e == 0 {
@@ -778,7 +811,7 @@ impl Interpreter {
             }
             self.push_node(Node::Penalty(INF_PENALTY));
         } else {
-            self.push_display_glue(GluePar::AboveDisplaySkip, b"abovedisplayskip");
+            self.push_display_glue(above);
         }
 
         let mut line = if e > 0 {
@@ -811,7 +844,7 @@ impl Interpreter {
         }
         self.push_node(Node::Penalty(post));
         if below {
-            self.push_display_glue(GluePar::BelowDisplaySkip, b"belowdisplayskip");
+            self.push_display_glue(below_par);
         }
         self.resume_after_display();
     }
@@ -822,9 +855,10 @@ impl Interpreter {
         self.push_node(Node::HList(boxed));
     }
 
-    /// Append one of the two display skips.
-    fn push_display_glue(&mut self, par: GluePar, name: &'static [u8]) {
-        let glue = box_glue(self.ex.eqtb().glue_par(par)).named(name);
+    /// Append one of the four display skips, named so `\showbox` prints the
+    /// parameter it came from.
+    fn push_display_glue(&mut self, par: GluePar) {
+        let glue = box_glue(self.ex.eqtb().glue_par(par)).named(par.name());
         self.push_node(Node::glue(glue));
     }
 
@@ -865,4 +899,56 @@ fn has_infinite_shrink(nodes: &[Node]) -> bool {
         Node::Glue(glue) => glue.shrink_order != Order::Normal,
         _ => false,
     })
+}
+
+/// `\predisplaysize` for one line (tex.web:21781): the width its last visible
+/// box or character reaches, plus two ems, or `\maxdimen` when glue the box
+/// stretched or shrank comes before that, because then the line has no
+/// natural width to speak of.
+fn natural_width(line: &HList, quad: i32) -> i32 {
+    let mut v = line.shift + 2 * quad;
+    let mut w = -MAX_DIMEN;
+    for node in &line.list {
+        let (width, visible) = match node {
+            Node::Glyph(glyph) => (glyph.dims.width, true),
+            Node::Ligature(ligature) => (ligature.dims.width, true),
+            Node::HList(boxed) => (boxed.dims.width, true),
+            Node::VList(boxed) => (boxed.dims.width, true),
+            Node::Rule(rule) => (rule.dims.width, true),
+            Node::Leaders(leaders) => (leaders.glue.width, true),
+            Node::Kern(width) => (*width, false),
+            Node::Glue(glue) => {
+                if stretches(glue, line.setting) {
+                    v = MAX_DIMEN;
+                }
+                (glue.width, false)
+            }
+            // A whatsit has a width but is not something to look at; the
+            // rest of the nodes take no room in a line at all.
+            Node::Special(_) | Node::Write(_) | Node::SavePos => (0, false),
+            _ => (0, false),
+        };
+        if v < MAX_DIMEN {
+            v += width;
+        }
+        if visible {
+            if v < MAX_DIMEN {
+                w = v;
+            } else {
+                return MAX_DIMEN;
+            }
+        }
+    }
+    w
+}
+
+/// Whether `glue` is the glue the box actually stretched or shrank, which is
+/// what makes a line's natural width meaningless (`Let |d| be the natural
+/// width of this glue`, tex.web:21821).
+fn stretches(glue: &Glue, setting: GlueSetting) -> bool {
+    match setting.sign {
+        Sign::Stretching => glue.stretch_order == setting.order && glue.stretch != 0,
+        Sign::Shrinking => glue.shrink_order == setting.order && glue.shrink != 0,
+        Sign::Normal => false,
+    }
 }

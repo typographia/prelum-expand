@@ -2828,7 +2828,7 @@ impl Interpreter {
         if self.list().is_empty() {
             let _ = self.pop_level();
         } else {
-            self.break_paragraph();
+            let _ = self.break_paragraph();
         }
         // The shape belongs to the paragraph that just ended, so the next
         // one starts full width again (tex.web:20756).
@@ -2900,7 +2900,10 @@ impl Interpreter {
     }
 
     /// cut the paragraph into lines and stack them.
-    fn break_paragraph(&mut self) {
+    ///
+    /// Returns where the last line box landed in the enclosing list, which is
+    /// what a display needs to measure `\predisplaysize` (tex.web:21760).
+    fn break_paragraph(&mut self) -> Option<usize> {
         let level = self
             .pop_level()
             .expect("a paragraph level is always pushed");
@@ -2942,6 +2945,7 @@ impl Interpreter {
             i32::try_from(count).unwrap_or(i32::MAX),
             true,
         );
+        let mut last_line = None;
         for (i, line) in lines.into_iter().enumerate() {
             // Each line is packed to its own width and shifted right by its
             // own indent (tex.web:17433); with no shape both come from
@@ -2951,6 +2955,11 @@ impl Interpreter {
                 HList::packed_detaching(line.nodes, Target::To(width), self.overfull());
             line_box.shift = indent;
             self.append_to_vlist(Node::HList(line_box));
+            // `append_to_vlist` puts the box on the contribution list unless
+            // the page fired on the glue above it.
+            if matches!(self.list().last(), Some(Node::HList(_))) {
+                last_line = Some(self.list().len() - 1);
+            }
             // The insertions, marks and adjustments the line held follow it
             // on the vertical list, without interline glue of their own
             // (tex.web:17415).  Glue among them is measured at once, as TeX
@@ -2982,6 +2991,7 @@ impl Interpreter {
                 }
             }
         }
+        last_line
     }
 
     /// The paragraph parameters `line_break` reads.

@@ -628,3 +628,43 @@ fn rule_failure_a_display_breaks_the_paragraph_1() {
     assert_eq!(nodes.len(), 1, "one line: {nodes:?}");
     assert!(matches!(nodes[0], Node::HList(_)));
 }
+
+/// The display skips around the display box in a `\vbox`.
+fn display_skips(nodes: &[Node]) -> (i32, i32) {
+    let Some(Node::Glue(above)) = nodes.get(2) else {
+        panic!("the above skip: {nodes:?}");
+    };
+    let Some(Node::Glue(below)) = nodes.last() else {
+        panic!("the below skip: {nodes:?}");
+    };
+    (above.width, below.width)
+}
+
+#[test]
+fn the_short_display_skips_follow_the_line_above() {
+    // `ab` ends 30.5pt into the line, so the display starts past it and the
+    // short skips are used.
+    let Some(nodes) = vbox(r"ab$$\A$$") else {
+        return;
+    };
+    assert_eq!(display_skips(&nodes), (7 * 65_536, 7 * 65_536));
+}
+
+#[test]
+fn a_wide_display_takes_the_full_skips() {
+    // Ten `\A`s leave only 12.5pt on each side, less than the 30.5pt the line
+    // above reaches, so the full skips are used.
+    let Some(nodes) = vbox(r"ab$$\A\A\A\A\A\A\A\A\A\A$$") else {
+        return;
+    };
+    assert_eq!(display_skips(&nodes), (10 * 65_536, 10 * 65_536));
+}
+
+#[test]
+fn a_number_on_the_left_takes_the_full_skips() {
+    // `\leqno` fills the left of the line, so there is no short form.
+    let Some(nodes) = vbox(r"ab$$\A\leqno C$$") else {
+        return;
+    };
+    assert_eq!(display_skips(&nodes), (10 * 65_536, 10 * 65_536));
+}
