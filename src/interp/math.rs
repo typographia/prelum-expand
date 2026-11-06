@@ -269,10 +269,8 @@ impl Interpreter {
                 self.close_math();
             } else {
                 self.diag(DiagnosticKind::MissingRightBrace);
-                self.ex.push_back((
-                    Token::Char(b'$', Catcode::MathShift),
-                    SourceSpan::SYNTHETIC,
-                ));
+                self.ex
+                    .push_back((Token::Char(b'$', Catcode::MathShift), SourceSpan::SYNTHETIC));
                 self.end_group();
             }
             return;
@@ -282,10 +280,8 @@ impl Interpreter {
         // back *before* the paragraph starts, so that `\everypar` runs in
         // text mode and not inside the formula.
         if !self.mode().is_horizontal() {
-            self.ex.push_back((
-                Token::Char(b'$', Catcode::MathShift),
-                SourceSpan::SYNTHETIC,
-            ));
+            self.ex
+                .push_back((Token::Char(b'$', Catcode::MathShift), SourceSpan::SYNTHETIC));
             self.new_graf(true);
             return;
         }
@@ -308,9 +304,7 @@ impl Interpreter {
         // counterpart: `\fam` starts at -1, so a letter keeps the family its
         // math code names, and `\everymath`/`\everydisplay` is read inside
         // the formula.  LaTeX puts `\check@mathfonts` there.
-        self.ex
-            .eqtb_mut()
-            .set_int_par(IntPar::Fam, -1, false);
+        self.ex.eqtb_mut().set_int_par(IntPar::Fam, -1, false);
         let every = if display {
             crate::eqtb::ToksPar::EveryDisplay
         } else {
@@ -508,10 +502,8 @@ impl Interpreter {
                     // as TeX's non-blank non-relax scan does (tex.web:21884).
                     Meaning::Relax => {}
                     Meaning::CharToken { ch, cat } => {
-                        self.ex.push_back((
-                            Token::Char(ch, cat),
-                            SourceSpan::SYNTHETIC,
-                        ));
+                        self.ex
+                            .push_back((Token::Char(ch, cat), SourceSpan::SYNTHETIC));
                     }
                     Meaning::MathChar(code) => {
                         let item = self.math_item(code);
@@ -556,7 +548,8 @@ impl Interpreter {
                 return;
             }
         };
-        if let Some(Item::Atom(target)) = self.math_items_mut().and_then(|items| items.get_mut(atom))
+        if let Some(Item::Atom(target)) =
+            self.math_items_mut().and_then(|items| items.get_mut(atom))
         {
             target.nucleus = nucleus;
         }
@@ -631,7 +624,10 @@ impl Interpreter {
     /// lists become one `\mathchoice` atom (tex.web:22160).
     fn place_choice(&mut self, which: u8, list: Vec<Item>) {
         let next = match self.groups.last_mut() {
-            Some(Group::MathChoice { which: current, choices }) => {
+            Some(Group::MathChoice {
+                which: current,
+                choices,
+            }) => {
                 choices[usize::from(which)] = list;
                 *current = which + 1;
                 Some(which + 1)

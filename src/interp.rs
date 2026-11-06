@@ -423,10 +423,7 @@ enum Group {
     Math { dest: math::MathDest },
     /// The four branches of a `\mathchoice` (math_choice_group,
     /// tex.web:22160).  Each branch is a `Group::Math` above this one.
-    MathChoice {
-        which: u8,
-        choices: [Vec<Item>; 4],
-    },
+    MathChoice { which: u8, choices: [Vec<Item>; 4] },
     /// The body of a box command.  A formula the box interrupts stays on its
     /// own level below, so nothing has to be set aside here
     /// (tex.web:21883).
@@ -1813,12 +1810,11 @@ impl Interpreter {
                 // popped, so the box joins its mlist.
                 if self.math().is_some() {
                     match target {
-                        BoxTarget::Append { .. } => self
-                            .math_push(Item::Atom(Atom::new(Class::Ord, Nucleus::Node(node)))),
-                        BoxTarget::Vcenter { .. } => self.math_push(Item::Atom(Atom::new(
-                            Class::Ord,
-                            Nucleus::VCenter(node),
-                        ))),
+                        BoxTarget::Append { .. } => {
+                            self.math_push(Item::Atom(Atom::new(Class::Ord, Nucleus::Node(node))))
+                        }
+                        BoxTarget::Vcenter { .. } => self
+                            .math_push(Item::Atom(Atom::new(Class::Ord, Nucleus::VCenter(node)))),
                         _ => self.box_end(target, node),
                     }
                 } else {

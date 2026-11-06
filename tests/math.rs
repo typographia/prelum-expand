@@ -131,9 +131,7 @@ fn rule_failure_an_inline_formula_is_spliced_into_the_list_1() {
         panic!("a line");
     };
     assert!(
-        line.list
-            .iter()
-            .any(|node| matches!(node, Node::Glyph(_))),
+        line.list.iter().any(|node| matches!(node, Node::Glyph(_))),
         "the glyph is directly in the line: {:?}",
         line.list
     );
@@ -575,7 +573,10 @@ fn rule_failure_an_eq_no_numbers_the_display_1() {
     glyphs(&outer.list, &mut found);
     assert_eq!(found.len(), 2, "both characters are in the formula");
     assert!(
-        !outer.list.iter().any(|node| matches!(node, Node::Penalty(_))),
+        !outer
+            .list
+            .iter()
+            .any(|node| matches!(node, Node::Penalty(_))),
         "nothing was laid out as a numbered line"
     );
 }
@@ -1401,12 +1402,7 @@ fn rule_success_a_math_code_gives_the_character_its_class() {
     let Some(nodes) = set(r"$a+b$") else {
         return;
     };
-    assert_eq!(
-        spaces(formula(&nodes)),
-        2,
-        "{:?}",
-        formula(&nodes)
-    );
+    assert_eq!(spaces(formula(&nodes)), 2, "{:?}", formula(&nodes));
 }
 
 #[test]
@@ -1422,7 +1418,6 @@ fn rule_success_a_bgroup_is_a_brace_in_a_formula() {
     glyphs(list, &mut found);
     assert_eq!(found.len(), 2, "`a` and `b`: {found:?}");
 }
-
 
 #[test]
 fn rule_success_a_prime_is_a_superscript() {
@@ -1469,7 +1464,6 @@ fn rule_success_ifmmode_holds_in_a_formula() {
     assert_eq!(it.transcript(), "in");
 }
 
-
 #[test]
 fn rule_success_everypar_runs_before_the_formula() {
     // `vmode+math_shift` backs the `$` up before `new_graf` (tex.web:21105),
@@ -1492,4 +1486,3 @@ fn rule_success_a_display_closes_with_two_dollars() {
     };
     assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
 }
-
