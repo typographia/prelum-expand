@@ -570,6 +570,16 @@ impl Interpreter {
                 if matches!(self.ex.eqtb().get(cs), Meaning::Primitive(Primitive::Right)) {
                     break;
                 }
+                // A box inside the pair is read by the interpreter's own
+                // loop: it takes the math list off `self.math` while its body
+                // is read, so this scanner must not read those tokens.
+                if self.opens_a_box(cs) {
+                    let depth = self.levels.len();
+                    if self.execute(cs) {
+                        self.run_until_level(depth);
+                    }
+                    continue;
+                }
                 self.math_control_sequence(cs);
             } else {
                 self.math_token(token);
@@ -583,6 +593,16 @@ impl Interpreter {
             Class::Inner,
             Nucleus::LeftRight(Box::new(LeftRight { left, right, body })),
         )));
+    }
+
+    /// Whether a control sequence opens a box group of its own.
+    fn opens_a_box(&self, cs: Cs) -> bool {
+        matches!(
+            self.ex.eqtb().get(cs),
+            Meaning::Primitive(
+                Primitive::Hbox | Primitive::Vbox | Primitive::Vtop | Primitive::Vcenter
+            )
+        )
     }
 
     /// `scan_delimiter` (tex.web:22040): a character with a `\delcode`, or

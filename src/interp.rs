@@ -772,7 +772,71 @@ impl Interpreter {
                 eqtb.set_glue_par(parameter, glue, true);
             }
         }
+        it.define_plain_macros();
         it
+    }
+
+    /// The plain.tex definitions a matrix needs.
+    ///
+    /// `\matrix` and its relatives are macros, not primitives: plain.tex
+    /// defines them in terms of `\halign`, and a format file is what normally
+    /// supplies them.  A caller with no format still gets them, and only the
+    /// definitions on this path -- the ones a formula needs -- are here.
+    const PLAIN_MACROS: &'static str = r##"
+        \def\null{\hbox{}}
+        \def\,{\mskip\thinmuskip}
+        \def\quad{\hskip1em\relax}
+        \def\mathstrut{\vcenter{\hbox to0pt{(\hss}}}
+        \def\cases#1{\left\{\,\vcenter{\mathsurround0pt
+          \halign{$##\hfil$&\quad##\hfil\crcr#1\crcr}}\right.}
+        \def\matrix#1{\null\,\vcenter{\mathsurround0pt
+          \halign{\hfil$##$\hfil&&\quad\hfil$##$\hfil\crcr
+            \mathstrut\crcr\noalign{\kern-\baselineskip}
+            #1\crcr\mathstrut\crcr\noalign{\kern-\baselineskip}}}\,}
+        \def\pmatrix#1{\left(\matrix{#1}\right)}
+        \def\bmatrix#1{\left[\matrix{#1}\right]}
+        \def\Bmatrix#1{\left\{\matrix{#1}\right\}}
+        \def\vmatrix#1{\left|\matrix{#1}\right|}
+        \def\Vmatrix#1{\left\|\matrix{#1}\right\|}
+    "##;
+
+    /// Run [`Self::PLAIN_MACROS`] as a document of its own, leaving the run
+    /// state as it was.
+    fn define_plain_macros(&mut self) {
+        let stop = self.stop.take();
+        let tokens = self.tokens.len();
+        self.ex.push_source(Box::new(BytesSource::new(
+            "<plain.tex>",
+            Self::PLAIN_MACROS.as_bytes().to_vec(),
+        )));
+        let _ = self.run();
+        self.stop = stop;
+        self.tokens.truncate(tokens);
+    }
+
+    /// Run tokens until the level stack is back to `levels` boxes deep: what
+    /// a box started inside a scanner of its own needs, since its body is
+    /// read by the interpreter's loop rather than by that scanner.
+    fn run_until_level(&mut self, levels: usize) {
+        while self.levels.len() > levels {
+            let Some(token) = self.ex.next_expanded() else {
+                return;
+            };
+            // A tab mark or `\cr` belongs to the alignment that encloses it,
+            // exactly as it does in the main loop.
+            if self.align_intercept(&token) {
+                continue;
+            }
+            match token {
+                Token::Cs(cs) => {
+                    if !self.execute(cs) {
+                        self.stop = Some(Stop::Unsupported(cs));
+                        return;
+                    }
+                }
+                other => self.execute_token(other),
+            }
+        }
     }
 
     pub fn push_source(&mut self, source: Box<dyn Source>) {

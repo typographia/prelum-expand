@@ -1285,9 +1285,15 @@ fn rule_success_unskip_removes_the_tail_glue() {
 
 #[test]
 fn a_group_restores_the_outer_definition() {
-    let it = run(r"\def\a{one}{\def\a{two}\message{\a}}\message{\a}");
+    // A plain interpreter starts with the definitions of plain.tex that the
+    // engine runs, so the count is measured against that.
+    let mut it = Interpreter::plain(CatcodeTable::plain());
+    let before = it.expander().eqtb().live_macro_count();
+    let src = r"\def\a{one}{\def\a{two}\message{\a}}\message{\a}";
+    it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    it.run();
     assert_eq!(it.transcript(), "two one");
-    assert_eq!(it.expander().eqtb().live_macro_count(), 1);
+    assert_eq!(it.expander().eqtb().live_macro_count(), before + 1);
 }
 
 // ----------------------------------------------------------------

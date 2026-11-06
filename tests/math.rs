@@ -958,3 +958,59 @@ fn an_improper_display_alignment_is_reported() {
         .iter()
         .any(|d| d.kind == DiagnosticKind::ImproperHalignInDisplay));
 }
+
+/// Whether a box tree holds a vertical list.
+fn has_vlist(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| match node {
+        Node::VList(_) => true,
+        Node::HList(boxed) => has_vlist(&boxed.list),
+        _ => false,
+    })
+}
+
+#[test]
+fn rule_success_a_matrix_is_an_alignment_in_a_vcenter() {
+    // plain.tex's `\matrix` is `\null\,\vcenter{\halign{...}}\,`
+    // (plain.tex:1093): the rows are an alignment whose cells are `$##$`.
+    let Some(nodes) = set(r"$\matrix{a&b\cr c&d\cr}$") else {
+        return;
+    };
+    let list = &formula(&nodes).list;
+    assert_eq!(list.len(), 4, "\\null, \\,, the box and \\,: {list:?}");
+    assert!(matches!(list[2], Node::VList(_)), "a matrix is a vcenter");
+    let mut found = Vec::new();
+    glyphs(std::slice::from_ref(&list[2]), &mut found);
+    // The four entries plus the two struts, which are a `(` of no width.
+    let codes: Vec<u32> = found.iter().map(|(_, ch)| *ch).collect();
+    for letter in *b"abcd" {
+        assert!(
+            codes.contains(&u32::from(letter)),
+            "{letter} is set: {codes:?}"
+        );
+    }
+}
+
+#[test]
+fn rule_success_a_cases_is_a_brace_around_its_alignment() {
+    // `\cases` is `\left\{\,\vcenter{\ialign{$##\hfil$&\quad##\hfil...`
+    // (plain.tex:1091).
+    let Some(nodes) = set(r"$\cases{x&y\cr}$") else {
+        return;
+    };
+    let list = &formula(&nodes).list;
+    assert!(has_vlist(list), "the alignment is there: {list:?}");
+    let mut found = Vec::new();
+    glyphs(list, &mut found);
+    // `x` and `y`; the brace has no `\delcode` in this setup.
+    assert_eq!(found.len(), 2);
+}
+
+#[test]
+fn a_delimited_matrix_keeps_its_parentheses() {
+    let Some(nodes) = set(r"$\pmatrix{x&y\cr}$") else {
+        return;
+    };
+    let mut found = Vec::new();
+    glyphs(&formula(&nodes).list, &mut found);
+    assert!(found.len() > 2, "the pair and the entries: {found:?}");
+}
