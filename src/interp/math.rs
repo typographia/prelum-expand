@@ -670,7 +670,17 @@ impl Interpreter {
 
     /// The atom a packed math code makes.
     fn math_item(&mut self, code: u16) -> Item {
-        let family = ((code >> 8) & 0x0F) as u8;
+        // A "variable" class takes the family `\fam` names, which is what
+        // `\rm`, `\bf` and their relatives set; any other class keeps the
+        // family its math code carries (tex.web:13500).
+        let family = if (code >> 12) & 0x0F == 7 {
+            match self.ex.eqtb().int_par(IntPar::Fam) {
+                0..=15 => self.ex.eqtb().int_par(IntPar::Fam) as u8,
+                _ => ((code >> 8) & 0x0F) as u8,
+            }
+        } else {
+            ((code >> 8) & 0x0F) as u8
+        };
         let ch = u32::from(code & 0xFF);
         Item::Atom(Atom::new(
             class_of(code),

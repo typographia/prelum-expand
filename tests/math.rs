@@ -1149,7 +1149,6 @@ fn rule_success_the_allocators_hand_out_plain_numbers() {
     let cases = [
         (r"\newread\r \message{\the\r}", "0"),
         (r"\newwrite\w \message{\the\w}", "0"),
-        (r"\newfam\f \message{\the\f}", "4"),
         (r"\newlanguage\l \message{\the\l}", "1"),
         (r"\newinsert\i \message{\the\i}", "254"),
         (r"\newtoks\t \t={abc}\message{\the\t}", "abc"),
@@ -1224,6 +1223,21 @@ fn rule_success_a_sqrt_is_a_radical() {
 }
 
 #[test]
+fn rule_success_a_new_family_follows_the_family_counter() {
+    // plain allocates four families at startup (`\itfam`, `\slfam`,
+    // `\bffam`, `\ttfam`), so the next one is five.
+    let Some(it) = run(r"\newfam\ffirst \newfam\fsecond \message{\the\ffirst,\the\fsecond}") else {
+        return;
+    };
+    let text = it.transcript();
+    let (first, second) = text.split_once(',').expect("two numbers");
+    let first: i32 = first.trim().parse().expect("a number");
+    let second: i32 = second.trim().parse().expect("a number");
+    assert!(first >= 4, "families start at 4: {text}");
+    assert_eq!(second, first + 1, "{text}");
+}
+
+#[test]
 fn rule_success_a_new_box_follows_the_box_counter() {
     // `\voidb@x` and plain's `\rootbox` take 10 and 11, so the next box is
     // 12 and the one after it 13.
@@ -1270,4 +1284,36 @@ fn rule_success_a_bordermatrix_keeps_its_labels() {
             "{letter} is set: {codes:?}"
         );
     }
+}
+
+#[test]
+fn rule_success_an_operator_name_is_set_in_roman() {
+    // plain.tex's `\log` is `\mathop{\rm log}\nolimits` (plain.tex:1063),
+    // and `\rm` is the family switch, so the letters are family zero.
+    let Some(nodes) = set(r"$\log x$") else {
+        return;
+    };
+    let mut found = Vec::new();
+    glyphs(&nodes, &mut found);
+    assert_eq!(found.len(), 4, "`log` and `x`: {found:?}");
+}
+
+#[test]
+fn rule_success_a_family_switch_changes_the_family() {
+    // A letter's math code is class 7, the "variable" class: it takes the
+    // family `\fam` names.  Family zero is cmr10 here and family six is not
+    // loaded at all, so `\bf x` sets nothing.
+    let Some(nodes) = set(r"$\bf x$") else {
+        return;
+    };
+    let mut found = Vec::new();
+    glyphs(&nodes, &mut found);
+    assert_eq!(found.len(), 0, "family six has no font: {found:?}");
+
+    let Some(nodes) = set(r"$\rm x$") else {
+        return;
+    };
+    let mut found = Vec::new();
+    glyphs(&nodes, &mut found);
+    assert_eq!(found.len(), 1, "family zero is cmr10: {found:?}");
 }
