@@ -2024,6 +2024,12 @@ impl Interpreter {
                 self.apply_shift(&mut node, shift);
                 self.append_to_vlist(node);
             }
+            BoxTarget::Append { shift, .. } if self.math.is_some() => {
+                // A box put into a formula is one ordinary atom of the mlist
+                // (`scan_math` reads `\box` as a field, tex.web:21883).
+                self.apply_shift(&mut node, shift);
+                self.math_push(Item::Atom(Atom::new(Class::Ord, Nucleus::Node(node))));
+            }
             BoxTarget::Append { shift, .. } => {
                 self.apply_shift(&mut node, shift);
                 self.push_node(node);

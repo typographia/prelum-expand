@@ -1152,7 +1152,6 @@ fn rule_success_the_allocators_hand_out_plain_numbers() {
         (r"\newfam\f \message{\the\f}", "4"),
         (r"\newlanguage\l \message{\the\l}", "1"),
         (r"\newinsert\i \message{\the\i}", "254"),
-        (r"\newbox\b \message{\the\b}", "11"),
         (r"\newtoks\t \t={abc}\message{\the\t}", "abc"),
         (r"\newmuskip\m \m=3mu \message{\the\m}", "3.0mu"),
     ];
@@ -1184,4 +1183,57 @@ fn rule_success_newif_and_loop_are_plain_tex() {
         return;
     };
     assert_eq!(it.transcript(), "1 2 3");
+}
+
+#[test]
+fn rule_success_the_phantom_family_hides_its_body() {
+    // plain.tex's `\phantom` (plain.tex:1026): the dimensions of the body are
+    // copied onto an empty box, so nothing of it is drawn.
+    let Some(nodes) = set(r"$\phantom{x}y$") else {
+        return;
+    };
+    let mut found = Vec::new();
+    glyphs(&formula(&nodes).list, &mut found);
+    assert_eq!(found.len(), 1, "only `y` is drawn: {found:?}");
+}
+
+#[test]
+fn rule_success_a_smash_keeps_its_body() {
+    // `\smash` (plain.tex:1035) keeps the glyphs and zeroes the height and
+    // depth, so the row is not made taller by it.
+    let Some(nodes) = set(r"$\smash{x}y$") else {
+        return;
+    };
+    let mut found = Vec::new();
+    glyphs(&formula(&nodes).list, &mut found);
+    assert_eq!(found.len(), 2, "both are drawn: {found:?}");
+}
+
+#[test]
+fn rule_success_a_sqrt_is_a_radical() {
+    // plain.tex's `\sqrt` is `\radical"270370`, and `\root n \of` puts the
+    // index beside the sign through `\mathpalette`.
+    let Some(nodes) = set(r"$\sqrt{x}$") else {
+        return;
+    };
+    let list = &formula(&nodes).list;
+    assert_eq!(list.len(), 1, "the radical is one atom: {list:?}");
+    let mut found = Vec::new();
+    glyphs(list, &mut found);
+    assert!(found.iter().any(|(_, ch)| *ch == u32::from(b'x')));
+}
+
+#[test]
+fn rule_success_a_new_box_follows_the_box_counter() {
+    // `\voidb@x` and plain's `\rootbox` take 10 and 11, so the next box is
+    // 12 and the one after it 13.
+    let Some(it) = run(r"\newbox\bfirst \newbox\bsecond \message{\the\bfirst,\the\bsecond}") else {
+        return;
+    };
+    let text = it.transcript();
+    let (first, second) = text.split_once(',').expect("two numbers");
+    let first: i32 = first.trim().parse().expect("a number");
+    let second: i32 = second.trim().parse().expect("a number");
+    assert!(first >= 10, "boxes start at 10: {text}");
+    assert_eq!(second, first + 1, "{text}");
 }

@@ -63,6 +63,19 @@
 \dimendef\dimen@=0
 \skipdef\skip@=0
 
+% plain's \newif (plain.tex:264) and the \loop macro (plain.tex:527).
+\outer\def\newif#1{\count@\escapechar \escapechar\m@ne
+  \expandafter\expandafter\expandafter
+   \def\@if#1{true}{\let#1=\iftrue}%
+  \expandafter\expandafter\expandafter
+   \def\@if#1{false}{\let#1=\iffalse}%
+  \@if#1{false}\escapechar\count@}
+\def\@if#1#2{\csname\expandafter\if@\string#1#2\endcsname}
+{\uccode`1=`i \uccode`2=`f \uppercase{\gdef\if@12{}}}
+\def\loop#1\repeat{\def\body{#1}\iterate}
+\def\iterate{\body \let\next\iterate \else\let\next\relax\fi \next}
+\let\repeat=\fi
+
 \def\m@th{\mathsurround\z@}
 
 \def\null{\hbox{}}
@@ -70,7 +83,34 @@
 \def\quad{\hskip1em\relax}
 \def\leavevmode{\unhbox\voidb@x}
 \def\mbox{\leavevmode\hbox}
-\def\mathstrut{\vcenter{\hbox to0pt{(\hss}}}
+% plain.tex's \mathpalette and the \phantom family (plain.tex:1015).
+\def\mathpalette#1#2{\mathchoice{#1\displaystyle{#2}}%
+  {#1\textstyle{#2}}{#1\scriptstyle{#2}}{#1\scriptscriptstyle{#2}}}
+\newbox\rootbox
+\def\sqrt{\radical"270370 }
+\def\root#1\of{\setbox\rootbox
+  \hbox{$\m@th\scriptscriptstyle{#1}$}\mathpalette\r@@t}
+\def\r@@t#1#2{\setbox\z@\hbox{$\m@th#1\sqrt{#2}$}\dimen@\ht\z@
+  \advance\dimen@-\dp\z@
+  \mkern5mu\raise.6\dimen@\copy\rootbox \mkern-10mu\box\z@}
+\newif\ifv@ \newif\ifh@
+\def\vphantom{\v@true\h@false\ph@nt}
+\def\hphantom{\v@false\h@true\ph@nt}
+\def\phantom{\v@true\h@true\ph@nt}
+\def\ph@nt{\ifmmode\def\next{\mathpalette\mathph@nt}%
+  \else\let\next\makeph@nt\fi\next}
+\def\makeph@nt#1{\setbox\z@\hbox{#1}\finph@nt}
+\def\mathph@nt#1#2{\setbox\z@\hbox{$\m@th#1{#2}$}\finph@nt}
+\def\finph@nt{\setbox\tw@\null
+  \ifv@ \ht\tw@\ht\z@ \dp\tw@\dp\z@\fi
+  \ifh@ \wd\tw@\wd\z@\fi \box\tw@}
+\def\mathstrut{\vphantom(}
+\def\smash{\relax
+  \ifmmode\def\next{\mathpalette\mathsm@sh}\else\let\next\makesm@sh
+  \fi\next}
+\def\makesm@sh#1{\setbox\z@\hbox{#1}\finsm@sh}
+\def\mathsm@sh#1#2{\setbox\z@\hbox{$\m@th#1{#2}$}\finsm@sh}
+\def\finsm@sh{\ht\z@\z@ \dp\z@\z@ \box\z@}
 \def\strut{\vrule height8.5pt depth3.5pt width0pt\relax}
 \def\ialign{\everycr{}\tabskip\z@skip\halign}
 \def\openup{\afterassignment\@penup\dimen@=}
@@ -91,19 +131,6 @@
 \def\eqalign#1{\null\,\vcenter{\openup\jot\m@th
   \ialign{\strut\hfil$\displaystyle{##}$&$\displaystyle{{}##}$\hfil
       \crcr#1\crcr}}\,}
-% plain's \newif (plain.tex:264) and the \loop macro (plain.tex:527).
-\outer\def\newif#1{\count@\escapechar \escapechar\m@ne
-  \expandafter\expandafter\expandafter
-   \def\@if#1{true}{\let#1=\iftrue}%
-  \expandafter\expandafter\expandafter
-   \def\@if#1{false}{\let#1=\iffalse}%
-  \@if#1{false}\escapechar\count@}
-\def\@if#1#2{\csname\expandafter\if@\string#1#2\endcsname}
-{\uccode`1=`i \uccode`2=`f \uppercase{\gdef\if@12{}}}
-\def\loop#1\repeat{\def\body{#1}\iterate}
-\def\iterate{\body \let\next\iterate \else\let\next\relax\fi \next}
-\let\repeat=\fi
-
 % The display macros (plain.tex:1121): \displ@y spaces the lines of a
 % display alignment, and the three that use it put the equation number in
 % the third column.  \newif is plain's, written out for the one switch.
