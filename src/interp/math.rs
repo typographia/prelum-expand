@@ -19,8 +19,8 @@ use prelum_box::Node;
 use prelum_font_tfm::Tfm;
 use prelum_input::{Catcode, Cs, SourceSpan, Token};
 use prelum_math::{
-    mlist_to_hlist, Atom, Bar, Class, Delimiter, Fraction, Item, LeftRight, MathChar, MathFonts,
-    Nucleus, Parameters, Script, Size, Style,
+    mlist_to_hlist, Atom, Bar, Class, Delimiter, Fraction, Item, LeftRight, Limits, MathChar,
+    MathFonts, Nucleus, Parameters, Radical, Script, Size, Style,
 };
 
 use crate::eqtb::{Code, DimenPar, Eqtb, GluePar, IntPar, MathSize, Meaning, Primitive};
@@ -225,6 +225,25 @@ impl Interpreter {
                 self.math_left();
                 true
             }
+            Meaning::Primitive(Primitive::Limits) => {
+                self.math_limits(Limits::Always);
+                true
+            }
+            Meaning::Primitive(Primitive::NoLimits) => {
+                self.math_limits(Limits::Never);
+                true
+            }
+            Meaning::Primitive(Primitive::Radical) => {
+                // The 27-bit delimiter names the sign; `prelum-math` uses the
+                // square root's, which is what `\sqrt` expands to.
+                let _ = self.ex.scan_int();
+                let body = self.read_math_nucleus();
+                self.math_push(Item::Atom(Atom::new(
+                    Class::Ord,
+                    Nucleus::Radical(Radical::new(body)),
+                )));
+                true
+            }
             // A `\right` is consumed by the `\left` that opened the list.
             Meaning::Primitive(Primitive::Right) => true,
             // `\delimiter` is only read by `\left`, `\right` and `\radical`.
@@ -233,6 +252,48 @@ impl Interpreter {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// `\limits` and `\nolimits`: where the operator at the tail puts its
+    /// scripts.  A command with no operator in front of it does nothing.
+    fn math_limits(&mut self, limits: Limits) {
+        let Some(state) = self.math.as_mut() else {
+            return;
+        };
+        if let Some(Item::Atom(atom)) = state.items.last_mut() {
+            atom.limits = limits;
+        }
+    }
+
+    /// The nucleus of `\radical`: a braced group, one character, or one
+    /// command that is a character.
+    fn read_math_nucleus(&mut self) -> Vec<Item> {
+        loop {
+            let Some(token) = self.ex.next_expanded() else {
+                return Vec::new();
+            };
+            match token {
+                Token::Char(_, Catcode::BeginGroup) => return self.read_math_group(),
+                Token::Char(_, Catcode::EndGroup) | Token::Char(_, Catcode::MathShift) => {
+                    self.ex.push_back((token, SourceSpan::SYNTHETIC));
+                    return Vec::new();
+                }
+                Token::Char(ch, Catcode::Letter | Catcode::Other) => {
+                    let code = self.ex.eqtb().code(Code::Math, ch) as u16;
+                    return vec![self.math_item(code)];
+                }
+                Token::Cs(cs) => {
+                    if self.math_primitive(cs) {
+                        continue;
+                    }
+                    if let Some(item) = self.math_command(cs) {
+                        return vec![item];
+                    }
+                    return Vec::new();
+                }
+                _ => {}
+            }
         }
     }
 

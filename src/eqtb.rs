@@ -161,6 +161,10 @@ prelum_macros::named_enum! {
         Right => b"right",
         /// `\delimiter<27-bit code>` (tex.web:22040): a delimiter by value.
         Delimiter => b"delimiter",
+        /// `\limits` and `\nolimits` (tex.web:21995): where an operator
+        /// puts its scripts.
+        Limits => b"limits",
+        NoLimits => b"nolimits",
         /// The four style commands inside a formula (tex.web:21884).
         DisplayStyle => b"displaystyle",
         TextStyle => b"textstyle",

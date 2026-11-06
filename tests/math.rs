@@ -38,7 +38,7 @@ fn set(src: &str) -> Option<Vec<Node>> {
         concat!(
             r"\font\tenrm=cmr10 \font\tenex=cmex10 \textfont0=\tenrm ",
             r"\textfont1=\tenrm \textfont2=\tenrm \textfont3=\tenex ",
-            r#"\mathchardef\A="0141 \delcode`(="028300 \delcode`)="029301 "#,
+            r#"\mathchardef\A="0141 \mathchardef\sum="1350 \delcode`(="028300 \delcode`)="029301 "#,
             // A superscript is set at script size, so those tables need the
             // family too or the script box comes out empty.
             r"\scriptfont0=\tenrm \scriptfont1=\tenrm \scriptfont2=\tenrm ",
@@ -345,4 +345,28 @@ fn rule_failure_a_null_delimiter_is_read_as_null_1() {
         panic!("a left delimiter");
     };
     assert!(!left.list.is_empty());
+}
+
+#[test]
+fn rule_success_a_radical_reads_its_nucleus() {
+    // `\sqrt` is `\radical"270370`: the sign's code is scanned and the
+    // nucleus that follows goes under it.
+    let Some(nodes) = set(r#"$\radical"270370\A$"#) else {
+        return;
+    };
+    let outer = &formula(&nodes).list;
+    assert_eq!(outer.len(), 1, "the radical is one atom");
+    assert!(matches!(outer[0], Node::HList(_)));
+}
+
+#[test]
+fn rule_success_a_limits_control_places_the_scripts() {
+    // `\sum\limits_\A` keeps the subscript below the operator even in text
+    // style, which is a vlist.
+    let Some(nodes) = set(r"$\sum\limits_\A$") else {
+        return;
+    };
+    let outer = &formula(&nodes).list;
+    assert_eq!(outer.len(), 1);
+    assert!(matches!(outer[0], Node::VList(_)));
 }
