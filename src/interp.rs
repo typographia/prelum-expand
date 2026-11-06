@@ -396,8 +396,10 @@ enum Group {
         pre: Vec<Node>,
         post: Vec<Node>,
     },
-    /// The body of `\halign` or `\valign` (tex.web:15345).
-    Align,
+    /// The body of `\halign` or `\valign` (tex.web:15345).  `math` holds
+    /// the formula a `\halign` interrupted: the rows are not math, and the
+    /// packed alignment becomes one atom of that formula.
+    Align { math: Option<math::MathState> },
     /// The `\output` routine, which TeX runs in a nest of its own
     /// (output_group, tex.web:19926).  What the routine leaves behind is
     /// discarded when the group ends.
@@ -1447,13 +1449,21 @@ impl Interpreter {
             // horizontal mode (tex.web:21624); the other combinations are
             // misplaced and are ignored.
             Primitive::Halign => {
-                if self.mode() == Mode::Vertical || self.mode() == Mode::InternalVertical {
+                // `vmode+halign` and `mmode+halign` (tex.web:21626); in a
+                // formula the engine's mode is horizontal, so the open math
+                // list is what says the alignment may start.
+                if self.math.is_some()
+                    || self.mode() == Mode::Vertical
+                    || self.mode() == Mode::InternalVertical
+                {
                     self.init_align(true);
                 }
             }
             Primitive::Setlanguage => self.do_int_par_assign(IntPar::Language),
             Primitive::Valign => {
-                if self.mode().is_horizontal() {
+                // `hmode+valign` (tex.web:21626) only: a formula is not
+                // horizontal mode, whatever the engine's mode says.
+                if self.math.is_none() && self.mode().is_horizontal() {
                     self.init_align(false);
                 }
             }
@@ -1589,7 +1599,7 @@ impl Interpreter {
             // The output group is closed above, before the pop.
             Some(Group::Output) => unreachable!("the output group closes early"),
             Some(Group::Plain) => self.close_group(),
-            Some(Group::Align) => self.close_group(),
+            Some(Group::Align { .. }) => self.close_group(),
             Some(Group::Disc {
                 which,
                 mut pre,
@@ -1907,7 +1917,7 @@ impl Interpreter {
                 BoxKind::Vbox => VBOX,
                 BoxKind::Vtop => VTOP,
             },
-            Some(Group::Align) => ALIGN,
+            Some(Group::Align { .. }) => ALIGN,
             Some(Group::AlignNoAlign) => NO_ALIGN,
             Some(Group::Output) => OUTPUT,
             Some(Group::Disc { .. }) => DISC,

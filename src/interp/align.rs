@@ -109,7 +109,11 @@ impl Interpreter {
             return;
         }
         self.ex.begin_group();
-        self.groups.push(super::Group::Align);
+        // A `\halign` inside a formula: the alignment's cells are read as
+        // text, not as math, and the packed box becomes one atom of the
+        // formula when it closes (`mmode+halign`, tex.web:21680).
+        let math = if halign { self.math.take() } else { None };
+        self.groups.push(super::Group::Align { math });
         self.ex.set_align_state(-1_000_000);
         let preamble = self.scan_preamble();
         let trailing = box_glue(self.ex.eqtb().glue_par(GluePar::TabSkip)).named(b"tabskip");
@@ -536,12 +540,21 @@ impl Interpreter {
         } else {
             Node::HList(HList::packed(level.list, spec))
         };
-        let _ = self.groups.pop();
+        let math = match self.groups.pop() {
+            Some(super::Group::Align { math }) => math,
+            _ => None,
+        };
         self.close_group();
-        if vertical {
-            self.append_to_vlist(boxed);
-        } else {
-            self.push_node(boxed);
+        match math {
+            Some(state) => {
+                self.math = Some(state);
+                self.math_push(prelum_math::Item::Atom(prelum_math::Atom::new(
+                    prelum_math::Class::Ord,
+                    prelum_math::Nucleus::Node(boxed),
+                )));
+            }
+            None if vertical => self.append_to_vlist(boxed),
+            None => self.push_node(boxed),
         }
     }
 

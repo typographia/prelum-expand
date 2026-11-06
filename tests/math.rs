@@ -896,3 +896,21 @@ fn rule_failure_an_undefined_name_in_a_formula_is_reported_1() {
         .iter()
         .any(|d| d.kind == DiagnosticKind::UndefinedControlSequence));
 }
+
+#[test]
+fn rule_success_a_halign_in_a_formula_is_one_atom() {
+    // `$\halign{...}$` (`mmode+halign`, tex.web:21680): the rows are read as
+    // text, and the packed alignment becomes one atom of the formula.
+    let Some(nodes) = set(r"$\halign{a#\cr b\cr}$") else {
+        return;
+    };
+    let list = &formula(&nodes).list;
+    assert_eq!(list.len(), 1, "one atom: {list:?}");
+    assert!(
+        matches!(list[0], Node::VList(_)),
+        "a halign packs a vlist: {list:?}"
+    );
+    let mut found = Vec::new();
+    glyphs(list, &mut found);
+    assert_eq!(found.len(), 2, "the template and the entry");
+}
