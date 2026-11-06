@@ -155,6 +155,12 @@ prelum_macros::named_enum! {
         Over => b"over",
         Atop => b"atop",
         Above => b"above",
+        /// `\overwithdelims`, `\atopwithdelims` and `\abovewithdelims`
+        /// (tex.web:22232): the same three bars, with a delimiter pair
+        /// around the fraction.
+        OverWithDelims => b"overwithdelims",
+        AtopWithDelims => b"atopwithdelims",
+        AboveWithDelims => b"abovewithdelims",
         /// `\left` and `\right` (tex.web:22369): a delimiter pair around a
         /// math list of its own.
         Left => b"left",
@@ -164,6 +170,16 @@ prelum_macros::named_enum! {
         /// `\mathaccent<15-bit code>` (tex.web:5700): an accent over the
         /// nucleus that follows.
         Mathaccent => b"mathaccent",
+        /// `\mathchar<15-bit code>` (tex.web:5702): one math character,
+        /// class, family and code in one number.
+        Mathchar => b"mathchar",
+        /// `\mkern<mudimen>` and `\mskip<muglue>` (tex.web:20565): space
+        /// in math units, which only a formula can use.
+        Mkern => b"mkern",
+        Mskip => b"mskip",
+        /// `\nonscript` (tex.web:5714): suppress the glue after it when the
+        /// list is set at script size.
+        Nonscript => b"nonscript",
         /// `\mathchoice` (tex.web:5704): four mlists, one per size.
         Mathchoice => b"mathchoice",
         /// `\limits` and `\nolimits` (tex.web:21995): where an operator

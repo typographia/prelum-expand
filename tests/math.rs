@@ -668,3 +668,125 @@ fn a_number_on_the_left_takes_the_full_skips() {
     };
     assert_eq!(display_skips(&nodes), (10 * 65_536, 10 * 65_536));
 }
+
+#[test]
+fn rule_success_a_math_char_number_is_read() {
+    // `\mathchar"0141` is class 0, family 1, character 0x41 (tex.web:5702).
+    let Some(nodes) = set(r#"$\mathchar"0141$"#) else {
+        return;
+    };
+    let mut found = Vec::new();
+    glyphs(&formula(&nodes).list, &mut found);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].1, u32::from(b'A'));
+}
+
+#[test]
+fn rule_success_a_formula_is_surrounded_by_math_surround() {
+    // `Finish math in text` puts the glue on both sides, so `$a$b` is not
+    // crowded (tex.web:22461).
+    let Some(nodes) = set(r"\mathsurround=3pt $a$b") else {
+        return;
+    };
+    let [Node::Glue(before), Node::HList(_), Node::Glue(after), Node::Glyph(_)] = nodes.as_slice()
+    else {
+        panic!("the formula between its surround: {nodes:?}");
+    };
+    assert_eq!(before.width, 3 * 65_536);
+    assert_eq!(after.width, 3 * 65_536);
+}
+
+#[test]
+fn rule_success_a_delimited_fraction_carries_its_pair() {
+    // `\overwithdelims()a b` is `\over` with the two delimiters around the
+    // fraction (tex.web:22272).
+    let Some(plain) = set(r"$a\over b$") else {
+        return;
+    };
+    let Some(delimited) = set(r"$a\overwithdelims()b$") else {
+        return;
+    };
+    let Node::HList(plain) = &formula(&plain).list[0] else {
+        panic!("the fraction is a box");
+    };
+    let Node::HList(delimited) = &formula(&delimited).list[0] else {
+        panic!("the fraction is a box");
+    };
+    let Node::HList(plain_left) = &plain.list[0] else {
+        panic!("the left delimiter is a box");
+    };
+    let Node::HList(delimited_left) = &delimited.list[0] else {
+        panic!("the left delimiter is a box");
+    };
+    assert!(
+        plain_left.list.is_empty(),
+        "no delimiter without the command"
+    );
+    assert!(
+        !delimited_left.list.is_empty(),
+        "the pair wraps the fraction"
+    );
+}
+
+#[test]
+fn rule_failure_a_formula_is_surrounded_by_math_surround_1() {
+    // A display line takes the display skips; `\mathsurround` is for a
+    // formula set in text.
+    let Some(nodes) = vbox(r"\mathsurround=3pt ab$$\A$$") else {
+        return;
+    };
+    assert!(!nodes
+        .iter()
+        .any(|node| matches!(node, Node::Glue(glue) if glue.name == Some(&b"mathsurround"[..]))));
+}
+
+#[test]
+fn rule_success_a_mkern_is_read_in_math_units() {
+    // 18mu is one em, so `\mkern18mu` is a quad wide; `\mskip3mu` is three
+    // eighteenths of it.
+    let Some(nodes) = set(r"$a\mkern18mu b$") else {
+        return;
+    };
+    let kerns: Vec<i32> = formula(&nodes)
+        .list
+        .iter()
+        .filter_map(|node| match node {
+            Node::Kern(width) => Some(*width),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        kerns.iter().any(|width| (*width - 655_360).abs() <= 20),
+        "a quad: {kerns:?}"
+    );
+
+    let Some(nodes) = set(r"$a\mskip3mu plus1mu b$") else {
+        return;
+    };
+    let widths: Vec<i32> = formula(&nodes)
+        .list
+        .iter()
+        .filter_map(|node| match node {
+            Node::Glue(glue) => Some(glue.width),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        widths.iter().any(|width| (*width - 109_224).abs() <= 20),
+        "three mu: {widths:?}"
+    );
+}
+
+#[test]
+fn rule_success_a_nonscript_drops_the_next_glue() {
+    // In script style an explicit muglue is still set, unless `\nonscript`
+    // precedes it.
+    let Some(normal) = set(r"$\scriptstyle a\mskip\thickmuskip b$") else {
+        return;
+    };
+    let Some(suppressed) = set(r"$\scriptstyle a\nonscript\mskip\thickmuskip b$") else {
+        return;
+    };
+    assert_eq!(spaces(&formula(&normal).list), 1);
+    assert_eq!(spaces(&formula(&suppressed).list), 0);
+}

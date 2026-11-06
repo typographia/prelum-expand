@@ -42,6 +42,9 @@ pub(super) struct MathState {
     body: Option<Vec<Item>>,
     /// Whether the number goes on the left (`\leqno`).
     number_left: bool,
+    /// The delimiter pair a `\overwithdelims` and its relatives put around
+    /// the fraction (tex.web:22260).
+    delims: (Delimiter, Delimiter),
 }
 
 impl MathState {
@@ -53,6 +56,7 @@ impl MathState {
             bar: None,
             body: None,
             number_left: false,
+            delims: (Delimiter::NULL, Delimiter::NULL),
         }
     }
 }
@@ -119,7 +123,12 @@ fn delimiter_of(code: u32) -> Delimiter {
 
 /// Close one math list: a bar that took the list turns the atoms on both
 /// sides into a fraction (tex.web:22210).
-fn finish_math(items: Vec<Item>, numerator: Option<Vec<Item>>, bar: Option<Bar>) -> Vec<Item> {
+fn finish_math(
+    items: Vec<Item>,
+    numerator: Option<Vec<Item>>,
+    bar: Option<Bar>,
+    delims: (Delimiter, Delimiter),
+) -> Vec<Item> {
     match (numerator, bar) {
         (Some(numerator), Some(bar)) => vec![Item::Atom(Atom::new(
             Class::Inner,
@@ -127,8 +136,8 @@ fn finish_math(items: Vec<Item>, numerator: Option<Vec<Item>>, bar: Option<Bar>)
                 numerator,
                 denominator: items,
                 bar,
-                left: Delimiter::NULL,
-                right: Delimiter::NULL,
+                left: delims.0,
+                right: delims.1,
             })),
         ))],
         _ => items,
@@ -271,16 +280,60 @@ impl Interpreter {
                 true
             }
             Meaning::Primitive(Primitive::Over) => {
-                self.math_bar(Bar::Default);
+                self.math_bar(Bar::Default, NULL_DELIMS);
                 true
             }
             Meaning::Primitive(Primitive::Atop) => {
-                self.math_bar(Bar::None);
+                self.math_bar(Bar::None, NULL_DELIMS);
                 true
             }
             Meaning::Primitive(Primitive::Above) => {
                 let thickness = self.ex.scan_dimen();
-                self.math_bar(Bar::Thickness(thickness));
+                self.math_bar(Bar::Thickness(thickness), NULL_DELIMS);
+                true
+            }
+            // The three delimited bars scan their pair first, then the
+            // thickness of `\abovewithdelims` (tex.web:22272).
+            Meaning::Primitive(Primitive::OverWithDelims) => {
+                let delims = self.two_delimiters();
+                self.math_bar(Bar::Default, delims);
+                true
+            }
+            Meaning::Primitive(Primitive::AtopWithDelims) => {
+                let delims = self.two_delimiters();
+                self.math_bar(Bar::None, delims);
+                true
+            }
+            Meaning::Primitive(Primitive::AboveWithDelims) => {
+                let delims = self.two_delimiters();
+                let thickness = self.ex.scan_dimen();
+                self.math_bar(Bar::Thickness(thickness), delims);
+                true
+            }
+            Meaning::Primitive(Primitive::Mathchar) => {
+                // `\mathchar<15-bit code>`: class, family and character in
+                // one number (tex.web:13537).
+                let code = self.ex.scan_int() as u16;
+                let item = self.math_item(code);
+                self.math_push(item);
+                true
+            }
+            // `\mkern` and `\mskip` (tex.web:20565) read math units, which
+            // only a formula converts to scaled points.
+            Meaning::Primitive(Primitive::Mkern) => {
+                let mu = self.ex.scan_mu_dimen();
+                self.math_push(Item::MuKern(mu));
+                true
+            }
+            Meaning::Primitive(Primitive::Mskip) => {
+                let glue = self.ex.scan_glue_mu();
+                self.math_push(Item::MuGlue(box_glue(glue)));
+                true
+            }
+            // `\nonscript` (tex.web:5714): the glue after it is dropped when
+            // the list is set at script size.
+            Meaning::Primitive(Primitive::Nonscript) => {
+                self.math_push(Item::NonScript);
                 true
             }
             Meaning::Primitive(Primitive::Left) => {
@@ -409,6 +462,7 @@ impl Interpreter {
                     std::mem::take(&mut state.items),
                     state.numerator.take(),
                     state.bar.take(),
+                    state.delims,
                 ));
                 state.number_left = left;
                 false
@@ -505,7 +559,7 @@ impl Interpreter {
         let state = self.math.take().expect("a state was set");
         self.math = saved;
         let right = self.scan_math_delimiter();
-        let body = finish_math(state.items, state.numerator, state.bar);
+        let body = finish_math(state.items, state.numerator, state.bar, state.delims);
         self.math_push(Item::Atom(Atom::new(
             Class::Inner,
             Nucleus::LeftRight(Box::new(LeftRight { left, right, body })),
@@ -539,7 +593,7 @@ impl Interpreter {
     /// `\over` and its two relatives: the list so far becomes the
     /// numerator.  A second bar in one list is TeX's "Ambiguous" case; the
     /// first one wins and the rest stays in the denominator.
-    fn math_bar(&mut self, bar: Bar) {
+    fn math_bar(&mut self, bar: Bar, delims: (Delimiter, Delimiter)) {
         let Some(state) = self.math.as_mut() else {
             return;
         };
@@ -548,6 +602,15 @@ impl Interpreter {
         }
         state.numerator = Some(std::mem::take(&mut state.items));
         state.bar = Some(bar);
+        state.delims = delims;
+    }
+
+    /// The two delimiters a `\overwithdelims` and its relatives name
+    /// (tex.web:22272).
+    fn two_delimiters(&mut self) -> (Delimiter, Delimiter) {
+        let left = self.scan_math_delimiter();
+        let right = self.scan_math_delimiter();
+        (left, right)
     }
 
     /// A control sequence inside a formula: a `\mathchardef` character, or
@@ -684,7 +747,7 @@ impl Interpreter {
         }
         let state = self.math.take().expect("a state was set");
         self.math = saved;
-        finish_math(state.items, state.numerator, state.bar)
+        finish_math(state.items, state.numerator, state.bar, state.delims)
     }
 
     /// The closing `$`: lay the list out and put the box in the current list.
@@ -699,6 +762,7 @@ impl Interpreter {
             bar,
             body,
             number_left,
+            delims,
         } = state;
         if display {
             // The closing `$$` has a second `$`.  A single one is TeX's
@@ -718,9 +782,9 @@ impl Interpreter {
         let (formula, number) = match body {
             Some(body) => (
                 body,
-                Some((number_left, finish_math(items, numerator, bar))),
+                Some((number_left, finish_math(items, numerator, bar, delims))),
             ),
-            None => (finish_math(items, numerator, bar), None),
+            None => (finish_math(items, numerator, bar, delims), None),
         };
         let style = if display { Style::Display } else { Style::Text };
         let boxed = {
@@ -730,7 +794,18 @@ impl Interpreter {
             mlist_to_hlist(&formula, style, &fonts, &params)
         };
         if !display {
+            // `Finish math in text` (tex.web:22461): `\mathsurround` is glue
+            // before and after the formula, which is how a document spaces
+            // its formulas away from the text.  At plain.tex's zero it adds
+            // nothing, so no nodes are made for it.
+            let surround = self.ex.eqtb().dimen_par(DimenPar::MathSurround);
+            if surround != 0 {
+                self.push_node(Node::glue(Glue::new(surround, 0, 0).named(b"mathsurround")));
+            }
             self.push_node(Node::HList(boxed));
+            if surround != 0 {
+                self.push_node(Node::glue(Glue::new(surround, 0, 0).named(b"mathsurround")));
+            }
             return;
         }
         let number = number.map(|(left, items)| {
@@ -875,6 +950,9 @@ impl Interpreter {
         }
     }
 }
+
+/// The pair a bar without delimiters carries.
+const NULL_DELIMS: (Delimiter, Delimiter) = (Delimiter::NULL, Delimiter::NULL);
 
 /// `inf_penalty` (tex.web:3258): the penalty that forbids a break between a
 /// display and the number that could not share its line.

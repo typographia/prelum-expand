@@ -1551,6 +1551,12 @@ impl Expander {
         self.scan_dimen_order(false, false).0
     }
 
+    /// `scan_dimen(mu,false,false)` (tex.web:8843): a dimension in math
+    /// units, which is what `\mkern` reads.
+    pub fn scan_mu_dimen(&mut self) -> i32 {
+        self.scan_dimen_order(false, true).0
+    }
+
     /// The dimension and its order.  The order is non-zero only for a `fil`
     /// unit, which only glue may use (`@<Scan for fil units@>`, tex.web:8930).
     /// `mu` admits the mu unit and reads internal quantities at the mu level

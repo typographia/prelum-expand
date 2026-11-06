@@ -1215,11 +1215,27 @@ impl Interpreter {
             Primitive::Radical => {
                 let _ = self.ex.scan_int();
             }
+            // `\mathchar<15-bit code>` (tex.web:5702) is a character too, and
+            // outside a formula there is no list to put it in.
+            Primitive::Mathchar => {
+                let _ = self.ex.scan_int();
+            }
+            // Math units mean nothing outside a formula, so the space is
+            // scanned and dropped, as `\radical`'s code is.
+            Primitive::Mkern => {
+                let _ = self.ex.scan_mu_dimen();
+            }
+            Primitive::Mskip => {
+                let _ = self.ex.scan_glue_mu();
+            }
             // The math commands are handled by `math_primitive` before this
             // match; outside a formula they are misplaced and do nothing.
             Primitive::Over
             | Primitive::Atop
             | Primitive::Above
+            | Primitive::OverWithDelims
+            | Primitive::AtopWithDelims
+            | Primitive::AboveWithDelims
             | Primitive::DisplayStyle
             | Primitive::TextStyle
             | Primitive::ScriptStyle
@@ -1238,6 +1254,7 @@ impl Interpreter {
             | Primitive::MathClose
             | Primitive::MathPunct
             | Primitive::MathInner
+            | Primitive::Nonscript
             | Primitive::Overline
             | Primitive::Underline
             | Primitive::EqNo
