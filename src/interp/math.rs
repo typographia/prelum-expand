@@ -566,6 +566,9 @@ impl Interpreter {
         let saved = self.math.take();
         self.math = Some(MathState::new(false));
         while let Some(token) = self.ex.next_expanded() {
+            if self.align_intercept(&token) {
+                continue;
+            }
             if let Token::Cs(cs) = token {
                 if matches!(self.ex.eqtb().get(cs), Meaning::Primitive(Primitive::Right)) {
                     break;
@@ -779,6 +782,11 @@ impl Interpreter {
         let saved = self.math.take();
         self.math = Some(MathState::new(false));
         while let Some(token) = self.ex.next_expanded() {
+            // A cell's template ends with a marker only the alignment knows,
+            // and `&`/`\cr` belong to the alignment too.
+            if self.align_intercept(&token) {
+                continue;
+            }
             match &token {
                 Token::Char(_, Catcode::EndGroup) => break,
                 Token::Cs(cs) if self.opens_a_box(*cs) => {
