@@ -871,3 +871,28 @@ fn rule_success_a_vcenter_centers_its_box() {
     assert!(boxed.dims.height > 0, "the box was raised");
     assert_eq!(boxed.dims.height, boxed.dims.depth);
 }
+
+#[test]
+fn rule_success_an_undefined_name_in_a_formula_is_reported() {
+    // A name read inside a group cannot stop the scanner the way the main
+    // loop does, so it is reported instead of vanishing.
+    let Some(it) = run(r"${\frobnicate}$") else {
+        return;
+    };
+    assert!(it
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == DiagnosticKind::UndefinedControlSequence));
+}
+
+#[test]
+fn rule_failure_an_undefined_name_in_a_formula_is_reported_1() {
+    // A name the eqtb knows is not reported.
+    let Some(it) = run(r"${\relax}$") else {
+        return;
+    };
+    assert!(!it
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == DiagnosticKind::UndefinedControlSequence));
+}

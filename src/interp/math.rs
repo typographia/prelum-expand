@@ -262,6 +262,16 @@ impl Interpreter {
         }
         if let Some(item) = self.math_command(cs) {
             self.math_push(item);
+            return;
+        }
+        // A name with no meaning is TeX's "Undefined control sequence".  The
+        // main loop stops the run for one; a name read by the group scanner
+        // cannot stop it, so it is reported and skipped rather than dropped
+        // without a word.  A command with a meaning of its own (a box, an
+        // assignment) is not run here: the group scanner reads the tokens
+        // itself, and running one would take the tokens it wants.
+        if matches!(self.ex.eqtb().get(cs), Meaning::Undefined) {
+            self.diag(DiagnosticKind::UndefinedControlSequence);
         }
     }
 
