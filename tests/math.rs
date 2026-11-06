@@ -1237,3 +1237,37 @@ fn rule_success_a_new_box_follows_the_box_counter() {
     assert!(first >= 10, "boxes start at 10: {text}");
     assert_eq!(second, first + 1, "{text}");
 }
+
+#[test]
+fn rule_success_an_ooalign_stacks_its_rows() {
+    // `\ooalign` (plain.tex:681) is `\vtop` with a zero baselineskip and an
+    // `\ialign`, so every row starts at the same place.
+    let Some(nodes) = set(r"\ooalign{a\cr b\cr}") else {
+        return;
+    };
+    assert!(
+        matches!(nodes.first(), Some(Node::VList(_))),
+        "a vtop: {nodes:?}"
+    );
+    let mut found = Vec::new();
+    glyphs(&nodes, &mut found);
+    assert_eq!(found.len(), 2, "both rows are set: {found:?}");
+}
+
+#[test]
+fn rule_success_a_bordermatrix_keeps_its_labels() {
+    // `\bordermatrix` (plain.tex:1100): the first row and column are the
+    // labels, and they are set outside the parentheses.
+    let Some(nodes) = set(r"\bordermatrix{ & c1 & c2 \cr r1 & a & b \cr}") else {
+        return;
+    };
+    let mut found = Vec::new();
+    glyphs(&nodes, &mut found);
+    let codes: Vec<u32> = found.iter().map(|(_, ch)| *ch).collect();
+    for letter in *b"abcr" {
+        assert!(
+            codes.contains(&u32::from(letter)),
+            "{letter} is set: {codes:?}"
+        );
+    }
+}

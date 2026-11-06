@@ -53,6 +53,7 @@
 \newdimen\p@ \p@=1pt
 \newdimen\z@ \z@=0pt
 \newdimen\jot \jot=3pt
+\newdimen\maxdimen \maxdimen=16383.99999pt
 \newbox\voidb@x
 \newcount\interdisplaylinepenalty \interdisplaylinepenalty=100
 \newdimen\normallineskip \normallineskip=1pt
@@ -80,6 +81,12 @@
 
 \def\null{\hbox{}}
 \def\,{\mskip\thinmuskip}
+\def\>{\mskip\medmuskip}
+\def\;{\mskip\thickmuskip}
+\def\!{\mskip-\thinmuskip}
+\def\thinspace{\kern .16667em }
+\def\negthinspace{\kern-.16667em }
+\let\endline=\cr
 \def\quad{\hskip1em\relax}
 \def\leavevmode{\unhbox\voidb@x}
 \def\mbox{\leavevmode\hbox}
@@ -128,6 +135,12 @@
 \def\Bmatrix#1{\left\{\matrix{#1}\right\}}
 \def\vmatrix#1{\left|\matrix{#1}\right|}
 \def\Vmatrix#1{\left\|\matrix{#1}\right\|}
+% plain.tex:679 -- `\ooalign` sets its rows on top of one another: the
+% lineskip is a quarter of an x and the baselineskip is zero, so every row
+% starts at the top of the box.
+\def\oalign#1{\leavevmode\vtop{\baselineskip\z@skip \lineskip.25ex%
+  \ialign{##\crcr#1\crcr}}} \def\o@lign{\lineskiplimit\z@ \oalign}
+\def\ooalign{\lineskiplimit-\maxdimen \oalign}
 \def\eqalign#1{\null\,\vcenter{\openup\jot\m@th
   \ialign{\strut\hfil$\displaystyle{##}$&$\displaystyle{{}##}$\hfil
       \crcr#1\crcr}}\,}
@@ -156,3 +169,20 @@
     &$\@lign\displaystyle{{}##}$\hfil\tabskip\centering
     &\kern-\displaywidth\rlap{$\@lign##$}\tabskip\displaywidth\crcr
     #1\crcr}}
+% plain.tex:1100 -- \bordermatrix: the first row and column are labels
+% outside the parentheses.  plain sets \p@renwd from the width of `B` in
+% \tenex, a font a format loads; with no format it stays zero, which costs
+% only the space between the labels and the parenthesis.
+\newdimen\p@renwd
+\def\bordermatrix#1{\begingroup \m@th
+  \setbox\z@\vbox{\def\cr{\crcr\noalign{\kern2\p@\global\let\cr\endline}}%
+    \ialign{$##$\hfil\kern2\p@\kern\p@renwd&\thinspace\hfil$##$\hfil
+      &&\quad\hfil$##$\hfil\crcr
+      \omit\strut\hfil\crcr\noalign{\kern-\baselineskip}%
+      #1\crcr\omit\strut\cr}}%
+  \setbox\tw@\vbox{\unvcopy\z@\global\setbox\@ne\lastbox}%
+  \setbox\tw@\hbox{\unhbox\@ne\unskip\global\setbox\@ne\lastbox}%
+  \setbox\tw@\hbox{$\kern\wd\@ne\kern-\p@renwd\left(\kern-\wd\@ne
+    \global\setbox\@ne\vbox{\box\@ne\kern2\p@}%
+    \vcenter{\kern-\ht\@ne\unvbox\z@\kern-\baselineskip}\,\right)$}%
+  \null\;\vbox{\kern\ht\@ne\box\tw@}\endgroup}
