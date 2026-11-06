@@ -562,7 +562,7 @@ impl Interpreter {
         let display = in_math && self.math().is_some_and(|state| state.display);
         if display {
             self.pop_math_level();
-            self.close_display_shift();
+            self.close_display_pair();
             let pre = self.ex.eqtb().int_par(IntPar::PreDisplayPenalty);
             let post = self.ex.eqtb().int_par(IntPar::PostDisplayPenalty);
             self.push_node(Node::Penalty(pre));

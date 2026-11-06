@@ -2604,7 +2604,7 @@ impl Expander {
                         matches!(mode, Mode::Vertical | Mode::InternalVertical)
                     }
                     Primitive::Ifhmode => mode.is_horizontal(),
-                    Primitive::Ifmmode => false,
+                    Primitive::Ifmmode => mode == Mode::Math,
                     _ => matches!(mode, Mode::InternalVertical | Mode::RestrictedHorizontal),
                 };
                 self.condition(at, taken);

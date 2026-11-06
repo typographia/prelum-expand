@@ -418,6 +418,15 @@ struct Level {
 enum Group {
     /// A `{` in the input, or `\begingroup`.
     Plain,
+    /// A formula group: a braced subformula, a `\left` body or the `$`
+    /// level itself.  `dest` says what its list becomes (tex.web:22331).
+    Math { dest: math::MathDest },
+    /// The four branches of a `\mathchoice` (math_choice_group,
+    /// tex.web:22160).  Each branch is a `Group::Math` above this one.
+    MathChoice {
+        which: u8,
+        choices: [Vec<Item>; 4],
+    },
     /// The body of a box command.  A formula the box interrupts stays on its
     /// own level below, so nothing has to be set aside here
     /// (tex.web:21883).
@@ -652,9 +661,6 @@ pub struct Interpreter {
     /// page's top-left corner (`\pdflastxpos`, `\pdflastypos`).
     last_x_pos: i32,
     last_y_pos: i32,
-    /// Set when a `\egroup` reaches `math_token`: a reader of its own has to
-    /// stop, since it cannot see the group it closes.
-    math_closed: bool,
 }
 
 /// The metrics the paragraph builder reads when a hyphen falls inside a
@@ -718,7 +724,6 @@ impl Interpreter {
             end_u_template_cs: ex_end_u_template,
             last_x_pos: 0,
             last_y_pos: 0,
-            math_closed: false,
         }
     }
 
@@ -831,31 +836,6 @@ impl Interpreter {
         let _ = self.run();
         self.stop = stop;
         self.tokens.truncate(tokens);
-    }
-
-    /// Run tokens until the level stack is back to `levels` boxes deep: what
-    /// a box started inside a scanner of its own needs, since its body is
-    /// read by the interpreter's loop rather than by that scanner.
-    fn run_until_level(&mut self, levels: usize) {
-        while self.levels.len() > levels {
-            let Some(token) = self.ex.next_expanded() else {
-                return;
-            };
-            // A tab mark or `\cr` belongs to the alignment that encloses it,
-            // exactly as it does in the main loop.
-            if self.align_intercept(&token) {
-                continue;
-            }
-            match token {
-                Token::Cs(cs) => {
-                    if !self.execute(cs) {
-                        self.stop = Some(Stop::Unsupported(cs));
-                        return;
-                    }
-                }
-                other => self.execute_token(other),
-            }
-        }
     }
 
     pub fn push_source(&mut self, source: Box<dyn Source>) {
@@ -1184,6 +1164,12 @@ impl Interpreter {
             }
             if let Some(item) = self.math_command(cs) {
                 self.math_push(item);
+                return true;
+            }
+            // A name with no meaning is TeX's "Undefined control sequence",
+            // a complaint and a skip rather than a stop (tex.web:22915).
+            if matches!(self.ex.eqtb().get(cs), Meaning::Undefined) {
+                self.diag(DiagnosticKind::UndefinedControlSequence);
                 return true;
             }
         }
@@ -1681,12 +1667,33 @@ impl Interpreter {
             self.end_output_routine();
             return;
         }
+        // A `}` cannot close the `$` level: it wants a `$` (`extra_right_brace`,
+        // tex.web:20731).
+        if matches!(
+            self.groups.last(),
+            Some(Group::Math {
+                dest: math::MathDest::Formula
+            })
+        ) {
+            self.diag(DiagnosticKind::ExtraBrace);
+            return;
+        }
         match self.pop_group() {
             None => self.diag(DiagnosticKind::ExtraBrace),
             // The output group is closed above, before the pop.
             Some(Group::Output) => unreachable!("the output group closes early"),
             Some(Group::Plain) => self.close_group(),
             Some(Group::Align) => self.close_group(),
+            Some(Group::Math { dest }) => {
+                // `math_group`: unsave, then fin_mlist, then store the list
+                // in the field the group was opened for (tex.web:22331).
+                self.close_group();
+                let list = self.finish_math_level();
+                self.place_math_field(dest, list);
+            }
+            // A branch of `\mathchoice` is always closed by its `Group::Math`
+            // above; reaching this one is a stray brace.
+            Some(Group::MathChoice { .. }) => self.diag(DiagnosticKind::ExtraBrace),
             Some(Group::Disc {
                 which,
                 mut pre,
@@ -1846,11 +1853,11 @@ impl Interpreter {
     /// takes it.  A character copied by `\let` comes here too, so it behaves
     /// exactly as the original token would.
     fn execute_token(&mut self, token: Token) {
+        // In a formula every token is one of `main_control`'s `mmode` cases;
+        // braces are group closes, `$` closes the formula, and characters are
+        // math characters (tex.web:21884).
         if self.math().is_some() {
-            match &token {
-                Token::Char(_, Catcode::MathShift) => self.math_shift(),
-                _ => self.math_token(token),
-            }
+            self.math_token(token);
             return;
         }
         match token {
@@ -1995,6 +2002,15 @@ impl Interpreter {
         match self.groups.last() {
             None => BOTTOM,
             Some(Group::Plain) => SIMPLE,
+            // The group codes of `tex.web:5880`: `math_group`,
+            // `math_choice_group`, `math_shift_group` and `math_left_group`.
+            Some(Group::Math { dest }) => match dest {
+                math::MathDest::Formula => 15,
+                math::MathDest::Left { .. } => 16,
+                math::MathDest::Choice { .. } => 13,
+                _ => 9,
+            },
+            Some(Group::MathChoice { .. }) => 13,
             Some(Group::Box { kind, .. }) => match kind {
                 BoxKind::Hbox => HBOX,
                 BoxKind::Vbox => VBOX,
@@ -2897,6 +2913,12 @@ impl Interpreter {
     fn do_char(&mut self) {
         let n = self.ex.scan_int();
         let c = self.ex.char_code(n);
+        // `mmode+char_given`: a `\char` in a formula is a math character,
+        // not a glyph of the text font (tex.web:21940).
+        if self.math().is_some() {
+            self.set_math_char(c);
+            return;
+        }
         if !self.mode().is_horizontal() {
             self.new_graf(true);
         }

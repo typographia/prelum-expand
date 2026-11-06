@@ -299,6 +299,17 @@
 \mathcode`\|="026A
 \mathcode`\}="5267
 \mathcode`\^^?="1273 % \smallint
+\mathcode`\'="8000 % ^\prime
+
+% The prime (plain.tex:735): the character's math code asks for its active
+% meaning, and the meaning opens a group that the next `'` or `^` continues
+% and that closes itself at anything else.  The `\egroup` it emits is an
+% ordinary group close, which is why it pairs with the `\bgroup` above it.
+{\catcode`\'=\active \gdef'{^\bgroup\prim@s}}
+\def\prim@s{\prime\futurelet\next\pr@m@s}
+\def\pr@m@s{\ifx'\next\let\nxt\pr@@@s \else\ifx^\next\let\nxt\pr@@@t
+  \else\let\nxt\egroup\fi\fi \nxt}
+\def\pr@@@s#1{\prim@s} \def\pr@@@t#1#2{#2\egroup}
 
 % plain.tex's symbol table (plain.tex:929 and around): every math character
 % plain.tex makes with \mathchardef.  The fonts the families name are the

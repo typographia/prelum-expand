@@ -1402,3 +1402,73 @@ fn rule_success_a_bgroup_is_a_brace_in_a_formula() {
     glyphs(list, &mut found);
     assert_eq!(found.len(), 2, "`a` and `b`: {found:?}");
 }
+
+
+#[test]
+fn rule_success_a_prime_is_a_superscript() {
+    // plain.tex's prime (plain.tex:735) is an active character whose meaning
+    // opens a group with `\bgroup` and closes it with `\egroup`, so its
+    // field is a level like any other.  The test's family 2 is cmr10, whose
+    // character 0x30 is the prime slot.
+    let Some(nodes) = set(r"$f'(x)$") else {
+        return;
+    };
+    let mut found = Vec::new();
+    glyphs(&formula(&nodes).list, &mut found);
+    let chars: Vec<u32> = found.iter().map(|(_, ch)| *ch).collect();
+    assert_eq!(
+        chars,
+        vec![
+            u32::from(b'f'),
+            0x30,
+            u32::from(b'('),
+            u32::from(b'x'),
+            u32::from(b')')
+        ]
+    );
+}
+
+#[test]
+fn rule_success_two_primes_are_two_fields() {
+    let Some(nodes) = set(r"$f''$") else {
+        return;
+    };
+    let mut found = Vec::new();
+    glyphs(&formula(&nodes).list, &mut found);
+    let primes = found.iter().filter(|(_, ch)| *ch == 0x30).count();
+    assert_eq!(primes, 2, "both primes are set: {found:?}");
+}
+
+#[test]
+fn rule_success_ifmmode_holds_in_a_formula() {
+    // The mode tests read the expander's mode, which a math level sets
+    // (tex.web:9885).
+    let Some(it) = run(r"$\ifmmode\message{in}\else\message{out}\fi$") else {
+        return;
+    };
+    assert_eq!(it.transcript(), "in");
+}
+
+
+#[test]
+fn rule_success_everypar_runs_before_the_formula() {
+    // `vmode+math_shift` backs the `$` up before `new_graf` (tex.web:21105),
+    // so `\everypar` runs in the paragraph, not inside the formula.
+    let Some(it) = run_in(
+        r"\everypar{\ifmmode\message{math}\else\message{text}\fi}$x$",
+        "vbox",
+    ) else {
+        return;
+    };
+    assert_eq!(it.transcript(), "text");
+}
+
+#[test]
+fn rule_success_a_display_closes_with_two_dollars() {
+    // The token that closes a display is one `$` already read plus one more,
+    // so `$$x$$` is clean; reading two more would run past the closing pair.
+    let Some(it) = run_in(r"$$x$$", "vbox") else {
+        return;
+    };
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+}

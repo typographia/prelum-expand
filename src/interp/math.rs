@@ -1,17 +1,19 @@
-//! Math mode: the adapter from the interpreter's tokens to `prelum-math`.
+//! Math mode: the `mmode` cases of `main_control`.
 //!
 //! TeX builds an mlist in `scan_math` (tex.web:21884) and turns it into an
 //! hlist in `mlist_to_hlist` (tex.web:14256).  The second half lives in
-//! `prelum-math`; this file is the first half: it reads tokens, makes
-//! `prelum_math::Item`s, and lays the list out when the closing `$` comes.
+//! `prelum-math`; this file is the first half.  A formula is a *level* of the
+//! interpreter's nest (`Mode::Math`, `Level::math`), not a reader of its own:
+//! `$` pushes one (tex.web:21923), a braced subformula pushes another, and the
+//! closing `}` is an ordinary group close whose group code says what to do
+//! with the list (`fin_mlist`, tex.web:22210; `handle_right_brace`,
+//! tex.web:20716).  The design and its evidence are in
+//! `docs/notes/math-architecture.md`.
 //!
 //! The font table and the math parameters come from the eqtb, so a
 //! document's `\textfont3`, `\thickmuskip`, `\scriptspace` and the rest are
-//! what the formula sees.  That is the whole adapter: `prelum-math` itself
-//! never reads a token or an eqtb entry.
-//!
-//! Not modelled yet: `\vcenter` and the environments, whose `\begin` is a
-//! format-level macro expanding to an `\halign`.
+//! what the formula sees.  `prelum-math` itself never reads a token or an
+//! eqtb entry.
 
 use prelum_box::{Glue, GlueSetting, HList, Node, Order, Sign, Target, MAX_DIMEN};
 use prelum_font_tfm::Tfm;
@@ -24,9 +26,9 @@ use prelum_math::{
 use crate::diag::DiagnosticKind;
 use crate::eqtb::{Code, DimenPar, Eqtb, GluePar, IntPar, MathSize, Meaning, Primitive};
 
-use super::{box_glue, infinite_glue, Interpreter, Mode};
+use super::{box_glue, infinite_glue, Group, Interpreter, Mode};
 
-/// A formula being read.
+/// A formula being built: the `cur_list` of a math level.
 pub(super) struct MathState {
     /// `$$` rather than `$`.
     pub(super) display: bool,
@@ -58,6 +60,28 @@ impl MathState {
             delims: (Delimiter::NULL, Delimiter::NULL),
         }
     }
+}
+
+/// Where the list a math group builds goes when its group closes.
+///
+/// This is TeX's group code plus the `saved(0)` pointer the code carries
+/// (`math_group`, tex.web:22331): the field the group was opened to fill.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum MathDest {
+    /// The `$...$` level itself: the list is the formula.
+    Formula,
+    /// The nucleus of the atom at `atom` in the enclosing level.
+    Nucleus { atom: usize },
+    /// The body inside that atom's nucleus: a radical's argument, an
+    /// accent's base, an over- or underline.
+    Body { atom: usize },
+    /// The superscript (`sup`) or subscript of the atom at `atom`.
+    Script { atom: usize, sup: bool },
+    /// A `\left...\right` body.  `\right` reads the closing delimiter and
+    /// finishes the group itself.
+    Left { left: Delimiter },
+    /// Branch `which` of a `\mathchoice`.
+    Choice { which: u8 },
 }
 
 /// The three `\textfont`/`\scriptfont`/`\scriptscriptfont` tables as
@@ -143,17 +167,127 @@ fn finish_math(
     }
 }
 
+/// A field that is one character keeps the character, so that
+/// `make_scripts` can test `is_char_node`.
+fn script_of(list: Vec<Item>) -> Script {
+    if let [Item::Atom(atom)] = list.as_slice() {
+        if atom.sub.is_none() && atom.sup.is_none() {
+            if let Nucleus::Char(ch) = atom.nucleus {
+                return Script::Char(ch);
+            }
+        }
+    }
+    Script::List(list)
+}
+
 impl Interpreter {
+    // ------------------------------------------------------------
+    // The levels
+    // ------------------------------------------------------------
+
+    /// The formula of the innermost level, when that level is a formula.
+    /// A box or an alignment inside one pushes a level of its own, and what
+    /// is under it stays where it is.
+    pub(super) fn math(&self) -> Option<&MathState> {
+        self.levels.last().and_then(|level| level.math.as_ref())
+    }
+
+    /// The same, to append an atom to.
+    fn math_mut(&mut self) -> Option<&mut MathState> {
+        self.levels.last_mut().and_then(|level| level.math.as_mut())
+    }
+
+    /// The items of the innermost formula, for a field to be written into.
+    fn math_items_mut(&mut self) -> Option<&mut Vec<Item>> {
+        self.math_mut().map(|state| &mut state.items)
+    }
+
+    /// `push_math` (tex.web:21923): a formula is a level of the nest, so the
+    /// enclosing one needs no saving.
+    fn push_math_level(&mut self, state: MathState) {
+        self.push_level(Mode::Math, self.ex.lexer().line() as i32);
+        if let Some(level) = self.levels.last_mut() {
+            level.math = Some(state);
+        }
+    }
+
+    /// `pop_nest` for a formula: the mlist the level was building.
+    pub(super) fn pop_math_level(&mut self) -> Option<MathState> {
+        self.pop_level().and_then(|level| level.math)
+    }
+
+    /// `fin_mlist` (tex.web:22210): finish the innermost formula's list,
+    /// fraction bar and all, and pop its level.
+    pub(super) fn finish_math_level(&mut self) -> Vec<Item> {
+        match self.pop_math_level() {
+            Some(state) => finish_math(state.items, state.numerator, state.bar, state.delims),
+            None => Vec::new(),
+        }
+    }
+
+    /// Push a math group whose list goes to `dest` when it closes.  The group
+    /// is both an eqtb group and a level, as in TeX (tex.web:22331).
+    fn open_math_group(&mut self, dest: MathDest) {
+        self.ex.begin_group();
+        self.push_group(Group::Math { dest });
+        self.push_math_level(MathState::new(false));
+    }
+
+    /// Append an atom to the formula the main loop is reading.
+    pub(super) fn math_push(&mut self, item: Item) {
+        if let Some(state) = self.math_mut() {
+            state.items.push(item);
+        }
+    }
+
+    /// Append a noad with the given nucleus and return its index, which is
+    /// what a field pushed for it is addressed by.
+    fn push_placeholder(&mut self, nucleus: Nucleus) -> usize {
+        let Some(state) = self.math_mut() else {
+            return 0;
+        };
+        state.items.push(Item::Atom(Atom::new(Class::Ord, nucleus)));
+        state.items.len() - 1
+    }
+
+    // ------------------------------------------------------------
+    // `$`
+    // ------------------------------------------------------------
+
     /// The `$` that opens or closes a formula.
     pub(super) fn math_shift(&mut self) {
         if self.math().is_some() {
-            self.close_math();
+            // Only the `$` level is closed by `$`.  Inside a subformula TeX
+            // ends the group it is in and reads the `$` again (`off_save`,
+            // tex.web:20960), which turns `$a{$}$` into `$a{}$`.
+            if matches!(
+                self.groups.last(),
+                Some(Group::Math {
+                    dest: MathDest::Formula
+                })
+            ) {
+                self.close_math();
+            } else {
+                self.diag(DiagnosticKind::MissingRightBrace);
+                self.ex.push_back((
+                    Token::Char(b'$', Catcode::MathShift),
+                    SourceSpan::SYNTHETIC,
+                ));
+                self.end_group();
+            }
             return;
         }
         // A `$` in vertical mode starts a paragraph and is read again there
-        // (tex.web:21105): `back_input; new_graf(true)`.
+        // (tex.web:21105): `back_input; new_graf(true)`.  The token has to go
+        // back *before* the paragraph starts, so that `\everypar` runs in
+        // text mode and not inside the formula.
         if !self.mode().is_horizontal() {
+            self.ex.push_back((
+                Token::Char(b'$', Catcode::MathShift),
+                SourceSpan::SYNTHETIC,
+            ));
             self.new_graf(true);
+            return;
         }
         // TeX looks at the token after `$` with `get_token`, so an expanded
         // `$` does not start a display formula.  The second `$` is consumed
@@ -166,7 +300,10 @@ impl Interpreter {
         if display {
             self.start_display();
         }
-        self.push_math_level(MathState::new(display));
+        self.open_math_group(MathDest::Formula);
+        if let Some(state) = self.math_mut() {
+            state.display = display;
+        }
     }
 
     /// `Go into display math mode` (tex.web:21760): the paragraph so far is
@@ -234,72 +371,282 @@ impl Interpreter {
         false
     }
 
-    /// `\bgroup` and `\egroup` are the braces by another name: they are
-    /// control sequences whose meaning is a character token, and the math
-    /// scanner has to see the brace (tex.web:21884 reads `cur_cmd`).
-    fn as_brace(&self, token: Token) -> Token {
-        match &token {
-            Token::Cs(cs) => match self.ex.eqtb().get(*cs) {
-                Meaning::CharToken { ch, cat } => Token::Char(ch, cat),
-                _ => token,
-            },
-            _ => token,
-        }
-    }
+    // ------------------------------------------------------------
+    // One token
+    // ------------------------------------------------------------
 
-    /// One token of a formula.
+    /// One token of a formula, with the level of the nest that is current.
     pub(super) fn math_token(&mut self, token: Token) {
-        let token = self.as_brace(token);
         match &token {
+            // `mmode+left_brace`: a noad is appended and the group scans into
+            // its nucleus (tex.web:21868).
             Token::Char(_, Catcode::BeginGroup) => {
-                let inner = self.read_math_group();
-                self.math_push(Item::Atom(Atom::new(Class::Ord, Nucleus::List(inner))));
+                let atom = self.push_placeholder(Nucleus::Empty);
+                self.open_math_group(MathDest::Nucleus { atom });
             }
-            Token::Char(_, Catcode::Superscript) => self.math_script(true),
-            Token::Char(_, Catcode::Subscript) => self.math_script(false),
-            // A space in a formula is ignored; `\ ` is the way to ask for one.
+            // `handle_right_brace` (tex.web:20716): the innermost group's
+            // code says whether this ends a subformula, a `\left` or the
+            // formula itself.
+            Token::Char(_, Catcode::EndGroup) => self.end_group(),
+            Token::Char(_, Catcode::MathShift) => self.math_shift(),
+            Token::Char(_, Catcode::Superscript) => self.math_scripts(true),
+            Token::Char(_, Catcode::Subscript) => self.math_scripts(false),
+            // A space in a formula is ignored; `\ ` is the way to ask for
+            // one.
             Token::Char(b' ', Catcode::Space) => {}
-            // `\egroup` arrives as a character token through the dispatcher;
-            // the reader that opened the `\bgroup` is the one to stop.
-            Token::Char(_, Catcode::EndGroup) => self.math_closed = true,
-            Token::Char(ch, Catcode::Letter | Catcode::Other) => {
-                let code = self.ex.eqtb().code(Code::Math, *ch);
-                if code >= 0x8000 {
-                    // A math code that large says "use the character's active
-                    // meaning" (tex.web:21910), which is how plain.tex turns
-                    // `'` into a prime.  The token goes back in as an active
-                    // character and the expander takes it from there.
-                    self.ex
-                        .push_back((Token::Char(*ch, Catcode::Active), SourceSpan::SYNTHETIC));
-                    return;
-                }
-                let item = self.math_item(code as u16);
-                self.math_push(item);
-            }
-            Token::Cs(cs) => self.math_control_sequence(*cs),
+            Token::Char(ch, Catcode::Letter | Catcode::Other) => self.set_math_char(*ch),
+            // A tab mark outside one of an alignment's cells is misplaced
+            // (tex.web:21600).
+            Token::Char(_, Catcode::AlignTab) => self.diag(DiagnosticKind::MisplacedAlignmentTab),
             _ => {}
         }
     }
 
-    /// A control sequence: a math primitive first, then a character.
-    fn math_control_sequence(&mut self, cs: Cs) {
-        if self.math_primitive(cs) {
+    /// `set_math_char` (tex.web:21930): a character of the formula, with the
+    /// class, family and glyph its math code names.
+    pub(super) fn set_math_char(&mut self, ch: u8) {
+        let code = self.ex.eqtb().code(Code::Math, ch);
+        if code >= 0x8000 {
+            // A math code that large says "use the character's active
+            // meaning" (tex.web:21910), which is how plain.tex turns `'`
+            // into a prime.  An active character with no meaning — the
+            // space of plain.tex's table — is simply skipped.
+            let cs = self.ex.lexer_mut().interner_mut().intern_active(ch);
+            if !matches!(self.ex.eqtb().get(cs), Meaning::Relax | Meaning::Undefined) {
+                self.ex
+                    .push_back((Token::Char(ch, Catcode::Active), SourceSpan::SYNTHETIC));
+            }
             return;
         }
-        if let Some(item) = self.math_command(cs) {
-            self.math_push(item);
+        let item = self.math_item(code as u16);
+        self.math_push(item);
+    }
+
+    /// `sub_sup` (tex.web:22176): `^` or `_` attaches a field to the atom at
+    /// the tail, or to a dummy atom when the tail cannot take one.
+    fn math_scripts(&mut self, superscript: bool) {
+        let Some(state) = self.math_mut() else {
             return;
+        };
+        let usable = match state.items.last() {
+            Some(Item::Atom(atom)) => {
+                if superscript {
+                    atom.sup.is_none()
+                } else {
+                    atom.sub.is_none()
+                }
+            }
+            _ => false,
+        };
+        if !usable {
+            // `x^1^2` becomes `x^1{}^2` (tex.web:22197).
+            state
+                .items
+                .push(Item::Atom(Atom::new(Class::Ord, Nucleus::Empty)));
         }
-        // A name with no meaning is TeX's "Undefined control sequence".  The
-        // main loop stops the run for one; a name read by the group scanner
-        // cannot stop it, so it is reported and skipped rather than dropped
-        // without a word.  A command with a meaning of its own (a box, an
-        // assignment) is not run here: the group scanner reads the tokens
-        // itself, and running one would take the tokens it wants.
-        if matches!(self.ex.eqtb().get(cs), Meaning::Undefined) {
-            self.diag(DiagnosticKind::UndefinedControlSequence);
+        let atom = state.items.len() - 1;
+        self.scan_math_field(MathDest::Script {
+            atom,
+            sup: superscript,
+        });
+    }
+
+    /// `scan_math` (tex.web:21884): one field — a braced group, one
+    /// character, or one command that is a character.  A braced field pushes
+    /// a level and returns; the rest fill `dest` here.
+    fn scan_math_field(&mut self, dest: MathDest) {
+        loop {
+            let Some(token) = self.ex.next_expanded() else {
+                return;
+            };
+            match token {
+                Token::Char(_, Catcode::BeginGroup) => {
+                    self.open_math_group(dest);
+                    return;
+                }
+                Token::Char(_, Catcode::EndGroup | Catcode::MathShift) => {
+                    // A field with no braces is empty; the token belongs to
+                    // whatever encloses the field.
+                    self.ex.push_back((token, SourceSpan::SYNTHETIC));
+                    return;
+                }
+                Token::Char(b' ', Catcode::Space) => {}
+                Token::Char(ch, Catcode::Letter | Catcode::Other) => {
+                    let code = self.ex.eqtb().code(Code::Math, ch);
+                    if code >= 0x8000 {
+                        let cs = self.ex.lexer_mut().interner_mut().intern_active(ch);
+                        if !matches!(self.ex.eqtb().get(cs), Meaning::Relax | Meaning::Undefined) {
+                            self.ex.push_back((
+                                Token::Char(ch, Catcode::Active),
+                                SourceSpan::SYNTHETIC,
+                            ));
+                        }
+                        continue;
+                    }
+                    let item = self.math_item(code as u16);
+                    self.place_math_item(dest, item);
+                    return;
+                }
+                Token::Cs(cs) => match self.ex.eqtb().get(cs) {
+                    // `\relax` and a brace by another name are read through,
+                    // as TeX's non-blank non-relax scan does (tex.web:21884).
+                    Meaning::Relax => {}
+                    Meaning::CharToken { ch, cat } => {
+                        self.ex.push_back((
+                            Token::Char(ch, cat),
+                            SourceSpan::SYNTHETIC,
+                        ));
+                    }
+                    Meaning::MathChar(code) => {
+                        let item = self.math_item(code);
+                        self.place_math_item(dest, item);
+                        return;
+                    }
+                    Meaning::Char(ch) => {
+                        let code = self.ex.eqtb().code(Code::Math, ch);
+                        let item = self.math_item(code as u16);
+                        self.place_math_item(dest, item);
+                        return;
+                    }
+                    // `\mathchar` in a field sets the field's character
+                    // (`math_char_num` in `scan_math`).
+                    Meaning::Primitive(Primitive::Mathchar) => {
+                        let code = self.ex.scan_int() as u16;
+                        let item = self.math_item(code);
+                        self.place_math_item(dest, item);
+                        return;
+                    }
+                    Meaning::Primitive(Primitive::Delimiter) => {
+                        let code = self.ex.scan_int();
+                        let item = self.math_item((code / 0x10000) as u16);
+                        self.place_math_item(dest, item);
+                        return;
+                    }
+                    Meaning::Undefined => self.diag(DiagnosticKind::UndefinedControlSequence),
+                    _ => return,
+                },
+                _ => {}
+            }
         }
     }
+
+    /// Fill a field from one item, the way `scan_math` sets `math_type`,
+    /// `character` and `fam` on the noad it was given.
+    fn place_math_item(&mut self, dest: MathDest, item: Item) {
+        let (atom, nucleus) = match (&dest, &item) {
+            (MathDest::Nucleus { atom }, Item::Atom(source)) => (*atom, source.nucleus.clone()),
+            _ => {
+                self.place_math_field(dest, vec![item]);
+                return;
+            }
+        };
+        if let Some(Item::Atom(target)) = self.math_items_mut().and_then(|items| items.get_mut(atom))
+        {
+            target.nucleus = nucleus;
+        }
+    }
+
+    /// Fill a field from a finished braced group.
+    pub(super) fn place_math_field(&mut self, dest: MathDest, list: Vec<Item>) {
+        match dest {
+            MathDest::Nucleus { atom } => {
+                // Braces around a single ordinary atom disappear
+                // (tex.web:22331).
+                let nucleus = match list.as_slice() {
+                    [Item::Atom(source)]
+                        if source.class == Class::Ord
+                            && source.sub.is_none()
+                            && source.sup.is_none() =>
+                    {
+                        source.nucleus.clone()
+                    }
+                    _ => Nucleus::List(list),
+                };
+                if let Some(Item::Atom(target)) =
+                    self.math_items_mut().and_then(|items| items.get_mut(atom))
+                {
+                    target.nucleus = nucleus;
+                }
+            }
+            MathDest::Body { atom } => {
+                if let Some(Item::Atom(target)) =
+                    self.math_items_mut().and_then(|items| items.get_mut(atom))
+                {
+                    match &mut target.nucleus {
+                        Nucleus::Over(body) | Nucleus::Under(body) => *body = list,
+                        Nucleus::Radical(radical) => radical.body = list,
+                        Nucleus::Accent { body, .. } => *body = list,
+                        _ => target.nucleus = Nucleus::List(list),
+                    }
+                }
+            }
+            MathDest::Script { atom, sup } => {
+                let script = script_of(list);
+                if let Some(Item::Atom(target)) =
+                    self.math_items_mut().and_then(|items| items.get_mut(atom))
+                {
+                    let slot = if sup {
+                        &mut target.sup
+                    } else {
+                        &mut target.sub
+                    };
+                    if slot.is_none() {
+                        *slot = Some(script);
+                    }
+                }
+            }
+            // `\right` finishes a `\left` group itself; this is the path a
+            // `$` takes when it closes one that never got its `\right`
+            // (TeX's `off_save`), and the pair loses its right delimiter.
+            MathDest::Left { left } => self.math_push(Item::Atom(Atom::new(
+                Class::Inner,
+                Nucleus::LeftRight(Box::new(LeftRight {
+                    left,
+                    right: Delimiter::NULL,
+                    body: list,
+                })),
+            ))),
+            MathDest::Choice { which } => self.place_choice(which, list),
+            MathDest::Formula => {}
+        }
+    }
+
+    /// Close one `\mathchoice` branch: the next branch starts, or the four
+    /// lists become one `\mathchoice` atom (tex.web:22160).
+    fn place_choice(&mut self, which: u8, list: Vec<Item>) {
+        let next = match self.groups.last_mut() {
+            Some(Group::MathChoice { which: current, choices }) => {
+                choices[usize::from(which)] = list;
+                *current = which + 1;
+                Some(which + 1)
+            }
+            _ => None,
+        };
+        match next {
+            Some(n) if n < 4 => {
+                if self.scan_left_brace() {
+                    self.open_math_group(MathDest::Choice { which: n });
+                }
+            }
+            _ => {
+                let choices = match self.pop_group() {
+                    Some(Group::MathChoice { choices, .. }) => choices,
+                    _ => std::array::from_fn(|_| Vec::new()),
+                };
+                let [display, text, script, script_script] = choices;
+                self.math_push(Item::Choice {
+                    display,
+                    text,
+                    script,
+                    script_script,
+                });
+            }
+        }
+    }
+
+    // ------------------------------------------------------------
+    // Primitives
+    // ------------------------------------------------------------
 
     /// The primitives that append to an mlist rather than to a list of
     /// nodes: `\hskip`, the four horizontal shorthands, `\kern` and
@@ -340,11 +687,10 @@ impl Interpreter {
         }
     }
 
-    /// A math primitive: one of the four style commands, or a fraction bar.
+    /// A math primitive: the style commands, the bars, the delimiters, the
+    /// commands that take a field and the ones that start a group.
     ///
-    /// Returns true when the command was handled here.  A bar takes the list
-    /// so far as the numerator; the atoms that follow are the denominator
-    /// and `finish_math` joins them when the list closes.
+    /// Returns true when the command was handled here.
     pub(super) fn math_primitive(&mut self, cs: Cs) -> bool {
         match self.ex.eqtb().get(cs) {
             Meaning::Primitive(Primitive::DisplayStyle) => {
@@ -421,7 +767,36 @@ impl Interpreter {
                 true
             }
             Meaning::Primitive(Primitive::Left) => {
-                self.math_left();
+                let left = self.scan_math_delimiter();
+                self.open_math_group(MathDest::Left { left });
+                true
+            }
+            // `\right` scans its delimiter and finishes the `\left` group
+            // (tex.web:22395).
+            Meaning::Primitive(Primitive::Right) => {
+                let left = match self.groups.last() {
+                    Some(Group::Math {
+                        dest: MathDest::Left { left },
+                    }) => Some(*left),
+                    _ => None,
+                };
+                match left {
+                    Some(left) => {
+                        let right = self.scan_math_delimiter();
+                        self.pop_group();
+                        self.close_group();
+                        let body = self.finish_math_level();
+                        self.math_push(Item::Atom(Atom::new(
+                            Class::Inner,
+                            Nucleus::LeftRight(Box::new(LeftRight { left, right, body })),
+                        )));
+                    }
+                    // `\right` with no `\left` in sight: TeX ignores the
+                    // delimiter (tex.web:22388).
+                    None => {
+                        let _ = self.scan_math_delimiter();
+                    }
+                }
                 true
             }
             Meaning::Primitive(Primitive::Limits) => {
@@ -487,39 +862,33 @@ impl Interpreter {
             Meaning::Primitive(Primitive::Mathaccent) => {
                 let code = self.ex.scan_int() as u16;
                 let accent = MathChar::new(((code >> 8) & 0x0F) as u8, u32::from(code & 0xFF));
-                let body = self.read_math_nucleus();
-                self.math_push(Item::Atom(Atom::new(
-                    Class::Ord,
-                    Nucleus::Accent { accent, body },
-                )));
+                let atom = self.push_placeholder(Nucleus::Accent {
+                    accent,
+                    body: Vec::new(),
+                });
+                self.scan_math_field(MathDest::Body { atom });
                 true
             }
             Meaning::Primitive(Primitive::Mathchoice) => {
-                let display = self.read_math_braced();
-                let text = self.read_math_braced();
-                let script = self.read_math_braced();
-                let script_script = self.read_math_braced();
-                self.math_push(Item::Choice {
-                    display,
-                    text,
-                    script,
-                    script_script,
+                // Each branch is one braced field; the brace is the branch
+                // group's own, so it is scanned here (tex.web:22160).
+                self.push_group(Group::MathChoice {
+                    which: 0,
+                    choices: std::array::from_fn(|_| Vec::new()),
                 });
+                if self.scan_left_brace() {
+                    self.open_math_group(MathDest::Choice { which: 0 });
+                }
                 true
             }
             Meaning::Primitive(Primitive::Radical) => {
                 // The 27-bit delimiter names the sign; `prelum-math` uses the
                 // square root's, which is what `\sqrt` expands to.
                 let _ = self.ex.scan_int();
-                let body = self.read_math_nucleus();
-                self.math_push(Item::Atom(Atom::new(
-                    Class::Ord,
-                    Nucleus::Radical(Radical::new(body)),
-                )));
+                let atom = self.push_placeholder(Nucleus::Radical(Radical::new(Vec::new())));
+                self.scan_math_field(MathDest::Body { atom });
                 true
             }
-            // A `\right` is consumed by the `\left` that opened the list.
-            Meaning::Primitive(Primitive::Right) => true,
             // `\delimiter` is only read by `\left`, `\right` and `\radical`.
             Meaning::Primitive(Primitive::Delimiter) => {
                 let _ = self.ex.scan_int();
@@ -571,106 +940,26 @@ impl Interpreter {
     /// `\mathord` and its seven relatives (tex.web:21968): one field becomes
     /// the nucleus of an atom of the class the command names.
     fn math_comp(&mut self, class: Class) {
-        let items = self.read_math_nucleus();
-        // A single character goes into the nucleus as it stands, so the box
-        // model sees the same atom `a` would have made.
-        let nucleus = match items.as_slice() {
-            [Item::Atom(atom)] if matches!(atom.nucleus, Nucleus::Char(_)) => atom.nucleus.clone(),
-            _ => Nucleus::List(items),
+        let Some(state) = self.math_mut() else {
+            return;
         };
-        self.math_push(Item::Atom(Atom::new(class, nucleus)));
+        state
+            .items
+            .push(Item::Atom(Atom::new(class, Nucleus::Empty)));
+        let atom = state.items.len() - 1;
+        self.scan_math_field(MathDest::Nucleus { atom });
     }
 
     /// `\overline` and `\underline` (tex.web:21968): one field, with a rule
     /// above or below it.
     fn math_rule(&mut self, over: bool) {
-        let body = self.read_math_nucleus();
         let nucleus = if over {
-            Nucleus::Over(body)
+            Nucleus::Over(Vec::new())
         } else {
-            Nucleus::Under(body)
+            Nucleus::Under(Vec::new())
         };
-        self.math_push(Item::Atom(Atom::new(Class::Ord, nucleus)));
-    }
-
-    /// The nucleus of `\radical`: a braced group, one character, or one
-    /// command that is a character.
-    fn read_math_nucleus(&mut self) -> Vec<Item> {
-        loop {
-            let Some(token) = self.ex.next_expanded() else {
-                return Vec::new();
-            };
-            let token = self.as_brace(token);
-            match token {
-                Token::Char(_, Catcode::BeginGroup) => return self.read_math_group(),
-                Token::Char(_, Catcode::EndGroup) | Token::Char(_, Catcode::MathShift) => {
-                    self.ex.push_back((token, SourceSpan::SYNTHETIC));
-                    return Vec::new();
-                }
-                Token::Char(ch, Catcode::Letter | Catcode::Other) => {
-                    let code = self.ex.eqtb().code(Code::Math, ch) as u16;
-                    return vec![self.math_item(code)];
-                }
-                Token::Cs(cs) => {
-                    if self.math_primitive(cs) {
-                        continue;
-                    }
-                    if let Some(item) = self.math_command(cs) {
-                        return vec![item];
-                    }
-                    return Vec::new();
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// `\left`: read a delimiter, the body up to `\right`, and that
-    /// delimiter, then make one inner atom of the pair (tex.web:22369).
-    fn math_left(&mut self) {
-        let left = self.scan_math_delimiter();
-        self.push_math_level(MathState::new(false));
-        while let Some(token) = self.ex.next_expanded() {
-            let token = self.as_brace(token);
-            if self.align_intercept(&token) {
-                continue;
-            }
-            if let Token::Cs(cs) = token {
-                if matches!(self.ex.eqtb().get(cs), Meaning::Primitive(Primitive::Right)) {
-                    break;
-                }
-                // A box inside the pair is read by the interpreter's own
-                // loop: it takes the math list off `self.math` while its body
-                // is read, so this scanner must not read those tokens.
-                if self.opens_a_box(cs) {
-                    let depth = self.levels.len();
-                    if self.execute(cs) {
-                        self.run_until_level(depth);
-                    }
-                    continue;
-                }
-                self.math_control_sequence(cs);
-            } else {
-                self.math_token(token);
-            }
-        }
-        let state = self.pop_math_level().expect("a state was set");
-        let right = self.scan_math_delimiter();
-        let body = finish_math(state.items, state.numerator, state.bar, state.delims);
-        self.math_push(Item::Atom(Atom::new(
-            Class::Inner,
-            Nucleus::LeftRight(Box::new(LeftRight { left, right, body })),
-        )));
-    }
-
-    /// Whether a control sequence opens a box group of its own.
-    fn opens_a_box(&self, cs: Cs) -> bool {
-        matches!(
-            self.ex.eqtb().get(cs),
-            Meaning::Primitive(
-                Primitive::Hbox | Primitive::Vbox | Primitive::Vtop | Primitive::Vcenter
-            )
-        )
+        let atom = self.push_placeholder(nucleus);
+        self.scan_math_field(MathDest::Body { atom });
     }
 
     /// `scan_delimiter` (tex.web:22040): a character with a `\delcode`, or
@@ -753,183 +1042,41 @@ impl Interpreter {
         ))
     }
 
-    pub(super) fn math_push(&mut self, item: Item) {
-        if let Some(state) = self.math_mut() {
-            state.items.push(item);
-        }
-    }
+    // ------------------------------------------------------------
+    // Finishing
+    // ------------------------------------------------------------
 
-    /// `^` or `_`: read one field and attach it to the atom at the tail.
-    fn math_script(&mut self, superscript: bool) {
-        let field = self.read_math_field();
-        let Some(state) = self.math_mut() else {
-            return;
-        };
-        if !matches!(state.items.last(), Some(Item::Atom(_))) {
-            state
-                .items
-                .push(Item::Atom(Atom::new(Class::Ord, Nucleus::Empty)));
-        }
-        if let Some(Item::Atom(atom)) = state.items.last_mut() {
-            let slot = if superscript {
-                &mut atom.sup
-            } else {
-                &mut atom.sub
-            };
-            if slot.is_none() {
-                *slot = Some(field);
-            }
-        }
-    }
-
-    /// One script field: a braced group, a character, or a command that is
-    /// a character (`scan_math`, tex.web:21884).
-    fn read_math_field(&mut self) -> Script {
-        loop {
-            let Some(token) = self.ex.next_expanded() else {
-                return Script::List(Vec::new());
-            };
-            let token = self.as_brace(token);
-            match token {
-                Token::Char(_, Catcode::BeginGroup) => {
-                    let items = self.read_math_group();
-                    if let [Item::Atom(atom)] = items.as_slice() {
-                        if atom.sub.is_none() && atom.sup.is_none() {
-                            if let Nucleus::Char(ch) = atom.nucleus {
-                                return Script::Char(ch);
-                            }
-                        }
-                    }
-                    return Script::List(items);
-                }
-                Token::Char(_, Catcode::EndGroup) | Token::Char(_, Catcode::MathShift) => {
-                    self.ex.push_back((token, SourceSpan::SYNTHETIC));
-                    return Script::List(Vec::new());
-                }
-                Token::Char(ch, Catcode::Letter | Catcode::Other) => {
-                    let code = self.ex.eqtb().code(Code::Math, ch) as u16;
-                    let item = self.math_item(code);
-                    return Self::as_char(item);
-                }
-                Token::Cs(cs) => {
-                    if self.math_primitive(cs) {
-                        // A style command or a bar in a one-token field; the
-                        // bar has no list to take, so it does nothing.
-                        continue;
-                    }
-                    if let Some(item) = self.math_command(cs) {
-                        return Self::as_char(item);
-                    }
-                    return Script::List(Vec::new());
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// A field that is one character keeps the character, so that
-    /// `make_scripts` can test `is_char_node`.
-    fn as_char(item: Item) -> Script {
-        if let Item::Atom(atom) = &item {
-            if atom.sub.is_none() && atom.sup.is_none() {
-                if let Nucleus::Char(ch) = atom.nucleus {
-                    return Script::Char(ch);
-                }
-            }
-        }
-        Script::List(vec![item])
-    }
-
-    /// One braced field of `\mathchoice`: the `{` is consumed here, then
-    /// the list runs to its `}`.
-    fn read_math_braced(&mut self) -> Vec<Item> {
-        let Some(token) = self.ex.next_expanded() else {
-            return Vec::new();
-        };
-        if !matches!(token, Token::Char(_, Catcode::BeginGroup)) {
-            self.ex.push_back((token, SourceSpan::SYNTHETIC));
-            return Vec::new();
-        }
-        self.read_math_group()
-    }
-
-    /// The items up to the `}` that closes the group just read.
-    fn read_math_group(&mut self) -> Vec<Item> {
-        self.push_math_level(MathState::new(false));
-        while let Some(token) = self.ex.next_expanded() {
-            let token = self.as_brace(token);
-            // A cell's template ends with a marker only the alignment knows,
-            // and `&`/`\cr` belong to the alignment too.
-            if self.align_intercept(&token) {
-                continue;
-            }
-            match &token {
-                Token::Char(_, Catcode::EndGroup) => break,
-                Token::Cs(cs) if self.opens_a_box(*cs) => {
-                    // A box is read by the interpreter's own loop: it takes
-                    // the math list while its body is read, so this scanner
-                    // must not read those tokens.
-                    let cs = *cs;
-                    let depth = self.levels.len();
-                    if self.execute(cs) {
-                        self.run_until_level(depth);
-                    }
-                }
-                _ => self.math_token(token),
-            }
-            if self.math_closed {
-                self.math_closed = false;
-                break;
-            }
-        }
-        let state = self.pop_math_level().expect("a state was set");
-        finish_math(state.items, state.numerator, state.bar, state.delims)
-    }
-
-    /// The formula of the innermost level, when that level is a formula.
-    /// A box or an alignment inside one pushes a level of its own, and what
-    /// is under it stays where it is.
-    pub(super) fn math(&self) -> Option<&MathState> {
-        self.levels.last().and_then(|level| level.math.as_ref())
-    }
-
-    /// The same, to append an atom to.
-    fn math_mut(&mut self) -> Option<&mut MathState> {
-        self.levels.last_mut().and_then(|level| level.math.as_mut())
-    }
-
-    /// `push_math` (tex.web:21923): a subformula is a level of the nest, so
-    /// the enclosing formula needs no saving.
-    fn push_math_level(&mut self, state: MathState) {
-        self.push_level(Mode::Math, self.ex.lexer().line() as i32);
-        if let Some(level) = self.levels.last_mut() {
-            level.math = Some(state);
-        }
-    }
-
-    /// `pop_nest` for a formula: the mlist the level was building.
-    pub(super) fn pop_math_level(&mut self) -> Option<MathState> {
-        let level = self.pop_level();
-        level.and_then(|level| level.math)
-    }
-
-    /// The `$$` that closes a display (tex.web:22473): the second `$` is
-    /// required, and a token that is not one goes back into the input.
+    /// `Check that another $ follows` (tex.web:22477): the display's
+    /// closing `$` was already read as the token that called this, so one
+    /// more is the pair; anything else is TeX's "Display math should end
+    /// with $$", and it goes back into the input.
     pub(super) fn close_display_shift(&mut self) {
+        let _ = self.expect_math_shift();
+    }
+
+    /// The two `$` that end a display alignment (tex.web:22622): there the
+    /// alignment's closing brace was the last token read, so both are still
+    /// in the input.
+    pub(super) fn close_display_pair(&mut self) {
+        if self.expect_math_shift() {
+            let _ = self.expect_math_shift();
+        }
+    }
+
+    /// Read one `$` and say whether it was there.  A token that is not one
+    /// goes back into the input.
+    fn expect_math_shift(&mut self) -> bool {
         match self.ex.next_token() {
-            Some(Token::Char(_, Catcode::MathShift)) => match self.ex.next_token() {
-                Some(Token::Char(_, Catcode::MathShift)) => {}
-                Some(token) => {
-                    self.ex.push_back((token, SourceSpan::SYNTHETIC));
-                    self.diag(DiagnosticKind::DisplayMathNotClosed);
-                }
-                None => self.diag(DiagnosticKind::DisplayMathNotClosed),
-            },
+            Some(Token::Char(_, Catcode::MathShift)) => true,
             Some(token) => {
                 self.ex.push_back((token, SourceSpan::SYNTHETIC));
                 self.diag(DiagnosticKind::DisplayMathNotClosed);
+                false
             }
-            None => self.diag(DiagnosticKind::DisplayMathNotClosed),
+            None => {
+                self.diag(DiagnosticKind::DisplayMathNotClosed);
+                false
+            }
         }
     }
 
@@ -979,6 +1126,9 @@ impl Interpreter {
             if surround != 0 {
                 self.push_node(Node::glue(Glue::new(surround, 0, 0).named(b"mathsurround")));
             }
+            // The formula's group is unsaved after the box is made, so that
+            // `\mathsurround` inside it counts (tex.web:22470).
+            self.end_formula_group();
             return;
         }
         let number = number.map(|(left, items)| {
@@ -990,13 +1140,24 @@ impl Interpreter {
         self.finish_display(boxed, number);
     }
 
+    /// Pop the `$` group and restore its eqtb entries.  `resume_after_display`
+    /// does this for a display (tex.web:22528); an inline formula does it
+    /// once the box is in place.
+    fn end_formula_group(&mut self) {
+        if matches!(
+            self.groups.last(),
+            Some(Group::Math {
+                dest: MathDest::Formula
+            })
+        ) {
+            self.pop_group();
+            self.close_group();
+        }
+    }
+
     /// `Finish displayed math` (tex.web:22504): the formula is set on a line
     /// of its own, between the display skips and the pre/post penalties, with
     /// the equation number beside it or on a line of its own.
-    ///
-    /// The short skips are not chosen: that needs `\predisplaysize`, which
-    /// this interpreter sets to "no line above" instead of measuring the line
-    /// the display interrupted.
     fn finish_display(&mut self, body: HList, number: Option<(bool, HList)>) {
         let width = self.ex.eqtb().dimen_par(DimenPar::DisplayWidth);
         let indent = self.ex.eqtb().dimen_par(DimenPar::DisplayIndent);
@@ -1110,10 +1271,11 @@ impl Interpreter {
         self.push_node(Node::glue(glue));
     }
 
-    /// `resume_after_display` (tex.web:22527): text after a display starts a
-    /// new paragraph with no indent and no `\everypar`, one optional space
-    /// after the `$$` ignored.
+    /// `resume_after_display` (tex.web:22527): the `$` group is unsaved,
+    /// then text after a display starts a new paragraph with no indent and
+    /// no `\everypar`, one optional space after the `$$` ignored.
     pub(super) fn resume_after_display(&mut self) {
+        self.end_formula_group();
         self.push_level(Mode::Horizontal, self.ex.lexer().line() as i32);
         let token = self.ex.next_token();
         match token {

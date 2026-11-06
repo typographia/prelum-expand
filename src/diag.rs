@@ -26,6 +26,9 @@ pub enum DiagnosticKind {
     NotACommand,
     /// A closing brace with nothing to close.
     ExtraBrace,
+    /// A `$` inside a subformula: TeX inserts the `}` the formula was
+    /// missing (`off_save`, tex.web:20960).
+    MissingRightBrace,
     /// "Extra \endcsname" (tex.web:7873): `\endcsname` outside a name.
     ExtraEndcsname,
     /// The delimiter of a delimited parameter did not appear.
@@ -226,6 +229,7 @@ impl std::fmt::Display for DiagnosticKind {
             Self::MissingEndCsname => write!(f, "Missing \\endcsname inserted"),
             Self::NotACommand => write!(f, "Missing control sequence inserted"),
             Self::ExtraBrace => write!(f, "Extra }}"),
+            Self::MissingRightBrace => write!(f, "Missing }} inserted"),
             Self::ExtraEndcsname => write!(f, "Extra \\endcsname"),
             Self::DelimiterNotFound => write!(f, "Use of a macro did not match its definition"),
             Self::MissingToken => write!(f, "Missing token inserted"),
