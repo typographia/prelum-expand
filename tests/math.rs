@@ -1080,3 +1080,63 @@ fn rule_success_an_eqalign_is_a_vcenter_of_its_rows() {
         );
     }
 }
+
+#[test]
+fn rule_success_a_new_skip_is_a_fresh_register() {
+    // plain.tex's allocator (plain.tex:237): `\newskip` hands out the next
+    // skip register, and `\allocationnumber` holds its number.
+    let Some(it) = run(
+        r"\newskip\afirst \newskip\asecond \afirst=3pt plus1pt \asecond=2pt \message{\the\afirst|\the\asecond}",
+    ) else {
+        return;
+    };
+    assert_eq!(it.transcript(), "3.0pt plus 1.0pt|2.0pt");
+}
+
+#[test]
+fn a_new_count_and_a_new_dimen_are_allocated_too() {
+    let Some(it) = run(
+        r"\newcount\acount \acount=5 \newdimen\adimen \adimen=2pt \message{\the\acount|\the\adimen}",
+    ) else {
+        return;
+    };
+    assert_eq!(it.transcript(), "5|2.0pt");
+}
+
+#[test]
+fn rule_success_a_displaylines_is_a_display_alignment() {
+    // plain.tex's `\displaylines` (plain.tex:1126): each row is an `\hbox to
+    // \displaywidth`, and the alignment is the display itself.
+    let Some(nodes) = vbox(r"$$\displaylines{a\cr b\cr}$$") else {
+        return;
+    };
+    let [_, Node::Penalty(pre), Node::Glue(_), Node::VList(align), Node::Penalty(_), Node::Glue(_)] =
+        nodes.as_slice()
+    else {
+        panic!("a display around the alignment: {nodes:?}");
+    };
+    assert_eq!(*pre, 10_000);
+    let mut found = Vec::new();
+    glyphs(&align.list, &mut found);
+    for letter in *b"ab" {
+        assert!(found.iter().any(|(_, ch)| *ch == u32::from(letter)));
+    }
+}
+
+#[test]
+fn rule_success_an_eqalignno_numbers_each_row() {
+    // `\eqalignno` (plain.tex:1129): two columns of formula and a third of
+    // equation numbers, with `\tabskip\centering` between them.
+    let Some(nodes) = vbox(r"$$\eqalignno{a&=b&(1)\cr}$$") else {
+        return;
+    };
+    let [_, _, _, Node::VList(align), _, _] = nodes.as_slice() else {
+        panic!("a display around the alignment: {nodes:?}");
+    };
+    let mut found = Vec::new();
+    glyphs(&align.list, &mut found);
+    let codes: Vec<u32> = found.iter().map(|(_, ch)| *ch).collect();
+    for letter in *b"ab=1" {
+        assert!(codes.contains(&u32::from(letter)), "{letter}: {codes:?}");
+    }
+}

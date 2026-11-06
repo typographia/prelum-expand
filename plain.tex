@@ -7,42 +7,99 @@
 % `Interpreter::plain` runs this file so that a caller with no format still
 % has them.
 %
-% The parentheses in the comments are TeX's, and `%` is a comment here too,
-% so nothing in this file is read as text.
-%
-% \normalbaselines is left out: it resets glue parameters the engine never
-% changes.
+% `%` is a comment here, as it is in a document, so the prose costs nothing.
 
-% plain.tex makes `@` a letter for its own names (`\m@th`) and leaves it
-% one, so the definitions below can be copied as they stand.
+% plain.tex makes `@` a letter for its own names (`\m@th`, `\alloc@`) and
+% leaves it one.
 \catcode`\@=11
-% plain's `\m@th` is `\mathsurround\z@`; this engine allocates no registers
-% of its own at startup, so the zero is written out.
-\def\m@th{\mathsurround0pt}
+
+% The register allocator (plain.tex:147): counters 10 to 22 are the allocation
+% counters, so a document's own `\count0` still starts at zero, and new
+% registers are allocated from 10 upwards.  plain's `\wlog` writes to the log
+% file; this engine has no log stream, so the line is dropped.
+\count10=22 \count11=9 \count12=9 \count14=9 \count20=255
+\countdef\insc@unt=20 \countdef\allocationnumber=21 \countdef\m@ne=22 \m@ne=-1
+\chardef\@ne=1
+\def\wlog#1{}
+\def\ch@ck#1#2#3{\ifnum\count1#1<#2 \else\errmessage{No room for a new #3}\fi}
+\def\alloc@#1#2#3#4#5{\global\advance\count1#1by\@ne
+  \ch@ck#1#4#2%
+  \allocationnumber=\count1#1%
+  \global#3#5=\allocationnumber}
+\def\newcount{\alloc@0\count\countdef\insc@unt}
+\def\newdimen{\alloc@1\dimen\dimendef\insc@unt}
+\def\newskip{\alloc@2\skip\skipdef\insc@unt}
+\def\newbox{\alloc@4\box\chardef\insc@unt}
+
+% The registers plain.tex allocates first, so the numbers a macro sees are
+% the ones a plain document has.
+\newskip\z@skip \z@skip=0pt plus0pt minus0pt
+\newskip\centering \centering=0pt plus 1000pt minus 1000pt
+\newdimen\p@ \p@=1pt
+\newdimen\z@ \z@=0pt
+\newdimen\jot \jot=3pt
+\newbox\voidb@x
+\newcount\interdisplaylinepenalty \interdisplaylinepenalty=100
+\newdimen\normallineskip \normallineskip=1pt
+\newdimen\normallineskiplimit \normallineskiplimit=1pt
+
+% The scratch registers plain names by number rather than allocating.
+\countdef\count@=255
+\dimendef\dimen@=0
+\skipdef\skip@=0
+
+\def\m@th{\mathsurround\z@}
 
 \def\null{\hbox{}}
 \def\,{\mskip\thinmuskip}
 \def\quad{\hskip1em\relax}
-\def\leavevmode{\ifvmode\noindent\fi}
+\def\leavevmode{\unhbox\voidb@x}
 \def\mbox{\leavevmode\hbox}
 \def\mathstrut{\vcenter{\hbox to0pt{(\hss}}}
 \def\strut{\vrule height8.5pt depth3.5pt width0pt\relax}
-% plain's \ialign is \everycr{}\tabskip\z@skip\halign; \z@skip is a
-% register plain allocates, so the zero is written out.
-\def\ialign{\everycr{}\tabskip0pt \halign}
-% plain's `\openup\jot` is three points of extra baseline distance; `\jot`
-% is a register plain allocates, so the three points are written out.
-\def\eqalign#1{\null\,\vcenter{\advance\baselineskip3pt \m@th
-  \ialign{\strut\hfil$\displaystyle{##}$&$\displaystyle{{}##}$\hfil
-    \crcr#1\crcr}}\,}
+\def\ialign{\everycr{}\tabskip\z@skip\halign}
+\def\openup{\afterassignment\@penup\dimen@=}
+\def\@penup{\advance\lineskip\dimen@
+  \advance\baselineskip\dimen@
+  \advance\lineskiplimit\dimen@}
 \def\cases#1{\left\{\,\vcenter{\m@th
-  \halign{$##\hfil$&\quad##\hfil\crcr#1\crcr}}\right.}
+    \ialign{$##\hfil$&\quad##\hfil\crcr#1\crcr}}\right.}
 \def\matrix#1{\null\,\vcenter{\m@th
-  \halign{\hfil$##$\hfil&&\quad\hfil$##$\hfil\crcr
-    \mathstrut\crcr\noalign{\kern-\baselineskip}
-    #1\crcr\mathstrut\crcr\noalign{\kern-\baselineskip}}}\,}
+    \ialign{\hfil$##$\hfil&&\quad\hfil$##$\hfil\crcr
+      \mathstrut\crcr\noalign{\kern-\baselineskip}
+      #1\crcr\mathstrut\crcr\noalign{\kern-\baselineskip}}}\,}
 \def\pmatrix#1{\left(\matrix{#1}\right)}
 \def\bmatrix#1{\left[\matrix{#1}\right]}
 \def\Bmatrix#1{\left\{\matrix{#1}\right\}}
 \def\vmatrix#1{\left|\matrix{#1}\right|}
 \def\Vmatrix#1{\left\|\matrix{#1}\right\|}
+\def\eqalign#1{\null\,\vcenter{\openup\jot\m@th
+  \ialign{\strut\hfil$\displaystyle{##}$&$\displaystyle{{}##}$\hfil
+      \crcr#1\crcr}}\,}
+% The display macros (plain.tex:1121): \displ@y spaces the lines of a
+% display alignment, and the three that use it put the equation number in
+% the third column.  \newif is plain's, written out for the one switch.
+\def\dt@ptrue{\global\let\ifdt@p\iftrue}
+\def\dt@pfalse{\let\ifdt@p\iffalse}
+\let\ifdt@p\iffalse
+\def\displ@y{\global\dt@ptrue\openup\jot\m@th
+  \everycr{\noalign{\ifdt@p \global\dt@pfalse
+      \ifdim\prevdepth>-1000\p@ \vskip-\lineskiplimit
+        \vskip\normallineskiplimit \fi
+      \else \penalty\interdisplaylinepenalty \fi}}}
+\def\@lign{\tabskip\z@skip\everycr{}}
+\def\llap#1{\hbox to0pt{\hss#1}}
+\def\rlap#1{\hbox to0pt{#1\hss}}
+\def\displaylines#1{\displ@y \tabskip\z@skip
+  \halign{\hbox to\displaywidth{$\@lign\hfil\displaystyle##\hfil$}\crcr
+    #1\crcr}}
+\def\eqalignno#1{\displ@y \tabskip\centering
+  \halign to\displaywidth{\hfil$\@lign\displaystyle{##}$\tabskip\z@skip
+    &$\@lign\displaystyle{{}##}$\hfil\tabskip\centering
+    &\llap{$\@lign##$}\tabskip\z@skip\crcr
+    #1\crcr}}
+\def\leqalignno#1{\displ@y \tabskip\centering
+  \halign to\displaywidth{\hfil$\@lign\displaystyle{##}$\tabskip\z@skip
+    &$\@lign\displaystyle{{}##}$\hfil\tabskip\centering
+    &\kern-\displaywidth\rlap{$\@lign##$}\tabskip\displaywidth\crcr
+    #1\crcr}}
