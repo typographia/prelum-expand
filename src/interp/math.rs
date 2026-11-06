@@ -10,8 +10,8 @@
 //! what the formula sees.  That is the whole adapter: `prelum-math` itself
 //! never reads a token or an eqtb entry.
 //!
-//! Not modelled yet: the environments, whose `\begin` is a format-level
-//! macro expanding to an `\halign`.
+//! Not modelled yet: `\vcenter` and the environments, whose `\begin` is a
+//! format-level macro expanding to an `\halign`.
 
 use prelum_box::{Glue, GlueSetting, HList, Node, Order, Sign, Target, MAX_DIMEN};
 use prelum_font_tfm::Tfm;

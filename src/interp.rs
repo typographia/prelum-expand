@@ -32,6 +32,7 @@ use prelum_box::{
 };
 use prelum_hyphen::{Hyphenation, MAX_PATTERN};
 use prelum_input::{BytesSource, Catcode, CatcodeTable, Cs, Source, SourceSpan, Spanned, Token};
+use prelum_math::{Atom, Class, Item, Nucleus};
 
 mod align;
 mod lig;
@@ -373,8 +374,13 @@ struct Level {
 enum Group {
     /// A `{` in the input, or `\begingroup`.
     Plain,
-    /// The body of a box command.
-    Box { target: BoxTarget, kind: BoxKind },
+    /// The body of a box command.  `math` holds the formula the box was
+    /// opened in, which is read again when the box closes (tex.web:21883).
+    Box {
+        target: BoxTarget,
+        kind: BoxKind,
+        math: Option<math::MathState>,
+    },
     /// The material `\noalign` contributes between two rows (tex.web:15514).
     AlignNoAlign,
     /// One of the three lists of a `\discretionary` (disc_group,
@@ -1335,6 +1341,11 @@ impl Interpreter {
             Primitive::Hbox => {
                 self.make_box(BoxKind::Hbox, BoxTarget::append());
             }
+            // plain.tex defines `\mbox` as `\leavevmode\hbox`; with no
+            // format's macros loaded, the engine provides it directly.
+            Primitive::Mbox => {
+                self.make_box(BoxKind::Hbox, BoxTarget::append());
+            }
             Primitive::Vbox => {
                 self.make_box(BoxKind::Vbox, BoxTarget::append());
             }
@@ -1617,7 +1628,11 @@ impl Interpreter {
                 self.close_group();
                 self.finish_noalign(level.list);
             }
-            Some(Group::Box { mut target, kind }) => {
+            Some(Group::Box {
+                mut target,
+                kind,
+                math,
+            }) => {
                 // A paragraph still open when the brace arrives ends here
                 // (tex.web:21157).
                 self.end_graf();
@@ -1677,7 +1692,20 @@ impl Interpreter {
                         v.dims.height = h;
                     }
                 }
-                self.box_end(target, node);
+                match math {
+                    // A box set inside a formula is one ordinary atom of the
+                    // mlist (`scan_math`'s `hbox` case, tex.web:21883), and
+                    // the formula is read again once the box is closed.
+                    Some(state) => {
+                        self.math = Some(state);
+                        if matches!(target, BoxTarget::Append { .. }) {
+                            self.math_push(Item::Atom(Atom::new(Class::Ord, Nucleus::Node(node))));
+                        } else {
+                            self.box_end(target, node);
+                        }
+                    }
+                    None => self.box_end(target, node),
+                }
                 for node in hoisted {
                     self.push_node(node);
                 }
@@ -2093,9 +2121,13 @@ impl Interpreter {
         };
         self.push_level(mode, self.ex.lexer().line() as i32);
         self.ex.begin_group();
+        // A box set inside a formula holds text, not math, so the formula is
+        // set aside until the box closes (tex.web:21883).
+        let math = self.math.take();
         self.push_group(Group::Box {
             target: target.with_spec(spec),
             kind,
+            math,
         });
     }
 
@@ -2503,6 +2535,7 @@ impl Interpreter {
                 spec: Target::Natural,
             },
             kind: BoxKind::Vbox,
+            math: None,
         });
     }
 
@@ -4184,6 +4217,7 @@ impl Interpreter {
                 float_cost: self.ex.eqtb().int_par(IntPar::FloatingPenalty),
             },
             kind: BoxKind::Vbox,
+            math: None,
         });
     }
 

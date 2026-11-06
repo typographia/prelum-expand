@@ -824,3 +824,34 @@ fn rule_failure_a_display_takes_its_line_from_the_shape_1() {
     let half = (100 * 65_536 - display.dims.width + 1) / 2;
     assert_eq!(display.shift, half);
 }
+
+#[test]
+fn rule_success_a_box_in_a_formula_is_one_atom() {
+    // `\hbox` sets its contents as text, so the space inside survives, and
+    // the finished box is one ordinary atom of the formula (tex.web:21883).
+    let Some(nodes) = set(r"$a\hbox{b c}d$") else {
+        return;
+    };
+    let list = &formula(&nodes).list;
+    assert_eq!(list.len(), 3, "a, the box, d: {list:?}");
+    let Node::HList(boxed) = &list[1] else {
+        panic!("the box is in the middle: {list:?}");
+    };
+    assert!(
+        boxed.list.iter().any(|node| matches!(node, Node::Glue(_))),
+        "the space inside the box survived"
+    );
+}
+
+#[test]
+fn a_mbox_is_the_same_box_in_a_formula() {
+    let Some(nodes) = set(r"$a\mbox{b c}d$") else {
+        return;
+    };
+    let list = &formula(&nodes).list;
+    assert_eq!(list.len(), 3, "a, the box, d: {list:?}");
+    let Node::HList(boxed) = &list[1] else {
+        panic!("the box is in the middle: {list:?}");
+    };
+    assert!(boxed.list.iter().any(|node| matches!(node, Node::Glue(_))));
+}
