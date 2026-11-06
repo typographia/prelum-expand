@@ -618,6 +618,9 @@ pub struct Interpreter {
     last_y_pos: i32,
     /// The formula being read between `$` and `$`, if any.
     math: Option<math::MathState>,
+    /// Set when a `\egroup` reaches `math_token`: a reader of its own has to
+    /// stop, since it cannot see the group it closes.
+    math_closed: bool,
 }
 
 /// The metrics the paragraph builder reads when a hyphen falls inside a
@@ -681,6 +684,7 @@ impl Interpreter {
             last_x_pos: 0,
             last_y_pos: 0,
             math: None,
+            math_closed: false,
         }
     }
 

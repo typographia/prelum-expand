@@ -234,8 +234,22 @@ impl Interpreter {
         false
     }
 
+    /// `\bgroup` and `\egroup` are the braces by another name: they are
+    /// control sequences whose meaning is a character token, and the math
+    /// scanner has to see the brace (tex.web:21884 reads `cur_cmd`).
+    fn as_brace(&self, token: Token) -> Token {
+        match &token {
+            Token::Cs(cs) => match self.ex.eqtb().get(*cs) {
+                Meaning::CharToken { ch, cat } => Token::Char(ch, cat),
+                _ => token,
+            },
+            _ => token,
+        }
+    }
+
     /// One token of a formula.
     pub(super) fn math_token(&mut self, token: Token) {
+        let token = self.as_brace(token);
         match &token {
             Token::Char(_, Catcode::BeginGroup) => {
                 let inner = self.read_math_group();
@@ -245,6 +259,9 @@ impl Interpreter {
             Token::Char(_, Catcode::Subscript) => self.math_script(false),
             // A space in a formula is ignored; `\ ` is the way to ask for one.
             Token::Char(b' ', Catcode::Space) => {}
+            // `\egroup` arrives as a character token through the dispatcher;
+            // the reader that opened the `\bgroup` is the one to stop.
+            Token::Char(_, Catcode::EndGroup) => self.math_closed = true,
             Token::Char(ch, Catcode::Letter | Catcode::Other) => {
                 let code = self.ex.eqtb().code(Code::Math, *ch);
                 if code >= 0x8000 {
@@ -544,6 +561,7 @@ impl Interpreter {
             let Some(token) = self.ex.next_expanded() else {
                 return Vec::new();
             };
+            let token = self.as_brace(token);
             match token {
                 Token::Char(_, Catcode::BeginGroup) => return self.read_math_group(),
                 Token::Char(_, Catcode::EndGroup) | Token::Char(_, Catcode::MathShift) => {
@@ -575,6 +593,7 @@ impl Interpreter {
         let saved = self.math.take();
         self.math = Some(MathState::new(false));
         while let Some(token) = self.ex.next_expanded() {
+            let token = self.as_brace(token);
             if self.align_intercept(&token) {
                 continue;
             }
@@ -733,6 +752,7 @@ impl Interpreter {
             let Some(token) = self.ex.next_expanded() else {
                 return Script::List(Vec::new());
             };
+            let token = self.as_brace(token);
             match token {
                 Token::Char(_, Catcode::BeginGroup) => {
                     let items = self.read_math_group();
@@ -801,6 +821,7 @@ impl Interpreter {
         let saved = self.math.take();
         self.math = Some(MathState::new(false));
         while let Some(token) = self.ex.next_expanded() {
+            let token = self.as_brace(token);
             // A cell's template ends with a marker only the alignment knows,
             // and `&`/`\cr` belong to the alignment too.
             if self.align_intercept(&token) {
@@ -819,6 +840,10 @@ impl Interpreter {
                     }
                 }
                 _ => self.math_token(token),
+            }
+            if self.math_closed {
+                self.math_closed = false;
+                break;
             }
         }
         let state = self.math.take().expect("a state was set");
