@@ -914,3 +914,47 @@ fn rule_success_a_halign_in_a_formula_is_one_atom() {
     glyphs(list, &mut found);
     assert_eq!(found.len(), 2, "the template and the entry");
 }
+
+#[test]
+fn rule_success_a_display_alignment_is_the_display() {
+    // `$$\halign{...}$$`: the skips and penalties go around the alignment
+    // itself, not around a formula that holds it (tex.web:22622).
+    let Some(nodes) = vbox(r"$$\halign{a#\cr b\cr}$$") else {
+        return;
+    };
+    let [_, Node::Penalty(pre), Node::Glue(above), Node::VList(align), Node::Penalty(post), Node::Glue(below)] =
+        nodes.as_slice()
+    else {
+        panic!("a display around the alignment: {nodes:?}");
+    };
+    assert_eq!(*pre, 10_000);
+    assert_eq!(*post, 0);
+    assert!(above.width > 0 && below.width > 0);
+    let mut found = Vec::new();
+    glyphs(&align.list, &mut found);
+    assert_eq!(found.len(), 2, "the template and the entry");
+}
+
+#[test]
+fn rule_failure_a_display_alignment_is_the_display_1() {
+    // Inline, the alignment is one atom of the formula instead.
+    let Some(nodes) = set(r"$\halign{a#\cr b\cr}$") else {
+        return;
+    };
+    let list = &formula(&nodes).list;
+    assert_eq!(list.len(), 1, "one atom: {list:?}");
+    assert!(matches!(list[0], Node::VList(_)));
+}
+
+#[test]
+fn an_improper_display_alignment_is_reported() {
+    // Something else in the display is deleted: "Improper \halign inside
+    // $$'s" (tex.web:15350).
+    let Some(it) = run_in(r"$$x\halign{a#\cr b\cr}$$", "vbox") else {
+        return;
+    };
+    assert!(it
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == DiagnosticKind::ImproperHalignInDisplay));
+}

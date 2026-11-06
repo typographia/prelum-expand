@@ -11,7 +11,7 @@
 //! not boxes until then.
 
 use super::{box_glue, Interpreter, Mode};
-use crate::eqtb::{GluePar, Meaning, Primitive};
+use crate::eqtb::{GluePar, IntPar, Meaning, Primitive};
 use prelum_box::{is_running, Dimensions, Glue as BoxGlue, HList, Node, Target, VList};
 use prelum_input::{Catcode, SourceSpan, Spanned, Token};
 
@@ -111,8 +111,15 @@ impl Interpreter {
         self.ex.begin_group();
         // A `\halign` inside a formula: the alignment's cells are read as
         // text, not as math, and the packed box becomes one atom of the
-        // formula when it closes (`mmode+halign`, tex.web:21680).
+        // formula when it closes (`mmode+halign`, tex.web:21680).  In a
+        // display it is the whole formula: anything already set there is
+        // deleted (tex.web:15350).
         let math = if halign { self.math.take() } else { None };
+        if let Some(state) = &math {
+            if state.display && (!state.items.is_empty() || state.numerator.is_some()) {
+                self.diag(crate::diag::DiagnosticKind::ImproperHalignInDisplay);
+            }
+        }
         self.groups.push(super::Group::Align { math });
         self.ex.set_align_state(-1_000_000);
         let preamble = self.scan_preamble();
@@ -546,6 +553,22 @@ impl Interpreter {
         };
         self.close_group();
         match math {
+            // `<Finish an alignment in a display>` (tex.web:22622): the
+            // alignment is the display, so the `$$` is read here, and the
+            // skips and penalties of a display go around the alignment
+            // itself rather than around a formula that holds it.
+            Some(state) if state.display => {
+                self.math = None;
+                self.close_display_shift();
+                let pre = self.ex.eqtb().int_par(IntPar::PreDisplayPenalty);
+                let post = self.ex.eqtb().int_par(IntPar::PostDisplayPenalty);
+                self.push_node(Node::Penalty(pre));
+                self.push_display_glue(GluePar::AboveDisplaySkip);
+                self.push_node(boxed);
+                self.push_node(Node::Penalty(post));
+                self.push_display_glue(GluePar::BelowDisplaySkip);
+                self.resume_after_display();
+            }
             Some(state) => {
                 self.math = Some(state);
                 self.math_push(prelum_math::Item::Atom(prelum_math::Atom::new(

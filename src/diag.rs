@@ -112,6 +112,10 @@ pub enum DiagnosticKind {
     /// "You can't use `\\eqno' outside a display formula": `\eqno` and
     /// `\leqno` number a display line, and only there (tex.web:21730).
     MisplacedEqNo,
+    /// "Improper \\halign inside $$'s": a display formula that holds more
+    /// than the alignment (tex.web:15350).  The formula is deleted and the
+    /// alignment takes the display.
+    ImproperHalignInDisplay,
     /// "Display math should end with $$": a `$$` formula closed with a single
     /// `$`, which TeX reads as the first of the pair it wanted
     /// (tex.web:22473).
@@ -284,6 +288,9 @@ impl std::fmt::Display for DiagnosticKind {
             }
             Self::MisplacedEqNo => {
                 write!(f, "You can't use `\\eqno' outside a display formula")
+            }
+            Self::ImproperHalignInDisplay => {
+                write!(f, "Improper \\halign inside $$'s")
             }
             Self::DisplayMathNotClosed => {
                 write!(f, "Display math should end with $$")

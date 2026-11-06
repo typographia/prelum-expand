@@ -29,11 +29,11 @@ use super::{box_glue, Interpreter, Mode};
 /// A formula being read.
 pub(super) struct MathState {
     /// `$$` rather than `$`.
-    display: bool,
+    pub(super) display: bool,
     /// The atoms read so far.
-    items: Vec<Item>,
+    pub(super) items: Vec<Item>,
     /// The numerator taken by `\over`, `\atop` or `\above`, if one came.
-    numerator: Option<Vec<Item>>,
+    pub(super) numerator: Option<Vec<Item>>,
     /// Its bar.
     bar: Option<Bar>,
     /// The body of a display formula, set aside when `\eqno` or `\leqno`
@@ -769,6 +769,26 @@ impl Interpreter {
         finish_math(state.items, state.numerator, state.bar, state.delims)
     }
 
+    /// The `$$` that closes a display (tex.web:22473): the second `$` is
+    /// required, and a token that is not one goes back into the input.
+    pub(super) fn close_display_shift(&mut self) {
+        match self.ex.next_token() {
+            Some(Token::Char(_, Catcode::MathShift)) => match self.ex.next_token() {
+                Some(Token::Char(_, Catcode::MathShift)) => {}
+                Some(token) => {
+                    self.ex.push_back((token, SourceSpan::SYNTHETIC));
+                    self.diag(DiagnosticKind::DisplayMathNotClosed);
+                }
+                None => self.diag(DiagnosticKind::DisplayMathNotClosed),
+            },
+            Some(token) => {
+                self.ex.push_back((token, SourceSpan::SYNTHETIC));
+                self.diag(DiagnosticKind::DisplayMathNotClosed);
+            }
+            None => self.diag(DiagnosticKind::DisplayMathNotClosed),
+        }
+    }
+
     /// The closing `$`: lay the list out and put the box in the current list.
     fn close_math(&mut self) {
         let Some(state) = self.math.take() else {
@@ -784,17 +804,7 @@ impl Interpreter {
             delims,
         } = state;
         if display {
-            // The closing `$$` has a second `$`.  A single one is TeX's
-            // "Display math should end with $$" (tex.web:22473), and the
-            // token that is not a `$` goes back into the input.
-            match self.ex.next_token() {
-                Some(Token::Char(_, Catcode::MathShift)) => {}
-                Some(token) => {
-                    self.ex.push_back((token, SourceSpan::SYNTHETIC));
-                    self.diag(DiagnosticKind::DisplayMathNotClosed);
-                }
-                None => self.diag(DiagnosticKind::DisplayMathNotClosed),
-            }
+            self.close_display_shift();
         }
         // With a number, the list read after `\eqno` is the number and the
         // list set aside is the body; without one the list is the formula.
@@ -951,7 +961,7 @@ impl Interpreter {
 
     /// Append one of the four display skips, named so `\showbox` prints the
     /// parameter it came from.
-    fn push_display_glue(&mut self, par: GluePar) {
+    pub(super) fn push_display_glue(&mut self, par: GluePar) {
         let glue = box_glue(self.ex.eqtb().glue_par(par)).named(par.name());
         self.push_node(Node::glue(glue));
     }
@@ -959,7 +969,7 @@ impl Interpreter {
     /// `resume_after_display` (tex.web:22527): text after a display starts a
     /// new paragraph with no indent and no `\everypar`, one optional space
     /// after the `$$` ignored.
-    fn resume_after_display(&mut self) {
+    pub(super) fn resume_after_display(&mut self) {
         self.push_level(Mode::Horizontal, self.ex.lexer().line() as i32);
         let token = self.ex.next_token();
         match token {
