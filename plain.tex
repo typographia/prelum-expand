@@ -10,9 +10,15 @@
 % The parentheses in the comments are TeX's, and `%` is a comment here too,
 % so nothing in this file is read as text.
 %
-% \normalbaselines and \m@th are left out: the first resets glue parameters
-% the engine never changes, and the second is `\mathsurround\z@`, written out
-% where it is needed because `@` is not a letter in this catcode table.
+% \normalbaselines is left out: it resets glue parameters the engine never
+% changes.
+
+% plain.tex makes `@` a letter for its own names (`\m@th`) and leaves it
+% one, so the definitions below can be copied as they stand.
+\catcode`\@=11
+% plain's `\m@th` is `\mathsurround\z@`; this engine allocates no registers
+% of its own at startup, so the zero is written out.
+\def\m@th{\mathsurround0pt}
 
 \def\null{\hbox{}}
 \def\,{\mskip\thinmuskip}
@@ -24,12 +30,14 @@
 % plain's \ialign is \everycr{}\tabskip\z@skip\halign; \z@skip is a
 % register plain allocates, so the zero is written out.
 \def\ialign{\everycr{}\tabskip0pt \halign}
-% \eqalign is plain's next definition, but its cells are a template the
-% alignment scanner has to read before this engine can run it: it is left
-% to a format for now.
-\def\cases#1{\left\{\,\vcenter{\mathsurround0pt
+% plain's `\openup\jot` is three points of extra baseline distance; `\jot`
+% is a register plain allocates, so the three points are written out.
+\def\eqalign#1{\null\,\vcenter{\advance\baselineskip3pt \m@th
+  \ialign{\strut\hfil$\displaystyle{##}$&$\displaystyle{{}##}$\hfil
+    \crcr#1\crcr}}\,}
+\def\cases#1{\left\{\,\vcenter{\m@th
   \halign{$##\hfil$&\quad##\hfil\crcr#1\crcr}}\right.}
-\def\matrix#1{\null\,\vcenter{\mathsurround0pt
+\def\matrix#1{\null\,\vcenter{\m@th
   \halign{\hfil$##$\hfil&&\quad\hfil$##$\hfil\crcr
     \mathstrut\crcr\noalign{\kern-\baselineskip}
     #1\crcr\mathstrut\crcr\noalign{\kern-\baselineskip}}}\,}

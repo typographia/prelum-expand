@@ -1056,3 +1056,27 @@ fn rule_success_a_box_inside_a_braced_group_is_one_atom() {
     assert_eq!(list.len(), 3, "a, the group, d: {list:?}");
     assert!(has_glue(list), "the space inside the box survived");
 }
+
+#[test]
+fn rule_success_an_eqalign_is_a_vcenter_of_its_rows() {
+    // plain.tex's `\eqalign` (plain.tex:1116): `\null\,\vcenter{\ialign{...}}`
+    // with a strut on every row and display style in the cells.  Its template
+    // is `$\displaystyle{##}$`, so the brace pair spans the `#`: the cell's
+    // group is closed by the `v` template, which is why the math reader has
+    // to let the alignment's markers through.
+    let Some(nodes) = set(r"$\eqalign{a&=b\cr c&=d\cr}$") else {
+        return;
+    };
+    let list = &formula(&nodes).list;
+    assert_eq!(list.len(), 4, "\\null, \\,, the box and \\,: {list:?}");
+    assert!(matches!(list[2], Node::VList(_)), "an eqalign is a vcenter");
+    let mut found = Vec::new();
+    glyphs(std::slice::from_ref(&list[2]), &mut found);
+    let codes: Vec<u32> = found.iter().map(|(_, ch)| *ch).collect();
+    for letter in *b"abcd=" {
+        assert!(
+            codes.contains(&u32::from(letter)),
+            "{letter} is set: {codes:?}"
+        );
+    }
+}
