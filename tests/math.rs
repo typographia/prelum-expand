@@ -1140,3 +1140,26 @@ fn rule_success_an_eqalignno_numbers_each_row() {
         assert!(codes.contains(&u32::from(letter)), "{letter}: {codes:?}");
     }
 }
+
+#[test]
+fn rule_success_the_allocators_hand_out_plain_numbers() {
+    // plain.tex's allocation counters (plain.tex:147): reads and writes from
+    // 0, math families from 4, languages from 1, insertions down from 254,
+    // boxes from 10 (\voidb@x holds 10 here).
+    let cases = [
+        (r"\newread\r \message{\the\r}", "0"),
+        (r"\newwrite\w \message{\the\w}", "0"),
+        (r"\newfam\f \message{\the\f}", "4"),
+        (r"\newlanguage\l \message{\the\l}", "1"),
+        (r"\newinsert\i \message{\the\i}", "254"),
+        (r"\newbox\b \message{\the\b}", "11"),
+        (r"\newtoks\t \t={abc}\message{\the\t}", "abc"),
+        (r"\newmuskip\m \m=3mu \message{\the\m}", "3.0mu"),
+    ];
+    for (src, want) in cases {
+        let Some(it) = run(src) else {
+            return;
+        };
+        assert_eq!(it.transcript(), want, "{src}");
+    }
+}
