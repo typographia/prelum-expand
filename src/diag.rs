@@ -209,6 +209,9 @@ pub enum DiagnosticKind {
     NumberTooBig,
     /// \mathchardef outside 0..=0x7FFF: TeX uses 0 instead.
     BadMathChar(i32),
+    /// `\accent` used in a formula: TeX asks for `\mathaccent` and carries on
+    /// as if it had been written (tex.web:22105).
+    AccentInMath,
     /// A number outside the range a restricted scanner allows: "Bad number
     /// (16)".  TeX uses 0 instead.
     BadNumber(i32),
@@ -364,6 +367,9 @@ impl std::fmt::Display for DiagnosticKind {
             Self::UndefinedControlSequence => write!(f, "Undefined control sequence"),
             Self::NumberTooBig => write!(f, "Number too big"),
             Self::BadMathChar(n) => write!(f, "Bad mathchar ({n})"),
+            Self::AccentInMath => {
+                write!(f, "Please use \\mathaccent for accents in math mode")
+            }
             Self::BadNumber(n) => write!(f, "Bad number ({n})"),
             Self::InvalidCode {
                 value,

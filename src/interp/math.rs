@@ -882,7 +882,16 @@ impl Interpreter {
                 self.math_rule(false);
                 true
             }
-            Meaning::Primitive(Primitive::Mathaccent) => {
+            Meaning::Primitive(Primitive::Mathaccent | Primitive::Accent) => {
+                // `mmode+accent` is `math_ac`: TeX complains that
+                // `\mathaccent` was meant and carries on as if it had been
+                // written (tex.web:22085).
+                if matches!(
+                    self.ex.eqtb().get(cs),
+                    Meaning::Primitive(Primitive::Accent)
+                ) {
+                    self.diag(crate::diag::DiagnosticKind::AccentInMath);
+                }
                 let code = self.ex.scan_int() as u16;
                 let accent = MathChar::new(((code >> 8) & 0x0F) as u8, u32::from(code & 0xFF));
                 let atom = self.push_placeholder(Nucleus::Accent {

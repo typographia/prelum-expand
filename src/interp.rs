@@ -557,6 +557,16 @@ impl Place {
 /// One scalar register and its operand: `\advance` adds, `\multiply`
 /// scales and `\divide` truncates (`tex.web:23160`).  `None` is
 /// `arith_error`, which TeX reports as "Arithmetic overflow".
+/// TeX's `round`: the nearest integer, halfway cases away from zero.
+fn round_half_away(num: i64, den: i64) -> i32 {
+    let rounded = if num >= 0 {
+        (num + den / 2) / den
+    } else {
+        (num - den / 2) / den
+    };
+    rounded as i32
+}
+
 fn apply_arithmetic(op: RegOp, old: i32, v: i32) -> Option<i32> {
     match op {
         RegOp::Advance => Some(old.wrapping_add(v)),
@@ -1614,6 +1624,7 @@ impl Interpreter {
             Primitive::Patterns => self.do_patterns(),
             Primitive::Hyphenation => self.do_hyphenation(),
             Primitive::Char => self.do_char(),
+            Primitive::Accent => self.do_accent(cs),
             Primitive::Noboundary => self.do_noboundary(),
             // A paragraph break: \par (tex.web:21150).  A \par that arrives
             // in vertical mode only resets the paragraph parameters
@@ -1989,6 +2000,123 @@ impl Interpreter {
         if self.ex.eqtb().int_par(IntPar::TracingLostChars) > 0 {
             self.diag(DiagnosticKind::MissingCharacter(ch));
         }
+    }
+
+    /// `\accent<8-bit number>` (hmode+accent, tex.web:21497): set the accent
+    /// character over the character that follows it.
+    ///
+    /// TeX centres the accent with two kerns and lifts it to the font's
+    /// x-height.  The kerns carry the `acc_kern` subtype so `\lastkern` and
+    /// the hyphenation pass ignore them; this engine has one kind of kern
+    /// node, so they are ordinary kerns here.
+    fn do_accent(&mut self, cs: Cs) {
+        // `vmode+accent` backs the token up and starts a paragraph
+        // (tex.web:21105).
+        if matches!(self.mode(), Mode::Vertical | Mode::InternalVertical) {
+            let span = self.ex.lexer().span();
+            self.ex.push_back((Token::Cs(cs), span));
+            self.new_graf(true);
+            return;
+        }
+        // `scan_char_num` (tex.web:8629): an 8-bit character code.
+        let code = self.ex.scan_int();
+        let accent = self.ex.char_code(code);
+        let font = self.ex.eqtb().cur_font();
+        let Some(info) = self.char_metrics(font, accent) else {
+            // `new_character` warns and returns null, and the accent is
+            // dropped (tex.web:11312).
+            self.missing_character(accent);
+            return;
+        };
+        // `x_height` and `slant` are fontdimen 5 and 1.
+        let params = self.ex.eqtb().font(font).params.clone();
+        let x_height = params.get(4).copied().unwrap_or(0);
+        let accent_slant = params.first().copied().unwrap_or(0);
+        let a = info.0;
+
+        // `do_assignments` runs before the accented character is read.
+        self.do_assignments();
+        let body = self.accent_body();
+
+        let mut accent_node = Node::glyph(
+            font,
+            u32::from(accent),
+            Dimensions::new(info.0, info.1, info.2),
+        );
+        match body {
+            Some((body_font, ch, w, h, d)) => {
+                // The accent is lifted by `x_height - h` when the body is
+                // not x-high (tex.web:21544).
+                if h != x_height {
+                    let mut boxed = HList::packed(vec![accent_node], Target::Natural);
+                    boxed.shift = x_height - h;
+                    accent_node = Node::HList(boxed);
+                }
+                // delta = round((w-a)/2 + h*t - x*s), with t and s the two
+                // slants in 1/65536 (tex.web:21545).
+                let body_slant = self
+                    .ex
+                    .eqtb()
+                    .font(body_font)
+                    .params
+                    .first()
+                    .copied()
+                    .unwrap_or(0);
+                let num = i64::from(w - a) * 32_768 + i64::from(h) * i64::from(body_slant)
+                    - i64::from(x_height) * i64::from(accent_slant);
+                let delta = round_half_away(num, 65_536);
+                self.push_node(Node::Kern(delta));
+                self.push_node(accent_node);
+                self.push_node(Node::Kern(-a - delta));
+                self.push_node(Node::glyph(
+                    body_font,
+                    u32::from(ch),
+                    Dimensions::new(w, h, d),
+                ));
+            }
+            None => self.push_node(accent_node),
+        }
+    }
+
+    /// The character an accent goes over: a letter, another character, a
+    /// `\chardef` name or `\char<n>`.  Anything else is put back and there
+    /// is no such character (tex.web:21519).
+    fn accent_body(&mut self) -> Option<(u16, u8, i32, i32, i32)> {
+        let (token, span) = self.ex.next_expanded_nonspace()?;
+        let font = self.ex.eqtb().cur_font();
+        let ch = match token {
+            Token::Char(c, Catcode::Letter | Catcode::Other) => c,
+            Token::Cs(cs) => match self.ex.eqtb().get(cs) {
+                crate::eqtb::Meaning::Char(c) => c,
+                crate::eqtb::Meaning::Primitive(crate::eqtb::Primitive::Char) => {
+                    let n = self.ex.scan_int();
+                    self.ex.char_code(n)
+                }
+                _ => {
+                    self.ex.push_back((token, span));
+                    return None;
+                }
+            },
+            _ => {
+                self.ex.push_back((token, span));
+                return None;
+            }
+        };
+        let info = self.char_metrics(font, ch)?;
+        Some((font, ch, info.0, info.1, info.2))
+    }
+
+    /// A character's width, height and depth in one font, if it has metrics
+    /// for it.
+    fn char_metrics(&self, font: u16, ch: u8) -> Option<(i32, i32, i32)> {
+        let info = self
+            .ex
+            .eqtb()
+            .font(font)
+            .metrics
+            .as_ref()?
+            .char_info(u16::from(ch))?;
+        Some((info.width, info.height, info.depth))
     }
 
     /// A space in a horizontal list: glue as wide as the font's space, with

@@ -170,6 +170,9 @@ prelum_macros::named_enum! {
         /// `\mathaccent<15-bit code>` (tex.web:5700): an accent over the
         /// nucleus that follows.
         Mathaccent => b"mathaccent",
+        /// `\accent<8-bit number>` (tex.web:21486): an accent over the
+        /// character that follows, in horizontal text.
+        Accent => b"accent",
         /// `\vcenter<spec>` (tex.web:5741): a box centered on the axis of the
         /// formula it is written in.
         Vcenter => b"vcenter",
