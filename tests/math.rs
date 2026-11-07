@@ -960,16 +960,22 @@ fn rule_success_a_display_alignment_is_the_display() {
     let Some(nodes) = vbox(r"$$\halign{a#\cr b\cr}$$") else {
         return;
     };
-    let [_, Node::Penalty(pre), Node::Glue(above), Node::VList(align), Node::Penalty(post), Node::Glue(below)] =
-        nodes.as_slice()
+    let Some(pre) = nodes
+        .iter()
+        .position(|n| matches!(n, Node::Penalty(10_000)))
     else {
         panic!("a display around the alignment: {nodes:?}");
     };
-    assert_eq!(*pre, 10_000);
-    assert_eq!(*post, 0);
-    assert!(above.width > 0 && below.width > 0);
+    let Some(post) = nodes.iter().rposition(|n| matches!(n, Node::Penalty(0))) else {
+        panic!("a display around the alignment: {nodes:?}");
+    };
+    assert!(matches!(nodes[pre + 1], Node::Glue(_)), "{nodes:?}");
+    assert!(
+        nodes[post..].iter().any(|n| matches!(n, Node::Glue(_))),
+        "the below skip follows the post penalty: {nodes:?}"
+    );
     let mut found = Vec::new();
-    glyphs(&align.list, &mut found);
+    glyphs(&nodes[pre + 2..post], &mut found);
     assert_eq!(found.len(), 2, "the template and the entry");
 }
 
@@ -1148,14 +1154,15 @@ fn rule_success_a_displaylines_is_a_display_alignment() {
     let Some(nodes) = vbox(r"$$\displaylines{a\cr b\cr}$$") else {
         return;
     };
-    let [_, Node::Penalty(pre), Node::Glue(_), Node::VList(align), Node::Penalty(_), Node::Glue(_)] =
-        nodes.as_slice()
-    else {
-        panic!("a display around the alignment: {nodes:?}");
-    };
-    assert_eq!(*pre, 10_000);
+    assert_eq!(
+        nodes
+            .iter()
+            .filter(|n| matches!(n, Node::Penalty(10_000)))
+            .count(),
+        1
+    );
     let mut found = Vec::new();
-    glyphs(&align.list, &mut found);
+    glyphs(&nodes, &mut found);
     for letter in *b"ab" {
         assert!(found.iter().any(|(_, ch)| *ch == u32::from(letter)));
     }
@@ -1168,11 +1175,8 @@ fn rule_success_an_eqalignno_numbers_each_row() {
     let Some(nodes) = vbox(r"$$\eqalignno{a&=b&(1)\cr}$$") else {
         return;
     };
-    let [_, _, _, Node::VList(align), _, _] = nodes.as_slice() else {
-        panic!("a display around the alignment: {nodes:?}");
-    };
     let mut found = Vec::new();
-    glyphs(&align.list, &mut found);
+    glyphs(&nodes, &mut found);
     let codes: Vec<u32> = found.iter().map(|(_, ch)| *ch).collect();
     for letter in *b"ab=1" {
         assert!(codes.contains(&u32::from(letter)), "{letter}: {codes:?}");

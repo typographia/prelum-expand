@@ -11,7 +11,7 @@
 //! not boxes until then.
 
 use super::{box_glue, Interpreter, Mode};
-use crate::eqtb::{GluePar, IntPar, Meaning, Primitive};
+use crate::eqtb::{DimenPar, GluePar, IntPar, Meaning, Primitive};
 use prelum_box::{is_running, Dimensions, Glue as BoxGlue, HList, Node, Target, VList};
 use prelum_input::{Catcode, SourceSpan, Spanned, Token};
 
@@ -142,8 +142,23 @@ impl Interpreter {
             omit: false,
         });
         // The alignment's own level: the rows are appended to it in the
-        // alignment's mode, and it is packed when the closing brace arrives.
+        // alignment's mode, and they are set when the closing brace arrives.
+        // In vertical modes the alignment keeps the enclosing list's
+        // `\prevdepth`, so the first row's interline glue is measured
+        // against the line before the alignment.  In a display the math
+        // level's own value is "ignore", so TeX reaches past it to the
+        // enclosing vertical level (tex.web:15343).
+        let prev = if self.mode() == Mode::Math {
+            self.levels
+                .last()
+                .map_or(super::IGNORE_DEPTH, |level| level.saved_prevdepth)
+        } else {
+            self.ex.eqtb().dimen_par(DimenPar::Prevdepth)
+        };
         self.push_level(mode, self.ex.lexer().line() as i32);
+        self.ex
+            .eqtb_mut()
+            .set_dimen_par(DimenPar::Prevdepth, prev, true);
         self.push_every_cr();
         self.align_peek();
     }
@@ -511,8 +526,10 @@ impl Interpreter {
         let prototype = self.prototype(&align, &widths);
         let vertical = align.vertical();
         let items = std::mem::take(&mut align.items);
-        // The rows go back onto the alignment's own level, so that
-        // `append_to_vlist` spaces them the way it spaces any two boxes.
+        // The rows go back onto the alignment's own level.  A `\halign`'s
+        // rows are hboxes on a vertical list, so they take the usual
+        // interline glue (`append_to_vlist`, tex.web:15723); a `\valign`'s
+        // columns are already stacked boxes.
         for item in items {
             match item {
                 AlignItem::Node(node) => self.push_node(node),
@@ -526,6 +543,10 @@ impl Interpreter {
                 }
             }
         }
+        // `aux_save` in TeX's fin_align is the `\prevdepth` after the rows
+        // were appended, i.e. the depth of the last row; a display resumes
+        // with that value (tex.web:22633).
+        let row_depth = self.ex.eqtb().dimen_par(DimenPar::Prevdepth);
         let mut level = self.pop_level().expect("the alignment level is open");
         // A rule with a running dimension extends to the boundaries of the
         // alignment (tex.web:15845).
@@ -542,16 +563,11 @@ impl Interpreter {
                 }
             }
         }
-        // The rows are already packed to the alignment's width (or height,
-        // for `\valign`), so the container takes its natural size: the
-        // `spec` sized the rows, not the stack that holds them.  Packing the
-        // stack to the width would read the width as a height
-        // (`\halign to\displaywidth` came out 345pt tall).
-        let boxed = if vertical {
-            Node::VList(VList::packed(level.list, Target::Natural, 0))
-        } else {
-            Node::HList(HList::packed(level.list, Target::Natural))
-        };
+        // The finished rows (or columns, for `\valign`).  They are spliced
+        // into the enclosing list rather than packed into a box of their own:
+        // that is what makes a display alignment's rows sit on the page with
+        // the same vertical structure as TeX's.
+        let rows = level.list;
         // The alignment's group is the innermost one here.  Whether the
         // alignment belongs to a formula is not a property of the group but
         // of the level under it: the formula keeps its own level, and the
@@ -579,22 +595,44 @@ impl Interpreter {
             }
             self.push_node(Node::Penalty(pre));
             self.push_display_glue(GluePar::AboveDisplaySkip);
-            self.push_node(boxed);
+            for node in rows {
+                self.push_node(node);
+            }
             self.push_node(Node::Penalty(post));
             self.push_display_glue(GluePar::BelowDisplaySkip);
+            self.ex
+                .eqtb_mut()
+                .set_dimen_par(DimenPar::Prevdepth, row_depth, true);
             self.resume_after_display();
             if hold {
                 self.hold_page = false;
             }
         } else if in_math {
+            // A formula cannot hold a `\halign` outside a display, but the
+            // atom path still needs one box.
+            let boxed = if vertical {
+                Node::VList(VList::packed(rows, Target::Natural, 0))
+            } else {
+                Node::HList(HList::packed(rows, Target::Natural))
+            };
             self.math_push(prelum_math::Item::Atom(prelum_math::Atom::new(
                 prelum_math::Class::Ord,
                 prelum_math::Nucleus::Node(boxed),
             )));
-        } else if vertical {
-            self.append_to_vlist(boxed);
         } else {
-            self.push_node(boxed);
+            // The rows join the page or the enclosing vlist directly, so a
+            // break may not fire between them (TeX links them with
+            // `tail_append`).
+            let hold = self.levels.len() == 1 && !self.hold_page;
+            if hold {
+                self.hold_page = true;
+            }
+            for node in rows {
+                self.push_node(node);
+            }
+            if hold {
+                self.hold_page = false;
+            }
         }
     }
 

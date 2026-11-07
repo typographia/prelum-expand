@@ -1789,9 +1789,12 @@ impl Interpreter {
                 });
             }
             Some(Group::AlignNoAlign) => {
+                // `pop_nest`, not a bare pop: the alignment's `\prevdepth`
+                // comes back, so the first row's interline glue is measured
+                // against the line before the alignment and not against the
+                // "ignore" a new level starts with.
                 let level = self
-                    .levels
-                    .pop()
+                    .pop_level()
                     .expect("a \\noalign level is always pushed");
                 self.close_group();
                 self.finish_noalign(level.list);

@@ -86,9 +86,10 @@ fn glyphs(nodes: &[Node]) -> Vec<u8> {
         .collect()
 }
 
-/// The alignment's own list: the box inside the `\vbox` that holds it.
+/// The alignment's list: its rows are spliced into the `\vbox`, not packed
+/// into one box, so the list itself is the alignment.
 fn alignment(it: &Interpreter) -> &[Node] {
-    boxes_of(list_of(it, 0))[0]
+    list_of(it, 0)
 }
 
 fn has_diag(it: &Interpreter, want: fn(&DiagnosticKind) -> bool) -> bool {
