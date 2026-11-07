@@ -32,6 +32,8 @@ pub enum DiagnosticKind {
     /// A `$` with no group left to close: `off_save` at the bottom level
     /// drops the token instead of inserting one (tex.web:20661).
     ExtraMathShift,
+    /// e-TeX's `\middle` with no `\left` to sit in (etex.ch:2637).
+    ExtraMiddle,
     /// "Extra \endcsname" (tex.web:7873): `\endcsname` outside a name.
     ExtraEndcsname,
     /// The delimiter of a delimited parameter did not appear.
@@ -244,6 +246,7 @@ impl std::fmt::Display for DiagnosticKind {
             Self::ExtraBrace => write!(f, "Extra }}"),
             Self::MissingRightBrace => write!(f, "Missing }} inserted"),
             Self::ExtraMathShift => write!(f, "Extra $"),
+            Self::ExtraMiddle => write!(f, "Extra \\middle"),
             Self::ExtraEndcsname => write!(f, "Extra \\endcsname"),
             Self::DelimiterNotFound => write!(f, "Use of a macro did not match its definition"),
             Self::MissingToken => write!(f, "Missing token inserted"),

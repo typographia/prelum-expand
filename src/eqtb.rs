@@ -173,6 +173,9 @@ prelum_macros::named_enum! {
         /// `\accent<8-bit number>` (tex.web:21486): an accent over the
         /// character that follows, in horizontal text.
         Accent => b"accent",
+        /// e-TeX's `\middle<delimiter>` (etex.ch:3769): one more delimiter in
+        /// a `\left`/`\right` pair, sized like the pair.
+        Middle => b"middle",
         /// `\vcenter<spec>` (tex.web:5741): a box centered on the axis of the
         /// formula it is written in.
         Vcenter => b"vcenter",

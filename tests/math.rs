@@ -1583,3 +1583,60 @@ fn zz_debug_trailing_display_glue() {
         }
     }
 }
+
+// AMiddleJoinsTheOpenPair / AMiddleWithoutAPairIsReported
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_middle_joins_the_open_pair() {
+    // `\middle(` is a second delimiter inside the pair.  `(` already has a
+    // \delcode in this harness, so the pair sizes it.
+    let Some(nodes) = set(r"$\left( a \middle( b \right)$") else {
+        return;
+    };
+    assert!(!nodes.is_empty(), "the pair set nothing: {nodes:?}");
+    let Some(it) = run(r"$\left( a \middle( b \right)$") else {
+        return;
+    };
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+}
+
+#[test]
+fn rule_failure_a_middle_joins_the_open_pair_1() {
+    // No `\left` is open, so the delimiter does not join a pair.
+    let Some(it) = run(r"$a \middle( b$") else {
+        return;
+    };
+    let shown: Vec<String> = it
+        .diagnostics()
+        .iter()
+        .map(|d| d.kind.to_string())
+        .collect();
+    assert!(shown.iter().any(|d| d == "Extra \\middle"), "{shown:?}");
+}
+
+#[test]
+fn rule_success_a_middle_without_a_pair_is_reported() {
+    let Some(it) = run(r"$a \middle( b$") else {
+        return;
+    };
+    let shown: Vec<String> = it
+        .diagnostics()
+        .iter()
+        .map(|d| d.kind.to_string())
+        .collect();
+    assert!(shown.iter().any(|d| d == "Extra \\middle"), "{shown:?}");
+}
+
+#[test]
+fn rule_failure_a_middle_without_a_pair_is_reported_1() {
+    let Some(it) = run(r"$\left( a \middle( b \right)$") else {
+        return;
+    };
+    let shown: Vec<String> = it
+        .diagnostics()
+        .iter()
+        .map(|d| d.kind.to_string())
+        .collect();
+    assert!(!shown.iter().any(|d| d == "Extra \\middle"), "{shown:?}");
+}

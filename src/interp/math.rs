@@ -822,6 +822,25 @@ impl Interpreter {
                 }
                 true
             }
+            // e-TeX's `\middle` (etex.ch:3769): another delimiter in the
+            // `\left` group that is open, sized with the pair by
+            // mlist_to_hlist.
+            Meaning::Primitive(Primitive::Middle) => {
+                let delimiter = self.scan_math_delimiter();
+                if matches!(
+                    self.groups.last(),
+                    Some(Group::Math {
+                        dest: MathDest::Left { .. }
+                    })
+                ) {
+                    self.math_push(Item::Middle(delimiter));
+                } else {
+                    // "Extra \middle": there is no pair to sit in
+                    // (etex.ch:2637).
+                    self.diag(crate::diag::DiagnosticKind::ExtraMiddle);
+                }
+                true
+            }
             Meaning::Primitive(Primitive::Limits) => {
                 self.math_limits(Limits::Always);
                 true

@@ -1399,6 +1399,7 @@ impl Interpreter {
             | Primitive::ScriptScriptStyle
             | Primitive::Left
             | Primitive::Right
+            | Primitive::Middle
             | Primitive::Delimiter
             | Primitive::Limits
             | Primitive::NoLimits
