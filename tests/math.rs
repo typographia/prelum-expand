@@ -280,6 +280,26 @@ fn contains_rule(nodes: &[Node]) -> bool {
 }
 
 #[test]
+fn rule_success_a_rule_in_a_formula_joins_the_mlist() {
+    // mmode+vrule appends the rule to the mlist, not to a node list that is
+    // thrown away when the formula is finished (tex.web:20519).  Its depth
+    // has to show up in the formula's hlist, which is what a strut in an
+    // array row relies on (tex.web:14360).
+    let Some(nodes) = set(r"$\A\vrule depth 6pt width 1pt$") else {
+        return;
+    };
+    let rule = nodes
+        .iter()
+        .find_map(|node| match node {
+            Node::Rule(r) => Some(r),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no rule in the formula: {nodes:?}"));
+    assert_eq!(rule.dims.depth, 6 * 65_536);
+    assert_eq!(rule.dims.width, 65_536);
+}
+
+#[test]
 fn rule_success_a_bar_takes_the_list_so_far() {
     let Some(nodes) = set(r"$\A\over\A$") else {
         return;

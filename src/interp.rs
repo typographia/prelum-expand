@@ -1291,7 +1291,7 @@ impl Interpreter {
                 self.do_glue_par_assign(p);
                 true
             }
-            Meaning::Primitive(p) => self.primitive(p, immediate),
+            Meaning::Primitive(p) => self.primitive(p, immediate, cs),
             // A macro arrives here only through `\noexpand`, which hands the
             // call to the main loop unexpanded (tex.web:7510).  Everything
             // else is performed by the expander.
@@ -1311,7 +1311,7 @@ impl Interpreter {
         }
     }
 
-    fn primitive(&mut self, p: Primitive, immediate: bool) -> bool {
+    fn primitive(&mut self, p: Primitive, immediate: bool, cs: Cs) -> bool {
         // A \leaders must be followed by the glue that says how much room
         // there is to fill (tex.web:20915).  Any other command drops the
         // pattern that was just scanned.
@@ -1522,8 +1522,8 @@ impl Interpreter {
             Primitive::Wd => self.do_box_dimen(BoxDim::Width),
             Primitive::Ht => self.do_box_dimen(BoxDim::Height),
             Primitive::Dp => self.do_box_dimen(BoxDim::Depth),
-            Primitive::Hrule => self.append_rule(false),
-            Primitive::Vrule => self.append_rule(true),
+            Primitive::Hrule => self.append_rule(false, cs),
+            Primitive::Vrule => self.append_rule(true, cs),
             Primitive::Mark => self.do_mark(),
             Primitive::Marks => self.do_marks(),
             Primitive::Vadjust => self.do_vadjust(),
@@ -2609,12 +2609,30 @@ impl Interpreter {
     /// `\hrule` and `\vrule` as commands: a rule belongs to the mode that
     /// takes it, and the wrong mode is reported without scanning the rule
     /// (tex.web:20523).
-    fn append_rule(&mut self, vrule: bool) {
+    fn append_rule(&mut self, vrule: bool, cs: Cs) {
+        // `vmode+vrule` (tex.web:21104) puts the \vrule back and starts a
+        // paragraph.  It is read again once \everypar's tokens have run, so
+        // scan_rule_spec sees `height`/`width`/`depth` and not those tokens.
+        // Math mode and horizontal mode scan the rule where they stand.
+        if vrule && matches!(self.mode(), Mode::Vertical | Mode::InternalVertical) {
+            let span = self.ex.lexer().span();
+            self.ex.push_back((Token::Cs(cs), span));
+            self.new_graf(true);
+            return;
+        }
         if let Some(node) = self.checked_rule(vrule) {
-            self.push_node(node);
-            // A rule on a vertical list disables the baseline calculation
+            // `mmode+vrule` appends the rule to the mlist itself, not to a
+            // node list: a math level's list of nodes is not the formula
             // (tex.web:20519).
-            if !self.mode().is_horizontal() {
+            if self.math().is_some() {
+                self.math_push(Item::Node(node));
+            } else {
+                self.push_node(node);
+            }
+            // A rule on a vertical list disables the baseline calculation
+            // (tex.web:20519).  A rule in a formula is an mlist node and has
+            // no vertical list to affect.
+            if matches!(self.mode(), Mode::Vertical | Mode::InternalVertical) {
                 self.ex
                     .eqtb_mut()
                     .set_dimen_par(DimenPar::Prevdepth, IGNORE_DEPTH, true);
@@ -2623,14 +2641,10 @@ impl Interpreter {
     }
 
     /// The mode check `append_rule` shares with `\setbox0=\hrule`.
+    /// A `\vrule` in math or horizontal mode is scanned where it stands
+    /// (tex.web:20519); the vertical case re-enters above.
     fn checked_rule(&mut self, vrule: bool) -> Option<Node> {
-        if vrule {
-            // A \vrule in vertical mode starts a paragraph, where it is a
-            // horizontal rule (tex.web:21104).
-            if !self.mode().is_horizontal() {
-                self.new_graf(true);
-            }
-        } else {
+        if !vrule {
             match self.mode() {
                 // A \hrule in a paragraph ends it first (tex.web:21157).
                 Mode::Horizontal => self.end_graf(),

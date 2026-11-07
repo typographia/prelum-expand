@@ -100,6 +100,16 @@ fn boxes_of(nodes: &[Node]) -> Vec<&[Node]> {
         .collect()
 }
 
+/// The first rule anywhere in a box tree.
+fn find_rule(nodes: &[Node]) -> Option<&prelum_box::Rule> {
+    nodes.iter().find_map(|n| match n {
+        Node::Rule(r) => Some(r),
+        Node::HList(b) => find_rule(&b.list),
+        Node::VList(b) => find_rule(&b.list),
+        _ => None,
+    })
+}
+
 /// The glyphs on a horizontal list, in order.
 fn glyphs(nodes: &[Node]) -> Vec<u8> {
     nodes
@@ -419,6 +429,34 @@ fn a_vrule_in_vertical_mode_starts_a_paragraph() {
         "the rule is not in a paragraph: {}",
         dump(&it, 0)
     );
+}
+
+// AVruleIsReadAgainAfterEverypar
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_vrule_is_read_again_after_everypar() {
+    // vmode+vrule backs the token up and starts a paragraph, so the rule is
+    // read after \everypar's tokens: scan_rule_spec sees its dimensions, not
+    // the \relax that \everypar inserted (tex.web:21104).
+    let Some(it) = par(r"\everypar{\relax}\setbox0=\vbox{\vrule width 5pt height 5pt}") else {
+        return;
+    };
+    let rule = find_rule(list_of(&it, 0)).unwrap_or_else(|| panic!("no rule: {}", dump(&it, 0)));
+    assert_eq!(rule.dims.width, 5 * 65_536, "{}", dump(&it, 0));
+    assert_eq!(rule.dims.height, 5 * 65_536, "{}", dump(&it, 0));
+}
+
+#[test]
+fn rule_failure_a_vrule_is_read_again_after_everypar_1() {
+    // With an empty \everypar there is nothing to get ahead of the rule, and
+    // it still takes its dimensions where it stands.
+    let Some(it) = par(r"\everypar{}\setbox0=\vbox{\vrule width 5pt height 5pt}") else {
+        return;
+    };
+    let rule = find_rule(list_of(&it, 0)).unwrap_or_else(|| panic!("no rule: {}", dump(&it, 0)));
+    assert_eq!(rule.dims.width, 5 * 65_536, "{}", dump(&it, 0));
+    assert_eq!(rule.dims.height, 5 * 65_536, "{}", dump(&it, 0));
 }
 
 #[test]
