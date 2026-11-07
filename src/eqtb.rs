@@ -269,6 +269,9 @@ prelum_macros::named_enum! {
         /// `\\discretionary{pre}{post}{no}`: where a line may break
         /// (tex.web:21388).
         Discretionary => b"discretionary",
+        /// `\\-`: a discretionary whose pre-break list is the current
+        /// font's hyphen (tex.web:21399).
+        ExplicitHyphen => b"-",
         /// `\\unkern`: the tail kern is removed (remove_item, tex.web:21256).
         Unkern => b"unkern",
         /// `\\unskip`: the tail glue is removed (remove_item, tex.web:21256).

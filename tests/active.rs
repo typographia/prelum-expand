@@ -2,7 +2,7 @@
 //!
 //! Test names follow the obligations in spec/active.allium.
 
-use prelum_expand::{Interpreter, Stop};
+use prelum_expand::{DiagnosticKind, Interpreter, Stop};
 use prelum_input::{BytesSource, CatcodeTable, Token};
 
 fn run(src: &str) -> Interpreter {
@@ -36,10 +36,14 @@ fn rule_success_active_character_executes_its_meaning() {
 
 #[test]
 fn rule_failure_active_character_executes_its_meaning_1() {
-    // The same character with no meaning stops the run, like any undefined
-    // control sequence.
+    // The same character with no meaning is an undefined control sequence:
+    // reported and skipped, not set.
     let it = run("\\catcode\u{60}z=13 z");
-    assert!(matches!(it.stop(), Some(Stop::Unsupported(_))));
+    assert_eq!(it.stop(), Some(Stop::EndOfInput));
+    assert!(it
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == DiagnosticKind::UndefinedControlSequence));
     assert_eq!(text(&it), "");
 }
 

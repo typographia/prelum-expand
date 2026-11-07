@@ -1256,7 +1256,15 @@ impl Interpreter {
                 self.ex.call_macro(id);
                 true
             }
-            Meaning::Undefined => false,
+            // An undefined name is TeX's "Undefined control sequence": a
+            // complaint and a skip, not a stop (tex.web:22915).  The engine
+            // used to stop here to make the frontier visible; every primitive
+            // is implemented now, so the only names that reach this arm are
+            // the undefined ones, which TeX recovers from.
+            Meaning::Undefined => {
+                self.diag(DiagnosticKind::UndefinedControlSequence);
+                true
+            }
         }
     }
 
@@ -1477,6 +1485,7 @@ impl Interpreter {
             Primitive::Marks => self.do_marks(),
             Primitive::Vadjust => self.do_vadjust(),
             Primitive::Discretionary => self.do_discretionary(),
+            Primitive::ExplicitHyphen => self.do_explicit_hyphen(),
             Primitive::ExSpace => self.do_control_space(),
             Primitive::ItalicCorr => self.do_italic_correction(),
             Primitive::Parshape => self.do_par_shape(),
@@ -2728,6 +2737,17 @@ impl Interpreter {
             pre: Vec::new(),
             post: Vec::new(),
         });
+    }
+
+    /// `\-` (`append_discretionary` with `cur_chr=1`, tex.web:21399): a
+    /// discretionary whose pre-break list is the current font's hyphen
+    /// character, so the hyphen is shown only when the line breaks there.
+    fn do_explicit_hyphen(&mut self) {
+        if !self.mode().is_horizontal() {
+            self.new_graf(true);
+        }
+        let pre = self.hyphen_glyph().into_iter().collect();
+        self.push_node(Node::disc(pre, Vec::new(), Vec::new()));
     }
 
     /// `\unkern` (remove_item, tex.web:21256): the tail node goes if it is a

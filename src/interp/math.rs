@@ -267,6 +267,12 @@ impl Interpreter {
                 })
             ) {
                 self.close_math();
+            } else if self.groups.is_empty() {
+                // `off_save` at the bottom level: there is no group left to
+                // insert a match for, so TeX drops the token instead
+                // (tex.web:20661).  Pushing it back would read it again with
+                // the same state and never get anywhere.
+                self.diag(DiagnosticKind::ExtraMathShift);
             } else {
                 self.diag(DiagnosticKind::MissingRightBrace);
                 self.ex

@@ -43,8 +43,9 @@ fn last_non_space(it: &Interpreter) -> Option<&Token> {
 #[test]
 fn enum_comparable_stop_reason() {
     assert_eq!(Stop::EndOfInput, Stop::EndOfInput);
-    let it = run("\\frobnicate");
+    let it = run("\\dump");
     let stop = it.stop().expect("the run stops");
+    assert_eq!(stop, Stop::Dumped);
     assert_ne!(stop, Stop::EndOfInput);
     assert_eq!(stop, it.stop().expect("and stays stopped"));
 }
@@ -85,8 +86,13 @@ fn rule_success_catcode_assignment_takes_effect() {
     let it = run("\\catcode\u{60}z=13 z");
     assert_eq!(it.expander().lexer().catcodes().get(b'z'), Catcode::Active);
     // The character after the assignment was tokenized with the new table, so
-    // it is converted to the active z and, being undefined, stops the run.
-    assert!(matches!(it.stop(), Some(Stop::Unsupported(_))));
+    // it is converted to the active z and, being undefined, is reported as an
+    // undefined control sequence (tex.web:22915).
+    assert!(it
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == DiagnosticKind::UndefinedControlSequence));
+    assert_eq!(it.stop(), Some(Stop::EndOfInput));
 }
 
 #[test]
@@ -208,8 +214,12 @@ fn rule_failure_endlinechar_is_assignable_1() {
 fn rule_success_number_scan_discards_a_trailing_space() {
     let it = run("\\catcode\u{60}z=13 z");
     // The space ends the number, so the z is digested after the assignment:
-    // it is active and undefined, which stops the run.
-    assert!(matches!(it.stop(), Some(Stop::Unsupported(_))));
+    // it is active and undefined, which TeX reports and skips.
+    assert!(it
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == DiagnosticKind::UndefinedControlSequence));
+    assert_eq!(it.stop(), Some(Stop::EndOfInput));
 }
 
 #[test]
@@ -649,16 +659,16 @@ fn rule_failure_a_delimiter_met_twice_is_not_a_repeat_1() {
 // ----------------------------------------------------------------
 
 #[test]
-fn rule_success_an_unimplemented_primitive_stops_the_run() {
-    // A command the engine has no case for stops the run rather than
-    // guessing what it would do.
+fn rule_success_an_undefined_name_is_reported() {
+    // An undefined name is TeX's "Undefined control sequence": complained
+    // about and skipped, so a document with a typo runs to its end
+    // (tex.web:22915).
     let it = run("\\frobnicate");
-    match it.stop() {
-        Some(Stop::Unsupported(cs)) => {
-            assert_eq!(it.expander().lexer().interner().name(cs), b"frobnicate");
-        }
-        other => panic!("expected a stop at \\frobnicate, got {other:?}"),
-    }
+    assert_eq!(it.stop(), Some(Stop::EndOfInput));
+    assert!(it
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == DiagnosticKind::UndefinedControlSequence));
 }
 
 #[test]

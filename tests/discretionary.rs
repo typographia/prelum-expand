@@ -166,6 +166,24 @@ fn rule_failure_an_improper_discretionary_list_is_deleted_1() {
 // ----------------------------------------------------------------
 
 #[test]
+fn rule_success_an_explicit_hyphen_is_a_discretionary() {
+    // `\-` is one discretionary node; its pre-break list is the current
+    // font's hyphen, and the other two lists are empty (tex.web:21399).
+    let Some(it) = run_with_cmr10(r"\font\testfont=cmr10 \testfont \setbox0=\hbox{a\-b}") else {
+        return;
+    };
+    let list = list_of(&it, 0);
+    let [Node::Glyph(_), Node::Discretionary(disc), Node::Glyph(_)] = list else {
+        panic!("a, the break and b: {list:?}");
+    };
+    assert!(
+        matches!(disc.pre.as_slice(), [Node::Glyph(_)]),
+        "the pre-break list is the hyphen: {disc:?}"
+    );
+    assert!(disc.post.is_empty() && disc.replace.is_empty());
+}
+
+#[test]
 fn rule_success_a_unkern_removes_the_tail_kern() {
     // \unkern removes the kern at the tail and nothing else
     // (tex.web:21256).
