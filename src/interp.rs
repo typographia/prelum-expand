@@ -1538,6 +1538,7 @@ impl Interpreter {
             Primitive::Ignorespaces => self.do_ignorespaces(),
             Primitive::Unkern => self.do_unkern(),
             Primitive::Unskip => self.do_unskip(),
+            Primitive::Unpenalty => self.do_unpenalty(),
             Primitive::Lastkern => self.cant_use_last_item("lastkern"),
             Primitive::Lastskip => self.cant_use_last_item("lastskip"),
             Primitive::Lastpenalty => self.cant_use_last_item("lastpenalty"),
@@ -2810,6 +2811,20 @@ impl Interpreter {
         }
         level.list.pop();
         // `\lastkern` and `\lastskip` describe whatever the tail is now.
+        let tail = tail_measure(level.list.last());
+        self.remember(tail);
+    }
+
+    /// `\unpenalty` (`remove_item(penalty_node)`, tex.web:21256): the tail
+    /// of the list goes if it is a penalty, and nothing happens otherwise.
+    fn do_unpenalty(&mut self) {
+        let Some(level) = self.levels.last_mut() else {
+            return;
+        };
+        if !matches!(level.list.last(), Some(Node::Penalty(_))) {
+            return;
+        }
+        level.list.pop();
         let tail = tail_measure(level.list.last());
         self.remember(tail);
     }

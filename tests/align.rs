@@ -482,6 +482,49 @@ fn rule_failure_the_alignment_ends_at_the_closing_brace_1() {
 }
 
 #[test]
+fn rule_success_a_preamble_character_comes_through_its_meaning() {
+    // `\let\sharp=#` makes a control sequence whose meaning is the
+    // character; the preamble has to see the character (get_token,
+    // tex.web:15441).  LaTeX builds \@sharp this way for array's preamble.
+    let Some(it) = par(r"\let\sharp=# \setbox0=\vbox{\halign{\sharp\cr a\cr}}") else {
+        return;
+    };
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    let rows = boxes_of(alignment(&it));
+    assert_eq!(rows.len(), 1, "{}", dump(&it, 0));
+    assert!(dump(&it, 0).contains('a'), "{}", dump(&it, 0));
+}
+
+#[test]
+fn rule_failure_a_preamble_character_comes_through_its_meaning_1() {
+    // A control sequence that means something else is just a preamble token;
+    // it supplies no `#`, so the template is missing one.
+    let Some(it) = par(r"\def\z{x}\setbox0=\vbox{\halign{\z\cr a\cr}}") else {
+        return;
+    };
+    assert!(
+        has_diag(&it, |d| matches!(d, DiagnosticKind::MissingSharpInPreamble)),
+        "{}",
+        dump(&it, 0)
+    );
+}
+
+#[test]
+fn rule_success_a_leading_tab_starts_the_periodic_part() {
+    // The tab at the start of the first template starts the periodic part
+    // and scanning continues after it; when the columns run out they repeat
+    // from there, so three entries fit a two-column preamble
+    // (tex.web:15466).  amsmath's `\span\preamble` begins with `&`.
+    let Some(it) = par(r"\setbox0=\vbox{\halign{&x#&y#\cr a&b&c\cr}}") else {
+        return;
+    };
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    let rows = boxes_of(alignment(&it));
+    assert_eq!(rows.len(), 1, "{}", dump(&it, 0));
+    assert_eq!(boxes_of(rows[0]).len(), 3, "{}", dump(&it, 0));
+}
+
+#[test]
 fn rule_success_an_alignment_ends_with_its_group() {
     // `\halign\bgroup...\egroup` is the form LaTeX's environments use;
     // `\egroup` is a character meaning, and the alignment must see it as

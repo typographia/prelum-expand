@@ -123,7 +123,7 @@ impl Interpreter {
         }
         self.groups.push(super::Group::Align);
         self.ex.set_align_state(-1_000_000);
-        let preamble = self.scan_preamble();
+        let (preamble, cur_loop) = self.scan_preamble();
         let trailing = box_glue(self.ex.eqtb().glue_par(GluePar::TabSkip)).named(b"tabskip");
         self.aligns.push(Alignment {
             mode,
@@ -132,7 +132,7 @@ impl Interpreter {
             trailing,
             cur_align: 0,
             cur_span: 0,
-            cur_loop: None,
+            cur_loop,
             items: Vec::new(),
             row: Row {
                 tab_skips: Vec::new(),
@@ -184,11 +184,11 @@ impl Interpreter {
     }
 
     /// `Scan the preamble and record it in the preamble list` (tex.web:15361).
-    fn scan_preamble(&mut self) -> Vec<AlignRecord> {
+    fn scan_preamble(&mut self) -> (Vec<AlignRecord>, Option<usize>) {
         let mut preamble: Vec<AlignRecord> = Vec::new();
         let mut loop_at: Option<usize> = None;
         let Some(mut token) = self.get_preamble_token() else {
-            return preamble;
+            return (preamble, loop_at);
         };
         loop {
             if self.is_cr(&token) {
@@ -216,10 +216,7 @@ impl Interpreter {
                 None => break,
             }
         }
-        if let Some(a) = self.aligns.last_mut() {
-            a.cur_loop = loop_at;
-        }
-        preamble
+        (preamble, loop_at)
     }
 
     /// The `u` template: everything before `#` (tex.web:15461).
@@ -236,12 +233,23 @@ impl Interpreter {
                 return (out, token);
             }
             if self.is_tab(&token) || self.is_cr(&token) {
-                // `Missing # inserted in alignment preamble`.
+                // A tab at the very start of the first template opens the
+                // periodic part of the preamble, and scanning continues
+                // after it: TeX sets `cur_loop` and falls through
+                // (tex.web:15466).  This is what makes `\span\preamble`
+                // work when the macro body begins with `&`.
                 if out.is_empty() && loop_at.is_none() && self.is_tab(&token) {
                     *loop_at = Some(column);
-                } else {
-                    self.diag(crate::diag::DiagnosticKind::MissingSharpInPreamble);
+                    match self.get_preamble_token() {
+                        Some(next) => {
+                            token = next;
+                            continue;
+                        }
+                        None => return (out, token),
+                    }
                 }
+                // `Missing # inserted in alignment preamble`.
+                self.diag(crate::diag::DiagnosticKind::MissingSharpInPreamble);
                 return (out, token);
             }
             // A space at the very start of a template is dropped.
@@ -280,9 +288,15 @@ impl Interpreter {
     /// rather than copied, and `\span` is transparent.
     fn get_preamble_token(&mut self) -> Option<Token> {
         loop {
-            let mut token = self.ex.next_token()?;
+            // `get_token` hands a character back as the character, even when
+            // the input had a control sequence that means one: `\@sharp` is
+            // `\let\@sharp=#`, and the preamble is where it has to be a
+            // `#` again (tex.web:15441 reads with `get_token`).
+            let raw = self.ex.next_token()?;
+            let mut token = self.char_token(raw);
             while self.is_span(&token) {
-                token = self.ex.next_expanded()?;
+                let raw = self.ex.next_expanded()?;
+                token = self.char_token(raw);
             }
             if let Some(glue) = self.tabskip_assignment(&token) {
                 self.ex

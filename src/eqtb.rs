@@ -276,6 +276,9 @@ prelum_macros::named_enum! {
         Unkern => b"unkern",
         /// `\\unskip`: the tail glue is removed (remove_item, tex.web:21256).
         Unskip => b"unskip",
+        /// `\\unpenalty`: the tail penalty is removed (remove_item,
+        /// tex.web:21256).
+        Unpenalty => b"unpenalty",
         /// `\\lastskip`: the width of the tail glue (tex.web:8431).
         Lastskip => b"lastskip",
         /// `\\lastkern`: the width of the tail kern (tex.web:8431).

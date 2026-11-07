@@ -255,6 +255,22 @@ fn the_last_kern_belongs_to_the_current_list() {
     assert_eq!(shown, "> 0.0pt.");
 }
 
+#[test]
+fn rule_success_an_unpenalty_removes_the_tail_penalty() {
+    // `\unpenalty` takes the tail if it is a penalty; `\lastpenalty` then
+    // reads the new tail (tex.web:21256).
+    let it = run(r"\setbox0=\hbox{\penalty5\unpenalty\showthe\lastpenalty}");
+    assert_eq!(it.transcript(), "> 0.\n");
+}
+
+#[test]
+fn rule_failure_an_unpenalty_removes_the_tail_penalty_1() {
+    // A tail that is not a penalty stays.
+    let it = run(r"\setbox0=\hbox{\kern1pt\unpenalty}");
+    let list = list_of(&it, 0);
+    assert!(matches!(list, [Node::Kern(65_536)]), "{list:?}");
+}
+
 // ----------------------------------------------------------------
 // rule-success.TheLastSkipIsTheTailGlue
 // rule-failure.TheLastSkipIsTheTailGlue.1
