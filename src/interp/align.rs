@@ -78,6 +78,10 @@ pub(super) struct Alignment {
     end: ColumnEnd,
     /// Whether the current column is `\omit`ted.
     omit: bool,
+    /// `align_state` before this alignment opened: `push_alignment` saves it
+    /// and `pop_alignment` restores it (tex.web:15289), so a nested
+    /// `\halign` inside an alignment cell gives the outer one its state back.
+    saved_align_state: i32,
 }
 
 impl Alignment {
@@ -104,6 +108,12 @@ impl Interpreter {
         } else {
             Mode::RestrictedHorizontal
         };
+        // `push_alignment` (tex.web:15284) saves align_state before
+        // `scan_spec` reads the alignment's own `{`.  Saving it afterwards
+        // would count that brace twice: the closing brace read by align_peek
+        // has already undone it, so the enclosing alignment would end up one
+        // brace too deep and miss its next tab.
+        let saved_align_state = self.ex.align_state();
         let spec = self.scan_box_spec();
         if !self.scan_left_brace() {
             return;
@@ -140,6 +150,7 @@ impl Interpreter {
             },
             end: ColumnEnd::Cr,
             omit: false,
+            saved_align_state,
         });
         // The alignment's own level: the rows are appended to it in the
         // alignment's mode, and they are set when the closing brace arrives.
@@ -536,6 +547,10 @@ impl Interpreter {
         let Some(mut align) = self.aligns.pop() else {
             return;
         };
+        // `pop_alignment` (tex.web:15300): the enclosing alignment gets its
+        // own align_state back.  Without this a nested \halign leaves the
+        // outer one's tabs and \cr unseen, as "Misplaced alignment tab".
+        self.ex.set_align_state(align.saved_align_state);
         let widths = column_widths(&align.preamble);
         let prototype = self.prototype(&align, &widths);
         let vertical = align.vertical();

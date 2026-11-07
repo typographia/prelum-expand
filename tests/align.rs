@@ -555,3 +555,32 @@ fn rule_success_an_alignment_uses_its_spec_for_width_not_height() {
     // The row is one x high (cmr10's 4.30554pt), not 100pt.
     assert!(shown.contains("> 4.30554pt."), "{shown}");
 }
+
+// ANestedAlignmentRestoresTheAlignState
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_nested_alignment_restores_the_align_state() {
+    // A \halign inside a \vbox inside an outer alignment's cell: closing the
+    // inner one must give the outer its align_state back, or the `&` after
+    // the \vbox is reported as a misplaced tab and the second column is lost.
+    let Some(it) = par(
+        r"\setbox0=\vbox{\halign{\hfil#\hfil&\hfil#\hfil\cr \vbox{\halign{#\cr x\cr}} & y\cr}}",
+    ) else {
+        return;
+    };
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    let shown = dump(&it, 0);
+    assert!(shown.contains('x') && shown.contains('y'), "{shown}");
+}
+
+#[test]
+fn rule_failure_a_nested_alignment_restores_the_align_state_1() {
+    // With no enclosing alignment there is no outer state to restore, and a
+    // \halign in a \vbox still sets its one row.
+    let Some(it) = par(r"\setbox0=\vbox{\halign{#\cr x\cr}}") else {
+        return;
+    };
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    assert!(dump(&it, 0).contains('x'), "{}", dump(&it, 0));
+}
