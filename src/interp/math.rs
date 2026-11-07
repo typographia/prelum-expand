@@ -1258,7 +1258,12 @@ impl Interpreter {
             body
         };
         line.shift = indent + if left && e > 0 { 0 } else { d };
-        self.push_node(Node::HList(line));
+        // The display is a box on a vertical list like any other, so the
+        // interline glue in front of it is `append_to_vlist`'s (tex.web:22592).
+        // With a tall formula the baseline skip is less than `\lineskiplimit`,
+        // and `\lineskip` is used instead; the box's depth then decides the
+        // glue before the line that follows.
+        self.append_to_vlist(Node::HList(line));
 
         let mut below = true;
         if let Some((_, boxed)) = number.take() {
@@ -1277,9 +1282,12 @@ impl Interpreter {
     }
 
     /// Append a box to the current vertical list, moved right by `shift`.
+    ///
+    /// An equation number set on a line of its own is a box like the display
+    /// itself, so it takes the interline glue too (tex.web:22584).
     fn push_shifted(&mut self, mut boxed: HList, shift: i32) {
         boxed.shift = shift;
-        self.push_node(Node::HList(boxed));
+        self.append_to_vlist(Node::HList(boxed));
     }
 
     /// Append one of the four display skips, named so `\showbox` prints the

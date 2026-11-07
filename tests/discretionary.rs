@@ -173,7 +173,7 @@ fn rule_success_a_unkern_removes_the_tail_kern() {
     let list = list_of(&it, 0);
     assert!(matches!(list, [Node::Kern(65_536)]), "{list:?}");
     // The width \lastkern reports follows the new tail.
-    let it = run(r"\setbox0=\hbox{a\kern1pt\kern2pt\unkern}\showthe\lastkern");
+    let it = run(r"\setbox0=\hbox{a\kern1pt\kern2pt\unkern\showthe\lastkern}");
     let shown = it
         .transcript()
         .lines()
@@ -202,7 +202,7 @@ fn rule_success_the_last_kern_is_the_tail_kern() {
     // discretionary splices its third list after itself, so that list's last
     // node is the tail: the \kern2pt inside is what \lastkern reports, and
     // \unkern will not take it.
-    let it = run(r"\setbox0=\hbox{\discretionary{}{}{\kern2pt}\unkern}\showthe\lastkern");
+    let it = run(r"\setbox0=\hbox{\discretionary{}{}{\kern2pt}\unkern\showthe\lastkern}");
     let shown = it
         .transcript()
         .lines()
@@ -214,7 +214,21 @@ fn rule_success_the_last_kern_is_the_tail_kern() {
 #[test]
 fn rule_failure_the_last_kern_is_the_tail_kern_1() {
     // A tail that is not a kern reads as zero.
-    let it = run(r"\setbox0=\hbox{\kern2pt\hbox{}}\showthe\lastkern");
+    let it = run(r"\setbox0=\hbox{\kern2pt\hbox{}\showthe\lastkern}");
+    let shown = it
+        .transcript()
+        .lines()
+        .find(|l| l.starts_with("> "))
+        .expect("a showthe line");
+    assert_eq!(shown, "> 0.0pt.");
+}
+
+#[test]
+fn the_last_kern_belongs_to_the_current_list() {
+    // A box is a list of its own; once it closes, `\lastkern` reads the
+    // enclosing list, which an assignment to a box register left empty
+    // (tex.web:8543).
+    let it = run(r"\setbox0=\hbox{\kern2pt}\showthe\lastkern");
     let shown = it
         .transcript()
         .lines()

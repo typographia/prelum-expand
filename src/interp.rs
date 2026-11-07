@@ -1962,6 +1962,10 @@ impl Interpreter {
             .set_dimen_par(DimenPar::Prevdepth, IGNORE_DEPTH, true);
         // A new level starts with no paragraph behind it (tex.web:4379).
         self.ex.eqtb_mut().set_int_par(IntPar::PrevGraf, 0, true);
+        // \lastskip and its relatives read the tail of *this* list, which is
+        // empty: an empty list has no tail (tex.web:8543).
+        let tail = tail_measure(self.levels.last().and_then(|level| level.list.last()));
+        self.remember(tail);
     }
 
     /// `pop_nest` (tex.web:4340): the enclosing list's `\prevdepth` and
@@ -1979,6 +1983,8 @@ impl Interpreter {
         self.ex
             .eqtb_mut()
             .set_int_par(IntPar::PrevGraf, level.saved_prev_graf, true);
+        let tail = tail_measure(self.levels.last().and_then(|level| level.list.last()));
+        self.remember(tail);
         Some(level)
     }
 

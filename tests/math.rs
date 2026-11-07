@@ -181,13 +181,27 @@ fn rule_success_a_group_is_one_atom() {
     assert_eq!(found.len(), 1);
 }
 
-/// The display box in a `\vbox`: a line, the pre-display penalty, the above
-/// skip, the box, the post-display penalty and the below skip.
+/// The display box in a `\vbox`: the pre-display penalty, the above skip and
+/// the interline glue `append_to_vlist` puts in front of the box
+/// (tex.web:20889), then the box itself.
 fn display_box(nodes: &[Node]) -> &prelum_box::HList {
-    let Some(Node::HList(boxed)) = nodes.get(3) else {
-        panic!("the display is the fourth node: {nodes:?}");
-    };
-    boxed
+    for window in nodes.windows(4) {
+        let [Node::Penalty(_), Node::Glue(above), Node::Glue(interline), Node::HList(boxed)] =
+            window
+        else {
+            continue;
+        };
+        if above
+            .name
+            .is_some_and(|name| name.starts_with(b"abovedisplay"))
+            && interline
+                .name
+                .is_some_and(|name| name == b"baselineskip" || name == b"lineskip")
+        {
+            return boxed;
+        }
+    }
+    panic!("the display box is not among {nodes:?}");
 }
 
 #[test]
@@ -215,7 +229,7 @@ fn rule_failure_an_inline_formula_becomes_one_box_1() {
     let Some(nodes) = vbox(r"$$\A$$") else {
         return;
     };
-    assert!(matches!(nodes.get(3), Some(Node::HList(_))));
+    assert!(matches!(nodes.get(4), Some(Node::HList(_))));
     assert!(matches!(nodes.get(1), Some(Node::Penalty(_))));
 }
 
@@ -516,11 +530,16 @@ fn rule_success_an_eq_no_numbers_the_display() {
     let Some(nodes) = vbox(r"ab$$\A\eqno C$$") else {
         return;
     };
-    let [Node::HList(line), Node::Penalty(pre), Node::Glue(above), Node::HList(display), Node::Penalty(post), Node::Glue(below)] =
+    let [Node::HList(line), Node::Penalty(pre), Node::Glue(above), Node::Glue(interline), Node::HList(display), Node::Penalty(post), Node::Glue(below)] =
         nodes.as_slice()
     else {
         panic!("a line, the skips and the display: {nodes:?}");
     };
+    assert_eq!(
+        interline.name,
+        Some(b"baselineskip".as_slice()),
+        "the display takes the interline glue of a box (tex.web:22592)"
+    );
     assert!(
         !line.list.is_empty(),
         "the paragraph was broken, not dropped"
@@ -547,9 +566,7 @@ fn rule_success_an_eq_no_numbers_the_display() {
     let Some(nodes) = vbox(r"ab$$\A\leqno C$$") else {
         return;
     };
-    let Some(Node::HList(display)) = nodes.get(3) else {
-        panic!("the display is the fourth node: {nodes:?}");
-    };
+    let display = display_box(&nodes);
     assert_eq!(display.shift, 0, "no displacement");
     assert_eq!(display.dims.width, 100 * 65_536, "the whole line");
     let [Node::HList(number), Node::Kern(_), Node::HList(body)] = display.list.as_slice() else {
@@ -637,9 +654,15 @@ fn rule_success_a_display_breaks_the_paragraph() {
     glyphs(&last.list, &mut found);
     assert_eq!(found.len(), 2, "`cd` is the line below it");
     // The display sits between the penalties and the display skips.
-    assert!(nodes
-        .windows(3)
-        .any(|w| matches!(w, [Node::Penalty(_), Node::Glue(_), Node::HList(_)])));
+    assert!(nodes.windows(4).any(|w| matches!(
+        w,
+        [
+            Node::Penalty(_),
+            Node::Glue(_),
+            Node::Glue(_),
+            Node::HList(_)
+        ]
+    )));
 }
 
 #[test]
@@ -823,12 +846,8 @@ fn rule_success_a_display_takes_its_line_from_the_shape() {
     let Some(hanging) = vbox(r"\hangindent=10pt\hangafter=0 ab$$\A$$") else {
         return;
     };
-    let Some(Node::HList(plain)) = plain.get(3) else {
-        panic!("the display is the fourth node");
-    };
-    let Some(Node::HList(hanging)) = hanging.get(3) else {
-        panic!("the display is the fourth node");
-    };
+    let plain = display_box(&plain);
+    let hanging = display_box(&hanging);
     assert_eq!(hanging.shift - plain.shift, 5 * 65_536);
 }
 
@@ -839,9 +858,7 @@ fn rule_failure_a_display_takes_its_line_from_the_shape_1() {
     let Some(nodes) = vbox(r"ab$$\A$$") else {
         return;
     };
-    let Some(Node::HList(display)) = nodes.get(3) else {
-        panic!("the display is the fourth node");
-    };
+    let display = display_box(&nodes);
     let half = (100 * 65_536 - display.dims.width + 1) / 2;
     assert_eq!(display.shift, half);
 }
@@ -1485,4 +1502,21 @@ fn rule_success_a_display_closes_with_two_dollars() {
         return;
     };
     assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+}
+
+#[test]
+fn zz_debug_trailing_display_glue() {
+    let src = r"\baselineskip=12pt \abovedisplayskip=10pt plus 2pt minus 5pt \belowdisplayskip=10pt plus 2pt minus 5pt \abovedisplayshortskip=0pt plus 3pt \belowdisplayshortskip=7pt plus 3pt minus 4pt ab$$y$$";
+    if let Some(nodes) = vbox(src) {
+        for (i, node) in nodes.iter().enumerate() {
+            match node {
+                Node::Glue(g) => println!(
+                    "{i}: glue {} {:?}",
+                    g.width,
+                    g.name.map(|n| String::from_utf8_lossy(n).into_owned())
+                ),
+                other => println!("{i}: {:?}", std::mem::discriminant(other)),
+            }
+        }
+    }
 }
