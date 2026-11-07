@@ -2857,6 +2857,11 @@ impl Expander {
     /// `at` rather than to the top is what `change_if_limit` does with
     /// `save_cond_ptr` (tex.web:9699).
     fn condition(&mut self, at: usize, taken: bool) {
+        // The guard in `insert_relax` is for one scan of this condition's
+        // operands.  The scan ends here, so the delimiter it put back will be
+        // read normally: the same `\fi` seen by the next conditional is not
+        // a repeat.
+        self.relax_guard = None;
         // The negation belongs to this entry, not to whichever conditional
         // is recorded next: the operand scan of `\ifnum` and its relatives
         // expands macros, and one of those may run a conditional of its own

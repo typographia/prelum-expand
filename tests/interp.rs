@@ -644,6 +644,14 @@ fn rule_success_a_delimiter_met_twice_is_not_a_repeat() {
     let it = run(&format!("{body} A\\else B\\fi {body} C\\else D\\fi"));
     assert_eq!(text(&it).trim_end(), "AC");
     assert!(it.diagnostics().is_empty());
+
+    // The same record must not survive the condition it belongs to: after
+    // the scan has recorded its value and the skip has eaten the \fi, a
+    // later condition at the same depth is a new one.  `\@arraycr` wraps
+    // \cr in exactly this pair of tricks.
+    let it = run(r"\ifnum0=`}\fi \ifnum0=`{\fi A");
+    assert_eq!(text(&it).trim_end(), "A");
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
 }
 
 #[test]
