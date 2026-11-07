@@ -391,7 +391,7 @@ fn rule_success_a_stream_number_must_be_a_stream() {
     assert!(
         it.diagnostics()
             .iter()
-            .any(|d| d.kind == DiagnosticKind::BadStream(16)),
+            .any(|d| d.kind == DiagnosticKind::BadNumber(16)),
         "{:?}",
         it.diagnostics()
     );
@@ -427,7 +427,7 @@ fn rule_success_a_write_stream_number_is_never_wrong() {
     assert!(
         !it.diagnostics()
             .iter()
-            .any(|d| matches!(d.kind, DiagnosticKind::BadStream(_))),
+            .any(|d| matches!(d.kind, DiagnosticKind::BadNumber(_))),
         "{:?}",
         it.diagnostics()
     );
@@ -479,7 +479,7 @@ fn rule_failure_a_stream_number_must_be_a_stream_1() {
     assert!(
         !it.diagnostics()
             .iter()
-            .any(|d| matches!(d.kind, DiagnosticKind::BadStream(_))),
+            .any(|d| matches!(d.kind, DiagnosticKind::BadNumber(_))),
         "{:?}",
         it.diagnostics()
     );
@@ -499,7 +499,7 @@ fn rule_failure_a_write_stream_number_is_never_wrong_1() {
     assert!(
         !it.diagnostics()
             .iter()
-            .any(|d| matches!(d.kind, DiagnosticKind::BadStream(_))),
+            .any(|d| matches!(d.kind, DiagnosticKind::BadNumber(_))),
         "{:?}",
         it.diagnostics()
     );

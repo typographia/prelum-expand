@@ -756,3 +756,76 @@ fn rule_success_the_routine_runs_above_the_paragraph_it_fires_at() {
     assert!(!it.pages().is_empty(), "the page did not fire");
     assert_eq!(it.transcript(), "> 1.\n");
 }
+
+// ANonVoidBox255IsDiscardedBeforeOutput
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_non_void_box255_is_discarded_before_output() {
+    // \setbox255\vbox{} before the page fires: the check at the start of
+    // fire_up reports it and discards it, and the page still ships.
+    let it = run(&page(
+        r"\setbox255=\vbox{} \output={\shipout\box255}
+          \setbox0=\hbox{\vrule height 20pt width 1pt}\box0 \penalty-10000",
+    ));
+    assert!(
+        it.diagnostics()
+            .iter()
+            .any(|d| matches!(d.kind, DiagnosticKind::Box255NotVoid)),
+        "{:?}",
+        it.diagnostics()
+    );
+    assert_eq!(it.pages().len(), 1);
+}
+
+#[test]
+fn rule_failure_a_non_void_box255_is_discarded_before_output_1() {
+    // A void \box255 has nothing to report.
+    let it = run(&page(
+        r"\output={\shipout\box255}
+          \setbox0=\hbox{\vrule height 20pt width 1pt}\box0 \penalty-10000",
+    ));
+    assert!(
+        !it.diagnostics()
+            .iter()
+            .any(|d| matches!(d.kind, DiagnosticKind::Box255NotVoid)),
+        "{:?}",
+        it.diagnostics()
+    );
+}
+
+// AnOutputRoutineMustEmptyBox255
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_an_output_routine_must_empty_box255() {
+    // The routine assigns \box255 locally; unsaving the output group puts
+    // the page back, so the leftover is reported and discarded.
+    let it = run(&page(
+        r"\output={\setbox255=\vbox{}}
+          \setbox0=\hbox{\vrule height 20pt width 1pt}\box0 \penalty-10000",
+    ));
+    assert!(
+        it.diagnostics()
+            .iter()
+            .any(|d| matches!(d.kind, DiagnosticKind::OutputRoutineDidNotUseAll)),
+        "{:?}",
+        it.diagnostics()
+    );
+}
+
+#[test]
+fn rule_failure_an_output_routine_must_empty_box255_1() {
+    // A routine that ships \box255 leaves it void.
+    let it = run(&page(
+        r"\output={\shipout\box255}
+          \setbox0=\hbox{\vrule height 20pt width 1pt}\box0 \penalty-10000",
+    ));
+    assert!(
+        !it.diagnostics()
+            .iter()
+            .any(|d| matches!(d.kind, DiagnosticKind::OutputRoutineDidNotUseAll)),
+        "{:?}",
+        it.diagnostics()
+    );
+}

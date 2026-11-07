@@ -160,22 +160,25 @@ pub enum DiagnosticKind {
         /// How many cycles in a row shipped nothing.
         cycles: u32,
     },
+    /// `\box255` was not void when the page was about to be put into it;
+    /// TeX discards the box (tex.web:19772).
+    Box255NotVoid,
+    /// The output routine left `\box255` non-void; TeX discards it
+    /// (tex.web:19966).
+    OutputRoutineDidNotUseAll,
     /// `\input` could not open a file.
     FileNotFound { name: String },
     /// `\insert255`: box 255 is the page, so TeX changes it to `\insert0`
     /// (tex.web:21195).
     Insert255,
-    /// An insertion of class n found an `\hbox` in `\box<n>`; TeX
-    /// discards it, because insertions are appended to a vbox
-    /// (tex.web:19320).
-    InsertionNotVbox { class: u8 },
+    /// An insertion found an `\hbox` in its box register; TeX discards it
+    /// and reports only the first line, the rest being help text
+    /// (tex.web:19398).
+    InsertionNotVbox,
     /// The correction glue `\skip<n>` of an insertion has infinite shrink
     /// order, which would make the page's shrink unbounded; TeX makes it
     /// finite and complains (tex.web:19643).
     InfiniteGlueShrinkage { class: u8 },
-    /// `\openout` or `\closeout` with a number that is not a stream
-    /// (tex.web:24930).
-    BadStream(i32),
     /// `\openout` on a stream that is already a file.
     StreamAlreadyOpen { number: i32 },
     /// `\interactionmode` with a value outside 0 to 3 (pdftex.web:37753).
@@ -327,19 +330,21 @@ impl std::fmt::Display for DiagnosticKind {
             Self::OutputLoop { cycles } => {
                 write!(f, "Output loop---{cycles} consecutive dead cycles")
             }
+            Self::Box255NotVoid => write!(f, "\\box255 is not void"),
+            Self::OutputRoutineDidNotUseAll => {
+                write!(f, "Output routine didn't use all of \\box255")
+            }
             Self::FileNotFound { name } => write!(f, "I can't find file `{name}'"),
             Self::Insert255 => write!(
                 f,
                 "You can't \\insert255; I'm changing to \\insert0, because box 255 is special"
             ),
-            Self::InsertionNotVbox { class } => write!(
-                f,
-                "Insertions can only be added to a vbox; \\box{class} is an \\hbox"
-            ),
+            Self::InsertionNotVbox => {
+                write!(f, "Insertions can only be added to a vbox")
+            }
             Self::InfiniteGlueShrinkage { class } => {
                 write!(f, "Infinite glue shrinkage inserted from \\skip{class}")
             }
-            Self::BadStream(n) => write!(f, "Bad stream number ({n})"),
             Self::BadInteractionMode(n) => {
                 write!(f, "Bad interaction mode ({n}); modes are 0 to 3")
             }

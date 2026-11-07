@@ -3147,6 +3147,13 @@ impl Interpreter {
         for node in contributed.into_iter().rev() {
             self.resume.push_front(node);
         }
+        // <Ensure that box 255 is empty after output> (tex.web:19966): the
+        // routine was supposed to ship it.  Anything left is discarded, and
+        // TeX says so.
+        if self.ex.eqtb().box_register(255).is_some() {
+            self.diag(DiagnosticKind::OutputRoutineDidNotUseAll);
+            self.ex.eqtb_mut().set_box_register(255, None, true);
+        }
         // The held-over insertions belonged to the page the routine just
         // handled (tex.web:19930).
         self.ex
@@ -4353,7 +4360,7 @@ impl Interpreter {
         if (0..=15).contains(&number) {
             number
         } else {
-            self.diag(DiagnosticKind::BadStream(number));
+            self.diag(DiagnosticKind::BadNumber(number));
             0
         }
     }

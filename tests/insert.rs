@@ -212,7 +212,7 @@ fn rule_success_an_insertion_class_discards_an_hbox_in_its_box() {
     assert!(
         it.diagnostics()
             .iter()
-            .any(|d| d.kind == DiagnosticKind::InsertionNotVbox { class: 0 }),
+            .any(|d| d.kind == DiagnosticKind::InsertionNotVbox),
         "{:?}",
         it.diagnostics()
     );

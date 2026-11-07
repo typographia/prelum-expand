@@ -267,7 +267,7 @@ impl Interpreter {
                 // vbox, so an \hbox in the register is reported and thrown
                 // away before its height is read.
                 if matches!(self.ex.eqtb().box_register(n), Some(Node::HList(_))) {
-                    self.diag(DiagnosticKind::InsertionNotVbox { class });
+                    self.diag(DiagnosticKind::InsertionNotVbox);
                     self.ex.eqtb_mut().set_box_register(n, None, true);
                 }
                 let existing = self.ex.eqtb().box_register(n).map_or(0, |node| {
@@ -490,7 +490,7 @@ impl Interpreter {
             // ensure_vbox (tex.web:19320): an insertion can only extend a
             // vbox; an hbox in the register is reported and discarded.
             Err(()) => {
-                self.diag(DiagnosticKind::InsertionNotVbox { class });
+                self.diag(DiagnosticKind::InsertionNotVbox);
                 Vec::new()
             }
         };
@@ -652,6 +652,14 @@ impl Interpreter {
             Some(Node::Penalty(p)) => *p,
             _ => INF_PENALTY,
         };
+        // <Ensure that box 255 is empty before output> (tex.web:19772):
+        // a page is about to be stored there, and TeX discards whatever was
+        // left in the register instead of letting it be shipped a second
+        // time.
+        if self.ex.eqtb().box_register(255).is_some() {
+            self.diag(DiagnosticKind::Box255NotVoid);
+            self.ex.eqtb_mut().set_box_register(255, None, true);
+        }
         let mut rest: VecDeque<Node> = self.levels[0].list.split_off(cut).into();
         // The node that asked for the page was never linked into it, so TeX
         // leaves it at the head of the contribution list, where the page
