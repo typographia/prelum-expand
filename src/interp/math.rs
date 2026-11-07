@@ -1236,6 +1236,12 @@ impl Interpreter {
             )
         };
 
+        // TeX appends the display with `tail_append`; the page is built only
+        // after `resume_after_display`, so a break may not fire in between.
+        let hold = self.levels.len() == 1 && !self.hold_page;
+        if hold {
+            self.hold_page = true;
+        }
         self.push_node(Node::Penalty(pre));
         if left && e == 0 {
             // `\leqno` with no room: the number takes the line above.
@@ -1285,6 +1291,9 @@ impl Interpreter {
             self.push_display_glue(below_par);
         }
         self.resume_after_display();
+        if hold {
+            self.hold_page = false;
+        }
     }
 
     /// Append a box to the current vertical list, moved right by `shift`.

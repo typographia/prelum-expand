@@ -623,6 +623,9 @@ impl Interpreter {
             }
         }
         if cost == AWFUL_BAD || penalty <= EJECT_PENALTY {
+            if self.hold_page {
+                return false;
+            }
             return self.fire_up();
         }
         false

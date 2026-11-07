@@ -622,6 +622,13 @@ pub struct Interpreter {
     defer_page: bool,
     /// The index of that breakpoint in the page list, once it is costed.
     deferred_break: Option<usize>,
+    /// Set while a display is being appended to the page: a break is costed
+    /// and remembered, but the page may not fire in the middle of the
+    /// sequence.  TeX appends the display with `tail_append` and builds the
+    /// page only after `resume_after_display` (tex.web:22622), so an eject
+    /// there would put the output routine's nest in the middle of the
+    /// display.
+    hold_page: bool,
     /// The `\prelum@endoutput` sentinel that ends an output routine.
     end_output: Cs,
     /// The one token saved by `\afterassignment` (tex.web:23464).  It is a
@@ -698,6 +705,7 @@ impl Interpreter {
             held: Vec::new(),
             defer_page: false,
             deferred_break: None,
+            hold_page: false,
             end_output,
             after_token: None,
             font_source: None,
@@ -1061,6 +1069,41 @@ impl Interpreter {
         }));
         self.push_node(Node::penalty(END_PENALTY));
         true
+    }
+
+    /// `do_assignments` (tex.web:23370): perform the assignments at the head
+    /// of the input and leave the first non-assignment token there.
+    ///
+    /// `\halign` in a display ends before the assignments that follow it
+    /// (`\endeqnarray` does `\egroup\global\advance...$$`), and TeX's
+    /// `fin_align` runs them before it looks for the `$$` (tex.web:22622).
+    fn do_assignments(&mut self) {
+        loop {
+            let Some((token, span)) = self.ex.next_expanded_spanned() else {
+                return;
+            };
+            let assignment = match token {
+                Token::Cs(cs) => {
+                    self.is_assignment(cs)
+                        || matches!(
+                            self.ex.eqtb().get(cs),
+                            Meaning::Primitive(
+                                Primitive::Global | Primitive::Long | Primitive::Outer
+                            )
+                        )
+                }
+                _ => false,
+            };
+            if assignment {
+                let Token::Cs(cs) = token else {
+                    unreachable!("only a control sequence is an assignment");
+                };
+                self.execute(cs);
+            } else {
+                self.ex.push_back((token, span));
+                return;
+            }
+        }
     }
 
     /// Execute one control sequence.  `false` means it has no meaning, and the

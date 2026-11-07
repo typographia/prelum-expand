@@ -479,3 +479,35 @@ fn rule_failure_the_alignment_ends_at_the_closing_brace_1() {
         dump(&it, 0)
     );
 }
+
+#[test]
+fn rule_success_an_alignment_ends_with_its_group() {
+    // `\halign\bgroup...\egroup` is the form LaTeX's environments use;
+    // `\egroup` is a character meaning, and the alignment must see it as
+    // its closing brace.
+    let Some(it) = par(r"\setbox0=\vbox{\halign\bgroup#\cr x\cr\egroup}\showthe\wd0") else {
+        return;
+    };
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    // Without a `to`, the alignment is as wide as its one entry.
+    assert!(
+        it.transcript().contains("> 5.2778pt."),
+        "{}",
+        it.transcript()
+    );
+}
+
+#[test]
+fn rule_success_an_alignment_uses_its_spec_for_width_not_height() {
+    // `\halign to 100pt` makes the rows 100pt wide; it does not make the
+    // alignment 100pt tall.  Packing the row stack to the spec would read
+    // that 100pt as a height.
+    let Some(it) = par(r"\setbox0=\vbox{\halign to 100pt{#\cr x\cr}}\showthe\wd0\showthe\ht0")
+    else {
+        return;
+    };
+    let shown = it.transcript();
+    assert!(shown.contains("> 100.0pt."), "{shown}");
+    // The row is one x high (cmr10's 4.30554pt), not 100pt.
+    assert!(shown.contains("> 4.30554pt."), "{shown}");
+}

@@ -1474,6 +1474,16 @@ impl Expander {
     /// asks about the character a, not about whatever `\a` might expand to.
     fn scan_char_constant(&mut self) -> Option<i32> {
         let (token, _) = self.next_spanned()?;
+        // A brace read as the character is not executed as a group, but the
+        // reader counted it when it came from a token list; TeX puts the
+        // count back (tex.web:8738).  This is what makes the
+        // `{\ifnum0=`}\fi` idiom balance across an alignment's cells.
+        let state = self.lexer.align_state();
+        match token {
+            Token::Char(b'{', Catcode::BeginGroup) => self.lexer.set_align_state(state - 1),
+            Token::Char(b'}', Catcode::EndGroup) => self.lexer.set_align_state(state + 1),
+            _ => {}
+        }
         let code = match token {
             Token::Char(c, _) => c,
             Token::Cs(cs) => match self.single_char(cs) {

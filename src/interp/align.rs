@@ -510,7 +510,6 @@ impl Interpreter {
         let widths = column_widths(&align.preamble);
         let prototype = self.prototype(&align, &widths);
         let vertical = align.vertical();
-        let spec = align.spec;
         let items = std::mem::take(&mut align.items);
         // The rows go back onto the alignment's own level, so that
         // `append_to_vlist` spaces them the way it spaces any two boxes.
@@ -543,10 +542,15 @@ impl Interpreter {
                 }
             }
         }
+        // The rows are already packed to the alignment's width (or height,
+        // for `\valign`), so the container takes its natural size: the
+        // `spec` sized the rows, not the stack that holds them.  Packing the
+        // stack to the width would read the width as a height
+        // (`\halign to\displaywidth` came out 345pt tall).
         let boxed = if vertical {
-            Node::VList(VList::packed(level.list, spec, 0))
+            Node::VList(VList::packed(level.list, Target::Natural, 0))
         } else {
-            Node::HList(HList::packed(level.list, spec))
+            Node::HList(HList::packed(level.list, Target::Natural))
         };
         // The alignment's group is the innermost one here.  Whether the
         // alignment belongs to a formula is not a property of the group but
@@ -561,16 +565,27 @@ impl Interpreter {
         // itself rather than around a formula that holds it.
         let display = in_math && self.math().is_some_and(|state| state.display);
         if display {
-            self.pop_math_level();
+            // `\endeqnarray` puts `\global\advance...` between the
+            // alignment's `\egroup` and the `$$`; `fin_align` runs those
+            // assignments before it looks for the dollars (tex.web:22622).
+            self.do_assignments();
             self.close_display_pair();
+            self.pop_math_level();
             let pre = self.ex.eqtb().int_par(IntPar::PreDisplayPenalty);
             let post = self.ex.eqtb().int_par(IntPar::PostDisplayPenalty);
+            let hold = self.levels.len() == 1 && !self.hold_page;
+            if hold {
+                self.hold_page = true;
+            }
             self.push_node(Node::Penalty(pre));
             self.push_display_glue(GluePar::AboveDisplaySkip);
             self.push_node(boxed);
             self.push_node(Node::Penalty(post));
             self.push_display_glue(GluePar::BelowDisplaySkip);
             self.resume_after_display();
+            if hold {
+                self.hold_page = false;
+            }
         } else if in_math {
             self.math_push(prelum_math::Item::Atom(prelum_math::Atom::new(
                 prelum_math::Class::Ord,
@@ -719,7 +734,10 @@ impl Interpreter {
     }
 
     fn is_align_end(&self, token: &Token) -> bool {
-        matches!(token, Token::Char(_, Catcode::EndGroup))
+        // `\egroup` and a character `\let` to `}` are right braces too:
+        // TeX's `align_peek` reads with `get_next`, which turns a copied
+        // character back into the character (tex.web:15510).
+        matches!(self.char_token(*token), Token::Char(_, Catcode::EndGroup))
     }
 
     /// `\endtemplate`: the end of a `v` template (tex.web:15436).
