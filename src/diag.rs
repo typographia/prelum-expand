@@ -140,6 +140,15 @@ pub enum DiagnosticKind {
     /// mode here, because there is no paragraph builder yet, and this is the
     /// message TeX gives at top level.
     CantUseInVerticalMode { name: &'static str },
+    /// "You can't use `\\spacefactor' in math mode": a `set_aux` value read
+    /// or written outside a horizontal list (tex.web:8465).
+    ImproperSpacefactor,
+    /// "Bad space factor (n)": `\\spacefactor` takes 1 to 32767
+    /// (tex.web:23227).
+    BadSpaceFactor(i32),
+    /// "You can't use `\\spacefactor' in math mode": a `set_aux` value
+    /// written outside a horizontal list (tex.web:23207).
+    CantUseInMathMode { name: &'static str },
     /// "You can't use `\\vskip' in horizontal mode": a vertical item in a
     /// horizontal list, or the reverse.
     CantUseInHorizontalMode { name: &'static str },
@@ -329,6 +338,11 @@ impl std::fmt::Display for DiagnosticKind {
             Self::CantUseInHorizontalMode { name } => {
                 write!(f, "You can't use `\\{name}' in horizontal mode")
             }
+            Self::CantUseInMathMode { name } => {
+                write!(f, "You can't use `\\{name}' in math mode")
+            }
+            Self::ImproperSpacefactor => write!(f, "Improper \\spacefactor"),
+            Self::BadSpaceFactor(n) => write!(f, "Bad space factor ({n})"),
             Self::BoxExpected => write!(f, "A <box> was supposed to be here"),
             Self::ImproperDiscretionaryList => write!(f, "Improper discretionary list"),
             Self::IncompatibleList => write!(f, "Incompatible list can't be unboxed"),

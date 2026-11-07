@@ -248,6 +248,9 @@ prelum_macros::named_enum! {
         Lccode => b"lccode",
         Uccode => b"uccode",
         Sfcode => b"sfcode",
+        /// `\spacefactor` (tex.web:8425): an `aux` field of the current
+        /// horizontal list, not an eqtb parameter.
+        Spacefactor => b"spacefactor",
         Mathcode => b"mathcode",
         Delcode => b"delcode",
         Hyphenchar => b"hyphenchar",
@@ -739,10 +742,6 @@ prelum_macros::named_enum! {
         /// (`tex.web:1014`); here it is an ordinary integer parameter, which is
         /// what makes it readable and assignable.
         DeadCycles => b"deadcycles",
-        /// `\spacefactor`: the punctuation state of the last character, 1000 in
-        /// the ordinary case.  TeX keeps it in the nest (`set_aux`); here it is
-        /// an integer parameter, so a group restores it and a format carries it.
-        SpaceFactor => b"spacefactor",
         /// `\insertpenalties`: insertions held over from the last page.  The page
         /// builder does not place insertions yet, so it stays zero
         /// (tex.web:1004).
@@ -805,7 +804,6 @@ impl IntPar {
             Self::Mag => 1000,
             Self::HangAfter => 1,
             Self::MaxDeadCycles => 25,
-            Self::SpaceFactor => 1000,
             Self::EscapeChar => 92,
             Self::Time => 720,
             Self::Day => 4,
@@ -1366,8 +1364,10 @@ fn initial_codes() -> [[i32; 256]; CODES] {
             codes[Code::Math.index()][i] = i32::from(ch) + VAR + 0x100;
             codes[Code::Lower.index()][i] = i32::from(lower);
             codes[Code::Upper.index()][i] = i32::from(k);
-            codes[Code::SpaceFactor.index()][i] = 999;
         }
+        // Only a capital is 999, so that `U.S.A.` does not widen the spaces
+        // (tex.web:4850).  A lowercase letter keeps the ordinary 1000.
+        codes[Code::SpaceFactor.index()][usize::from(k)] = 999;
     }
     // The null delimiter, which error recovery uses.
     codes[Code::Delimiter.index()][usize::from(b'.')] = 0;

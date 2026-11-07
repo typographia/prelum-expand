@@ -50,6 +50,13 @@ impl Interpreter {
             }
         }
 
+        // `adjust_space_factor` runs once per character read, before the
+        // ligature program looks at it (tex.web:20133, 20239).  Applying it
+        // in order leaves the factor of the last character of the run.
+        for &ch in &chars {
+            self.adjust_space_factor(ch as u8);
+        }
+
         for piece in prelum_font_tfm::set_word(&tfm, &chars, start_at_boundary) {
             match piece {
                 Piece::Glyph { ch, info } => {

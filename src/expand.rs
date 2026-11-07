@@ -181,6 +181,10 @@ pub struct Expander {
     /// the mode here whenever it pushes or pops a list, and the value starts
     /// at vertical mode, which is where a run begins.
     mode: Mode,
+    /// `\spacefactor` of the current horizontal list.  The interpreter owns
+    /// it (it lives on the list level); this copy is what `\the\spacefactor`
+    /// reads, the same way `mode` is mirrored for the mode tests.
+    space_factor: i32,
     /// `\csname` is being read, which is what `\ifincsname` reports
     /// (pdftex.web:9109).
     in_csname: bool,
@@ -306,6 +310,7 @@ impl Expander {
             reads: std::array::from_fn(|_| None),
             file_source: None,
             mode: Mode::Vertical,
+            space_factor: 1000,
             in_csname: false,
             jobname: b"texput".to_vec(),
         }
@@ -377,6 +382,12 @@ impl Expander {
     /// Every `push_nest` and `pop_nest` comes through here.
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode;
+    }
+
+    /// Record the space factor of the current horizontal list, for
+    /// `\the\spacefactor`.
+    pub fn set_space_factor(&mut self, value: i32) {
+        self.space_factor = value;
     }
 
     /// Record the name `\jobname` reports.
@@ -3313,6 +3324,17 @@ impl Expander {
                     Value::Int(v)
                 } else {
                     Value::Dimen(v)
+                }
+            }
+            // `\spacefactor` is a `set_aux` value: only horizontal mode has
+            // one, and anywhere else TeX reports and reads zero
+            // (tex.web:8465).
+            Primitive::Spacefactor => {
+                if self.mode.is_horizontal() {
+                    Value::Int(self.space_factor)
+                } else {
+                    self.diag(DiagnosticKind::ImproperSpacefactor);
+                    Value::Int(0)
                 }
             }
             Primitive::Catcode => {

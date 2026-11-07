@@ -548,7 +548,9 @@ fn an_hbox_to_its_target_is_packed() {
 
 #[test]
 fn a_space_becomes_glue() {
-    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\hbox{A A}") else {
+    // Lowercase letters have \sfcode 1000, so the space factor does not
+    // scale the glue; a capital is 999 and would (spec/spacefactor.allium).
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\hbox{a a}") else {
         return;
     };
     let list = list_of(&it, 0);

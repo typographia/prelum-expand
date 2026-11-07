@@ -409,6 +409,12 @@ struct Level {
     saved_prevdepth: i32,
     /// The `\prevgraf` of the enclosing list, saved the same way.
     saved_prev_graf: i32,
+    /// `\spacefactor` (`cur_list.aux`, tex.web:4336): the space factor of
+    /// this horizontal list.  `push_nest` carries it over (tex.web:4378) and
+    /// the callers set it -- 1000 for a paragraph, a box or an accent, 0 for
+    /// a row.  `\spacefactor` itself is a global assignment, so a group does
+    /// not restore it.
+    space_factor: i32,
 }
 
 /// One open group, in step with the eqtb's save stack.
@@ -554,9 +560,12 @@ impl Place {
     }
 }
 
-/// One scalar register and its operand: `\advance` adds, `\multiply`
-/// scales and `\divide` truncates (`tex.web:23160`).  `None` is
-/// `arith_error`, which TeX reports as "Arithmetic overflow".
+/// `xn_over_d(value, n, d)` (tex.web:9016): `value*n/d`, rounded to the
+/// nearest integer.  Used for the space factor's stretch and shrink.
+fn scale_by(value: i32, n: i32, d: i32) -> i32 {
+    round_half_away(i64::from(value) * i64::from(n), i64::from(d))
+}
+
 /// TeX's `round`: the nearest integer, halfway cases away from zero.
 fn round_half_away(num: i64, den: i64) -> i32 {
     let rounded = if num >= 0 {
@@ -567,6 +576,9 @@ fn round_half_away(num: i64, den: i64) -> i32 {
     rounded as i32
 }
 
+/// One scalar register and its operand: `\advance` adds, `\multiply`
+/// scales and `\divide` truncates (`tex.web:23160`).  `None` is
+/// `arith_error`, which TeX reports as "Arithmetic overflow".
 fn apply_arithmetic(op: RegOp, old: i32, v: i32) -> Option<i32> {
     match op {
         RegOp::Advance => Some(old.wrapping_add(v)),
@@ -738,6 +750,7 @@ impl Interpreter {
                 line: 0,
                 saved_prevdepth: IGNORE_DEPTH,
                 saved_prev_graf: 0,
+                space_factor: 1000,
             }],
             groups: Vec::new(),
             hyphen: Hyphenation::new(),
@@ -1162,6 +1175,7 @@ impl Interpreter {
             Meaning::Primitive(p) => matches!(
                 p,
                 Primitive::Catcode
+                    | Primitive::Spacefactor
                     | Primitive::Endlinechar
                     | Primitive::Def
                     | Primitive::Gdef
@@ -1450,6 +1464,7 @@ impl Interpreter {
             Primitive::Lccode => self.do_code(Code::Lower),
             Primitive::Uccode => self.do_code(Code::Upper),
             Primitive::Sfcode => self.do_code(Code::SpaceFactor),
+            Primitive::Spacefactor => self.do_spacefactor(),
             Primitive::Mathcode => self.do_code(Code::Math),
             Primitive::Delcode => self.do_code(Code::Delimiter),
             Primitive::Hyphenchar => self.do_font_int(FontInt::Hyphen),
@@ -1808,6 +1823,9 @@ impl Interpreter {
                     return;
                 }
                 self.push_level(Mode::RestrictedHorizontal, self.ex.lexer().line() as i32);
+                // `\discretionary`'s list starts with a fresh space factor
+                // (tex.web:21408).
+                self.set_space_factor(1000);
                 self.ex.begin_group();
                 self.push_group(Group::Disc {
                     which: which + 1,
@@ -2077,6 +2095,8 @@ impl Interpreter {
             }
             None => self.push_node(accent_node),
         }
+        // `make_accent` ends with `space_factor:=1000` (tex.web:21513).
+        self.set_space_factor(1000);
     }
 
     /// The character an accent goes over: a letter, another character, a
@@ -2127,17 +2147,60 @@ impl Interpreter {
     /// 2, 3 and 4 otherwise (tex.web:20330).
     fn append_space(&mut self) {
         let spaceskip = self.ex.eqtb().glue_par(GluePar::SpaceSkip);
-        if spaceskip != Glue::default() {
-            self.push_node(Node::glue(box_glue(spaceskip).named(b"spaceskip")));
+        let factor = match self.space_factor() {
+            f if f > 0 => f,
+            // A row's level clears the space factor to zero and never sets
+            // text in it; treat that as the normal 1000 rather than divide
+            // by zero.
+            _ => 1000,
+        };
+        if factor == 1000 {
+            if spaceskip != Glue::default() {
+                self.push_node(Node::glue(box_glue(spaceskip).named(b"spaceskip")));
+                return;
+            }
+            // fontdimen 2, 3 and 4 are the space, its stretch and its shrink.
+            let font = self.ex.eqtb().cur_font();
+            let f = self.ex.eqtb().font(font);
+            let width = f.params.get(1).copied().unwrap_or(0);
+            let stretch = f.params.get(2).copied().unwrap_or(0);
+            let shrink = f.params.get(3).copied().unwrap_or(0);
+            self.push_node(Node::glue(BoxGlue::new(width, stretch, shrink)));
             return;
         }
-        // fontdimen 2, 3 and 4 are the space, its stretch and its shrink.
+        // `app_space` (tex.web:20359): a space factor of 2000 or more takes
+        // `\xspaceskip` when it is set, and otherwise widens the space by
+        // `extra_space` (fontdimen 7) and scales its stretch and shrink.
+        let xskip = self.ex.eqtb().glue_par(GluePar::XSpaceSkip);
+        if factor >= 2000 && xskip != Glue::default() {
+            self.push_node(Node::glue(box_glue(xskip).named(b"xspaceskip")));
+            return;
+        }
         let font = self.ex.eqtb().cur_font();
-        let f = self.ex.eqtb().font(font);
-        let width = f.params.get(1).copied().unwrap_or(0);
-        let stretch = f.params.get(2).copied().unwrap_or(0);
-        let shrink = f.params.get(3).copied().unwrap_or(0);
-        self.push_node(Node::glue(BoxGlue::new(width, stretch, shrink)));
+        let mut g = if spaceskip != Glue::default() {
+            box_glue(spaceskip).named(b"spaceskip")
+        } else {
+            let f = self.ex.eqtb().font(font);
+            BoxGlue::new(
+                f.params.get(1).copied().unwrap_or(0),
+                f.params.get(2).copied().unwrap_or(0),
+                f.params.get(3).copied().unwrap_or(0),
+            )
+        };
+        if factor >= 2000 {
+            let extra = self
+                .ex
+                .eqtb()
+                .font(font)
+                .params
+                .get(6)
+                .copied()
+                .unwrap_or(0);
+            g.width = g.width.saturating_add(extra);
+        }
+        g.stretch = scale_by(g.stretch, factor, 1000);
+        g.shrink = scale_by(g.shrink, 1000, factor);
+        self.push_node(Node::glue(g));
     }
 
     /// `push_nest` (tex.web:4320): a new list starts with `\prevdepth`
@@ -2145,6 +2208,10 @@ impl Interpreter {
     fn push_level(&mut self, mode: Mode, line: i32) {
         let saved = self.ex.eqtb().dimen_par(DimenPar::Prevdepth);
         let saved_prev_graf = self.ex.eqtb().int_par(IntPar::PrevGraf);
+        // `push_nest` stacks the record but does not clear `aux`, so the new
+        // level starts with the enclosing level's space factor; each caller
+        // that means something else sets it (tex.web:4378).
+        let space_factor = self.levels.last().map_or(1000, |level| level.space_factor);
         self.levels.push(Level {
             mode,
             list: Vec::new(),
@@ -2152,10 +2219,12 @@ impl Interpreter {
             line,
             saved_prevdepth: saved,
             saved_prev_graf,
+            space_factor,
         });
-        // The mode tests are expandable, so the expander has to see the
-        // change (`tex.web:9885` reads the global `mode`).
+        // The mode tests and `\the\spacefactor` are expandable, so the
+        // expander has to see the change (`tex.web:9885`).
         self.ex.set_mode(mode);
+        self.ex.set_space_factor(space_factor);
         self.ex
             .eqtb_mut()
             .set_dimen_par(DimenPar::Prevdepth, IGNORE_DEPTH, true);
@@ -2167,6 +2236,71 @@ impl Interpreter {
         self.remember(tail);
     }
 
+    /// `\spacefactor` of the current list (`cur_list.aux`, tex.web:4336).
+    fn space_factor(&self) -> i32 {
+        self.levels.last().map_or(1000, |level| level.space_factor)
+    }
+
+    /// Set `\spacefactor`.  It is an `aux` field, so a group does not save
+    /// it: `alter_aux` assigns it globally (tex.web:23227).
+    fn set_space_factor(&mut self, value: i32) {
+        if let Some(level) = self.levels.last_mut() {
+            level.space_factor = value;
+        }
+        self.ex.set_space_factor(value);
+    }
+
+    /// `adjust_space_factor` (tex.web:20123): the space factor takes the new
+    /// character's `\sfcode`, except that a value below 1000 is never raised
+    /// above 1000 and an `\sfcode` of zero changes nothing.
+    fn adjust_space_factor(&mut self, ch: u8) {
+        let sf = self.ex.eqtb().code(Code::SpaceFactor, ch);
+        let current = self.space_factor();
+        let next = if sf == 1000 {
+            1000
+        } else if sf < 1000 {
+            if sf > 0 {
+                sf
+            } else {
+                current
+            }
+        } else if current < 1000 {
+            1000
+        } else {
+            sf
+        };
+        self.set_space_factor(next);
+    }
+
+    /// `\spacefactor` assignment (`alter_aux` with hmode, tex.web:23207):
+    /// only a horizontal list has one, the value is 1 to 32767, and the
+    /// assignment is global.
+    fn do_spacefactor(&mut self) {
+        if !self.mode().is_horizontal() {
+            // `report_illegal_case` reports and leaves the value alone.
+            self.maybe_equals();
+            let _ = self.ex.scan_int();
+            let kind = if self.mode() == Mode::Math {
+                DiagnosticKind::CantUseInMathMode {
+                    name: "spacefactor",
+                }
+            } else {
+                DiagnosticKind::CantUseInVerticalMode {
+                    name: "spacefactor",
+                }
+            };
+            self.diag(kind);
+            return;
+        }
+        self.maybe_equals();
+        let n = self.ex.scan_int();
+        if !(1..=32_767).contains(&n) {
+            self.diag(DiagnosticKind::BadSpaceFactor(n));
+        } else {
+            self.set_space_factor(n);
+        }
+    }
+
     /// `pop_nest` (tex.web:4340): the enclosing list's `\prevdepth` and
     /// `\prevgraf` return.
     fn pop_level(&mut self) -> Option<Level> {
@@ -2176,6 +2310,8 @@ impl Interpreter {
                 .last()
                 .map_or(Mode::Vertical, |level| level.mode),
         );
+        let space_factor = self.levels.last().map_or(1000, |level| level.space_factor);
+        self.ex.set_space_factor(space_factor);
         self.ex
             .eqtb_mut()
             .set_dimen_par(DimenPar::Prevdepth, level.saved_prevdepth, true);
@@ -2461,6 +2597,11 @@ impl Interpreter {
             BoxKind::Vbox | BoxKind::Vtop => Mode::InternalVertical,
         };
         self.push_level(mode, self.ex.lexer().line() as i32);
+        // `begin_box` clears the space factor for an \hbox and ignores
+        // \prevdepth for a \vbox (tex.web:21028).
+        if matches!(kind, BoxKind::Hbox) {
+            self.set_space_factor(1000);
+        }
         self.ex.begin_group();
         // A box set inside a formula holds text, not math; the formula stays
         // on its own level below until the box closes (tex.web:21883).
@@ -2779,6 +2920,9 @@ impl Interpreter {
                 self.ex
                     .eqtb_mut()
                     .set_dimen_par(DimenPar::Prevdepth, IGNORE_DEPTH, true);
+            } else if self.mode().is_horizontal() {
+                // hmode+vrule clears the space factor (tex.web:20521).
+                self.set_space_factor(1000);
             }
         }
     }
@@ -3191,6 +3335,9 @@ impl Interpreter {
             self.defer_page = false;
         }
         self.push_level(Mode::Horizontal, self.ex.lexer().line() as i32);
+        // `new_graf` starts the paragraph's space factor at 1000
+        // (tex.web:21121).
+        self.set_space_factor(1000);
         // TeX packs the hyphenation minima and the language into this
         // level's \prevgraf for line_break to read back (tex.web:21122).
         // This engine reads them from the parameters directly, so the value
