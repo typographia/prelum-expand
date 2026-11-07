@@ -590,6 +590,12 @@ pub struct Interpreter {
     ex: Expander,
     tokens: Vec<Token>,
     diags: Vec<Diagnostic>,
+    /// The `!` lines of the run, in order, with TeX's trailing period left
+    /// off.  Besides the diagnostics this includes the "OK" that `\showbox`
+    /// and `\showlists` print (tex.web:23729); those are not errors, so they
+    /// stay out of `diags` and out of the CLI's failure decision.  Comparing
+    /// this list with trip.log's `!` lines is the transcript frontier.
+    complaints: Vec<String>,
     /// What `\message` and `\show` have written, in order.  TeX writes to a
     /// terminal and a transcript file; one string is both, because the order is
     /// the only thing a test can check.
@@ -694,6 +700,7 @@ impl Interpreter {
             ex,
             tokens: Vec::new(),
             diags: Vec::new(),
+            complaints: Vec::new(),
             transcript: String::new(),
             stop: None,
             cancel_boundary: false,
@@ -922,6 +929,13 @@ impl Interpreter {
     #[must_use]
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diags
+    }
+
+    /// The ordered `!` lines of the run, for comparing a transcript with
+    /// TeX's log.  TeX's `error()` appends a "." to every one of them, which
+    /// these bare messages omit.
+    pub fn complaints(&self) -> &[String] {
+        &self.complaints
     }
 
     pub fn take_diagnostics(&mut self) -> Vec<Diagnostic> {
@@ -3523,6 +3537,8 @@ impl Interpreter {
     /// after every step.
     fn absorb(&mut self) {
         let diags = self.ex.take_diagnostics();
+        self.complaints
+            .extend(diags.iter().map(|d| d.kind.to_string()));
         self.diags.extend(diags);
     }
 
@@ -4636,6 +4652,9 @@ impl Interpreter {
             show::Printer::new(self.ex.lexer(), self.ex.eqtb()).show_box(n, node)
         };
         self.write_line(&text);
+        // `show_whatever` falls through to <Complete a potentially long
+        // \show command> for \showbox, which prints "! OK." (tex.web:23729).
+        self.complaints.push("OK".to_string());
     }
 
     /// `\showlists` (show_activities, tex.web:4394): every level of the nest.
@@ -4713,6 +4732,7 @@ impl Interpreter {
             .collect();
         let text = show::Printer::new(self.ex.lexer(), self.ex.eqtb()).show_lists(&views);
         self.write_line(&text);
+        self.complaints.push("OK".to_string());
     }
 
     /// `print_nl` plus `print_ln` (tex.web:1464): a diagnostic starts on a
@@ -4731,6 +4751,7 @@ impl Interpreter {
     }
 
     fn diag_at(&mut self, kind: DiagnosticKind, span: SourceSpan) {
+        self.complaints.push(kind.to_string());
         self.diags.push(Diagnostic { kind, span });
     }
 }

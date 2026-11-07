@@ -21,8 +21,8 @@ fn tfm_path() -> std::path::PathBuf {
         .join("../../../refs/engines/texlive-source/texk/dvipdfm-x/tests/cmr10.tfm")
 }
 
-/// Run with cmr10 selected as \a and return what was printed.
-fn show(src: &str) -> Option<String> {
+/// Run with cmr10 selected as \a.
+fn run(src: &str) -> Option<Interpreter> {
     if !tfm_path().exists() {
         return None;
     }
@@ -33,7 +33,12 @@ fn show(src: &str) -> Option<String> {
     );
     it.push_source(Box::new(BytesSource::new("test", text.into_bytes())));
     it.run();
-    Some(it.take_transcript())
+    Some(it)
+}
+
+/// What \showbox or \showlists printed.
+fn show(src: &str) -> Option<String> {
+    run(src).map(|mut it| it.take_transcript())
 }
 
 /// The lines of the transcript, without the trailing empty one.
@@ -306,4 +311,34 @@ fn a_plain_glyph_prints_without_the_word_ligature() {
         lines(&text),
         [r"> \box0=", r"\hbox(6.94444+0.0)x3.05557", r".\a f"]
     );
+}
+
+// AShowboxPrintsOk / AShowlistsPrintsOk
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_showbox_prints_ok() {
+    let Some(it) = run(r"\setbox0=\hbox{A}\showbox0") else {
+        return;
+    };
+    assert_eq!(it.complaints().last().map(String::as_str), Some("OK"));
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+}
+
+#[test]
+fn rule_success_a_showlists_prints_ok() {
+    let Some(it) = run(r"\showlists") else {
+        return;
+    };
+    assert_eq!(it.complaints().last().map(String::as_str), Some("OK"));
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+}
+
+#[test]
+fn a_showthe_prints_no_ok() {
+    // \show and \showthe goto common_ending directly, so no "! OK." line.
+    let Some(it) = run(r"\count0=7 \showthe\count0") else {
+        return;
+    };
+    assert!(it.complaints().is_empty(), "{:?}", it.complaints());
 }
