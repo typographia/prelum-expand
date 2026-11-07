@@ -1528,6 +1528,45 @@ fn rule_success_a_display_closes_with_two_dollars() {
     assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
 }
 
+// AVcenterGroupKeepsItsBox
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_vcenter_group_keeps_its_box() {
+    // A \vcenter is a vcenter_noad, not an ord_noad, so braces around one
+    // stay a sub_mlist and become an hbox (tex.web:22331).  Without the
+    // braces the centered box is spliced straight into the formula.
+    let Some(bare) = set(r"$\vcenter{\hbox{A}}$") else {
+        return;
+    };
+    assert!(
+        bare.iter().any(|n| matches!(n, Node::VList(_))),
+        "the vcenter box is not directly in the formula: {bare:?}"
+    );
+    let Some(grouped) = set(r"${\vcenter{\hbox{A}}}$") else {
+        return;
+    };
+    assert!(
+        grouped.iter().any(|n| matches!(n, Node::HList(b)
+            if b.list.iter().any(|m| matches!(m, Node::VList(_))))),
+        "the group did not become an hbox around the vcenter: {grouped:?}"
+    );
+}
+
+#[test]
+fn rule_failure_a_vcenter_group_keeps_its_box_1() {
+    // A single ordinary atom still loses its braces: no extra hbox appears.
+    let Some(nodes) = set(r"${A}$") else {
+        return;
+    };
+    assert!(
+        !nodes.iter().any(
+            |n| matches!(n, Node::HList(b) if b.list.iter().any(|m| matches!(m, Node::Glyph(_))))
+        ),
+        "an ordinary group was not flattened: {nodes:?}"
+    );
+}
+
 #[test]
 fn zz_debug_trailing_display_glue() {
     let src = r"\baselineskip=12pt \abovedisplayskip=10pt plus 2pt minus 5pt \belowdisplayskip=10pt plus 2pt minus 5pt \abovedisplayshortskip=0pt plus 3pt \belowdisplayshortskip=7pt plus 3pt minus 4pt ab$$y$$";

@@ -699,6 +699,11 @@ impl Interpreter {
         prototype: &Dimensions,
     ) -> Node {
         let mut list: Vec<Node> = Vec::new();
+        // Where each real entry's box sits in `list`.  TeX gives every entry
+        // the row's height and depth (or the column's width for \valign) when
+        // it turns the unset boxes into hlists (tex.web:15937, 15958).  The
+        // blank boxes of a \span are added afterwards and keep their zeros.
+        let mut entries: Vec<usize> = Vec::new();
         let mut column = 0;
         for (i, entry) in row.entries.iter().enumerate() {
             list.push(Node::glue(row.tab_skips[i]));
@@ -712,10 +717,12 @@ impl Interpreter {
                 // A `\halign` entry is an hbox as wide as its column.
                 let mut b = HList::packed(entry.list.clone(), Target::To(target));
                 b.dims.width = first;
+                entries.push(list.len());
                 list.push(Node::HList(b));
             } else {
                 let mut b = VList::packed(entry.list.clone(), Target::To(target), 0);
                 b.dims.height = first;
+                entries.push(list.len());
                 list.push(Node::VList(b));
             }
             // Blank boxes keep the columns that the entry spans in step.
@@ -735,9 +742,37 @@ impl Interpreter {
             row.tab_skips.last().copied().unwrap_or(align.trailing),
         ));
         if align.vertical() {
-            // The height and depth come from the entries, as in `hpack`.
+            // `height(r):=height(q); depth(r):=depth(q)`: every entry takes
+            // the row's height and depth, not the maximum of its own content.
+            // A strut in one column therefore sizes the running rules of the
+            // next (tex.web:15937), which is what makes \hline's | rules
+            // span the full row.
+            let mut height = 0;
+            let mut depth = 0;
+            for &at in &entries {
+                let d = list[at].dims();
+                height = height.max(d.height);
+                depth = depth.max(d.depth);
+            }
+            for &at in &entries {
+                if let Node::HList(b) = &mut list[at] {
+                    b.dims.height = height;
+                    b.dims.depth = depth;
+                }
+            }
             Node::HList(HList::packed(list, Target::To(prototype.width)))
         } else {
+            // \valign is the mirror image: every column takes the row's width
+            // (tex.web:15958).
+            let mut width = 0;
+            for &at in &entries {
+                width = width.max(list[at].dims().width);
+            }
+            for &at in &entries {
+                if let Node::VList(b) = &mut list[at] {
+                    b.dims.width = width;
+                }
+            }
             Node::VList(VList::packed(list, Target::To(prototype.height), 0))
         }
     }

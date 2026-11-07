@@ -566,12 +566,17 @@ impl Interpreter {
         match dest {
             MathDest::Nucleus { atom } => {
                 // Braces around a single ordinary atom disappear
-                // (tex.web:22331).
+                // (tex.web:22331).  TeX asks for `type(p)=ord_noad`, and a
+                // `\vcenter` is a `vcenter_noad`: port models it as an Ord
+                // atom with a VCenter nucleus, so it must not be flattened.
+                // Keeping the sub_mlist is what produces the hbox around an
+                // array nested in `$...{...}$`.
                 let nucleus = match list.as_slice() {
                     [Item::Atom(source)]
                         if source.class == Class::Ord
                             && source.sub.is_none()
-                            && source.sup.is_none() =>
+                            && source.sup.is_none()
+                            && !matches!(source.nucleus, Nucleus::VCenter(_)) =>
                     {
                         source.nucleus.clone()
                     }

@@ -584,3 +584,52 @@ fn rule_failure_a_nested_alignment_restores_the_align_state_1() {
     assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
     assert!(dump(&it, 0).contains('x'), "{}", dump(&it, 0));
 }
+
+// EachEntryTakesTheRowsHeightAndDepth
+// ----------------------------------------------------------------
+
+/// The hboxes directly on a horizontal list.
+fn hboxes(nodes: &[Node]) -> Vec<&prelum_box::HList> {
+    nodes
+        .iter()
+        .filter_map(|n| match n {
+            Node::HList(b) => Some(b),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn rule_success_each_entry_takes_the_rows_height_and_depth() {
+    // A strut in the first column and a running rule in the second: every
+    // cell takes the row's 8pt/4pt, so the rule in the second column spans
+    // the strut's full height instead of its own cell's zero.
+    let Some(it) = par(
+        r"\setbox0=\vbox{\halign{#&#\cr \vrule height 8pt depth 4pt width 0pt & \vrule width 1pt\cr}}",
+    ) else {
+        return;
+    };
+    let cells = hboxes(boxes_of(alignment(&it))[0]);
+    assert_eq!(cells.len(), 2, "{}", dump(&it, 0));
+    for (i, cell) in cells.iter().enumerate() {
+        assert_eq!(cell.dims.height, 8 * 65_536, "cell {i}: {}", dump(&it, 0));
+        assert_eq!(cell.dims.depth, 4 * 65_536, "cell {i}: {}", dump(&it, 0));
+    }
+}
+
+#[test]
+fn rule_failure_each_entry_takes_the_rows_height_and_depth_1() {
+    // Two entries of the same height: evening them out changes nothing.
+    let Some(it) = par(r"\setbox0=\vbox{\halign{#&#\cr a&a\cr}}") else {
+        return;
+    };
+    let cells = hboxes(boxes_of(alignment(&it))[0]);
+    assert_eq!(cells.len(), 2, "{}", dump(&it, 0));
+    assert_eq!(cells[0].dims, cells[1].dims, "{}", dump(&it, 0));
+    assert_eq!(
+        cells[0].dims.height,
+        metrics(b'a').height,
+        "{}",
+        dump(&it, 0)
+    );
+}
