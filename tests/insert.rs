@@ -85,6 +85,40 @@ fn rule_success_the_insertion_skip_joins_the_page() {
 }
 
 #[test]
+fn rule_success_infinite_glue_shrinkage_is_reported() {
+    // \skip0 shrinks at the first order of infinity, so the page's shrink
+    // would be unbounded; TeX complains (tex.web:19643).
+    let it = run(&page(
+        r"\dimen0=100pt \count0=1000 \skip0=0pt minus 1fil
+          \insert0{\vskip 20pt}",
+    ));
+    assert!(
+        it.diagnostics()
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::InfiniteGlueShrinkage { class: 0 }),
+        "{:?}",
+        it.diagnostics()
+    );
+}
+
+#[test]
+fn rule_failure_infinite_glue_shrinkage_is_reported_1() {
+    // A finite shrink order is ordinary page shrinkability, with no
+    // complaint.
+    let it = run(&page(
+        r"\dimen0=100pt \count0=1000 \skip0=0pt minus 1pt
+          \insert0{\vskip 20pt}",
+    ));
+    assert!(
+        !it.diagnostics()
+            .iter()
+            .any(|d| matches!(d.kind, DiagnosticKind::InfiniteGlueShrinkage { .. })),
+        "{:?}",
+        it.diagnostics()
+    );
+}
+
+#[test]
 fn rule_success_an_insertion_that_fits_fills_its_box() {
     // The page fires at the eject penalty, and the material becomes \box0.
     let it = run(&page(

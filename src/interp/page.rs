@@ -282,6 +282,12 @@ impl Interpreter {
                 let order = usize::from(skip.stretch_order);
                 page.stretch[order] += skip.stretch;
                 page.shrink += skip.shrink;
+                // `shrink_order(q) <> normal` with a nonzero shrink would
+                // make the page's shrink unbounded; TeX says so and goes on
+                // with the shrink made finite (tex.web:19643).
+                if skip.shrink_order != 0 && skip.shrink != 0 {
+                    self.diag(DiagnosticKind::InfiniteGlueShrinkage { class });
+                }
                 self.page_inserts.insert(
                     i,
                     PageInsert {

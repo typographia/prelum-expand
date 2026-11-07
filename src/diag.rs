@@ -169,6 +169,10 @@ pub enum DiagnosticKind {
     /// discards it, because insertions are appended to a vbox
     /// (tex.web:19320).
     InsertionNotVbox { class: u8 },
+    /// The correction glue `\skip<n>` of an insertion has infinite shrink
+    /// order, which would make the page's shrink unbounded; TeX makes it
+    /// finite and complains (tex.web:19643).
+    InfiniteGlueShrinkage { class: u8 },
     /// `\openout` or `\closeout` with a number that is not a stream
     /// (tex.web:24930).
     BadStream(i32),
@@ -332,6 +336,9 @@ impl std::fmt::Display for DiagnosticKind {
                 f,
                 "Insertions can only be added to a vbox; \\box{class} is an \\hbox"
             ),
+            Self::InfiniteGlueShrinkage { class } => {
+                write!(f, "Infinite glue shrinkage inserted from \\skip{class}")
+            }
             Self::BadStream(n) => write!(f, "Bad stream number ({n})"),
             Self::BadInteractionMode(n) => {
                 write!(f, "Bad interaction mode ({n}); modes are 0 to 3")
