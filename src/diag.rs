@@ -5,6 +5,7 @@
 //! engine reports.  The expander therefore appends to a log and carries on, in
 //! the way TeX's `error` routine does; `--strict` is a driver policy.
 
+use prelum_box::Scaled;
 use prelum_input::{SourceSpan, Token};
 
 /// What went wrong.
@@ -99,7 +100,14 @@ pub enum DiagnosticKind {
     MissingFontIdentifier,
     /// `\font` could not load the metric file: "not loadable: Metric (TFM)
     /// file not found" or "... Bad metric (TFM) file".
-    FontNotLoadable { name: String, found: bool },
+    FontNotLoadable {
+        /// The control sequence `\font` was defining, without its escape.
+        target: String,
+        /// The file name it was given.
+        name: String,
+        /// Whether the file was found but could not be parsed.
+        found: bool,
+    },
     /// `\font` was given no file name at all.
     MissingFileName,
     /// "Missing # inserted in alignment preamble": a column's template has
@@ -128,8 +136,9 @@ pub enum DiagnosticKind {
     /// `$`, which TeX reads as the first of the pair it wanted
     /// (tex.web:22473).
     DisplayMathNotClosed,
-    /// "Improper `at' size": TeX uses 10pt.
-    ImproperAtSize,
+    /// "Improper `at' size (%Dpt), replaced by 10pt": the size a `\font`
+    /// was given is not positive.
+    ImproperAtSize(Scaled),
     /// "Illegal magnification has been changed to 1000".
     IllegalMagnification,
     /// `\the` (or `\showthe`) was followed by something that is not an
@@ -304,11 +313,18 @@ impl std::fmt::Display for DiagnosticKind {
                 write!(f, "Font \\{name} has only {params} fontdimen parameters")
             }
             Self::MissingFontIdentifier => write!(f, "Missing font identifier"),
-            Self::FontNotLoadable { name, found } => {
+            Self::FontNotLoadable {
+                target,
+                name,
+                found,
+            } => {
                 if *found {
-                    write!(f, "Font {name} not loadable: Bad metric (TFM) file")
+                    write!(f, "Font \\{target}={name} not loadable: Bad metric (TFM) file")
                 } else {
-                    write!(f, "Font {name} not loadable: Metric (TFM) file not found")
+                    write!(
+                        f,
+                        "Font \\{target}={name} not loadable: Metric (TFM) file not found"
+                    )
                 }
             }
             Self::MissingFileName => write!(f, "Missing file name"),
@@ -332,8 +348,12 @@ impl std::fmt::Display for DiagnosticKind {
             Self::DisplayMathNotClosed => {
                 write!(f, "Display math should end with $$")
             }
-            Self::ImproperAtSize => {
-                write!(f, "Improper `at' size, replaced by 10pt")
+            Self::ImproperAtSize(size) => {
+                write!(
+                    f,
+                    "Improper `at' size ({}pt), replaced by 10pt",
+                    prelum_box::print_scaled(*size)
+                )
             }
             Self::IllegalMagnification => {
                 write!(f, "Illegal magnification has been changed to 1000")

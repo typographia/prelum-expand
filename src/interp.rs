@@ -4408,8 +4408,11 @@ impl Interpreter {
             SizeSpec::Design
         };
         let shown = String::from_utf8_lossy(&name).into_owned();
+        let target_name =
+            String::from_utf8_lossy(self.ex.lexer().interner().name(target)).into_owned();
         let Some(bytes) = self.font_source.as_mut().and_then(|s| s.read(&name)) else {
             self.diag(DiagnosticKind::FontNotLoadable {
+                target: target_name,
                 name: shown,
                 found: false,
             });
@@ -4418,6 +4421,7 @@ impl Interpreter {
         };
         let Ok(tfm) = prelum_font_tfm::Tfm::parse(&bytes) else {
             self.diag(DiagnosticKind::FontNotLoadable {
+                target: target_name,
                 name: shown,
                 found: true,
             });
@@ -4428,8 +4432,8 @@ impl Interpreter {
         let at = match spec {
             SizeSpec::Design => design,
             SizeSpec::At(v) if v > 0 && v < 1_000_000_000 => v,
-            SizeSpec::At(_) => {
-                self.diag(DiagnosticKind::ImproperAtSize);
+            SizeSpec::At(v) => {
+                self.diag(DiagnosticKind::ImproperAtSize(v));
                 10 * 65_536
             }
             SizeSpec::Scaled(n) if n > 0 && n <= 32_768 => {
