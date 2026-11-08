@@ -82,10 +82,11 @@ impl Interpreter {
             Node::Glue(_) | Node::Leaders(_) | Node::Kern(_) | Node::Penalty(_)
                 if !self.ex.eqtb().page().contents.is_box_there() => {}
             // A glue after a box is a legal breakpoint with no penalty, and
-            // it is not measured until the next box shows where the page
-            // would break (tex.web:19496).  Leaders are glue as far as the
-            // page is concerned: their node has a glue specification and
-            // `update_heights` reads it like any other (tex.web:19498).
+            // it is not measured until the next `build_page` shows where the
+            // page would break (tex.web:19496, 20592).  Leaders are glue as
+            // far as the page is concerned: their node has a glue
+            // specification and `update_heights` reads it like any other
+            // (tex.web:19498).
             Node::Glue(_) | Node::Leaders(_) => {
                 // A glue is a breakpoint only when the node before it can
                 // precede one; otherwise it merges with the break that is
@@ -93,13 +94,20 @@ impl Interpreter {
                 let breakpoint = precedes_break(self.levels[0].list.last());
                 let at = self.levels[0].list.len();
                 self.levels[0].list.push(node.clone());
+                if breakpoint && self.defer_page {
+                    // `new_graf` costs this break once the paragraph's level
+                    // exists.  The glue in front of it is measured now,
+                    // because build_page walks the contribution list in
+                    // order: only this node's own break has to wait
+                    // (tex.web:19460, 21128).
+                    self.flush_page_pending();
+                    self.page_pending.push(node);
+                    self.deferred_break = Some(at);
+                    return;
+                }
                 self.page_pending.push(node);
                 if breakpoint {
-                    if self.defer_page {
-                        self.deferred_break = Some(at);
-                    } else {
-                        self.break_at(at, 0);
-                    }
+                    self.break_at(at, 0);
                 }
             }
             Node::Kern(_) => {
@@ -123,6 +131,10 @@ impl Interpreter {
                 }
             }
             Node::HList(_) | Node::VList(_) | Node::Rule(_) => {
+                // The glue behind the last box is measured before this box
+                // inserts its \topskip, because TeX walks the contribution
+                // list in order: the glue is reached first (tex.web:19460).
+                self.flush_page_pending();
                 if self.start_page(&node) {
                     // The page fired at the \topskip glue, and the glue stays
                     // at the head of the contribution list: the page builder
@@ -137,7 +149,6 @@ impl Interpreter {
                     }
                     return;
                 }
-                self.flush_page_pending();
                 self.measure_box(&node);
                 self.page_list().push(node);
             }

@@ -92,6 +92,26 @@ fn rule_success_a_paragraph_start_measures_the_pending_glue() {
           \vskip 5pt \everypar{\showthe\pagetotal}x\par",
     ));
     assert_eq!(it.transcript(), "> 15.0pt.\n");
+
+    // The trace of the \parskip's break names totals that include the glue
+    // in front of it: build_page walks the contributions in order, so only
+    // the \parskip's own break waits for the paragraph (tex.web:19460,
+    // 21128).  A \mark between them keeps the \parskip a breakpoint, which
+    // is the case trip.tex reaches with its leaders and its \mark.
+    let it = run(&page(
+        r"\tracingpages=1 \parskip=0pt plus 1pt
+          \setbox0=\hbox{\vrule height 10pt width 1pt}\box0
+          \vskip 5pt \mark{} x\par",
+    ));
+    let traces: Vec<&str> = it
+        .transcript()
+        .lines()
+        .filter(|line| line.starts_with("% t="))
+        .collect();
+    assert!(
+        traces.iter().any(|line| line.starts_with("% t=15.0 ")),
+        "{traces:?}"
+    );
 }
 
 // ----------------------------------------------------------------
