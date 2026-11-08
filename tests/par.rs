@@ -3,7 +3,7 @@
 //! Test names follow the obligations in spec/par.allium.
 
 use prelum_box::{Dimensions, Node};
-use prelum_expand::{FontSource, Interpreter};
+use prelum_expand::{DiagnosticKind, FontSource, Interpreter};
 use prelum_font_tfm::Tfm;
 use prelum_input::{BytesSource, CatcodeTable};
 
@@ -507,4 +507,23 @@ fn a_paragraph_after_another_takes_the_parskip() {
         dump(&it, 0)
     );
     assert_eq!(glues[0].width, 10 * 65_536, "{}", dump(&it, 0));
+}
+
+// ----------------------------------------------------------------
+// AParagraphsGlueHasFiniteShrink
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_paragraphs_glue_has_finite_shrink() {
+    // `check_shrinkage` (tex.web:16281) complains once per paragraph, not
+    // once per glue, and makes the shrink finite so the lines can be chosen.
+    let Some(it) = par(r"A\hskip 0pt minus 1fil B\hskip 0pt minus 2fil C\par") else {
+        return;
+    };
+    let count = it
+        .diagnostics()
+        .iter()
+        .filter(|d| matches!(d.kind, DiagnosticKind::InfiniteShrinkageInParagraph))
+        .count();
+    assert_eq!(count, 1, "{:?}", it.diagnostics());
 }

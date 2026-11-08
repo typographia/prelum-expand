@@ -3537,7 +3537,22 @@ impl Interpreter {
         let level = self
             .pop_level()
             .expect("a paragraph level is always pushed");
-        let list = level.list;
+        let mut list = level.list;
+        // `check_shrinkage` (tex.web:16281): a paragraph's glue may not have
+        // infinite shrink, because that would let a line of any length fit.
+        // TeX complains once and makes the shrink finite before breaking.
+        let mut complained = false;
+        for node in list.iter_mut() {
+            if let Node::Glue(glue) = node {
+                if glue.shrink_order != Order::Normal && glue.shrink != 0 {
+                    if !complained {
+                        self.diag(DiagnosticKind::InfiniteShrinkageInParagraph);
+                        complained = true;
+                    }
+                    glue.shrink_order = Order::Normal;
+                }
+            }
+        }
         let params = self.par_params();
 
         let mut lccode = [0u8; 256];

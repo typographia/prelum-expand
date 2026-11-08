@@ -190,6 +190,10 @@ pub enum DiagnosticKind {
     /// order, which would make the page's shrink unbounded; TeX makes it
     /// finite and complains (tex.web:19643).
     InfiniteGlueShrinkage { class: u8 },
+    /// A paragraph's glue has infinite shrink order, which would let any
+    /// line fit; TeX makes it finite and complains once per paragraph
+    /// (tex.web:16281).
+    InfiniteShrinkageInParagraph,
     /// `\openout` on a stream that is already a file.
     StreamAlreadyOpen { number: i32 },
     /// `\interactionmode` with a value outside 0 to 3 (pdftex.web:37753).
@@ -367,6 +371,9 @@ impl std::fmt::Display for DiagnosticKind {
             }
             Self::InfiniteGlueShrinkage { class } => {
                 write!(f, "Infinite glue shrinkage inserted from \\skip{class}")
+            }
+            Self::InfiniteShrinkageInParagraph => {
+                write!(f, "Infinite glue shrinkage found in a paragraph")
             }
             Self::BadInteractionMode(n) => {
                 write!(f, "Bad interaction mode ({n}); modes are 0 to 3")
