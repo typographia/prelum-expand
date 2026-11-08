@@ -764,6 +764,9 @@ impl Interpreter {
         // (tex.web:19927).
         self.push_level(Mode::InternalVertical, -(self.ex.lexer().line() as i32));
         self.ex.begin_group();
+        // The routine starts with a paragraph shape of its own
+        // (tex.web:19929).
+        self.normal_paragraph();
         self.groups.push(Group::Output);
         let mut tokens = routine;
         tokens.push((Token::Cs(self.end_output), SourceSpan::SYNTHETIC));

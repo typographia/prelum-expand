@@ -155,3 +155,16 @@ fn rule_success_a_line_is_packed_to_its_own_width() {
     assert_eq!(lines[1].1, 20 * 65_536, "the second line's indent");
     assert_eq!(lines[2].1, 20 * 65_536, "the last entry repeats");
 }
+
+#[test]
+fn rule_success_an_insertion_starts_with_the_normal_shape() {
+    // \insert opens its own group and calls normal_paragraph (tex.web:21209),
+    // so the note it holds is set full width even inside a shaped paragraph,
+    // and the enclosing shape is back once the group ends.
+    let Some(it) = run(r"\font\a=cmr10 \hsize=100pt \parshape 1 20pt 60pt
+          \insert0{\showthe\parshape x}\showthe\parshape\par")
+    else {
+        return;
+    };
+    assert_eq!(it.transcript(), "> 0.\n> 1.\n");
+}

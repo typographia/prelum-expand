@@ -2603,6 +2603,11 @@ impl Interpreter {
             self.set_space_factor(1000);
         }
         self.ex.begin_group();
+        if !matches!(kind, BoxKind::Hbox) {
+            // A vertical box starts a paragraph shape of its own, inside the
+            // box's group (tex.web:21021).
+            self.normal_paragraph();
+        }
         // A box set inside a formula holds text, not math; the formula stays
         // on its own level below until the box closes (tex.web:21883).
         self.push_group(Group::Box {
@@ -3392,11 +3397,16 @@ impl Interpreter {
         self.normal_paragraph();
     }
 
-    /// `normal_paragraph` (tex.web:20756): the parameters that revert to
-    /// their defaults after every paragraph and when internal vertical mode
-    /// is entered.  `\looseness` is not a parameter here yet.
+    /// `normal_paragraph` (tex.web:20756): the paragraph shape reverts to
+    /// its defaults after every paragraph and inside every vertical list TeX
+    /// builds for itself -- a \vbox, an insertion, the output routine.
+    /// Those lists open their save level first, so the clearing is local and
+    /// the enclosing shape comes back with the group.
     fn normal_paragraph(&mut self) {
         let e = self.ex.eqtb_mut();
+        if e.int_par(IntPar::Looseness) != 0 {
+            e.set_int_par(IntPar::Looseness, 0, false);
+        }
         if e.dimen_par(DimenPar::HangIndent) != 0 {
             e.set_dimen_par(DimenPar::HangIndent, 0, false);
         }
@@ -4724,6 +4734,9 @@ impl Interpreter {
         }
         self.push_level(Mode::InternalVertical, self.ex.lexer().line() as i32);
         self.ex.begin_group();
+        // The insertion's own list starts a fresh paragraph shape
+        // (tex.web:21209).
+        self.normal_paragraph();
         self.push_group(Group::Box {
             target: BoxTarget::Insert {
                 class,
