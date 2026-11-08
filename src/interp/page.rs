@@ -113,6 +113,11 @@ impl Interpreter {
             Node::Penalty(value) => {
                 let at = self.levels[0].list.len();
                 self.levels[0].list.push(node);
+                // `append_penalty` calls build_page (tex.web:21251), so the
+                // glue contributed before the penalty is measured before the
+                // break is costed: a \vskip behind a penalty makes the page
+                // taller for that break.
+                self.flush_page_pending();
                 if value < INF_PENALTY {
                     self.break_at(at, value);
                 }

@@ -169,6 +169,32 @@ fn rule_success_a_glue_after_a_box_waits_for_the_next_box() {
 }
 
 // ----------------------------------------------------------------
+// rule-success.APenaltyMeasuresTheGlueBeforeIt
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_penalty_measures_the_glue_before_it() {
+    // Ten points of box on a twelve-point page leaves room, but the 6pt
+    // skip behind it makes the page overfull, so the -333 penalty fires the
+    // routine.  Without the glue the break is cheap and nothing happens.
+    let fired = |body: &str| {
+        let it = run(&format!(
+            r"\vsize=12pt \topskip=0pt \maxdepth=5pt
+               \output={{\message{{FIRED}}\setbox255=\box255}} {body}"
+        ));
+        it.transcript().contains("FIRED")
+    };
+    assert!(
+        fired(r"\setbox0=\hbox{\vrule height 10pt width 1pt}\box0 \vskip 6pt \penalty-333"),
+        "the glue before the penalty joins the page"
+    );
+    assert!(
+        !fired(r"\setbox0=\hbox{\vrule height 10pt width 1pt}\box0 \penalty-333"),
+        "a 10pt page of 12pt is not overfull"
+    );
+}
+
+// ----------------------------------------------------------------
 // rule-success.TheDepthIsClampedToMaxDepth
 // ----------------------------------------------------------------
 

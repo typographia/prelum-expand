@@ -1698,6 +1698,13 @@ impl Eqtb {
         self.boxes[usize::from(i)].take()
     }
 
+    /// Replace a box register without saving it: `\vsplit` keeps the box's
+    /// `eq_level` (tex.web:19063), so a group neither puts the old box back
+    /// nor is an earlier `\setbox`'s saved value superseded.
+    pub fn replace_box_register(&mut self, i: u16, value: Option<Node>) {
+        self.boxes[usize::from(i)] = value;
+    }
+
     /// The value of an integer parameter.
     ///
     /// # Panics

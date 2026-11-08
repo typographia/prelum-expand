@@ -2702,7 +2702,7 @@ impl Interpreter {
                 prelum_box::MAX_DIMEN,
             )))
         };
-        self.ex.eqtb_mut().set_box_register(n, remainder, true);
+        self.ex.eqtb_mut().replace_box_register(n, remainder);
         Some(Node::VList(VList::packed(
             list,
             Target::To(height),

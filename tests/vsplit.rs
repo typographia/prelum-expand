@@ -138,3 +138,17 @@ fn rule_failure_a_whatsit_before_a_glue_still_allows_a_break_1() {
     );
     assert!(line.contains("\\box0=void"), "{line}");
 }
+
+// AVsplitKeepsTheBoxsLevel
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_vsplit_keeps_the_boxs_level() {
+    // \setbox255 saves the old box; \vsplit rewrites the register without a
+    // save of its own and without superseding that one, so the group puts the
+    // page back and TeX can report an output routine that did not empty it.
+    let it = run(r"\setbox255=\vbox{\hbox{A}}
+          {\setbox255=\copy255 \vsplit255 to 1pt}
+          \ifvoid255 \message{VOID}\else\message{SET}\fi");
+    assert_eq!(it.transcript(), "SET");
+}
