@@ -1637,9 +1637,20 @@ impl Interpreter {
             Primitive::Setlanguage => self.do_int_par_assign(IntPar::Language),
             Primitive::Valign => {
                 // `hmode+valign` (tex.web:21626) only: a formula is not
-                // horizontal mode, whatever the engine's mode says.
-                if self.math().is_none() && self.mode().is_horizontal() {
-                    self.init_align(false);
+                // horizontal mode, whatever the engine's mode says.  In
+                // vertical mode the token starts a paragraph and is read
+                // again, as `\hskip` does (tex.web:21104), so the second
+                // reading is the one that opens the alignment.
+                if self.math().is_none() {
+                    if matches!(self.mode(), Mode::Vertical | Mode::InternalVertical) {
+                        let span = self.ex.lexer().span();
+                        self.ex.push_back((Token::Cs(cs), span));
+                        self.new_graf(true);
+                        return true;
+                    }
+                    if self.mode().is_horizontal() {
+                        self.init_align(false);
+                    }
                 }
             }
             // These are intercepted by the scanner while an alignment is

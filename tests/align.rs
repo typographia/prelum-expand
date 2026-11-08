@@ -186,6 +186,18 @@ fn show(nodes: &[Node], depth: usize, out: &mut String) {
 // ----------------------------------------------------------------
 
 #[test]
+fn rule_success_a_valign_in_vertical_mode_starts_a_paragraph() {
+    // `vmode+valign` is in the list that puts the token back and starts a
+    // paragraph (tex.web:21104); the second reading sees `hmode+valign`.
+    // Dropping the token instead leaves the preamble as text and every
+    // `\cr` in it misplaced.
+    let Some(it) = par(r"\valign{a#\cr\hbox{x}\cr}") else {
+        return;
+    };
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+}
+
+#[test]
 fn rule_success_an_alignment_starts_at_halign_or_valign() {
     let Some(it) = par(r"\setbox0=\vbox{\halign{#\cr a\cr b\cr}}") else {
         return;
