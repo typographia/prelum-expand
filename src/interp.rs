@@ -3219,14 +3219,25 @@ impl Interpreter {
     fn do_special(&mut self) {
         let tokens = self.ex.scan_tokens(true);
         let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens).into_bytes();
-        self.push_node(Node::special(text));
+        self.append_whatsit(Node::special(text));
+    }
+
+    /// Put a whatsit where the current mode takes it.  In a formula it is an
+    /// item of the mlist, as `\vrule` is: TeX appends the node to the list
+    /// being built, and the mlist is the list being built (tex.web:20519).
+    fn append_whatsit(&mut self, node: Node) {
+        if self.math().is_some() {
+            self.math_push(Item::Node(node));
+        } else {
+            self.push_node(node);
+        }
     }
 
     /// `\pdfsavepos` (pdftex.web:35229): a whatsit that records where it
     /// sits.  The position is read when the page is shipped, because that is
     /// when the page's coordinates are final.
     fn do_save_pos(&mut self) {
-        self.push_node(Node::SavePos);
+        self.append_whatsit(Node::SavePos);
     }
 
     /// `\mark{...}` (tex.web:21245): the text is scanned with expansion and
@@ -4605,7 +4616,7 @@ impl Interpreter {
         if immediate {
             self.write_token_list(stream, &tokens);
         } else {
-            self.push_node(Node::write(stream, tokens));
+            self.append_whatsit(Node::write(stream, tokens));
         }
     }
 
