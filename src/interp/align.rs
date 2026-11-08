@@ -71,8 +71,9 @@ pub(super) struct Alignment {
     trailing: BoxGlue,
     cur_align: usize,
     cur_span: usize,
-    /// Where the periodic part of the preamble starts, if it has one.
-    cur_loop: Option<usize>,
+    /// The periodic part of the preamble: where it starts, and how many
+    /// columns it has.  Every column past the end repeats it in turn.
+    cur_loop: Option<(usize, usize)>,
     items: Vec<AlignItem>,
     row: Row,
     end: ColumnEnd,
@@ -133,7 +134,8 @@ impl Interpreter {
         }
         self.groups.push(super::Group::Align);
         self.ex.set_align_state(-1_000_000);
-        let (preamble, cur_loop) = self.scan_preamble();
+        let (preamble, loop_at) = self.scan_preamble();
+        let cur_loop = loop_at.map(|start| (start, preamble.len() - start));
         let trailing = box_glue(self.ex.eqtb().glue_par(GluePar::TabSkip)).named(b"tabskip");
         self.aligns.push(Alignment {
             mode,
@@ -400,10 +402,13 @@ impl Interpreter {
             align.preamble[align.cur_align].u.clone()
         };
         self.aligns.last_mut().expect("checked").omit = omit;
-        let mut tokens = u;
-        tokens.push(self.end_u_template());
-        let spanned = self.spanned(tokens);
-        self.ex.push_tokens(spanned);
+        if !omit {
+            // The list has no end marker: running out is what sets
+            // `align_state` to zero (tex.web:7007), so a look-ahead inside
+            // the template sees the cell's first token.
+            let spanned = self.spanned(u);
+            self.ex.push_u_template(spanned);
+        }
     }
 
     /// `fin_col` (tex.web:15587): package the entry and start the next column,
@@ -417,13 +422,17 @@ impl Interpreter {
         let end = align.end;
         let mut extra_tab = false;
         if p >= align.preamble.len() && end != ColumnEnd::Cr {
-            if let Some(start) = align.cur_loop {
-                // `Lengthen the preamble periodically` (tex.web:15625): the
-                // columns of the periodic part repeat.
+            if let Some((start, len)) = align.cur_loop {
+                // `Lengthen the preamble periodically` (tex.web:15625): a
+                // column past the end repeats the periodic part, one column
+                // at a time.  `cur_loop` walks that part, so the second
+                // extra column is the second column of the loop, not a copy
+                // of the first.
+                let at = start + (p - start) % len;
                 let record = AlignRecord {
-                    u: align.preamble[start].u.clone(),
-                    v: align.preamble[start].v.clone(),
-                    tab_skip: align.preamble[start].tab_skip,
+                    u: align.preamble[at].u.clone(),
+                    v: align.preamble[at].v.clone(),
+                    tab_skip: align.preamble[at].tab_skip,
                     width: None,
                     spans: Vec::new(),
                 };
@@ -847,11 +856,6 @@ impl Interpreter {
         Token::Cs(self.end_template_cs)
     }
 
-    /// The end of a `u` template, which sets `align_state` to zero.
-    fn end_u_template(&self) -> Token {
-        Token::Cs(self.end_u_template_cs)
-    }
-
     /// The scanner's alignment hook: a tab mark, `\span` or `\cr` at
     /// `align_state` zero fires the `v` template (tex.web:15460).
     pub(super) fn align_intercept(&mut self, token: &Token) -> bool {
@@ -859,10 +863,6 @@ impl Interpreter {
             return false;
         };
         match self.meaning(token) {
-            Some(Primitive::EndUTemplate) => {
-                self.ex.set_align_state(0);
-                true
-            }
             Some(Primitive::EndTemplate) => {
                 self.fin_col();
                 true

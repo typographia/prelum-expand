@@ -253,6 +253,46 @@ fn rule_failure_a_tab_mark_ends_a_column_1() {
 }
 
 // ----------------------------------------------------------------
+// ALeadingTabStartsThePeriodicPart
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_the_periodic_part_repeats_column_by_column() {
+    // The empty template in the middle marks where the loop starts.  The
+    // columns after the last repeat the tail C, D in turn -- not C forever,
+    // which would run the column counter past the row.
+    let Some(it) = par(r"\setbox0=\vbox{\halign{A#&B#&&C#&D#\cr 1&2&3&4&5&6&7&8&9&10\cr}}")
+    else {
+        return;
+    };
+    let rows = boxes_of(alignment(&it));
+    let letters: Vec<u8> = boxes_of(rows[0])
+        .iter()
+        .filter_map(|entry| glyphs(entry).first().copied())
+        .collect();
+    assert_eq!(letters, b"ABCDCDCDCD", "{}", dump(&it, 0));
+}
+
+// ----------------------------------------------------------------
+// AUtemplateEndsByRunningOut
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_the_u_template_ends_by_running_out() {
+    // A look-ahead inside the u template must see the entry's first token,
+    // not a marker the engine inserted to find the template's end:
+    // `\pgf@matrix@startcell` tests whether an entry is empty this way.
+    let Some(it) = par(
+        r"\def\look{\futurelet\next\report}%
+          \def\report{\ifx\next x\message{[cell]}\else\message{[other]}\fi}%
+          \setbox0=\vbox{\halign{\look#\cr x\cr}}",
+    ) else {
+        return;
+    };
+    assert_eq!(it.transcript(), "[cell]");
+}
+
+// ----------------------------------------------------------------
 // ACarriageReturnEndsARow
 // ----------------------------------------------------------------
 

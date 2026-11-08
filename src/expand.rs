@@ -348,6 +348,12 @@ impl Expander {
         self.lexer.push_tokens(list);
     }
 
+    /// Push an alignment's `u` template, whose end sets `align_state` to
+    /// zero (tex.web:7007) rather than reading a marker token.
+    pub fn push_u_template(&mut self, list: Vec<Spanned>) {
+        self.lexer.push_u_template(list);
+    }
+
     #[must_use]
     pub fn lexer(&self) -> &Lexer {
         &self.lexer

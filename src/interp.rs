@@ -693,9 +693,8 @@ pub struct Interpreter {
     pending_leader: Option<(LeaderKind, Node)>,
     /// The open alignments, innermost last (tex.web:15306).
     aligns: Vec<align::Alignment>,
-    /// `\endtemplate` and the end of a `u` template, interned once.
+    /// `\endtemplate`, interned once.
     end_template_cs: Cs,
-    end_u_template_cs: Cs,
     /// Where the last shipped `\pdfsavepos` sat, in scaled points from the
     /// page's top-left corner (`\pdflastxpos`, `\pdflastypos`).
     last_x_pos: i32,
@@ -720,7 +719,6 @@ impl Interpreter {
         let nullfont = ex.lexer_mut().interner_mut().intern_multi(b"nullfont");
         ex.eqtb_mut().set(nullfont, Meaning::Font(0), true);
         let ex_end_template = ex.lexer_mut().interner_mut().intern_multi(b"endtemplate");
-        let ex_end_u_template = ex.lexer_mut().interner_mut().intern_multi(b"endutemplate");
         let end_output = ex
             .lexer_mut()
             .interner_mut()
@@ -763,7 +761,6 @@ impl Interpreter {
             hyphen: Hyphenation::new(),
             aligns: Vec::new(),
             end_template_cs: ex_end_template,
-            end_u_template_cs: ex_end_u_template,
             last_x_pos: 0,
             last_y_pos: 0,
         }
@@ -1651,7 +1648,7 @@ impl Interpreter {
                 self.diag(DiagnosticKind::MisplacedAlignCommand);
             }
             Primitive::Noalign => self.diag(DiagnosticKind::MisplacedAlignCommand),
-            Primitive::EndTemplate | Primitive::EndUTemplate => {}
+            Primitive::EndTemplate => {}
             Primitive::Patterns => self.do_patterns(),
             Primitive::Hyphenation => self.do_hyphenation(),
             Primitive::Char => self.do_char(),

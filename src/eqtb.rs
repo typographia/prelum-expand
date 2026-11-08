@@ -331,8 +331,6 @@ prelum_macros::named_enum! {
         /// The end of a `v` template; frozen in TeX, a primitive here because the
         /// eqtb is name-based (tex.web:15436).
         EndTemplate => b"endtemplate",
-        /// The end of a `u` template, which sets `align_state` to zero.
-        EndUTemplate => b"endutemplate",
         Setbox => b"setbox",
         Shipout => b"shipout",
         /// The end of an output routine, inserted after `\output`'s tokens.
