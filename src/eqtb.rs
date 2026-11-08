@@ -774,6 +774,16 @@ prelum_macros::named_enum! {
         /// there, assignable and restored by a group, which is what this table
         /// gives it.  The value is `expand::PDFOUTPUT`.
         Pdfoutput => b"pdfoutput",
+        /// e-TeX's tracing switches (`etex.ch:3140`).  The engine performs no
+        /// tracing of its own for these, but they are `assign_int`
+        /// primitives that LaTeX and expl3 probe for, so they must exist and
+        /// keep their value: `\tracingassigns` is 0 unless a document sets
+        /// it, and nothing reads it here.
+        TracingAssigns => b"tracingassigns",
+        TracingGroups => b"tracinggroups",
+        TracingIfs => b"tracingifs",
+        TracingNesting => b"tracingnesting",
+        TracingScanTokens => b"tracingscantokens",
     }
 }
 
@@ -818,7 +828,7 @@ impl IntPar {
 /// How many integer parameters exist: the 54 of `tex.web`, plus `\badness`
 /// (a `last_item` there), `\deadcycles` (a page integer there) and pdfTeX's
 /// `\pdfoutput`.
-pub const INT_PARS: usize = 60;
+pub const INT_PARS: usize = IntPar::ALL.len();
 
 prelum_macros::named_enum! {
     /// A dimension parameter: the `dimen_par` region (`tex.web:5323`), in the
@@ -966,6 +976,10 @@ prelum_macros::named_enum! {
         EveryHbox => b"everyhbox",
         EveryVbox => b"everyvbox",
         EveryJob => b"everyjob",
+        /// e-TeX's `\everyeof` (`etex.ch:3162`): tokens inserted when a file
+        /// ends.  expl3 keeps a hook there; nothing in this engine inserts
+        /// them yet, but the parameter exists so the hook can be stored.
+        EveryEof => b"everyeof",
         EveryCr => b"everycr",
         ErrHelp => b"errhelp",
         /// `\topmark`: the last mark on the page before this one (tex.web:1232).
@@ -990,7 +1004,7 @@ impl ToksPar {
 }
 
 /// How many token parameters exist (`every_cr_loc-local_base+1`, `tex.web:4727`).
-pub const TOKS_PARS: usize = 14;
+pub const TOKS_PARS: usize = ToksPar::ALL.len();
 
 /// How many math families each of the three tables holds (`tex.web:4745`).
 pub const MATH_FAMILIES: usize = 16;

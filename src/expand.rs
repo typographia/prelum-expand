@@ -131,6 +131,10 @@ pub struct Expander {
     /// The control sequence `\relax`, which `insert_relax` puts before a
     /// conditional delimiter that a scanner met too early.
     relax: Cs,
+    /// The last control sequences expanded, kept only when
+    /// `PRELUM_TRACE_EXPANSION` is set: a runaway names itself in the
+    /// diagnostic instead of stopping the run with no clue.
+    trace: Option<(Vec<Cs>, usize)>,
     /// Whether the last `scan_int` ended by dropping a space (`tex.web:8770`).
     /// `scan_dimen` needs it: a space ends a number, so no point may follow.
     int_ended_on_space: bool,
@@ -297,6 +301,8 @@ impl Expander {
             arith_error: false,
             expr_depth: 0,
             relax,
+            trace: std::env::var_os("PRELUM_TRACE_EXPANSION")
+                .map(|_| (Vec::with_capacity(32), 0)),
             int_ended_on_space: false,
             radix: 10,
             budget: EXPANSION_BUDGET,
@@ -427,6 +433,7 @@ impl Expander {
             }
             if self.budget == 0 {
                 let span = self.lexer.span();
+                self.report_runaway();
                 self.diags.push(Diagnostic {
                     kind: DiagnosticKind::ExpansionLimit,
                     span,
@@ -468,8 +475,26 @@ impl Expander {
     /// is why the step is a function of its own: `expand` refuses to expand
     /// one (`etex.ch:2758`), while the `macro_call` of `get_x_token` does not.
     fn expand_one(&mut self, cs: Cs) -> bool {
+        if let Some((recent, next)) = &mut self.trace {
+            if recent.len() < 32 {
+                recent.push(cs);
+            } else {
+                recent[*next] = cs;
+                *next = (*next + 1) % 32;
+            }
+        }
         match self.eqtb.get(cs) {
             Meaning::Macro(id) => self.call(id),
+            // `expand` complains and does not put the token back
+            // (tex.web:7693), so `\edef\x{\undefined y}` is `y` in TeX.
+            // This engine keeps the token and reports when it is executed,
+            // which is a difference in lists built by `\edef` and `\toks`
+            // and the reason `\g@addto@macro` on an undefined name loops
+            // (base-matrices/004).  Making it TeX's way needs the primitives
+            // LaTeX and expl3 probe for -- `\firstmarks`, `\topmarks`,
+            // `\splitfirstmarks`, `\creationdate` -- because a probe that
+            // expands an absent name would silently get nothing.
+            Meaning::Undefined => return false,
             Meaning::Primitive(Primitive::Expandafter) => self.expandafter(),
             // tex.web:7716: the token after \noexpand is read now and put
             // back behind a marker, so a token pushed back in between -- the
@@ -589,6 +614,42 @@ impl Expander {
             _ => return false,
         }
         true
+    }
+
+    /// Print the last control sequences expanded, oldest first, when a
+    /// runaway stops the run.
+    fn report_runaway(&self) {
+        let Some((recent, next)) = &self.trace else {
+            return;
+        };
+        let mut names: Vec<String> = Vec::with_capacity(recent.len());
+        let (a, b) = recent.split_at(*next.min(&recent.len()));
+        for cs in b.iter().chain(a.iter()) {
+            names.push(String::from_utf8_lossy(self.lexer.interner().name(*cs)).into_owned());
+        }
+        eprintln!("RUNAWAY {}", names.join(" "));
+        if let Some(&cs) = recent.first() {
+            match self.eqtb.get(cs) {
+                Meaning::Macro(id) => {
+                    let mut text = String::new();
+                    for (token, _) in &self.eqtb.macro_(id).body {
+                        match token {
+                            Token::Cs(c) => {
+                                text.push('\\');
+                                text.push_str(&String::from_utf8_lossy(
+                                    self.lexer.interner().name(*c),
+                                ));
+                                text.push(' ');
+                            }
+                            Token::Char(ch, _) => text.push(char::from(*ch)),
+                            other => text.push_str(&format!("{other:?}")),
+                        }
+                    }
+                    eprintln!("RUNAWAY BODY {text}");
+                }
+                other => eprintln!("RUNAWAY MEANING {other:?}"),
+            }
+        }
     }
 
     /// Whether `expand_one` would act on this control sequence
@@ -3887,6 +3948,7 @@ impl Expander {
                     // itself -- has to stop somewhere, and TeX's limit is
                     // main memory (tex.web:1180).
                     if self.budget == 0 {
+                        self.report_runaway();
                         self.diag(DiagnosticKind::ExpansionLimit);
                         self.limit_hit = true;
                         return None;

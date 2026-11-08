@@ -4355,6 +4355,12 @@ impl Interpreter {
         let Some(target) = self.ex.scan_definition_target() else {
             return;
         };
+        // `define(u,set_font,null_font)` comes before the file name
+        // (tex.web:23367): the name is scanned while the target already means
+        // the null font, so `\font\a=cmr10 \a x` reads `\a` after the
+        // name as a font identifier and puts it back, and the text is set in
+        // the font that was just defined.
+        self.ex.eqtb_mut().set(target, Meaning::Font(0), global);
         self.maybe_equals();
         let name = self.ex.scan_file_name();
         if name.is_empty() {

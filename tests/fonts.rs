@@ -72,6 +72,30 @@ fn rule_success_font_loads_a_metric_file() {
     // The identifier names the font, and the font carries its metrics.
     assert_eq!(&*font(&it, 1).name, b"cmr10");
     assert!(font(&it, 1).metrics.is_some());
+
+    // The target is defined before the file name is scanned
+    // (tex.web:23367), so the `\a` written right after the name is already a
+    // font identifier: `scan_keyword("at")` reads it, puts it back, and the
+    // `A` that follows is set in the new font.
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\hbox{A}") else {
+        return;
+    };
+    let node = it
+        .expander()
+        .eqtb()
+        .box_register(0)
+        .expect("box 0 is set");
+    let glyph = match node {
+        prelum_box::Node::HList(h) => h.list.first().cloned(),
+        other => panic!("box 0 should be an hbox, got {other:?}"),
+    };
+    match glyph {
+        Some(prelum_box::Node::Glyph(g)) => {
+            assert_eq!(g.font, 1, "the glyph is set in \\a");
+        }
+        other => panic!("the box should hold a glyph, got {other:?}"),
+    }
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
 }
 
 #[test]
