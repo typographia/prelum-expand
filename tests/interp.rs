@@ -977,6 +977,12 @@ fn trip_dumps_at_line_92() {
     // Line 29's `\countdef\counta=256` is *not* a diagnostic here: trip was
     // written for classic TeX's 256 registers, and e-TeX accepts 32767
     // (pdftex.web:39416).  The register exists and the definition succeeds.
+    //
+    // Line 73's `{\parindent\\\looseness-1}` used to add an illegal-unit
+    // report of our own, because the paragraph's `\hskip` scanned its width
+    // before `\everypar` had run and read the everypar list instead.  The
+    // paragraph-start rule now puts the token back first (tex.web:21104), so
+    // the report is gone and this list is TeX's.
     let kinds: Vec<String> = it
         .diagnostics()
         .iter()
@@ -1000,10 +1006,6 @@ fn trip_dumps_at_line_92() {
             "Bad \\patterns",
             "Nonletter",
             "Duplicate pattern",
-            // The one remaining divergence of this kind: line 73's
-            // {\parindent\\\looseness-1} only runs once \everypar is
-            // expanded, and it reports an illegal unit TeX does not.
-            "Illegal unit of measure (pt inserted)",
         ]
     );
 }

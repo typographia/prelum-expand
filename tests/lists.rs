@@ -471,6 +471,49 @@ fn rule_failure_a_skip_becomes_glue_in_its_mode_1() {
 }
 
 #[test]
+fn rule_success_a_skip_is_read_again_after_everypar() {
+    // A \hskip in vertical mode starts a paragraph.  TeX puts the token back
+    // and reads it again after \everypar (tex.web:21104), so the width is the
+    // document's: the paragraph builder's own tokens are not read as glue.
+    let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\vbox{\\hskip 7pt A}") else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    let line = &list_of(&it, 0)[0];
+    let Node::HList(h) = line else {
+        panic!("expected a line, got {line:?}");
+    };
+    let glue = h
+        .list
+        .iter()
+        .position(|n| matches!(n, Node::Glue(g) if g.width == 7 * 65_536));
+    let glyph = h
+        .list
+        .iter()
+        .position(|n| matches!(n, Node::Glyph(_)));
+    assert!(
+        glue.is_some() && glyph.is_some() && glue < glyph,
+        "{:?}",
+        h.list
+    );
+    assert!(it.diagnostics().is_empty());
+}
+
+#[test]
+fn rule_failure_a_skip_is_read_again_after_everypar_1() {
+    // In horizontal mode there is no paragraph to start: the glue is scanned
+    // where it stands, and no \parskip joins the paragraph.
+    let it = run("\\setbox0=\\hbox{A\\hskip 3pt B}");
+    let list = list_of(&it, 0);
+    let glues: Vec<&Node> = list
+        .iter()
+        .filter(|n| matches!(n, Node::Glue(_)))
+        .collect();
+    assert_eq!(glues.len(), 1, "{list:?}");
+    assert!(it.diagnostics().is_empty());
+}
+
+#[test]
 fn rule_success_a_kern_and_a_penalty_are_nodes() {
     let it = run("\\setbox0=\\hbox{\\kern 3pt}\\setbox1=\\vbox{\\penalty100}");
     assert_eq!(list_of(&it, 0), [Node::kern(3 * 65_536)]);

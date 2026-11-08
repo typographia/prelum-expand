@@ -244,9 +244,9 @@ fn norm_min(h: i32) -> u8 {
 /// Every deferred \write inside a shipped node, in the order the page would
 /// draw them (tex.web:12640).  The material of an insertion is drawn from
 /// \box<n>, which is a different tree, so it is not visited here.
-fn collect_writes(node: &Node, out: &mut Vec<(i32, Vec<u8>)>) {
+fn collect_writes(node: &Node, out: &mut Vec<(i32, Vec<Token>)>) {
     match node {
-        Node::Write(w) => out.push((w.stream, w.text.clone())),
+        Node::Write(w) => out.push((w.stream, w.tokens.clone())),
         Node::HList(h) => h.list.iter().for_each(|n| collect_writes(n, out)),
         Node::VList(v) => v.list.iter().for_each(|n| collect_writes(n, out)),
         Node::Leaders(l) => collect_writes(&l.leader, out),
@@ -1567,8 +1567,8 @@ impl Interpreter {
             Primitive::Mark => self.do_mark(),
             Primitive::Marks => self.do_marks(),
             Primitive::Vadjust => self.do_vadjust(),
-            Primitive::Discretionary => self.do_discretionary(),
-            Primitive::ExplicitHyphen => self.do_explicit_hyphen(),
+            Primitive::Discretionary => self.do_discretionary(cs),
+            Primitive::ExplicitHyphen => self.do_explicit_hyphen(cs),
             Primitive::ExSpace => self.do_control_space(),
             Primitive::ItalicCorr => self.do_italic_correction(),
             Primitive::Parshape => self.do_par_shape(),
@@ -1591,7 +1591,7 @@ impl Interpreter {
             Primitive::Leaders => self.leader_ship(LeaderKind::Normal),
             Primitive::Cleaders => self.leader_ship(LeaderKind::Centered),
             Primitive::Xleaders => self.leader_ship(LeaderKind::Expanded),
-            Primitive::Hskip => self.append_skip(false),
+            Primitive::Hskip => self.append_skip(false, cs),
             Primitive::Hfil
             | Primitive::Hfill
             | Primitive::Hss
@@ -1599,13 +1599,13 @@ impl Interpreter {
             | Primitive::Vfil
             | Primitive::Vfill
             | Primitive::Vss
-            | Primitive::Vfilneg => self.append_infinite_glue(p),
+            | Primitive::Vfilneg => self.append_infinite_glue(p, cs),
             Primitive::Vskip => {
                 // A \vskip in a paragraph ends it first (tex.web:21157).
                 if self.mode() == Mode::Horizontal {
                     self.end_graf();
                 }
-                self.append_skip(true);
+                self.append_skip(true, cs);
             }
             Primitive::Kern => self.append_kern(),
             Primitive::Penalty => self.append_penalty(),
@@ -2978,7 +2978,7 @@ impl Interpreter {
     /// `\hskip` and `\vskip`: glue in the mode it belongs to.  The mode is
     /// checked before the glue is scanned, as the case dispatch of
     /// `main_control` does (tex.web:20530).
-    fn append_skip(&mut self, vskip: bool) {
+    fn append_skip(&mut self, vskip: bool, cs: Cs) {
         if vskip {
             // Only a \vskip inside an \hbox is out of place; in a paragraph
             // the caller ended it first.
@@ -2989,7 +2989,14 @@ impl Interpreter {
             }
         } else if !self.mode().is_horizontal() {
             // A \hskip in vertical mode starts a paragraph (tex.web:21104).
+            // TeX puts the token back first and reads it again once the
+            // paragraph and the page builder's work are done, so the glue
+            // is scanned from the document and not from whatever the output
+            // routine left on the input.
+            let span = self.ex.lexer().span();
+            self.ex.push_back((Token::Cs(cs), span));
             self.new_graf(true);
+            return;
         }
         let glue = box_glue(self.ex.scan_glue());
         let node = self.leader_or_glue(glue);
@@ -3074,11 +3081,16 @@ impl Interpreter {
     /// The three groups are set in restricted horizontal mode, one at a time;
     /// the closing brace of one is the opening brace of the next, and the
     /// third appends the node (build_discretionary, tex.web:21412).
-    fn do_discretionary(&mut self) {
+    fn do_discretionary(&mut self, cs: Cs) {
         // A discretionary is horizontal material, so in vertical mode it
-        // starts a paragraph first, as a character does.
+        // starts a paragraph first, as a character does — with the token put
+        // back, so the braces are read from the document after the page
+        // builder has finished (tex.web:21104).
         if !self.mode().is_horizontal() {
+            let span = self.ex.lexer().span();
+            self.ex.push_back((Token::Cs(cs), span));
             self.new_graf(true);
+            return;
         }
         if !self.scan_left_brace() {
             return;
@@ -3095,9 +3107,12 @@ impl Interpreter {
     /// `\-` (`append_discretionary` with `cur_chr=1`, tex.web:21399): a
     /// discretionary whose pre-break list is the current font's hyphen
     /// character, so the hyphen is shown only when the line breaks there.
-    fn do_explicit_hyphen(&mut self) {
+    fn do_explicit_hyphen(&mut self, cs: Cs) {
         if !self.mode().is_horizontal() {
+            let span = self.ex.lexer().span();
+            self.ex.push_back((Token::Cs(cs), span));
             self.new_graf(true);
+            return;
         }
         let pre = self.hyphen_glyph().into_iter().collect();
         self.push_node(Node::disc(pre, Vec::new(), Vec::new()));
@@ -3239,7 +3254,7 @@ impl Interpreter {
 
     /// `append_glue` for the infinite shorthands (tex.web:20596): the
     /// specification is fixed, so nothing is scanned.
-    fn append_infinite_glue(&mut self, p: Primitive) {
+    fn append_infinite_glue(&mut self, p: Primitive, cs: Cs) {
         // `unity` is 1pt, so `1fil` is one point of stretch of that order
         // (tex.web:3359).
         let (vskip, glue) = infinite_glue(p);
@@ -3254,7 +3269,13 @@ impl Interpreter {
             return;
         }
         if !vskip && !self.mode().is_horizontal() {
+            // Put the token back before starting the paragraph, as \hskip
+            // does: the glue is fixed, but the paragraph's own work and the
+            // output routine run first (tex.web:21104).
+            let span = self.ex.lexer().span();
+            self.ex.push_back((Token::Cs(cs), span));
             self.new_graf(true);
+            return;
         }
         let node = self.leader_or_glue(glue);
         self.push_node(node);
@@ -4565,16 +4586,30 @@ impl Interpreter {
     /// and says so.
     fn do_write(&mut self, immediate: bool) {
         let stream = self.scan_write_stream();
-        let tokens = self.ex.scan_tokens(true);
-        let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens);
+        // `\write` scans its list without expanding it (tex.web:24708): the
+        // macros are expanded when the text is written, which is now for
+        // `\immediate` and at shipout for a whatsit.
+        let tokens: Vec<Token> = self
+            .ex
+            .scan_tokens(false)
+            .into_iter()
+            .map(|(token, _)| token)
+            .collect();
         if immediate {
-            self.write_to(stream, &text);
+            self.write_token_list(stream, &tokens);
         } else {
-            // A deferred \write is a whatsit: it is performed when the box
-            // that holds it is shipped out, so it stays where it was written
-            // (tex.web:24847).
-            self.push_node(Node::write(stream, text.into_bytes()));
+            self.push_node(Node::write(stream, tokens));
         }
+    }
+
+    /// Put a stored `\write` list on its stream: `write_out`
+    /// (tex.web:24847).  The tokens are expanded here, so a deferred write
+    /// sees the meanings \protect and its macros have when the page ships,
+    /// which is what LaTeX's `\protected@write` relies on.
+    fn write_token_list(&mut self, stream: i32, tokens: &[Token]) {
+        let expanded = self.ex.expand_token_list(tokens);
+        let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &expanded);
+        self.write_to(stream, &text);
     }
 
     /// `\shipout` (tex.web:12640): the page joins the output list, and every
@@ -4583,9 +4618,8 @@ impl Interpreter {
     fn ship(&mut self, node: Node) {
         let mut writes = Vec::new();
         collect_writes(&node, &mut writes);
-        for (stream, text) in writes {
-            let text = String::from_utf8_lossy(&text).into_owned();
-            self.write_to(stream, &text);
+        for (stream, tokens) in writes {
+            self.write_token_list(stream, &tokens);
         }
         self.record_save_positions(&node);
         // \count0 through \count9 are read now, not when the file is written:

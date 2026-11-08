@@ -281,7 +281,13 @@ impl<'a> Printer<'a> {
                     _ => self.out.push('-'),
                 }
                 self.out.push('{');
-                self.out.push_str(&String::from_utf8_lossy(&w.text));
+                let spanned: Vec<prelum_input::Spanned> = w
+                    .tokens
+                    .iter()
+                    .map(|token| (*token, prelum_input::SourceSpan::SYNTHETIC))
+                    .collect();
+                self.out
+                    .push_str(&print::show_tokens(self.lexer, self.eqtb, &spanned));
                 self.out.push('}');
             }
             // print_spec (tex.web:13520): the bytes the driver will read.

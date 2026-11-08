@@ -3819,6 +3819,31 @@ impl Expander {
         out
     }
 
+    /// `write_out`'s scan (tex.web:24847): expand a token list that was
+    /// stored in a whatsit, with the meanings the macros have now.
+    ///
+    /// TeX puts the list into the input behind a `\endwrite` sentinel and
+    /// calls `scan_toks(false,true)`, so the expansion stops at the list.
+    /// This sets the current input aside for the same reason: the list is
+    /// complete, and a write that runs away must end where the list ends.
+    pub fn expand_token_list(&mut self, tokens: &[Token]) -> Vec<Spanned> {
+        let spanned: Vec<Spanned> = tokens
+            .iter()
+            .map(|&token| (token, SourceSpan::SYNTHETIC))
+            .collect();
+        let saved = self.lexer.isolate_input();
+        self.lexer.push_tokens(spanned);
+        let mut out = Vec::new();
+        while let Some(part) = self.next_part() {
+            match part {
+                Part::One(token) => out.push(token),
+                Part::Spliced(list) => out.extend(list),
+            }
+        }
+        self.lexer.restore_input(saved);
+        out
+    }
+
     /// One step of `@<Expand the next part of the input@>` (`tex.web:9399`):
     /// `get_next` and then `expand`, except that `\the` and `\unexpanded`
     /// splice their tokens into the list being built instead of inserting them

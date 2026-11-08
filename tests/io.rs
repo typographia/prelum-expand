@@ -72,6 +72,39 @@ fn rule_success_a_write_without_immediate_is_deferred() {
 }
 
 // ----------------------------------------------------------------
+// rule-success.ADeferredWriteExpandsWhenThePageShips
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_deferred_write_expands_when_the_page_ships() {
+    // The macro is redefined between the \write and the shipout, and the
+    // shipout's meaning is the one that reaches the transcript: \write
+    // stores its tokens unexpanded (tex.web:24708).
+    let it = run(r"\def\x{old}\setbox0=\hbox{\write16{<\x>}}\def\x{new}\shipout\box0");
+    assert!(it.transcript().ends_with("<new>\n"), "{}", it.transcript());
+
+    // LaTeX's `\protected@write` depends on the same delay: it sets \protect
+    // to \noexpand before shipping, and the protected macro keeps its name
+    // instead of being expanded.
+    let it = run(
+        r"\def\cc{[x]}\let\protect\relax
+          \setbox0=\hbox{\write16{<\protect\cc>}}\let\protect\noexpand\shipout\box0",
+    );
+    // The listing puts a space after a control word, as TeX's token_show
+    // does, so `\cc` is followed by one before the `>`.
+    assert!(it.transcript().ends_with("<\\cc >\n"), "{}", it.transcript());
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+}
+
+#[test]
+fn rule_failure_a_deferred_write_expands_when_the_page_ships_1() {
+    // An immediate write is not deferred: it expands where it stands, so the
+    // later redefinition is too late for it.
+    let it = run(r"\def\x{old}\setbox0=\hbox{\immediate\write16{<\x>}}\def\x{new}\shipout\box0");
+    assert!(it.transcript().ends_with("<old>\n"), "{}", it.transcript());
+}
+
+// ----------------------------------------------------------------
 // rule-success.InputRunsAFile
 // ----------------------------------------------------------------
 
