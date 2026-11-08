@@ -562,8 +562,15 @@ impl Place {
 
 /// `xn_over_d(value, n, d)` (tex.web:9016): `value*n/d`, rounded to the
 /// nearest integer.  Used for the space factor's stretch and shrink.
+/// `xn_over_d` (tex.web:2299): `value * n / d`, truncated toward zero.
+///
+/// The space factor scales a space's stretch and shrink with this, and TeX
+/// truncates rather than rounds: a sentence space's stretch is
+/// `xn_over_d(109226, 1250, 1000)`, which is 136532 and not 136533.  One
+/// scaled point here changes a justified line's stretch total, and with it
+/// every space after the second in the line.
 fn scale_by(value: i32, n: i32, d: i32) -> i32 {
-    round_half_away(i64::from(value) * i64::from(n), i64::from(d))
+    (i64::from(value) * i64::from(n) / i64::from(d)) as i32
 }
 
 /// TeX's `round`: the nearest integer, halfway cases away from zero.

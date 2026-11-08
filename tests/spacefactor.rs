@@ -120,6 +120,24 @@ fn rule_success_the_space_factor_widens_the_space() {
         .unwrap_or_else(|| panic!("no space glue: {nodes:?}"));
     assert_eq!(space.stretch, fontdimen(3) * 2, "{nodes:?}");
     assert_eq!(space.shrink, fontdimen(4) / 2, "{nodes:?}");
+
+    // A factor that does not divide evenly truncates: `xn_over_d(109226,
+    // 1250, 1000)` is 136532, not 136533 (tex.web:2299).  Rounding it up
+    // makes every comma-space a scaled point too wide, which moves the whole
+    // justified line after the second space.
+    let Some(it) = run(r"\setbox0=\vbox{a\spacefactor=1250{} b}") else {
+        return;
+    };
+    let nodes = line(&it);
+    let space = nodes
+        .iter()
+        .find_map(|n| match n {
+            Node::Glue(g) if g.width == fontdimen(2) => Some(g),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no space glue: {nodes:?}"));
+    assert_eq!(space.stretch, fontdimen(3) * 1250 / 1000, "{nodes:?}");
+    assert_eq!(space.shrink, fontdimen(4) * 1000 / 1250, "{nodes:?}");
 }
 
 #[test]
