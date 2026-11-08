@@ -230,6 +230,11 @@ pub const PDFTEX_VERSION: i32 = 140;
 /// what the engine prints.
 pub const PDFTEX_REVISION: &str = "28";
 
+/// What `\pdfcreationdate` reports: noon on 4 July 1776, UTC, in pdfTeX's
+/// `D:YYYYMMDDHHmmSS+HH'MM'` form.  The engine must not read the host clock
+/// (RULEBOOK §2), and iniTeX's date parameters say the same thing.
+pub const PDFTEX_CREATION_DATE: &str = "D:17760704120000+00'00'";
+
 /// `eTeX_revision` (etex.ch:196): the other half of the e-TeX identity a
 /// format tests before it trusts the extensions.
 pub const ETEX_REVISION: &str = ".6";
@@ -485,6 +490,40 @@ impl Expander {
         }
         match self.eqtb.get(cs) {
             Meaning::Macro(id) => self.call(id),
+            // `top_bot_mark` (tex.web:7907): the mark's text is read as if it
+            // stood in the input, so `\botmark` expands to the tokens of the
+            // last mark.  e-TeX's plural forms put a class digit in front;
+            // this engine keeps one class, so class 0 reads the value and
+            // any other class is empty.
+            Meaning::ToksPar(
+                p @ (ToksPar::TopMark
+                | ToksPar::FirstMark
+                | ToksPar::BotMark
+                | ToksPar::SplitFirstMark
+                | ToksPar::SplitBotMark),
+            ) => {
+                let tokens = self.eqtb.toks_par(p).to_vec();
+                self.push_back_all(tokens);
+            }
+            Meaning::Primitive(
+                p @ (Primitive::TopMarks
+                | Primitive::FirstMarks
+                | Primitive::BotMarks
+                | Primitive::SplitFirstMarks
+                | Primitive::SplitBotMarks),
+            ) => {
+                if self.scan_marks_class() == 0 {
+                    let q = match p {
+                        Primitive::TopMarks => ToksPar::TopMark,
+                        Primitive::FirstMarks => ToksPar::FirstMark,
+                        Primitive::BotMarks => ToksPar::BotMark,
+                        Primitive::SplitFirstMarks => ToksPar::SplitFirstMark,
+                        _ => ToksPar::SplitBotMark,
+                    };
+                    let tokens = self.eqtb.toks_par(q).to_vec();
+                    self.push_back_all(tokens);
+                }
+            }
             // `expand` complains and does not put the token back
             // (tex.web:7693), so `\edef\x{\undefined y}` is `y` in TeX.
             // This engine keeps the token and reports when it is executed,
@@ -494,6 +533,13 @@ impl Expander {
             // LaTeX and expl3 probe for -- `\firstmarks`, `\topmarks`,
             // `\splitfirstmarks`, `\creationdate` -- because a probe that
             // expands an absent name would silently get nothing.
+            // `expand` complains and does not put the token back
+            // (tex.web:7693), so `\edef\x{\undefined y}` is `y` in TeX.
+            // This engine keeps the token and reports when it is executed.
+            // Making it TeX's way changes how trip.tex's error recovery runs
+            // (line 34 scans a number into an undefined register) and the
+            // run no longer reaches its `\dump`, so it waits for a session
+            // that can follow that recovery through.
             Meaning::Undefined => return false,
             Meaning::Primitive(Primitive::Expandafter) => self.expandafter(),
             // tex.web:7716: the token after \noexpand is read now and put
@@ -552,6 +598,11 @@ impl Expander {
             Meaning::Primitive(Primitive::Pdftexrevision) => {
                 let span = self.lexer.span();
                 let tokens = string_tokens(PDFTEX_REVISION, span);
+                self.push_back_all(tokens);
+            }
+            Meaning::Primitive(Primitive::Pdfcreationdate) => {
+                let span = self.lexer.span();
+                let tokens = string_tokens(PDFTEX_CREATION_DATE, span);
                 self.push_back_all(tokens);
             }
             Meaning::Primitive(Primitive::Pdfstrcmp) => self.pdf_strcmp(),
@@ -2398,6 +2449,18 @@ impl Expander {
         }
         self.push_back_all(read);
         false
+    }
+
+    /// `scan_marks_class` (etex.ch:2632): the class digit of `\firstmarks<n>`
+    /// and its relatives, 0 to 32767, with class 0 after a report.
+    fn scan_marks_class(&mut self) -> i32 {
+        let n = self.scan_int();
+        if (0..=32_767).contains(&n) {
+            n
+        } else {
+            self.diag(DiagnosticKind::BadMark(n));
+            0
+        }
     }
 
     /// `scan_register_num` (pdftex.web:39416): a register number.  Out of

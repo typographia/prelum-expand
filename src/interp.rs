@@ -1573,6 +1573,14 @@ impl Interpreter {
             Primitive::Vrule => self.append_rule(true, cs),
             Primitive::Mark => self.do_mark(),
             Primitive::Marks => self.do_marks(),
+            // The mark readers are expandable: `Expander::expand_one` inserts
+            // their text, so the dispatch never sees them.  The arm exists so
+            // the match is total, as with `\currentgrouptype`.
+            Primitive::TopMarks
+            | Primitive::FirstMarks
+            | Primitive::BotMarks
+            | Primitive::SplitFirstMarks
+            | Primitive::SplitBotMarks => {}
             Primitive::Vadjust => self.do_vadjust(),
             Primitive::Discretionary => self.do_discretionary(cs),
             Primitive::ExplicitHyphen => self.do_explicit_hyphen(cs),
@@ -1711,6 +1719,7 @@ impl Interpreter {
             | Primitive::Expanded
             | Primitive::Detokenize
             | Primitive::Pdftexrevision
+            | Primitive::Pdfcreationdate
             | Primitive::Pdfstrcmp
             | Primitive::Pdffilesize
             | Primitive::Number

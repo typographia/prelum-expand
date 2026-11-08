@@ -226,6 +226,9 @@ pub enum DiagnosticKind {
     /// A number outside the range a restricted scanner allows: "Bad number
     /// (16)".  TeX uses 0 instead.
     BadNumber(i32),
+    /// A mark class outside 0 to 32767 (etex.ch:2632): "Bad mark (n)".  TeX
+    /// uses class 0 instead.
+    BadMark(i32),
     /// `\lccode`, `\uccode`, `\sfcode`, `\mathcode` or `\delcode` outside
     /// its table's range; TeX uses 0 instead.
     InvalidCode {
@@ -388,6 +391,7 @@ impl std::fmt::Display for DiagnosticKind {
                 write!(f, "Please use \\mathaccent for accents in math mode")
             }
             Self::BadNumber(n) => write!(f, "Bad number ({n})"),
+            Self::BadMark(n) => write!(f, "Bad mark ({n})"),
             Self::InvalidCode {
                 value,
                 max,

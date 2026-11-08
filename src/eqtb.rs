@@ -272,6 +272,14 @@ prelum_macros::named_enum! {
         Mark => b"mark",
         /// `\marks<n>{...}` (etex.ch): `\mark` for mark class `n`.
         Marks => b"marks",
+        /// e-TeX's mark readers with a class digit in front
+        /// (etex.ch:2620).  The engine keeps one class, so class 0 reads the
+        /// value the classic primitive reads and any other class is empty.
+        TopMarks => b"topmarks",
+        FirstMarks => b"firstmarks",
+        BotMarks => b"botmarks",
+        SplitFirstMarks => b"splitfirstmarks",
+        SplitBotMarks => b"splitbotmarks",
         /// `\\vadjust{...}`: vertical material for the page, written
         /// in a line (tex.web:21191).
         Vadjust => b"vadjust",
@@ -464,6 +472,11 @@ prelum_macros::named_enum! {
         Fontname => b"fontname",
         Pdftexversion => b"pdftexversion",
         Pdftexrevision => b"pdftexrevision",
+        /// pdfTeX's `\pdfcreationdate` (pdftex.web:10883): the PDF creation
+        /// timestamp as characters.  The engine must not read the host clock,
+        /// so the value is the same fixed date the parameters use -- noon on
+        /// 4 July 1776, UTC -- in pdfTeX's `D:YYYYMMDDHHmmSS+HH'MM'` form.
+        Pdfcreationdate => b"pdfcreationdate",
         /// pdfTeX's `\pdfsavepos` (pdftex.web:35229): a whatsit that records
         /// where it sits when the page is shipped.
         Pdfsavepos => b"pdfsavepos",

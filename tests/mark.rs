@@ -47,11 +47,11 @@ fn rule_success_the_page_remembers_its_first_and_last_mark() {
     // page at that earlier break: only \mark{alpha} is shipped and both marks
     // belong to the page after, which pdftex shows too.
     let line = run(r"\vsize=200pt
-          \mark{alpha}\hbox{A}\mark{beta}\penalty-10000\showthe\firstmark\showthe\botmark")
+          \mark{alpha}\hbox{A}\mark{beta}\penalty-10000\message{F=[\firstmark]B=[\botmark]}")
     .transcript()
     .to_string();
-    assert!(line.contains("> alpha."), "{line}");
-    assert!(line.contains("> beta."), "{line}");
+    assert!(line.contains("F=[alpha]"), "{line}");
+    assert!(line.contains("B=[beta]"), "{line}");
 }
 
 #[test]
@@ -59,11 +59,11 @@ fn rule_success_a_page_with_no_marks_keeps_the_last_ones() {
     // The second page has no mark of its own, so both read the first page's
     // last one (tex.web:19730).
     let line = run(
-        r"\mark{alpha}\hbox{A}\penalty-10000\hbox{B}\penalty-10000\showthe\firstmark\showthe\botmark",
+        r"\mark{alpha}\hbox{A}\penalty-10000\hbox{B}\penalty-10000\message{F=[\firstmark]B=[\botmark]}",
     )
     .transcript()
     .to_string();
-    assert_eq!(line.matches("> alpha.").count(), 2, "{line}");
+    assert_eq!(line.matches("F=[alpha]B=[alpha]").count(), 1, "{line}");
 }
 
 #[test]
@@ -74,17 +74,13 @@ fn rule_success_the_top_mark_is_the_previous_bot_mark() {
     // awful badness at every break, and TeX then keeps the break it found
     // earlier rather than the eject penalty that asked for the page.
     let line = run(r"\vsize=200pt
-          \output={\showthe\topmark\showthe\botmark\shipout\box255}
+          \output={\message{T=[\topmark]B=[\botmark]}\shipout\box255}
           \mark{alpha}\hbox{A}\penalty-10000
           \mark{beta}\hbox{B}\penalty-10000")
     .transcript()
     .to_string();
-    let values: Vec<&str> = line
-        .lines()
-        .filter(|l| l.starts_with("> "))
-        .map(|l| l.trim_start_matches("> "))
-        .collect();
-    assert_eq!(values, vec![".", "alpha.", "alpha.", "beta."], "{line}");
+    assert!(line.contains("T=[]B=[alpha]"), "{line}");
+    assert!(line.contains("T=[alpha]B=[beta]"), "{line}");
 }
 
 #[test]
@@ -94,13 +90,12 @@ fn rule_success_a_vsplit_reports_its_own_marks() {
     let line = run(
         r"\setbox0=\vbox{\mark{a}\hbox{\vrule height 6pt}\mark{b}\hbox{\vrule height 6pt}}
           \setbox1=\vsplit0 to 6pt
-          \showthe\splitfirstmark\showthe\splitbotmark
+          \message{S1=[\splitfirstmark]S2=[\splitbotmark]}
           \setbox1=\vsplit0 to 6pt
-          \showthe\splitfirstmark\showthe\splitbotmark",
+          \message{S3=[\splitfirstmark]S4=[\splitbotmark]}",
     )
     .transcript()
     .to_string();
-    assert!(line.contains("> a."), "{line}");
-    assert!(line.contains("> b."), "{line}");
-    assert_eq!(line.matches("> .").count(), 2, "{line}");
+    assert!(line.contains("S1=[a]S2=[b]"), "{line}");
+    assert!(line.contains("S3=[]S4=[]"), "{line}");
 }
