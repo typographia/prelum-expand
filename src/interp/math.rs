@@ -19,7 +19,7 @@ use prelum_box::{Glue, GlueSetting, HList, Node, Order, Sign, Target, MAX_DIMEN}
 use prelum_font_tfm::Tfm;
 use prelum_input::{Catcode, Cs, SourceSpan, Token};
 use prelum_math::{
-    mlist_to_hlist, Atom, Bar, Class, Delimiter, Fraction, Item, LeftRight, Limits, MathChar,
+    mlist_to_hlist, mlist_to_hlist_with, Atom, Bar, Class, Delimiter, Fraction, Item, LeftRight, Limits, MathChar,
     MathFonts, Nucleus, Parameters, Radical, Script, Size, Style,
 };
 
@@ -118,6 +118,8 @@ fn parameters(eqtb: &Eqtb) -> Parameters {
         null_delimiter_space: eqtb.dimen_par(DimenPar::NullDelimiterSpace),
         delimiter_factor: eqtb.int_par(IntPar::DelimiterFactor),
         delimiter_shortfall: eqtb.dimen_par(DimenPar::DelimiterShortfall),
+        rel_penalty: eqtb.int_par(IntPar::RelPenalty),
+        bin_op_penalty: eqtb.int_par(IntPar::BinOpPenalty),
     }
 }
 
@@ -1162,7 +1164,11 @@ impl Interpreter {
             let eqtb = self.ex.eqtb();
             let fonts = EqtbFonts(eqtb);
             let params = parameters(eqtb);
-            mlist_to_hlist(&formula, style, &fonts, &params)
+            // Only a paragraph gets the penalties: `mlist_penalties` is
+            // `mode>0` in `Finish math in text` (tex.web:22463), so a
+            // formula in an \hbox has none.
+            let penalties = self.mode() == Mode::Horizontal;
+            mlist_to_hlist_with(&formula, style, &fonts, &params, penalties)
         };
         if !display {
             // `Finish math in text` (tex.web:22461): `\mathsurround` is glue
