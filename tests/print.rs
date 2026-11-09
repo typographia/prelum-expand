@@ -82,7 +82,7 @@ fn rule_success_the_rejects_a_non_internal() {
     assert_eq!(it.diagnostics().len(), 1);
     assert!(matches!(
         it.diagnostics()[0].kind,
-        DiagnosticKind::CantUseAfterThe
+        DiagnosticKind::CantUseAfterThe { ref what } if what == "the letter a"
     ));
     // The offending token is consumed, so only the endline space is left.
     assert_eq!(it.tokens().len(), 1);
@@ -383,4 +383,20 @@ fn rule_failure_show_the_prints_a_value_1() {
     // 12 is the value that proves the table was read.
     let it = run("\\showthe\\catcode48");
     assert_eq!(it.transcript(), "> 12.\n");
+}
+
+#[test]
+fn rule_success_an_improper_alphabetic_constant_is_zero() {
+    // A backtick before a control sequence of more than one character is
+    // `0` (48), and the token goes back into the input (tex.web:8746):
+    // `\delcode`\relax` in trip.tex is the case.
+    let it = run("\\count0=\\number`\\relax \\message{[\\the\\count0]}");
+    assert_eq!(it.transcript(), "[48]");
+    assert!(
+        it.diagnostics()
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::ImproperAlphabeticConstant),
+        "{:?}",
+        it.diagnostics()
+    );
 }

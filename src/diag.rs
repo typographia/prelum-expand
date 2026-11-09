@@ -149,7 +149,12 @@ pub enum DiagnosticKind {
     IllegalMagnification,
     /// `\the` (or `\showthe`) was followed by something that is not an
     /// internal quantity.
-    CantUseAfterThe,
+    /// A backtick followed by a control sequence that is not a single
+    /// character: TeX uses `0` and puts the token back (tex.web:8746).
+    ImproperAlphabeticConstant,
+    /// `\the` followed by something that is not an internal quantity; the
+    /// payload is `print_cmd_chr`'s name for it (tex.web:8597).
+    CantUseAfterThe { what: String },
     /// "You can't use `\inputlineno' in vertical mode": a `last_item` used
     /// as a command, which cannot be assigned.  Every command is in vertical
     /// mode here, because there is no paragraph builder yet, and this is the
@@ -381,7 +386,12 @@ impl std::fmt::Display for DiagnosticKind {
             Self::IllegalMagnification => {
                 write!(f, "Illegal magnification has been changed to 1000")
             }
-            Self::CantUseAfterThe => write!(f, "You can't use that after \\the"),
+            Self::ImproperAlphabeticConstant => {
+                write!(f, "Improper alphabetic constant")
+            }
+            Self::CantUseAfterThe { what } => {
+                write!(f, "You can't use `{what}' after \\the")
+            }
             Self::CantUseInVerticalMode { name } => {
                 write!(f, "You can't use `\\{name}' in vertical mode")
             }

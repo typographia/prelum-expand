@@ -1602,7 +1602,7 @@ impl Expander {
     /// The token is read without expansion, as TeX reads it: `\catcode`\a`
     /// asks about the character a, not about whatever `\a` might expand to.
     fn scan_char_constant(&mut self) -> Option<i32> {
-        let (token, _) = self.next_spanned()?;
+        let (token, span) = self.next_spanned()?;
         // A brace read as the character is not executed as a group, but the
         // reader counted it when it came from a token list; TeX puts the
         // count back (tex.web:8738).  This is what makes the
@@ -1617,9 +1617,13 @@ impl Expander {
             Token::Char(c, _) => c,
             Token::Cs(cs) => match self.single_char(cs) {
                 Some(c) => c,
+                // A control sequence of more than one character cannot be a
+                // character code: TeX uses `0` and puts the token back
+                // (`back_error`, tex.web:8746).
                 None => {
-                    self.diag(DiagnosticKind::MissingNumber);
-                    return None;
+                    self.diag_at(DiagnosticKind::ImproperAlphabeticConstant, span);
+                    self.push_back((token, span));
+                    b'0'
                 }
             },
             _ => {
@@ -3673,9 +3677,11 @@ impl Expander {
         };
         let value = self.internal_of(token, span, Level::Tok);
         if value.is_none() {
-            // "You can't use ... after \the" (`tex.web:8597`).  The token is
-            // consumed, not put back.
-            self.diag_at(DiagnosticKind::CantUseAfterThe, span);
+            // "You can't use `X' after \the" (`tex.web:8597`), where X is
+            // what `print_cmd_chr` calls the token.  The token is consumed,
+            // not put back.
+            let what = crate::print::describe_token(self.lexer(), self.eqtb(), token);
+            self.diag_at(DiagnosticKind::CantUseAfterThe { what }, span);
         }
         value
     }
