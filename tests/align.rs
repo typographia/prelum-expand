@@ -651,6 +651,58 @@ fn hboxes(nodes: &[Node]) -> Vec<&prelum_box::HList> {
         .collect()
 }
 
+// ----------------------------------------------------------------
+// ARowTakesItsInterlineGlueWhenItEnds / ANoalignLeavesTheRow
+// ----------------------------------------------------------------
+
+/// The glue nodes of a box's own list, in order.
+fn glue_widths(list: &[Node]) -> Vec<i32> {
+    list.iter()
+        .filter_map(|node| match node {
+            Node::Glue(g) => Some(g.width),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn rule_success_a_row_takes_its_interline_glue_when_it_ends() {
+    // `fin_row` appends the row through `append_to_vlist` (tex.web:15723),
+    // so the second row's baselineskip is measured from the first row's
+    // depth.  Measuring at `fin_align`, where `\prevdepth` already holds the
+    // last row's depth, would leave the second row with no glue here.
+    let Some(it) = par(r"\setbox0=\vbox{\halign{#\cr a\cr b\cr}}") else {
+        return;
+    };
+    let widths = glue_widths(list_of(&it, 0));
+    assert_eq!(widths.len(), 1, "{}", dump(&it, 0));
+    // 12pt baselineskip, less the first row's depth (0, which became
+    // `\prevdepth`) and the second row's height.
+    assert_eq!(
+        widths[0],
+        12 * 65_536 - metrics(b'b').height,
+        "{}",
+        dump(&it, 0)
+    );
+}
+
+#[test]
+fn rule_success_a_noalign_keeps_the_alignments_prevdepth() {
+    // plain.tex's `\overrightarrow` writes `\nointerlineskip` inside a
+    // `\noalign`; TeX opens no nest for it (tex.web:15514), so the
+    // assignment silences the next row's glue.
+    let Some(it) =
+        par(r"\setbox0=\vbox{\halign{#\cr a\cr\noalign{\nointerlineskip}b\cr}}")
+    else {
+        return;
+    };
+    assert!(
+        glue_widths(list_of(&it, 0)).is_empty(),
+        "{}",
+        dump(&it, 0)
+    );
+}
+
 #[test]
 fn rule_success_each_entry_takes_the_rows_height_and_depth() {
     // A strut in the first column and a running rule in the second: every

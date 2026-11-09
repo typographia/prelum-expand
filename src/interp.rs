@@ -1861,7 +1861,16 @@ impl Interpreter {
                 // `pop_nest`, not a bare pop: the alignment's `\prevdepth`
                 // comes back, so the first row's interline glue is measured
                 // against the line before the alignment and not against the
-                // "ignore" a new level starts with.
+                // "ignore" a new level starts with.  TeX's `\noalign` opens
+                // no nest level, though (tex.web:15514: `new_save_level`
+                // only stacks the save stack), so an assignment the material
+                // makes -- plain.tex's `\nointerlineskip` in
+                // `\overrightarrow` -- lands on the alignment's own
+                // `\prevdepth` and survives.  Keep what the level ended with.
+                let current = self.ex.eqtb().dimen_par(DimenPar::Prevdepth);
+                if let Some(level) = self.levels.last_mut() {
+                    level.saved_prevdepth = current;
+                }
                 let level = self
                     .pop_level()
                     .expect("a \\noalign level is always pushed");

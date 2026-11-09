@@ -52,6 +52,11 @@ struct Row {
     /// `tab_skips[i]` precedes `entries[i]`; there is one more than entries.
     tab_skips: Vec<BoxGlue>,
     entries: Vec<Entry>,
+    /// The interline glue this row takes in the enclosing vertical list,
+    /// measured when the row ends (`fin_row`, tex.web:15723).  `None` when
+    /// `\prevdepth` says to ignore it, or for a `\valign`, whose columns
+    /// are already stacked.
+    interline: Option<BoxGlue>,
 }
 
 /// One item of the alignment: a row, or material `\noalign` contributed.
@@ -149,6 +154,7 @@ impl Interpreter {
             row: Row {
                 tab_skips: Vec::new(),
                 entries: Vec::new(),
+                interline: None,
             },
             end: ColumnEnd::Cr,
             omit: false,
@@ -348,7 +354,15 @@ impl Interpreter {
                     return;
                 }
                 let mode = self.aligns.last().map_or(Mode::Vertical, |a| a.mode);
+                // TeX's `\noalign` opens no nest, only a save level
+                // (tex.web:15514), so its material sees the alignment's
+                // `\prevdepth` rather than the "ignore" a fresh level
+                // starts with.
+                let prev = self.ex.eqtb().dimen_par(DimenPar::Prevdepth);
                 self.push_level(mode, self.ex.lexer().line() as i32);
+                self.ex
+                    .eqtb_mut()
+                    .set_dimen_par(DimenPar::Prevdepth, prev, true);
                 self.groups.push(super::Group::AlignNoAlign);
                 self.ex.begin_group();
                 return;
@@ -371,6 +385,7 @@ impl Interpreter {
         align.row = Row {
             tab_skips: vec![align.preamble.first().map_or(BoxGlue::ZERO, |r| r.tab_skip)],
             entries: Vec::new(),
+            interline: None,
         };
         align.cur_align = 0;
         align.cur_span = 0;
@@ -538,13 +553,49 @@ impl Interpreter {
         let Some(align) = self.aligns.last_mut() else {
             return;
         };
-        let row = std::mem::replace(
+        let mut row = std::mem::replace(
             &mut align.row,
             Row {
                 tab_skips: Vec::new(),
                 entries: Vec::new(),
+                interline: None,
             },
         );
+        // TeX appends the row to the enclosing vertical list right here,
+        // through `append_to_vlist` (tex.web:15723), so the interline glue
+        // is measured against the `\prevdepth` the previous row and any
+        // `\noalign` material left -- not against the last row's depth at
+        // the end of the alignment.  plain.tex's `\overrightarrow` is the
+        // case that shows: its `\noalign{\kern-\p@\nointerlineskip}`
+        // makes the second row start at no distance at all, while measuring
+        // at `fin_align` gives it a `\baselineskip`.
+        if align.vertical() {
+            let mut height = 0;
+            let mut depth = 0;
+            for entry in &row.entries {
+                let dims = HList::natural(&entry.list);
+                height = height.max(dims.height);
+                depth = depth.max(dims.depth);
+            }
+            let prev = self.ex.eqtb().dimen_par(DimenPar::Prevdepth);
+            if prev > super::IGNORE_DEPTH {
+                let baseline = self.ex.eqtb().glue_par(GluePar::BaselineSkip);
+                let d = baseline.width - prev - height;
+                let limit = self.ex.eqtb().dimen_par(DimenPar::LineSkipLimit);
+                row.interline = Some(if d < limit {
+                    box_glue(self.ex.eqtb().glue_par(GluePar::LineSkip)).named(b"lineskip")
+                } else {
+                    let mut g = box_glue(baseline).named(b"baselineskip");
+                    g.width = d;
+                    g
+                });
+            }
+            // `prev_depth:=depth(b)` (tex.web:20896): the next row, and any
+            // `\noalign` material in between, sees this row's depth.
+            self.ex
+                .eqtb_mut()
+                .set_dimen_par(DimenPar::Prevdepth, depth, true);
+        }
         align.items.push(AlignItem::Row(row));
         self.push_every_cr();
         self.align_peek();
@@ -574,7 +625,18 @@ impl Interpreter {
                 AlignItem::Row(row) => {
                     let node = self.set_row(&align, &row, &widths, &prototype);
                     if vertical {
-                        self.append_to_vlist(node);
+                        // The glue was measured at `fin_row`; append it the
+                        // way `append_to_vlist` does, without measuring
+                        // again (tex.web:20896).
+                        if let Some(glue) = row.interline {
+                            let active = self.output_active;
+                            self.push_node(Node::glue(glue));
+                            if !active && self.output_active {
+                                self.resume.push_back(node);
+                                continue;
+                            }
+                        }
+                        self.push_node(node);
                     } else {
                         self.push_node(node);
                     }

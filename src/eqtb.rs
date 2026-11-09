@@ -1765,6 +1765,17 @@ impl Eqtb {
     /// Assign a dimension parameter.
     pub fn set_dimen_par(&mut self, p: DimenPar, value: i32, global: bool) {
         let slot = p.index();
+        // `\prevdepth` is not a parameter but the current list's `aux` field
+        // (`alter_aux`, tex.web:23227): the assignment writes `cur_list.aux`
+        // and nothing goes on the save stack, so a group neither saves nor
+        // restores it.  That is what lets plain.tex's
+        // `\noalign{\kern-\p@\nointerlineskip}` silence the interline glue
+        // of the row that follows it.  The per-level value is stacked by
+        // `push_level`/`pop_level` instead, like `push_nest`/`pop_nest`.
+        if p == DimenPar::Prevdepth {
+            self.dimen_pars[slot] = value;
+            return;
+        }
         if global {
             self.supersede(|entry| matches!(entry, Save::DimenPar(other, _) if *other == p));
         } else if self.saves_locally(global) {
