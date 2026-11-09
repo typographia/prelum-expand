@@ -290,7 +290,7 @@ fn rule_success_the_periodic_part_repeats_column_by_column() {
 // ----------------------------------------------------------------
 
 #[test]
-fn rule_success_the_u_template_ends_by_running_out() {
+fn rule_success_a_utemplate_ends_by_running_out() {
     // A look-ahead inside the u template must see the entry's first token,
     // not a marker the engine inserted to find the template's end:
     // `\pgf@matrix@startcell` tests whether an entry is empty this way.
@@ -687,7 +687,7 @@ fn rule_success_a_row_takes_its_interline_glue_when_it_ends() {
 }
 
 #[test]
-fn rule_success_a_noalign_keeps_the_alignments_prevdepth() {
+fn rule_success_a_noalign_leaves_the_row_1() {
     // plain.tex's `\overrightarrow` writes `\nointerlineskip` inside a
     // `\noalign`; TeX opens no nest for it (tex.web:15514), so the
     // assignment silences the next row's glue.
