@@ -91,7 +91,7 @@ fn rule_success_catcode_assignment_takes_effect() {
     assert!(it
         .diagnostics()
         .iter()
-        .any(|d| d.kind == DiagnosticKind::UndefinedControlSequence));
+        .any(|d| matches!(d.kind, DiagnosticKind::UndefinedControlSequence { .. })));
     assert_eq!(it.stop(), Some(Stop::EndOfInput));
 }
 
@@ -218,7 +218,7 @@ fn rule_success_number_scan_discards_a_trailing_space() {
     assert!(it
         .diagnostics()
         .iter()
-        .any(|d| d.kind == DiagnosticKind::UndefinedControlSequence));
+        .any(|d| matches!(d.kind, DiagnosticKind::UndefinedControlSequence { .. })));
     assert_eq!(it.stop(), Some(Stop::EndOfInput));
 }
 
@@ -676,7 +676,7 @@ fn rule_success_an_undefined_name_is_reported() {
     assert!(it
         .diagnostics()
         .iter()
-        .any(|d| d.kind == DiagnosticKind::UndefinedControlSequence));
+        .any(|d| matches!(d.kind, DiagnosticKind::UndefinedControlSequence { .. })));
 }
 
 #[test]
@@ -1388,4 +1388,33 @@ fn rule_success_current_group_type_names_the_open_group() {
     assert_eq!(it.transcript(), "> 1.\n");
     let it = run(r"\showthe\currentgrouptype");
     assert_eq!(it.transcript(), "> 0.\n");
+}
+
+// ----------------------------------------------------------------
+// Scantokens
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_scantokens_reads_the_text_again() {
+    // The balanced text is rendered to characters and read back as a file of
+    // its own (etex.ch:4599), so what is inside it is expanded when the text
+    // is read, not when the argument is scanned.
+    let it = run(
+        "\\catcode`\\@=11 \\def\\b{@} \\catcode`\\@=12 \
+         \\scantokens{\\message{[\\b]}}\
+         \\message{[\\b]}",
+    );
+    assert!(it.transcript().contains("[@]"), "{}", it.transcript());
+}
+
+#[test]
+fn rule_failure_scantokens_reads_the_text_again_1() {
+    // A definition made inside the text is in force afterwards: the text
+    // really was read, not just scanned and discarded.
+    let it = run("\\scantokens{\\def\\c{C}}\\message{[\\c]}");
+    assert!(
+        it.transcript().contains("[C]"),
+        "{}",
+        it.transcript()
+    );
 }

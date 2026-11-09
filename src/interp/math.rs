@@ -538,7 +538,10 @@ impl Interpreter {
                         self.place_math_item(dest, item);
                         return;
                     }
-                    Meaning::Undefined => self.diag(DiagnosticKind::UndefinedControlSequence),
+                    Meaning::Undefined => {
+                        let name = self.control_sequence_name(cs);
+                        self.diag(DiagnosticKind::UndefinedControlSequence { name });
+                    }
                     _ => return,
                 },
                 _ => {}

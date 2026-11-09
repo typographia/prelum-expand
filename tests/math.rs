@@ -940,7 +940,7 @@ fn rule_success_an_undefined_name_in_a_formula_is_reported() {
     assert!(it
         .diagnostics()
         .iter()
-        .any(|d| d.kind == DiagnosticKind::UndefinedControlSequence));
+        .any(|d| matches!(d.kind, DiagnosticKind::UndefinedControlSequence { .. })));
 }
 
 #[test]
@@ -952,7 +952,7 @@ fn rule_failure_an_undefined_name_in_a_formula_is_reported_1() {
     assert!(!it
         .diagnostics()
         .iter()
-        .any(|d| d.kind == DiagnosticKind::UndefinedControlSequence));
+        .any(|d| matches!(d.kind, DiagnosticKind::UndefinedControlSequence { .. })));
 }
 
 #[test]

@@ -1251,7 +1251,8 @@ impl Interpreter {
             // A name with no meaning is TeX's "Undefined control sequence",
             // a complaint and a skip rather than a stop (tex.web:22915).
             if matches!(self.ex.eqtb().get(cs), Meaning::Undefined) {
-                self.diag(DiagnosticKind::UndefinedControlSequence);
+                let name = self.control_sequence_name(cs);
+                self.diag(DiagnosticKind::UndefinedControlSequence { name });
                 return true;
             }
         }
@@ -1347,7 +1348,8 @@ impl Interpreter {
             // is implemented now, so the only names that reach this arm are
             // the undefined ones, which TeX recovers from.
             Meaning::Undefined => {
-                self.diag(DiagnosticKind::UndefinedControlSequence);
+                let name = self.control_sequence_name(cs);
+                self.diag(DiagnosticKind::UndefinedControlSequence { name });
                 true
             }
         }
@@ -1490,6 +1492,7 @@ impl Interpreter {
             Primitive::Afterassignment => self.do_afterassignment(),
             Primitive::Endgroup => self.do_endgroup(),
             Primitive::Message => self.do_message(),
+            Primitive::Scantokens => self.do_scantokens(),
             Primitive::Errmessage => self.do_errmessage(),
             Primitive::Dump => self.do_dump(),
             Primitive::Show => self.do_show(),
@@ -3801,7 +3804,8 @@ impl Interpreter {
                 // then skipped (tex.web:7723); this engine stops the run on
                 // one, so the scanner reports it and carries on.
                 Token::Cs(cs) if matches!(self.ex.eqtb().get(cs), Meaning::Undefined) => {
-                    self.diag_at(DiagnosticKind::UndefinedControlSequence, span);
+                    let name = self.control_sequence_name(cs);
+                    self.diag_at(DiagnosticKind::UndefinedControlSequence { name }, span);
                 }
                 Token::Char(_, Catcode::Space) => {
                     self.enter_pattern(language, &letters[..k], &values[..=k]);
@@ -3856,7 +3860,8 @@ impl Interpreter {
                     }
                     Meaning::Char(c) => self.hyph_char(c, &mut word, &mut positions),
                     Meaning::Undefined => {
-                        self.diag_at(DiagnosticKind::UndefinedControlSequence, span);
+                        let name = self.control_sequence_name(cs);
+                        self.diag_at(DiagnosticKind::UndefinedControlSequence { name }, span);
                     }
                     _ => self.diag_at(DiagnosticKind::ImproperHyphenation, span),
                 },
@@ -4547,6 +4552,19 @@ impl Interpreter {
 
     /// \message<token list> (\issue_message\, tex.web:23542).  The argument is
     /// scanned *with* expansion, so \message{\the\count0} prints the number.
+    /// `\scantokens` (etex.ch:4599): the balanced text is rendered the way
+    /// `token_show` renders it -- control words with a space, unprintable
+    /// characters in `^^` notation -- and read back as a file of its own, so
+    /// the catcodes in force apply to it afresh.
+    fn do_scantokens(&mut self) {
+        let tokens = self.ex.scan_tokens(false);
+        let mut text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens);
+        // `str_pool[pool_ptr]:=si(" ")` (etex.ch:4601): TeX adds a space
+        // after the rendered text, which ends the last control word.
+        text.push(' ');
+        self.push_source(Box::new(BytesSource::new("*scantokens*", text.into_bytes())));
+    }
+
     fn do_message(&mut self) {
         let tokens = self.ex.scan_tokens(true);
         let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens);
@@ -5135,6 +5153,11 @@ impl Interpreter {
         }
         self.transcript.push_str(line);
         self.transcript.push('\n');
+    }
+
+    /// A control sequence's name, without the escape character.
+    fn control_sequence_name(&self, cs: Cs) -> String {
+        String::from_utf8_lossy(self.ex.lexer().interner().name(cs)).into_owned()
     }
 
     fn diag(&mut self, kind: DiagnosticKind) {

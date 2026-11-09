@@ -491,6 +491,9 @@ prelum_macros::named_enum! {
         Pdffilesize => b"pdffilesize",
         /// Diagnostics.
         Message => b"message",
+        /// e-TeX's `\scantokens`: a balanced text, rendered to characters
+        /// and read again as if it were a file (etex.ch:4599).
+        Scantokens => b"scantokens",
         /// `\errmessage`: a message the document itself raises
         /// (tex.web:1315).
         Errmessage => b"errmessage",

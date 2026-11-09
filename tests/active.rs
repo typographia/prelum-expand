@@ -43,7 +43,7 @@ fn rule_failure_active_character_executes_its_meaning_1() {
     assert!(it
         .diagnostics()
         .iter()
-        .any(|d| d.kind == DiagnosticKind::UndefinedControlSequence));
+        .any(|d| matches!(d.kind, DiagnosticKind::UndefinedControlSequence { .. })));
     assert_eq!(text(&it), "");
 }
 

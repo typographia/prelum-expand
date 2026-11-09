@@ -227,8 +227,14 @@ pub enum DiagnosticKind {
     /// "Not a letter": an exception character whose \lccode is zero.
     NotALetter,
     /// "Undefined control sequence": a name with no meaning, reported by an
-    /// expansion and then skipped (tex.web:7723).
-    UndefinedControlSequence,
+    /// expansion and then skipped (tex.web:7723).  TeX follows the complaint
+    /// with the offending name in its context display; the name is carried
+    /// here so a caller can print it, but it stays out of the message itself,
+    /// which is what `trip.log` compares.
+    UndefinedControlSequence {
+        /// The name, without the escape character.
+        name: String,
+    },
     /// A number larger than TeX can hold: it is replaced by 2147483647.
     NumberTooBig,
     /// \mathchardef outside 0..=0x7FFF: TeX uses 0 instead.
@@ -411,7 +417,9 @@ impl std::fmt::Display for DiagnosticKind {
             Self::DuplicatePattern => write!(f, "Duplicate pattern"),
             Self::ImproperHyphenation => write!(f, "Improper \\hyphenation will be flushed"),
             Self::NotALetter => write!(f, "Not a letter"),
-            Self::UndefinedControlSequence => write!(f, "Undefined control sequence"),
+            Self::UndefinedControlSequence { .. } => {
+                write!(f, "Undefined control sequence")
+            }
             Self::NumberTooBig => write!(f, "Number too big"),
             Self::BadMathChar(n) => write!(f, "Bad mathchar ({n})"),
             Self::AccentInMath => {
