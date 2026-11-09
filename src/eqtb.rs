@@ -1744,6 +1744,14 @@ impl Eqtb {
     /// save stack, because TeX keeps it in the eqtb's `int_par` region.
     pub fn set_int_par(&mut self, p: IntPar, value: i32, global: bool) {
         let slot = p.index();
+        // `\deadcycles` and `\insertpenalties` are page quantities, not
+        // eqtb words with a saved value: `alter_integer` (tex.web:23255)
+        // assigns the global directly, so a group neither saves nor
+        // restores them.
+        if matches!(p, IntPar::DeadCycles | IntPar::InsertPenalties) {
+            self.int_pars[slot] = value;
+            return;
+        }
         if global {
             self.supersede(|entry| matches!(entry, Save::IntPar(other, _) if *other == p));
         } else if self.saves_locally(global) {

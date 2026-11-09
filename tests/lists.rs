@@ -720,3 +720,23 @@ fn rule_success_a_box_level_saves_prevdepth() {
     assert!(text.contains("[-1000.0pt]"), "{text}");
     assert!(text.trim_end().ends_with("[5.0pt]"), "{text}");
 }
+
+// ----------------------------------------------------------------
+// The page quantities are not saved by a group
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_group_does_not_save_page_quantities() {
+    // `alter_integer` (tex.web:23255) assigns `dead_cycles` and
+    // `insert_penalties` directly; they are not eqtb words with a saved
+    // value, so a group does not restore them.
+    let it = run(
+        "{\\insertpenalties=5 \\deadcycles=3}\
+         \\message{[\\the\\insertpenalties][\\the\\deadcycles]}",
+    );
+    assert!(
+        it.transcript().contains("[5][3]"),
+        "{}",
+        it.transcript()
+    );
+}
