@@ -419,10 +419,18 @@ impl Interpreter {
     /// A node is held over when its class never accepted it: either the class
     /// has no room left, or an earlier insertion overflowed and this one came
     /// after the last that fitted.
-    fn take_insertions(&mut self) -> Vec<Node> {
+    ///
+    /// With `\holdinginserts>0` TeX does none of this: the nodes stay in the
+    /// page and reach the routine inside `\box255` (tex.web:19759), so
+    /// nothing is split, nothing is counted and `\insertpenalties` is zero.
+    fn take_insertions(&mut self, holding: bool) -> Vec<Node> {
         self.ex
             .eqtb_mut()
             .set_int_par(IntPar::InsertPenalties, 0, true);
+        if holding {
+            self.page_inserts.clear();
+            return Vec::new();
+        }
         let mut plan: Vec<(Box<prelum_box::Ins>, Taken)> = Vec::new();
         for (at, node) in self.levels[0].list.iter().enumerate() {
             let Node::Ins(ins) = node else {
@@ -692,10 +700,12 @@ impl Interpreter {
         }
         // The insertions leave the page; the ones that did not fit head the
         // contribution list so that they are seen again first (tex.web:19766).
-        self.held = self.take_insertions();
+        // `\holdinginserts>0` leaves them where they are, in `\box255`.
+        let holding = self.ex.eqtb().int_par(IntPar::HoldingInserts) > 0;
+        self.held = self.take_insertions(holding);
         let body = std::mem::take(&mut self.levels[0].list)
             .into_iter()
-            .filter(|node| !matches!(node, Node::Ins(_)))
+            .filter(|node| holding || !matches!(node, Node::Ins(_)))
             .collect();
         let packed = VList::packed(body, Target::To(page.best_size), page.max_depth);
         // \topmark is the mark that was in force when this page began,

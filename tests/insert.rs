@@ -276,3 +276,23 @@ fn rule_failure_the_insertion_split_trace_names_the_room_1() {
           \insert100{\vbox to 10pt{}\vbox to 10pt{}\vbox to 10pt{}}");
     assert!(!it.transcript().contains("% split"), "{}", it.transcript());
 }
+
+#[test]
+fn rule_success_holding_inserts_keeps_the_nodes_in_box_255() {
+    // `\holdinginserts>0` leaves every insertion node where it is: the class
+    // is never filled and nothing is held over, so `\insertpenalties` stays
+    // zero (tex.web:19759).  pdftex prints "> 0." and a void \box0 here.
+    let it = run(&page(
+        r"\showboxdepth=5 \showboxbreadth=5 \holdinginserts=1
+          \dimen0=100pt \count0=1000
+          \output={\showthe\insertpenalties \showbox255 \shipout\box255}
+          \insert0{\vskip 20pt}\penalty-10000
+          \showthe\insertpenalties\showbox0",
+    ));
+    let text = it.transcript();
+    // The routine sees a zero count and the node still in \box255; after it,
+    // \box0 is still void, because the class was never filled.
+    assert!(text.starts_with("> 0.\n"), "{text}");
+    assert!(text.contains("\\insert0, natural size 20.0"), "{text}");
+    assert!(text.ends_with("> 0.\n> \\box0=void\n"), "{text}");
+}
