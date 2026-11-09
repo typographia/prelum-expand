@@ -689,3 +689,34 @@ fn rule_failure_an_infinite_shorthand_is_a_fil_glue_1() {
         [format!("You can't use {ESC}\\vfil' in horizontal mode")]
     );
 }
+
+// ----------------------------------------------------------------
+// AGroupDoesNotSavePrevdepth
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_group_does_not_save_prevdepth() {
+    // `alter_aux` writes `cur_list.aux` and puts nothing on the save stack
+    // (tex.web:23227), so `\prevdepth` set inside a group is still in force
+    // after it.  plain.tex's `\nointerlineskip` depends on this inside a
+    // `\noalign`; a box level, which pushes a nest, does save it.
+    let it = run("{\\prevdepth=5pt}\\message{[\\the\\prevdepth]}");
+    assert!(
+        it.transcript().contains("[5.0pt]"),
+        "{}",
+        it.transcript()
+    );
+}
+
+#[test]
+fn rule_success_a_box_level_saves_prevdepth() {
+    // The other half: a new level starts at ignore_depth, and the outer
+    // value comes back when it closes.
+    let it = run(
+        "\\prevdepth=5pt \\setbox0=\\hbox{\\message{[\\the\\prevdepth]}}\
+         \\message{[\\the\\prevdepth]}",
+    );
+    let text = it.transcript();
+    assert!(text.contains("[-1000.0pt]"), "{text}");
+    assert!(text.trim_end().ends_with("[5.0pt]"), "{text}");
+}
