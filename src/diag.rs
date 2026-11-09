@@ -32,6 +32,12 @@ pub enum DiagnosticKind {
     ExtraBrace { forgotten: &'static str },
     /// `\endgroup` with no `\begingroup` open.
     ExtraEndgroup,
+    /// A token that cannot be used at the bottom level, where `off_save` has
+    /// no group to insert a match for: "Extra <command>"
+    /// (tex.web:20698).  The payload is `print_cmd_chr`'s name for it.
+    ExtraToken { what: String },
+    /// A `$` inserted to close the formula level (`off_save`, tex.web:20685).
+    MissingMathShiftInserted,
     /// A `$` inside a `\left` group: TeX inserts `\right.` and reads the
     /// `$` again (`off_save`, tex.web:20687).
     MissingRightInserted,
@@ -309,6 +315,8 @@ impl std::fmt::Display for DiagnosticKind {
                 }
             }
             Self::ExtraEndgroup => write!(f, "Extra \\endgroup"),
+            Self::ExtraToken { what } => write!(f, "Extra {what}"),
+            Self::MissingMathShiftInserted => write!(f, "Missing $ inserted"),
             Self::MissingRightInserted => write!(f, "Missing \\right. inserted"),
             Self::MissingEndgroupInserted => write!(f, "Missing \\endgroup inserted"),
             Self::MissingRightBrace => write!(f, "Missing }} inserted"),

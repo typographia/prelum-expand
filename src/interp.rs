@@ -1633,12 +1633,22 @@ impl Interpreter {
             // horizontal mode (tex.web:21624); the other combinations are
             // misplaced and are ignored.
             Primitive::Halign => {
-                // `vmode+halign` and `mmode+halign` (tex.web:21626); a math
-                // level of the nest is what says the alignment may start.
-                if self.math().is_some()
-                    || self.mode() == Mode::Vertical
-                    || self.mode() == Mode::InternalVertical
-                {
+                // `mmode+halign` (tex.web:21625): only the `$` level itself
+                // may hold a display alignment; any group opened inside the
+                // display is closed first, and TeX says what it inserted.
+                if self.math().is_some() {
+                    if matches!(
+                        self.groups.last(),
+                        Some(Group::Math {
+                            dest: math::MathDest::Formula
+                        })
+                    ) {
+                        self.init_align(true);
+                    } else {
+                        let span = self.ex.lexer().span();
+                        self.off_save(Token::Cs(cs), span);
+                    }
+                } else if matches!(self.mode(), Mode::Vertical | Mode::InternalVertical) {
                     self.init_align(true);
                 }
             }

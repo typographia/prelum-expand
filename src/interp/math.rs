@@ -282,31 +282,8 @@ impl Interpreter {
                 // the same state and never get anywhere.
                 self.diag(DiagnosticKind::ExtraMathShift);
             } else {
-                // `off_save` (tex.web:20960): a `$` cannot close the group,
-                // so TeX puts the token back, inserts what would close it and
-                // says which token it inserted.  A `\left` body wants
-                // `\right.`, a `\begingroup` wants `\endgroup`, and
-                // everything else a `}`.
-                self.ex
-                    .push_back((Token::Char(b'$', Catcode::MathShift), SourceSpan::SYNTHETIC));
-                match self.groups.last() {
-                    Some(Group::Math {
-                        dest: MathDest::Left { left },
-                    }) => {
-                        let left = *left;
-                        self.diag(DiagnosticKind::MissingRightInserted);
-                        self.finish_left(left, null_delimiter());
-                    }
-                    Some(Group::SemiSimple) => {
-                        self.diag(DiagnosticKind::MissingEndgroupInserted);
-                        self.pop_group();
-                        self.close_group();
-                    }
-                    _ => {
-                        self.diag(DiagnosticKind::MissingRightBrace);
-                        self.end_group();
-                    }
-                }
+                // `off_save` (tex.web:20659): the token cannot be used here.
+                self.off_save(Token::Char(b'$', Catcode::MathShift), SourceSpan::SYNTHETIC);
             }
             return;
         }
@@ -1164,6 +1141,45 @@ impl Interpreter {
             None => {
                 self.diag(DiagnosticKind::DisplayMathNotClosed);
                 false
+            }
+        }
+    }
+
+    /// `off_save` (tex.web:20659): a token that cannot be used in the group
+    /// that is open.  TeX puts it back, inserts the token that closes the
+    /// group, and says which one it inserted: `\endgroup` for a
+    /// `\begingroup`, `\right.` for a `\left` body, `$` for the formula
+    /// level and `}` for anything else.  At the bottom level there is
+    /// nothing to insert, and the token is dropped with "Extra ...".
+    pub(super) fn off_save(&mut self, token: Token, span: SourceSpan) {
+        if self.groups.is_empty() {
+            let what = crate::print::describe_token(self.ex.lexer(), self.ex.eqtb(), token);
+            self.diag(DiagnosticKind::ExtraToken { what });
+            return;
+        }
+        self.ex.push_back((token, span));
+        match self.groups.last() {
+            Some(Group::Math {
+                dest: MathDest::Left { left },
+            }) => {
+                let left = *left;
+                self.diag(DiagnosticKind::MissingRightInserted);
+                self.finish_left(left, null_delimiter());
+            }
+            Some(Group::Math {
+                dest: MathDest::Formula,
+            }) => {
+                self.diag(DiagnosticKind::MissingMathShiftInserted);
+                self.close_math();
+            }
+            Some(Group::SemiSimple) => {
+                self.diag(DiagnosticKind::MissingEndgroupInserted);
+                self.pop_group();
+                self.close_group();
+            }
+            _ => {
+                self.diag(DiagnosticKind::MissingRightBrace);
+                self.end_group();
             }
         }
     }
