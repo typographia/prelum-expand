@@ -4430,6 +4430,22 @@ impl Interpreter {
         } else {
             SizeSpec::Design
         };
+        // `@<Put the (positive) at size into s@>` (tex.web:23392): the size
+        // is checked while it is scanned, before the file is looked for, so
+        // an improper one is reported first and the load is tried at 10pt.
+        let spec = match spec {
+            SizeSpec::At(v) if v <= 0 || v >= 1_000_000_000 => {
+                self.diag(DiagnosticKind::ImproperAtSize(v));
+                SizeSpec::At(10 * 65_536)
+            }
+            other => other,
+        };
+        let size = match spec {
+            SizeSpec::Design => String::new(),
+            SizeSpec::At(v) => format!(" at {}pt", prelum_box::print_scaled(v)),
+            SizeSpec::Scaled(n) => format!(" scaled {n}"),
+        };
+        let escape = crate::print::escape_char(self.ex.eqtb());
         let shown = String::from_utf8_lossy(&name).into_owned();
         let target_name =
             String::from_utf8_lossy(self.ex.lexer().interner().name(target)).into_owned();
@@ -4438,6 +4454,8 @@ impl Interpreter {
                 target: target_name,
                 name: shown,
                 found: false,
+                size,
+                escape,
             });
             self.ex.eqtb_mut().set(target, Meaning::Font(0), global);
             return;
@@ -4447,6 +4465,8 @@ impl Interpreter {
                 target: target_name,
                 name: shown,
                 found: true,
+                size,
+                escape,
             });
             self.ex.eqtb_mut().set(target, Meaning::Font(0), global);
             return;
@@ -4454,11 +4474,7 @@ impl Interpreter {
         let design = tfm.design_size();
         let at = match spec {
             SizeSpec::Design => design,
-            SizeSpec::At(v) if v > 0 && v < 1_000_000_000 => v,
-            SizeSpec::At(v) => {
-                self.diag(DiagnosticKind::ImproperAtSize(v));
-                10 * 65_536
-            }
+            SizeSpec::At(v) => v,
             SizeSpec::Scaled(n) if n > 0 && n <= 32_768 => {
                 ((i64::from(design) * i64::from(n)) / 1000) as i32
             }

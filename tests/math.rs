@@ -12,6 +12,7 @@ impl FontSource for Reference {
     fn read(&mut self, name: &[u8]) -> Option<Vec<u8>> {
         let path = match name {
             b"cmr10" => "refs/engines/texlive-source/texk/dvipdfm-x/tests/cmr10.tfm",
+            b"cmsy10" => "refs/engines/texlive-source/texk/dvipsk/testdata/cmsy10.tfm",
             b"cmex10" => "refs/engines/texlive-source/texk/dvipsk/testdata/cmex10.tfm",
             _ => return None,
         };
@@ -60,17 +61,21 @@ fn run_in(src: &str, wrapper: &str) -> Option<Interpreter> {
     it.set_font_source(Box::new(Reference));
     let full = format!(
         concat!(
-            r"\font\tenrm=cmr10 \font\tenex=cmex10 \textfont0=\tenrm ",
-            r"\textfont1=\tenrm \textfont2=\tenrm \textfont3=\tenex ",
+            r"\font\tenrm=cmr10 \font\tensy=cmsy10 \font\tenex=cmex10 ",
+            // Family 2 must have the 22 \fontdimen values a symbol font
+            // has, or TeX deletes the formula (tex.web:22435); cmsy10 is
+            // that font here.
+            r"\textfont0=\tenrm \textfont1=\tenrm \textfont2=\tensy ",
+            r"\textfont3=\tenex ",
             r#"\mathchardef\A="0141 \mathchardef\sum="1350 \delcode`(="028300 \delcode`)="029301 "#,
             // A display formula is set on a line of `\hsize`, and `$$` takes
             // its width from there.
             r"\hsize=100pt ",
             // A superscript is set at script size, so those tables need the
             // family too or the script box comes out empty.
-            r"\scriptfont0=\tenrm \scriptfont1=\tenrm \scriptfont2=\tenrm ",
+            r"\scriptfont0=\tenrm \scriptfont1=\tenrm \scriptfont2=\tensy ",
             r"\scriptfont3=\tenex \scriptscriptfont0=\tenrm ",
-            r"\scriptscriptfont1=\tenrm \scriptscriptfont2=\tenrm ",
+            r"\scriptscriptfont1=\tenrm \scriptscriptfont2=\tensy ",
             r"\scriptscriptfont3=\tenex ",
             // Text outside a formula needs a font too: `ab` sets nothing if
             // no font is current.
@@ -933,8 +938,9 @@ fn a_mbox_is_the_same_box_in_a_formula() {
 #[test]
 fn rule_success_a_vcenter_centers_its_box() {
     // `\vcenter{\hbox{a}}` packs the body as a vertical list and puts it
-    // back around the axis (tex.web:22112, 14455).  cmr10 has no axis-height
-    // parameter, so the box ends up half above and half below the baseline.
+    // back around the axis (tex.web:22112, 14455).  cmsy10 puts the axis
+    // 0.25em up, so the box hangs below the baseline: pdftex prints
+    // `\vbox(4.65277+-0.34723)x5.00002` for this formula.
     let Some(nodes) = set(r"$x\vcenter{\hbox{a}}$") else {
         return;
     };
@@ -942,8 +948,8 @@ fn rule_success_a_vcenter_centers_its_box() {
     let Some(Node::VList(boxed)) = list.last() else {
         panic!("the vcenter is a vertical list: {list:?}");
     };
-    assert!(boxed.dims.height > 0, "the box was raised");
-    assert_eq!(boxed.dims.height, boxed.dims.depth);
+    assert_eq!(boxed.dims.height, 304_924);
+    assert_eq!(boxed.dims.depth, -22_756);
 }
 
 #[test]
@@ -1675,4 +1681,46 @@ fn rule_success_a_delimiter_is_a_character_of_its_small_family() {
         })
         .expect("a glyph");
     assert_eq!(glyph.ch, 0x68);
+}
+
+// ----------------------------------------------------------------
+// AFormulaNeedsItsMathFonts
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_formula_needs_its_math_fonts() {
+    // `\\textfont2` must be a symbol font with 22 `\\fontdimen` values
+    // (tex.web:22435); cmr10 has seven, so the formula is deleted with
+    // TeX's message and an empty box is set in its place.
+    let Some(it) = run(r"\textfont2=\tenrm $x$") else {
+        return;
+    };
+    assert!(
+        it.diagnostics()
+            .iter()
+            .any(|d| matches!(d.kind, DiagnosticKind::MathFormulaDeleted { extension: false })),
+        "{:?}",
+        it.diagnostics()
+    );
+    let Some(nodes) = set(r"\textfont2=\tenrm $x$") else {
+        return;
+    };
+    assert!(formula(&nodes).is_empty(), "the formula was dropped");
+}
+
+#[test]
+fn rule_failure_a_formula_needs_its_math_fonts_1() {
+    // Family 3 is the extension font, and it needs thirteen parameters
+    // (tex.web:22445).  A short *symbol* font is reported before a short
+    // extension font, so this one only says "extension".
+    let Some(it) = run(r"\textfont3=\tenrm $x$") else {
+        return;
+    };
+    assert!(
+        it.diagnostics()
+            .iter()
+            .any(|d| matches!(d.kind, DiagnosticKind::MathFormulaDeleted { extension: true })),
+        "{:?}",
+        it.diagnostics()
+    );
 }

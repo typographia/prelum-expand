@@ -107,6 +107,12 @@ pub enum DiagnosticKind {
         name: String,
         /// Whether the file was found but could not be parsed.
         found: bool,
+        /// ` at 12.0pt` or ` scaled 500`, empty when the design size was
+        /// used: TeX names the size it failed to load (tex.web:10948).
+        size: String,
+        /// `\escapechar`, so a negative one drops the backslash from the
+        /// name, as `print_cs` does.
+        escape: Option<char>,
     },
     /// `\font` was given no file name at all.
     MissingFileName,
@@ -199,6 +205,11 @@ pub enum DiagnosticKind {
     /// order, which would make the page's shrink unbounded; TeX makes it
     /// finite and complains (tex.web:19643).
     InfiniteGlueShrinkage { class: u8 },
+    /// A formula was dropped because the fonts math needs are not there:
+    /// family 2 must have `total_mathsy_params` (22) `\fontdimen` values
+    /// and family 3 `total_mathex_params` (13), in all three sizes
+    /// (tex.web:22435, 22445).  `extension` tells which of the two it was.
+    MathFormulaDeleted { extension: bool },
     /// A paragraph's glue has infinite shrink order, which would let any
     /// line fit; TeX makes it finite and complains once per paragraph
     /// (tex.web:16281).
@@ -323,13 +334,19 @@ impl std::fmt::Display for DiagnosticKind {
                 target,
                 name,
                 found,
+                size,
+                escape,
             } => {
+                let backslash = escape.map(String::from).unwrap_or_default();
                 if *found {
-                    write!(f, "Font \\{target}={name} not loadable: Bad metric (TFM) file")
+                    write!(
+                        f,
+                        "Font {backslash}{target}={name}{size} not loadable: Bad metric (TFM) file"
+                    )
                 } else {
                     write!(
                         f,
-                        "Font \\{target}={name} not loadable: Metric (TFM) file not found"
+                        "Font {backslash}{target}={name}{size} not loadable: Metric (TFM) file not found"
                     )
                 }
             }
@@ -397,6 +414,12 @@ impl std::fmt::Display for DiagnosticKind {
             }
             Self::InfiniteGlueShrinkage { class } => {
                 write!(f, "Infinite glue shrinkage inserted from \\skip{class}")
+            }
+            Self::MathFormulaDeleted { extension: false } => {
+                write!(f, "Math formula deleted: Insufficient symbol fonts")
+            }
+            Self::MathFormulaDeleted { extension: true } => {
+                write!(f, "Math formula deleted: Insufficient extension fonts")
             }
             Self::InfiniteShrinkageInParagraph => {
                 write!(f, "Infinite glue shrinkage found in a paragraph")

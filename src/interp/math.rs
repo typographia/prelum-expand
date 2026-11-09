@@ -1147,6 +1147,33 @@ impl Interpreter {
         }
     }
 
+    /// Whether a math font the formula needs is not there.
+    ///
+    /// `\textfont`, `\scriptfont` and `\scriptscriptfont` 2 must have
+    /// `total_mathsy_params` (22) `\fontdimen` values and family 3 must
+    /// have `total_mathex_params` (13); anything less and TeX cannot set the
+    /// formula at all (tex.web:22435, 22445).  The null font has seven zero
+    /// parameters, so an untouched family always fails.
+    fn math_fonts_missing(&self) -> Option<bool> {
+        /// `total_mathsy_params` (tex.web:13833).
+        const SYMBOLS: usize = 22;
+        /// `total_mathex_params` (tex.web:13847).
+        const EXTENSIONS: usize = 13;
+        let eqtb = self.ex.eqtb();
+        let short = |family: u8, needed: usize| {
+            [MathSize::Text, MathSize::Script, MathSize::ScriptScript]
+                .into_iter()
+                .any(|size| eqtb.font(eqtb.math_font(size, family)).params.len() < needed)
+        };
+        if short(2, SYMBOLS) {
+            return Some(false);
+        }
+        if short(3, EXTENSIONS) {
+            return Some(true);
+        }
+        None
+    }
+
     /// The closing `$`: lay the list out and put the box in the current list.
     fn close_math(&mut self) {
         let Some(state) = self.pop_math_level() else {
@@ -1161,6 +1188,14 @@ impl Interpreter {
             number_left,
             delims,
         } = state;
+        // `@<Check that the necessary fonts for math symbols are present; if
+        // not, flush the current math lists and set danger:=true@>`
+        // (tex.web:22413) comes before the second `$` of a display is looked
+        // for, so a formula with no fonts is reported first.
+        let missing = self.math_fonts_missing();
+        if let Some(extension) = missing {
+            self.diag(DiagnosticKind::MathFormulaDeleted { extension });
+        }
         if display {
             self.close_display_shift();
         }
@@ -1174,6 +1209,17 @@ impl Interpreter {
             None => (finish_math(items, numerator, bar, delims), None),
         };
         let style = if display { Style::Display } else { Style::Text };
+        // `flush_math`: the list is gone, so `mlist_to_hlist` sets nothing
+        // and the formula comes out as an empty box.
+        let formula: &[Item] = if missing.is_some() { &[] } else { &formula };
+        // The equation number is a list of its own, and `after_math` checks
+        // the fonts again once that list is off the nest (tex.web:22422): a
+        // display with `\eqno` reports the deletion twice.
+        if number.is_some() {
+            if let Some(extension) = missing {
+                self.diag(DiagnosticKind::MathFormulaDeleted { extension });
+            }
+        }
         let boxed = {
             let eqtb = self.ex.eqtb();
             let fonts = EqtbFonts(eqtb);
@@ -1182,7 +1228,7 @@ impl Interpreter {
             // `mode>0` in `Finish math in text` (tex.web:22463), so a
             // formula in an \hbox has none.
             let penalties = self.mode() == Mode::Horizontal;
-            mlist_to_hlist_with(&formula, style, &fonts, &params, penalties)
+            mlist_to_hlist_with(formula, style, &fonts, &params, penalties)
         };
         if !display {
             // `Finish math in text` (tex.web:22461): `\mathon`, the
@@ -1217,7 +1263,8 @@ impl Interpreter {
             let eqtb = self.ex.eqtb();
             let fonts = EqtbFonts(eqtb);
             let params = parameters(eqtb);
-            (left, mlist_to_hlist(&items, Style::Text, &fonts, &params))
+            let items: &[Item] = if missing.is_some() { &[] } else { &items };
+            (left, mlist_to_hlist(items, Style::Text, &fonts, &params))
         });
         self.finish_display(boxed, number);
     }

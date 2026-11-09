@@ -3,11 +3,28 @@
 //! Test names follow the obligations in spec/special.allium.  Where the bytes
 //! land in the DVI is tested in crates/prelum-dvi/tests.
 
-use prelum_expand::Interpreter;
+use prelum_expand::{FontSource, Interpreter};
 use prelum_input::{BytesSource, CatcodeTable};
+
+/// cmsy10 and cmex10, for the one test that sets a formula: math refuses
+/// to run without a symbol font and an extension font (tex.web:22435).
+struct Reference;
+
+impl FontSource for Reference {
+    fn read(&mut self, name: &[u8]) -> Option<Vec<u8>> {
+        let path = match name {
+            b"cmsy10" => "refs/engines/texlive-source/texk/dvipsk/testdata/cmsy10.tfm",
+            b"cmex10" => "refs/engines/texlive-source/texk/dvipsk/testdata/cmex10.tfm",
+            _ => return None,
+        };
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        std::fs::read(root.join(path)).ok()
+    }
+}
 
 fn run(src: &str) -> Interpreter {
     let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.set_font_source(Box::new(Reference));
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     it.run();
     it
@@ -15,7 +32,16 @@ fn run(src: &str) -> Interpreter {
 
 /// A \showbox with the nesting depth opened.
 fn shown(src: &str) -> String {
-    let it = run(&format!("\\showboxdepth=3 \\showboxbreadth=9 {src}"));
+    // The math fonts are there for the formula test; the others ignore them.
+    let it = run(&format!(
+        concat!(
+            r"\showboxdepth=3 \showboxbreadth=9 \font\tensy=cmsy10 ",
+            r"\font\tenex=cmex10 \textfont2=\tensy \scriptfont2=\tensy ",
+            r"\scriptscriptfont2=\tensy \textfont3=\tenex \scriptfont3=\tenex ",
+            r"\scriptscriptfont3=\tenex {}"
+        ),
+        src
+    ));
     it.transcript().to_string()
 }
 
