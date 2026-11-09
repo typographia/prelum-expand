@@ -533,8 +533,14 @@ impl Interpreter {
                         return;
                     }
                     Meaning::Primitive(Primitive::Delimiter) => {
+                        // `delim_num` (tex.web:21901) keeps
+                        // `cur_val div @'10000` -- octal 10000, three hex
+                        // digits -- so the math char is the small family and
+                        // the small character, 0x268 for `\langle`'s
+                        // "426830A.  Dividing by 0x10000 dropped a digit and
+                        // read the family as 4, which is unset.
                         let code = self.ex.scan_int();
-                        let item = self.math_item((code / 0x10000) as u16);
+                        let item = self.math_item((code / 0x1000) as u16);
                         self.place_math_item(dest, item);
                         return;
                     }
@@ -945,9 +951,14 @@ impl Interpreter {
                 self.scan_math_field(MathDest::Body { atom });
                 true
             }
-            // `\delimiter` is only read by `\left`, `\right` and `\radical`.
+            // `mmode+delim_num` (tex.web:21941): as a formula's character,
+            // `\delimiter` is its *small* variant.  `\left`, `\right`
+            // and `\radical` read the whole 27-bit code themselves and
+            // never come through here.
             Meaning::Primitive(Primitive::Delimiter) => {
-                let _ = self.ex.scan_int();
+                let code = self.ex.scan_int();
+                let item = self.math_item((code / 0x1000) as u16);
+                self.math_push(item);
                 true
             }
             _ => false,

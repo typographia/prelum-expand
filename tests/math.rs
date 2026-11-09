@@ -1640,3 +1640,23 @@ fn rule_failure_a_middle_without_a_pair_is_reported_1() {
         .collect();
     assert!(!shown.iter().any(|d| d == "Extra \\middle"), "{shown:?}");
 }
+
+#[test]
+fn rule_success_a_delimiter_is_a_character_of_its_small_family() {
+    // `mmode+delim_num` (tex.web:21941) takes the small variant of the
+    // 27-bit code: `\langle` is "426830A -- small family 2, small character
+    // 0x68 -- so the math char is 0x268.  Dividing by 0x10000 instead of
+    // 0x1000 read family 4, character 0x26, and nothing was drawn.
+    let src = r#"$\delimiter"426830A$"#;
+    let Some(nodes) = set(src) else {
+        return;
+    };
+    let glyph = nodes
+        .iter()
+        .find_map(|node| match node {
+            Node::Glyph(glyph) => Some(glyph),
+            _ => None,
+        })
+        .expect("a glyph");
+    assert_eq!(glyph.ch, 0x68);
+}
