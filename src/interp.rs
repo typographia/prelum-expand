@@ -2841,6 +2841,13 @@ impl Interpreter {
     fn insert_box(&mut self, target: BoxTarget, copy: bool) {
         let n = self.ex.scan_register();
         let Some(node) = self.ex.eqtb().box_register(n).cloned() else {
+            // `\box\a` and `\copy\a` of a void register still complete the
+            // box specification: `\setbox\b=\box\a` makes `\b` void too
+            // (tex.web:20954, `box_end(null)`).  Returning here left the
+            // target as it was, which is how pgf's
+            // `\setbox\tikz@figbox=\box\pgfutil@voidb@x` failed to clear
+            // the picture box.
+            self.box_end_void(target);
             return;
         };
         if !copy {

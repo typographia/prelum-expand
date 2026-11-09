@@ -262,6 +262,19 @@ fn rule_success_setbox_stores_the_box_in_the_register() {
 }
 
 #[test]
+fn rule_success_setbox_stores_the_box_in_the_register_1() {
+    // `\setbox0=\box1` with a void `\box1` empties `\box0` too: the box
+    // specification completed, and `box_end(null)` makes the register void
+    // (tex.web:20954).  pgf clears `\tikz@figbox` with
+    // `\setbox\tikz@figbox=\box\pgfutil@voidb@x`, so skipping the
+    // assignment leaves the previous picture's box in place.
+    let it = run("\\setbox0=\\hbox{X}\\setbox0=\\box1");
+    assert!(it.expander().eqtb().box_register(0).is_none());
+    let it = run("\\setbox0=\\hbox{X}\\setbox0=\\copy1");
+    assert!(it.expander().eqtb().box_register(0).is_none());
+}
+
+#[test]
 fn rule_failure_setbox_stores_the_box_in_the_register_1() {
     // The = is optional, and what is stored is the packed box, not the list.
     let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0\\hbox{A}") else {
