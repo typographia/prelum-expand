@@ -514,6 +514,21 @@ fn rule_failure_ifcat_compares_category_codes_1() {
 }
 
 #[test]
+fn a_let_character_is_a_character_to_ifcat() {
+    // `\let\x=6` puts a character *token* in the eqtb, and the test reads
+    // the command from there (tex.web:9823): `\x` is an other character,
+    // not a control sequence, so it matches `6` and not `\relax`.  A
+    // `\chardef` control sequence is a control sequence
+    // (`char_given > active_char`), which the second half checks.
+    let it = run("\\let\\x=6 \\ifcat\\x6 yes\\else no\\fi");
+    assert_eq!(text(&it).trim(), "yes");
+    let it = run("\\let\\x=6 \\ifcat\\x\\relax yes\\else no\\fi");
+    assert_eq!(text(&it).trim(), "no");
+    let it = run("\\chardef\\x=54 \\ifcat\\x6 yes\\else no\\fi");
+    assert_eq!(text(&it).trim(), "no");
+}
+
+#[test]
 fn rule_success_a_space_after_a_character_is_an_operand() {
     // After a character the lexer is in mid_line, so the space is a token:
     // the operands are a and the space, not a and a.

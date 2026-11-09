@@ -152,8 +152,9 @@ fn node_type(node: &Node) -> i32 {
         Node::Ligature(_) => 7,
         Node::Discretionary(_) => 8,
         Node::Special(_) | Node::Write(_) | Node::SavePos => 9,
+        Node::Math(_) => 10,
         // A leaders node is a glue node with the leaders subtype in TeX, so
-        // both report 11.  There are no math nodes yet: 10.
+        // both report 11.
         Node::Glue(_) | Node::Leaders(_) => 11,
         Node::Kern(_) => 12,
         Node::Penalty(_) => 13,
@@ -265,7 +266,8 @@ fn collect_writes(node: &Node, out: &mut Vec<(i32, Vec<Token>)>) {
         | Node::Ins(_)
         | Node::Mark(_)
         | Node::Special(_)
-        | Node::SavePos => {}
+        | Node::SavePos
+        | Node::Math(_) => {}
     }
 }
 

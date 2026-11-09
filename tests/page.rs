@@ -275,6 +275,7 @@ fn kinds(list: &[Node]) -> Vec<&'static str> {
             Node::Mark(_) => "mark",
             Node::Special(_) => "special",
             Node::SavePos => "savepos",
+            Node::Math(_) => "math",
             Node::Adjust(_) => "vadjust",
             Node::Write(_) => "write",
         })

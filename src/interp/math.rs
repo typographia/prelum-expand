@@ -15,7 +15,7 @@
 //! what the formula sees.  `prelum-math` itself never reads a token or an
 //! eqtb entry.
 
-use prelum_box::{Glue, GlueSetting, HList, Node, Order, Sign, Target, MAX_DIMEN};
+use prelum_box::{Glue, GlueSetting, HList, MathNode, Node, Order, Sign, Target, MAX_DIMEN};
 use prelum_font_tfm::Tfm;
 use prelum_input::{Catcode, Cs, SourceSpan, Token};
 use prelum_math::{
@@ -1185,24 +1185,29 @@ impl Interpreter {
             mlist_to_hlist_with(&formula, style, &fonts, &params, penalties)
         };
         if !display {
-            // `Finish math in text` (tex.web:22461): `\mathsurround` is glue
-            // before and after the formula, which is how a document spaces
-            // its formulas away from the text.  At plain.tex's zero it adds
-            // nothing, so no nodes are made for it.
+            // `Finish math in text` (tex.web:22461): `\mathon`, the
+            // formula's nodes, `\mathoff`.  The hlist is spliced rather than
+            // boxed -- the DVI shows its glyphs at the line's own level, and
+            // the line breaker sees its glue and penalties -- and the two
+            // boundaries carry `\mathsurround`'s width.  They are also what
+            // turns automatic breaking off inside the formula
+            // (`auto_breaking`, tex.web:17084): no glue is a legal breakpoint
+            // between them, only the formula's own penalties are.
             let surround = self.ex.eqtb().dimen_par(DimenPar::MathSurround);
-            if surround != 0 {
-                self.push_node(Node::glue(Glue::new(surround, 0, 0).named(b"mathsurround")));
-            }
-            // `Finish math in text` (tex.web:22461) splices the hlist's nodes
-            // into the paragraph: an inline formula is not a box, so the line
-            // breaker can break in it, and the DVI shows its glyphs at the
-            // line's own level.
+            self.push_node(Node::Math(MathNode {
+                before: true,
+                width: surround,
+            }));
             for node in boxed.list {
                 self.push_node(node);
             }
-            if surround != 0 {
-                self.push_node(Node::glue(Glue::new(surround, 0, 0).named(b"mathsurround")));
-            }
+            self.push_node(Node::Math(MathNode {
+                before: false,
+                width: surround,
+            }));
+            // `space_factor:=1000`: the space after a formula is an ordinary
+            // one, whatever the character before the formula was.
+            self.set_space_factor(1000);
             // The formula's group is unsaved after the box is made, so that
             // `\mathsurround` inside it counts (tex.web:22470).
             self.end_formula_group();

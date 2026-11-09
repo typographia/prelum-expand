@@ -171,6 +171,9 @@ fn show(nodes: &[Node], depth: usize, out: &mut String) {
             Node::SavePos => {
                 let _ = writeln!(out, "{pad}savepos");
             }
+            Node::Math(m) => {
+                let _ = writeln!(out, "{pad}{}", if m.before { "mathon" } else { "mathoff" });
+            }
             Node::Adjust(_) => {
                 let _ = writeln!(out, "{pad}vadjust");
             }

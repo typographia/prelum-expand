@@ -302,6 +302,16 @@ impl<'a> Printer<'a> {
                 self.out.push_str(&print::escape(self.eqtb));
                 self.out.push_str("pdfsavepos");
             }
+            // `\mathon` and `\mathoff` print as their names, and say what
+            // `\mathsurround` put between them (tex.web:3831).
+            Node::Math(m) => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str(if m.before { "mathon" } else { "mathoff" });
+                if m.width != 0 {
+                    self.out.push_str(", surrounded ");
+                    self.out.push_str(&print_scaled(m.width));
+                }
+            }
             // A leader is a glue node that knows what to repeat
             // (tex.web:22070).
             Node::Leaders(l) => {

@@ -195,3 +195,29 @@ fn rule_failure_an_expression_is_only_a_value_1() {
         DiagnosticKind::CantUseInVerticalMode { name: "dimexpr" }
     );
 }
+
+// ----------------------------------------------------------------
+// AnExpressionIsAUnitOfMeasurement
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_an_expression_is_a_unit_of_measurement() {
+    // `scan_dimen` looks for a unit in the internal quantities as well, so
+    // the number multiplies the whole expression (tex.web:8965): two of
+    // `4pt` are 8pt.  `\numexpr` and `\glueexpr` are internals too.
+    let it = run(
+        concat!(
+            r"\message{[\the\dimexpr 2\dimexpr 4pt\relax\relax]",
+            r"[\the\dimexpr 3\numexpr 2+2\relax\relax]}"
+        ),
+    );
+    assert_eq!(it.transcript(), "[8.0pt][12.0pt]");
+}
+
+#[test]
+fn rule_failure_an_expression_is_a_unit_of_measurement_1() {
+    // The factor multiplies the expression's value, not its tokens: the
+    // `2` is a dimen factor and the `4pt` inside still a dimension.
+    let it = run(r"\dimen0=2\dimexpr 1in\relax \message{[\the\dimen0]}");
+    assert_eq!(it.transcript(), "[144.53998pt]");
+}

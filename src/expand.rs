@@ -2794,8 +2794,8 @@ impl Expander {
     fn do_if(&mut self, compare_chars: bool, at: usize) {
         let a = self.next_expanded();
         let b = self.next_expanded();
-        let (cmd_a, chr_a) = classify(a);
-        let (cmd_b, chr_b) = classify(b);
+        let (cmd_a, chr_a) = self.classify(a);
+        let (cmd_b, chr_b) = self.classify(b);
         self.condition(
             at,
             if compare_chars {
@@ -2804,6 +2804,26 @@ impl Expander {
                 cmd_a == cmd_b
             },
         );
+    }
+
+    /// The (command, character) pair `\if` and `\ifcat` compare.  A token
+    /// that is not a character is `(relax, 256)` (`tex.web:9828`), so two
+    /// control sequences are equal to each other under `\if`.
+    ///
+    /// A control sequence that `\let` bound to a character *is* a
+    /// character: its eqtb entry carries the catcode and the code, which is
+    /// what `get_x_token` hands the test (tex.web:9826).  A `\chardef`
+    /// control sequence is not: its command code is `char_given`, well past
+    /// `active_char` (tex.web:4148).
+    fn classify(&self, token: Option<Token>) -> (Option<Catcode>, i32) {
+        match token {
+            Some(Token::Char(c, cat)) => (Some(cat), i32::from(c)),
+            Some(Token::Cs(cs)) => match self.eqtb.get(cs) {
+                Meaning::CharToken { ch, cat } => (Some(cat), i32::from(ch)),
+                _ => (None, 256),
+            },
+            _ => (None, 256),
+        }
     }
 
     fn do_ifx(&mut self, at: usize) {
@@ -3304,6 +3324,15 @@ impl Expander {
                     | Primitive::Glueshrinkorder
                     | Primitive::Pdflastxpos
                     | Primitive::Pdflastypos
+                    // The e-TeX expressions are internals too, so a number
+                    // may use one as its unit: `2\dimexpr4pt\relax` is
+                    // 8pt (etex.ch:4969 in the `min_internal..max_internal`
+                    // range scanned by `@<Scan for units that are internal
+                    // dimensions@>`, tex.web:8965).
+                    | Primitive::Numexpr
+                    | Primitive::Dimexpr
+                    | Primitive::Glueexpr
+                    | Primitive::Muexpr
             ),
             _ => false,
         }
@@ -4435,16 +4464,6 @@ fn round_decimals(digits: &[u8]) -> i64 {
         a = (a + i64::from(d) * TWO) / 10;
     }
     (a + 1) / 2
-}
-
-/// The (command, character) pair `\if` and `\ifcat` compare.  A token that
-/// is not a character is `(relax, 256)` (`tex.web:9828`), so two control
-/// sequences are equal to each other under `\if`.
-fn classify(token: Option<Token>) -> (Option<Catcode>, i32) {
-    match token {
-        Some(Token::Char(c, cat)) => (Some(cat), i32::from(c)),
-        _ => (None, 256),
-    }
 }
 
 /// `xn_over_d` (`tex.web:2299`): x*n/d and its remainder.  WEB splits the
