@@ -32,6 +32,9 @@ pub enum DiagnosticKind {
     ExtraBrace { forgotten: &'static str },
     /// `\endgroup` with no `\begingroup` open.
     ExtraEndgroup,
+    /// `\setbox` while another prefixed command is being executed, which is
+    /// what `do_assignments` does (tex.web:23190).
+    ImproperSetbox,
     /// A token that cannot be used at the bottom level, where `off_save` has
     /// no group to insert a match for: "Extra <command>"
     /// (tex.web:20698).  The payload is `print_cmd_chr`'s name for it.
@@ -315,6 +318,7 @@ impl std::fmt::Display for DiagnosticKind {
                 }
             }
             Self::ExtraEndgroup => write!(f, "Extra \\endgroup"),
+            Self::ImproperSetbox => write!(f, "Improper \\setbox"),
             Self::ExtraToken { what } => write!(f, "Extra {what}"),
             Self::MissingMathShiftInserted => write!(f, "Missing $ inserted"),
             Self::MissingRightInserted => write!(f, "Missing \\right. inserted"),

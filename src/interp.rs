@@ -648,6 +648,9 @@ pub struct Interpreter {
     page_counts: Vec<[i32; 10]>,
     /// An `\output` routine is running: the page builder waits (tex.web:1009).
     output_active: bool,
+    /// `set_box_allowed` (tex.web:1798): a `\setbox` is refused while
+    /// `do_assignments` is executing another prefixed command.
+    set_box_allowed: bool,
     /// What the page builder has still to contribute when the routine ends:
     /// the remainder of a fired page, ahead of anything an earlier fire left
     /// (tex.web:19937).
@@ -740,6 +743,7 @@ impl Interpreter {
             pages: Vec::new(),
             page_counts: Vec::new(),
             output_active: false,
+            set_box_allowed: true,
             resume: VecDeque::new(),
             held: Vec::new(),
             defer_page: false,
@@ -1125,7 +1129,10 @@ impl Interpreter {
     /// `fin_align` runs them before it looks for the `$$` (tex.web:22622).
     fn do_assignments(&mut self) {
         loop {
-            let Some((token, span)) = self.ex.next_expanded_spanned() else {
+            // `@<Get the next non-blank non-relax non-call
+            // non-assignment token@>` (tex.web:23484): the blanks around an
+            // assignment are not part of it.
+            let Some((token, span)) = self.ex.next_expanded_nonspace() else {
                 return;
             };
             let assignment = match token {
@@ -1144,7 +1151,9 @@ impl Interpreter {
                 let Token::Cs(cs) = token else {
                     unreachable!("only a control sequence is an assignment");
                 };
+                let allowed = std::mem::replace(&mut self.set_box_allowed, false);
                 self.execute(cs);
+                self.set_box_allowed = allowed;
             } else {
                 self.ex.push_back((token, span));
                 return;
@@ -2833,6 +2842,14 @@ impl Interpreter {
     fn do_setbox(&mut self) {
         let n = self.ex.scan_register();
         self.maybe_equals();
+        // `set_box_allowed` (tex.web:23189) is false while another prefixed
+        // command runs: `do_assignments` sets it around every assignment, so
+        // a `\setbox` between an alignment's `\cr}` and the `$$` of the
+        // display is "Improper \setbox".
+        if !self.set_box_allowed {
+            self.diag(DiagnosticKind::ImproperSetbox);
+            return;
+        }
         let global = self.ex.take_global();
         self.scan_box(BoxTarget::Register {
             index: n,

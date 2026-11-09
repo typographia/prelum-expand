@@ -685,6 +685,7 @@ impl Interpreter {
         // skips and penalties of a display go around the alignment
         // itself rather than around a formula that holds it.
         let display = in_math && self.math().is_some_and(|state| state.display);
+
         if display {
             // `\endeqnarray` puts `\global\advance...` between the
             // alignment's `\egroup` and the `$$`; `fin_align` runs those
