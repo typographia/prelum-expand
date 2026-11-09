@@ -616,9 +616,9 @@ impl Interpreter {
         let vertical = align.vertical();
         let items = std::mem::take(&mut align.items);
         // The rows go back onto the alignment's own level.  A `\halign`'s
-        // rows are hboxes on a vertical list, so they take the usual
-        // interline glue (`append_to_vlist`, tex.web:15723); a `\valign`'s
-        // columns are already stacked boxes.
+        // rows are hboxes on a vertical list, so they carry the interline
+        // glue that `fin_row` measured for them (tex.web:15723); a
+        // `\valign`'s columns are already stacked boxes.
         for item in items {
             match item {
                 AlignItem::Node(node) => self.push_node(node),
