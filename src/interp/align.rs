@@ -131,10 +131,15 @@ impl Interpreter {
         // display it is the whole formula: anything already set there is
         // deleted (tex.web:15350).
         if halign {
-            if let Some(state) = self.math() {
-                if state.display && (!state.items.is_empty() || state.numerator.is_some()) {
-                    self.diag(crate::diag::DiagnosticKind::ImproperHalignInDisplay);
-                }
+            let dirty = self.math().is_some_and(|state| {
+                state.display && (!state.items.is_empty() || state.numerator.is_some())
+            });
+            if dirty {
+                self.diag(crate::diag::DiagnosticKind::ImproperHalignInDisplay);
+                // `flush_math` (tex.web:15364): "So I've deleted the formulas
+                // that preceded this alignment."  The display goes on with the
+                // alignment alone.
+                self.flush_math();
             }
         }
         self.groups.push(super::Group::Align);

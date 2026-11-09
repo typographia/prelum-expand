@@ -201,6 +201,16 @@ impl Interpreter {
     }
 
     /// The same, to append an atom to.
+    /// `flush_math` (tex.web:15364): the formula being built is thrown away,
+    /// which is what an improper `\halign` in a display does.
+    pub(super) fn flush_math(&mut self) {
+        if let Some(state) = self.math_mut() {
+            state.items.clear();
+            state.numerator = None;
+            state.bar = None;
+        }
+    }
+
     fn math_mut(&mut self) -> Option<&mut MathState> {
         self.levels.last_mut().and_then(|level| level.math.as_mut())
     }
