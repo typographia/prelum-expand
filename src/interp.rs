@@ -424,8 +424,11 @@ struct Level {
 /// A plain brace and a box both open a group, but only the box has a list to
 /// pack when the matching brace arrives.
 enum Group {
-    /// A `{` in the input, or `\begingroup`.
+    /// A `{` in the input.
     Plain,
+    /// `\begingroup`: like a `{`, but a `}` cannot close it and
+    /// `\currentgrouptype` reports 2 rather than 1.
+    SemiSimple,
     /// A formula group: a braced subformula, a `\left` body or the `$`
     /// level itself.  `dest` says what its list becomes (tex.web:22331).
     Math { dest: math::MathDest },
@@ -1489,7 +1492,7 @@ impl Interpreter {
             Primitive::Long => self.ex.set_long(true),
             Primitive::Outer => self.ex.set_outer(true),
             Primitive::Protected => self.ex.set_protected(true),
-            Primitive::Begingroup => self.begin_plain_group(),
+            Primitive::Begingroup => self.begin_semi_simple_group(),
             Primitive::Aftergroup => self.ex.after_group(),
             Primitive::Afterassignment => self.do_afterassignment(),
             Primitive::Endgroup => self.do_endgroup(),
@@ -1781,27 +1784,51 @@ impl Interpreter {
         self.push_group(Group::Plain);
     }
 
+    /// `\begingroup` (`semi_simple_group`, tex.web:5880): the same saving as
+    /// a `{`, but only `\endgroup` closes it.
+    fn begin_semi_simple_group(&mut self) {
+        self.ex.begin_group();
+        self.push_group(Group::SemiSimple);
+    }
+
     /// A `}`: close the innermost group.  A box group packs its list first.
     fn end_group(&mut self) {
         if matches!(self.groups.last(), Some(Group::Output)) {
             self.end_output_routine();
             return;
         }
-        // A `}` cannot close the `$` level: it wants a `$` (`extra_right_brace`,
-        // tex.web:20731).
-        if matches!(
-            self.groups.last(),
+        // `extra_right_brace` (tex.web:20737): a `}` cannot close the `$`
+        // level, a `\left` body or a `\begingroup`, and TeX names what the
+        // writer may have forgotten.
+        match self.groups.last() {
+            Some(Group::SemiSimple) => {
+                self.diag(DiagnosticKind::ExtraBrace {
+                    forgotten: "\\endgroup",
+                });
+                return;
+            }
             Some(Group::Math {
-                dest: math::MathDest::Formula
-            })
-        ) {
-            self.diag(DiagnosticKind::ExtraBrace);
-            return;
+                dest: math::MathDest::Formula,
+            }) => {
+                self.diag(DiagnosticKind::ExtraBrace { forgotten: "$" });
+                return;
+            }
+            Some(Group::Math {
+                dest: math::MathDest::Left { .. },
+            }) => {
+                self.diag(DiagnosticKind::ExtraBrace {
+                    forgotten: "\\right",
+                });
+                return;
+            }
+            _ => {}
         }
         match self.pop_group() {
-            None => self.diag(DiagnosticKind::ExtraBrace),
+            None => self.diag(DiagnosticKind::ExtraBrace { forgotten: "" }),
             // The output group is closed above, before the pop.
             Some(Group::Output) => unreachable!("the output group closes early"),
+            // A `}` never reaches a `\begingroup`: the check above returns.
+            Some(Group::SemiSimple) => unreachable!("a brace cannot close a begingroup"),
             Some(Group::Plain) => self.close_group(),
             Some(Group::Align) => self.close_group(),
             Some(Group::Math { dest }) => {
@@ -1813,7 +1840,9 @@ impl Interpreter {
             }
             // A branch of `\mathchoice` is always closed by its `Group::Math`
             // above; reaching this one is a stray brace.
-            Some(Group::MathChoice { .. }) => self.diag(DiagnosticKind::ExtraBrace),
+            Some(Group::MathChoice { .. }) => {
+                self.diag(DiagnosticKind::ExtraBrace { forgotten: "" })
+            }
             Some(Group::Disc {
                 which,
                 mut pre,
@@ -1967,8 +1996,10 @@ impl Interpreter {
 
     /// `\endgroup`: a group that a brace did not open.
     fn do_endgroup(&mut self) {
-        if !matches!(self.groups.last(), Some(Group::Plain)) {
-            self.diag(DiagnosticKind::UnbalancedConditional);
+        // Only a `\begingroup` is closed by it: a `{` group gives "Extra
+        // \endgroup" (tex.web:20645, `off_save`).
+        if !matches!(self.groups.last(), Some(Group::SemiSimple)) {
+            self.diag(DiagnosticKind::ExtraEndgroup);
             return;
         }
         self.pop_group();
@@ -1978,7 +2009,7 @@ impl Interpreter {
     fn close_group(&mut self) {
         match self.ex.end_group() {
             Some(u) => self.apply(u),
-            None => self.diag(DiagnosticKind::ExtraBrace),
+            None => self.diag(DiagnosticKind::ExtraBrace { forgotten: "" }),
         }
     }
 
@@ -2377,6 +2408,11 @@ impl Interpreter {
         match self.groups.last() {
             None => BOTTOM,
             Some(Group::Plain) => SIMPLE,
+            // `semi_simple_group` is 14 (tex.web:5884), and LaTeX's
+            // `\@endpetrue` branches on it to carry the end-of-paragraph
+            // flag past a list: reporting 1 dropped the paragraph's
+            // \parindent suppression after an enumerate.
+            Some(Group::SemiSimple) => 14,
             // The group codes of `tex.web:5880`: `math_group`,
             // `math_choice_group`, `math_shift_group` and `math_left_group`.
             Some(Group::Math { dest }) => match dest {

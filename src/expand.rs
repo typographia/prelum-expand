@@ -1417,7 +1417,7 @@ impl Expander {
                     // run to the end of the file, because the brace that
                     // closed the group is gone and nothing balances the
                     // ones that follow.
-                    self.diag_at(DiagnosticKind::ExtraBrace, span);
+                    self.diag_at(DiagnosticKind::ExtraBrace { forgotten: "" }, span);
                     self.push_back((token, span));
                     self.diag_at(DiagnosticKind::ParagraphEnded, span);
                     self.args_aborted = true;

@@ -530,7 +530,7 @@ fn rule_failure_the_alignment_ends_at_the_closing_brace_1() {
         return;
     };
     assert!(
-        has_diag(&it, |d| matches!(d, DiagnosticKind::ExtraBrace)),
+        has_diag(&it, |d| matches!(d, DiagnosticKind::ExtraBrace { .. })),
         "no diagnostic: {}",
         dump(&it, 0)
     );

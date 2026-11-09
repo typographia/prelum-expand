@@ -873,7 +873,10 @@ fn rule_success_an_extra_right_brace_ends_the_call() {
     let r = run(r"\def\a#1.{<#1>}\a x}y.");
     assert_eq!(
         r.diags,
-        [DiagnosticKind::ExtraBrace, DiagnosticKind::ParagraphEnded]
+        [
+            DiagnosticKind::ExtraBrace { forgotten: "" },
+            DiagnosticKind::ParagraphEnded
+        ]
     );
     assert_eq!(r.out, ["}", "y", ".", SP]);
 }

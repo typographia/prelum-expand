@@ -23,6 +23,12 @@ use prelum_math::{
     MathFonts, Nucleus, Parameters, Radical, Script, Size, Style,
 };
 
+/// The null delimiter `.`, which `off_save` (tex.web:20687)
+/// inserts as the right half of a `\left` group that a `$` ended.
+fn null_delimiter() -> Delimiter {
+    Delimiter::new(MathChar::new(0, 0), MathChar::new(0, 0))
+}
+
 use crate::diag::DiagnosticKind;
 use crate::eqtb::{Code, DimenPar, Eqtb, GluePar, IntPar, MathSize, Meaning, Primitive};
 
@@ -276,10 +282,31 @@ impl Interpreter {
                 // the same state and never get anywhere.
                 self.diag(DiagnosticKind::ExtraMathShift);
             } else {
-                self.diag(DiagnosticKind::MissingRightBrace);
+                // `off_save` (tex.web:20960): a `$` cannot close the group,
+                // so TeX puts the token back, inserts what would close it and
+                // says which token it inserted.  A `\left` body wants
+                // `\right.`, a `\begingroup` wants `\endgroup`, and
+                // everything else a `}`.
                 self.ex
                     .push_back((Token::Char(b'$', Catcode::MathShift), SourceSpan::SYNTHETIC));
-                self.end_group();
+                match self.groups.last() {
+                    Some(Group::Math {
+                        dest: MathDest::Left { left },
+                    }) => {
+                        let left = *left;
+                        self.diag(DiagnosticKind::MissingRightInserted);
+                        self.finish_left(left, null_delimiter());
+                    }
+                    Some(Group::SemiSimple) => {
+                        self.diag(DiagnosticKind::MissingEndgroupInserted);
+                        self.pop_group();
+                        self.close_group();
+                    }
+                    _ => {
+                        self.diag(DiagnosticKind::MissingRightBrace);
+                        self.end_group();
+                    }
+                }
             }
             return;
         }
@@ -817,13 +844,7 @@ impl Interpreter {
                 match left {
                     Some(left) => {
                         let right = self.scan_math_delimiter();
-                        self.pop_group();
-                        self.close_group();
-                        let body = self.finish_math_level();
-                        self.math_push(Item::Atom(Atom::new(
-                            Class::Inner,
-                            Nucleus::LeftRight(Box::new(LeftRight { left, right, body })),
-                        )));
+                        self.finish_left(left, right);
                     }
                     // `\right` with no `\left` in sight: TeX ignores the
                     // delimiter (tex.web:22388).
@@ -1145,6 +1166,19 @@ impl Interpreter {
                 false
             }
         }
+    }
+
+    /// End a `\left` group and put the pair in the list.  `\right` does
+    /// this after it reads the delimiter; `off_save` does it with a null
+    /// delimiter when a `$` ends the body instead.
+    fn finish_left(&mut self, left: Delimiter, right: Delimiter) {
+        self.pop_group();
+        self.close_group();
+        let body = self.finish_math_level();
+        self.math_push(Item::Atom(Atom::new(
+            Class::Inner,
+            Nucleus::LeftRight(Box::new(LeftRight { left, right, body })),
+        )));
     }
 
     /// Whether a math font the formula needs is not there.

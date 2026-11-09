@@ -26,7 +26,18 @@ pub enum DiagnosticKind {
     /// A token that cannot be a control-sequence name where one is required.
     NotACommand,
     /// A closing brace with nothing to close.
-    ExtraBrace,
+    /// A `}` with nothing of its kind to close.  `forgotten` is what TeX
+    /// says the writer may have forgotten, empty for a plain brace group
+    /// (`extra_right_brace`, tex.web:20737).
+    ExtraBrace { forgotten: &'static str },
+    /// `\endgroup` with no `\begingroup` open.
+    ExtraEndgroup,
+    /// A `$` inside a `\left` group: TeX inserts `\right.` and reads the
+    /// `$` again (`off_save`, tex.web:20687).
+    MissingRightInserted,
+    /// A `$` inside a `\begingroup`: TeX inserts `\endgroup` and reads the
+    /// `$` again (`off_save`, tex.web:20681).
+    MissingEndgroupInserted,
     /// A `$` inside a subformula: TeX inserts the `}` the formula was
     /// missing (`off_save`, tex.web:20960).
     MissingRightBrace,
@@ -290,7 +301,16 @@ impl std::fmt::Display for DiagnosticKind {
             Self::MissingLeftBrace => write!(f, "Missing {{ inserted"),
             Self::MissingEndCsname => write!(f, "Missing \\endcsname inserted"),
             Self::NotACommand => write!(f, "Missing control sequence inserted"),
-            Self::ExtraBrace => write!(f, "Extra }}"),
+            Self::ExtraBrace { forgotten } => {
+                if forgotten.is_empty() {
+                    write!(f, "Extra }}")
+                } else {
+                    write!(f, "Extra }}, or forgotten {forgotten}")
+                }
+            }
+            Self::ExtraEndgroup => write!(f, "Extra \\endgroup"),
+            Self::MissingRightInserted => write!(f, "Missing \\right. inserted"),
+            Self::MissingEndgroupInserted => write!(f, "Missing \\endgroup inserted"),
             Self::MissingRightBrace => write!(f, "Missing }} inserted"),
             Self::ExtraMathShift => write!(f, "Extra $"),
             Self::ExtraMiddle => write!(f, "Extra \\middle"),
