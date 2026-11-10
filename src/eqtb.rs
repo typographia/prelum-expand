@@ -1587,7 +1587,9 @@ impl Eqtb {
         }
         let level = self.current_level();
         if global {
-            self.supersede(|entry| matches!(entry, Save::Meaning(other, ..) if *other == cs));
+            // `geq_define` (tex.web:6015) does not look at the save stack;
+            // it sets `eq_level:=level_one` and lets the restore at the end
+            // of the group notice.
             let old = std::mem::replace(&mut self.meanings[slot], Meaning::Undefined);
             self.release(old);
             self.levels[slot] = 1;
@@ -1680,7 +1682,9 @@ impl Eqtb {
     pub fn set_dimen(&mut self, i: u16, value: i32, global: bool) {
         let slot = usize::from(i);
         if global {
-            self.supersede(|entry| matches!(entry, Save::Dimen(other, ..) if *other == i));
+            // `geq_word_define` sets `xeq_level:=level_one` and does not
+            // look at the save stack at all (tex.web:6021); the restore at
+            // the end of the group is what has to notice.
             self.dimen_levels[slot] = 1;
         } else if self.saves_locally(global) {
             // `eq_define` saves a value once per group: a second assignment
@@ -2021,7 +2025,11 @@ impl Eqtb {
                 Save::Nothing => {}
                 Save::Meaning(cs, old, level) => {
                     let slot = cs.index() as usize;
-                    if slot < self.meanings.len() {
+                    if slot >= self.meanings.len() {
+                    } else if self.levels[slot] == 1 {
+                        // Set globally after the save: the save gives way.
+                        self.release(old);
+                    } else {
                         let current = std::mem::replace(&mut self.meanings[slot], old);
                         self.release(current);
                         self.levels[slot] = level;
@@ -2031,9 +2039,14 @@ impl Eqtb {
                 Save::Endlinechar(old) => undos.push(Undo::Endlinechar(old)),
                 Save::Count(i, old) => self.counts[usize::from(i)] = old,
                 Save::Dimen(i, old, level) => {
-                    self.dimens[usize::from(i)] = old;
-                    if let Some(slot) = self.dimen_levels.get_mut(usize::from(i)) {
-                        *slot = level;
+                    // A value set `\global` after the save is at level one
+                    // and stays: the save is what has to give way.
+                    let slot = usize::from(i);
+                    if self.dimen_levels.get(slot).copied() != Some(1) {
+                        self.dimens[slot] = old;
+                        if let Some(at) = self.dimen_levels.get_mut(slot) {
+                            *at = level;
+                        }
                     }
                 }
                 Save::IntPar(p, old) => self.int_pars[p.index()] = old,
