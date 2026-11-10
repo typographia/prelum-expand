@@ -1014,8 +1014,21 @@ impl Interpreter {
 
     /// Run until the input ends or an unimplemented control sequence appears.
     pub fn run(&mut self) -> Stop {
+        // `PRELUM_TIMING` splits a run's time between expanding, executing
+        // and the rest -- the first thing a profile would say, and the only
+        // one available when `perf` cannot open an event.
+        let timing = std::env::var_os("PRELUM_TIMING").is_some();
+        let mut spent = std::time::Duration::ZERO;
+        let mut steps = 0u64;
+        let mut mark = std::time::Instant::now();
         loop {
-            let Some(token) = self.ex.next_expanded() else {
+            let token = self.ex.next_expanded();
+            if timing {
+                spent += mark.elapsed();
+                mark = std::time::Instant::now();
+                steps += 1;
+            }
+            let Some(token) = token else {
                 self.absorb();
                 // A scan that ran out of expansion budget gave up half way
                 // through its input; TeX's overflow is fatal too
@@ -1027,9 +1040,15 @@ impl Interpreter {
                 };
                 self.stop = Some(stop);
                 self.close_streams();
+                if timing {
+                    eprintln!("prelum: {steps} steps, {spent:?} expanding");
+                }
                 return stop;
             };
             self.absorb();
+            if timing {
+                mark = std::time::Instant::now();
+            }
             // A tab mark, `\span` or `\cr` at `align_state` zero is consumed
             // by the alignment before it can be executed (tex.web:15460).
             if self.align_intercept(&token) {
@@ -1057,6 +1076,9 @@ impl Interpreter {
                         // unimplemented command leaves them open.
                         if matches!(stop, Stop::EndOfInput | Stop::Dumped) {
                             self.close_streams();
+                        }
+                        if timing {
+                            eprintln!("prelum: {steps} steps, {spent:?} expanding");
                         }
                         return stop;
                     }
