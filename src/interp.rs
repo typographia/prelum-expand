@@ -3979,6 +3979,15 @@ impl Interpreter {
     /// is easier to test than two, and TeX has one, so they are merged here
     /// after every step.
     fn absorb(&mut self) {
+        let trace = self.ex.take_trace();
+        if !trace.is_empty() {
+            // A trace line is a line of its own; whatever the transcript
+            // last said does not have to have ended with one.
+            if !self.transcript.is_empty() && !self.transcript.ends_with('\n') {
+                self.transcript.push('\n');
+            }
+            self.transcript.push_str(&trace);
+        }
         let diags = self.ex.take_diagnostics();
         self.complaints
             .extend(diags.iter().map(|d| d.kind.to_string()));

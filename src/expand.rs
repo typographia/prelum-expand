@@ -135,6 +135,9 @@ pub struct Expander {
     /// `PRELUM_TRACE_EXPANSION` is set: a runaway names itself in the
     /// diagnostic instead of stopping the run with no clue.
     trace: Option<(Vec<Cs>, usize)>,
+    /// What `\tracingmacros` has printed, waiting for the interpreter to
+    /// move it into the transcript.
+    trace_log: String,
     /// Whether the last `scan_int` ended by dropping a space (`tex.web:8770`).
     /// `scan_dimen` needs it: a space ends a number, so no point may follow.
     int_ended_on_space: bool,
@@ -308,6 +311,7 @@ impl Expander {
             relax,
             trace: std::env::var_os("PRELUM_TRACE_EXPANSION")
                 .map(|_| (Vec::with_capacity(32), 0)),
+            trace_log: String::new(),
             int_ended_on_space: false,
             radix: 10,
             budget: EXPANSION_BUDGET,
@@ -495,7 +499,7 @@ impl Expander {
             }
         }
         match self.eqtb.get(cs) {
-            Meaning::Macro(id) => self.call(id),
+            Meaning::Macro(id) => self.call(id, Some(cs)),
             // `top_bot_mark` (tex.web:7907): the mark's text is read as if it
             // stood in the input, so `\botmark` expands to the tokens of the
             // last mark.  e-TeX's plural forms put a class digit in front;
@@ -901,10 +905,35 @@ impl Expander {
     /// `main_control` performs it too: the marker only stops the *expansion*
     /// of a scan, not the execution of a command.
     pub fn call_macro(&mut self, id: MacroId) {
-        self.call(id);
+        self.call(id, None);
     }
 
-    fn call(&mut self, id: MacroId) {
+    /// What `\tracingmacros` wrote since the last call.
+    pub fn take_trace(&mut self) -> String {
+        std::mem::take(&mut self.trace_log)
+    }
+
+    /// The trace `\tracingmacros` asks for: the macro, its parameter text,
+    /// its body, and each argument (tex.web:7970, "Show the text of the
+    /// macro being expanded").
+    fn trace_macro(&mut self, name: Option<Cs>, param_text: &[Token], body: &[Spanned], args: &[Vec<Spanned>]) {
+        let named = match name {
+            Some(cs) => format!("\\{}", String::from_utf8_lossy(self.lexer.interner().name(cs))),
+            None => String::from("\\<macro>"),
+        };
+        let params: String = param_text
+            .iter()
+            .map(|t| crate::print::show_token(&self.lexer, &self.eqtb, *t))
+            .collect();
+        let body = crate::print::show_tokens(&self.lexer, &self.eqtb, body);
+        self.trace_log.push_str(&format!("{named} {params}->{body}\n"));
+        for (n, arg) in args.iter().enumerate() {
+            let text = crate::print::show_tokens(&self.lexer, &self.eqtb, arg);
+            self.trace_log.push_str(&format!("#{}<-{text}\n", n + 1));
+        }
+    }
+
+    fn call(&mut self, id: MacroId, name: Option<Cs>) {
         let param_text = self.eqtb.macro_(id).param_text.clone();
         let long = self.eqtb.macro_(id).long;
         let args = self.scan_arguments(&param_text, long);
@@ -912,6 +941,9 @@ impl Expander {
             return;
         }
         let body = self.eqtb.macro_(id).body.clone();
+        if self.eqtb.int_par(crate::eqtb::IntPar::TracingMacros) > 0 {
+            self.trace_macro(name, &param_text, &body, &args);
+        }
         let mut out = Vec::with_capacity(body.len());
         for (token, span) in body {
             match token {
