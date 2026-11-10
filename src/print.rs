@@ -277,16 +277,12 @@ pub fn meaning(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
         }
         Meaning::Count(i) => format!("{}count{i}", esc(eqtb)),
         Meaning::Dimen(i) => format!("{}dimen{i}", esc(eqtb)),
-        // A character copied by \let prints as the token it was
-        // (print_cmd_chr's other_char and letter cases).
-        Meaning::CharToken { ch, cat } => {
-            let what = if cat == Catcode::Letter {
-                "letter"
-            } else {
-                "character"
-            };
-            format!("the {what} {}", ch as char)
-        }
+        // A character copied by \let prints as the token it was, and
+        // `print_cmd_chr` reads the form off the catcode: `\meaning\bgroup`
+        // is "begin-group character {", not "the character {".  `pgfparser`
+        // keys its tables on exactly that string, so the difference is not
+        // cosmetic.
+        Meaning::CharToken { ch, cat } => describe_token(lexer, eqtb, Token::Char(ch, cat)),
         // `print_cmd_chr` prints the primitive's name and then the value in
         // hex (`tex.web:6355`), so a character and a math character stay
         // distinguishable in the transcript.
@@ -358,7 +354,9 @@ pub fn describe_token(lexer: &Lexer, eqtb: &Eqtb, token: Token) -> String {
                 Catcode::Parameter => format!("macro parameter character {ch}"),
                 Catcode::Superscript => format!("superscript character {ch}"),
                 Catcode::Subscript => format!("subscript character {ch}"),
-                Catcode::Space => String::from("blank space "),
+                // `chr_cmd("blank space ")` prints the escape and then the
+                // character, which for a space token is one more space.
+                Catcode::Space => format!("blank space {ch}"),
                 Catcode::Letter => format!("the letter {ch}"),
                 Catcode::Other | Catcode::Active => format!("the character {ch}"),
                 // `print_cmd_chr` has no case for these: the tokenizer never

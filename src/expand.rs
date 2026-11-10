@@ -917,9 +917,20 @@ impl Expander {
     /// its body, and each argument (tex.web:7970, "Show the text of the
     /// macro being expanded").
     fn trace_macro(&mut self, name: Option<Cs>, param_text: &[Token], body: &[Spanned], args: &[Vec<Spanned>]) {
+        // `print_cs` honours `\escapechar`, and `\newif` sets it to -1
+        // around its own body, which is why pdflatex's trace shows `@if`
+        // and not `\@if` there.
+        let escape = self.eqtb.int_par(crate::eqtb::IntPar::EscapeChar);
         let named = match name {
-            Some(cs) => format!("\\{}", String::from_utf8_lossy(self.lexer.interner().name(cs))),
-            None => String::from("\\<macro>"),
+            Some(cs) => {
+                let text = String::from_utf8_lossy(self.lexer.interner().name(cs));
+                if (0..=255).contains(&escape) {
+                    format!("{}{text}", char::from(escape as u8))
+                } else {
+                    text.into_owned()
+                }
+            }
+            None => String::from("<macro>"),
         };
         let params: String = param_text
             .iter()
@@ -931,6 +942,8 @@ impl Expander {
             let text = crate::print::show_tokens(&self.lexer, &self.eqtb, arg);
             self.trace_log.push_str(&format!("#{}<-{text}\n", n + 1));
         }
+        // `macro_call` ends each trace with an empty line.
+        self.trace_log.push('\n');
     }
 
     fn call(&mut self, id: MacroId, name: Option<Cs>) {

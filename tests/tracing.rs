@@ -21,7 +21,7 @@ fn rule_success_tracingmacros_names_the_macro_its_parameters_and_its_arguments()
     assert_eq!(it.stop(), Some(Stop::EndOfInput));
     assert_eq!(
         it.transcript(),
-        "\\a #1#2->[#2/#1]\n#1<-x\n#2<-y\n",
+        "\\a #1#2->[#2/#1]\n#1<-x\n#2<-y\n\n",
         "a macro call is its name, its parameter text, its body, then each argument"
     );
 }
@@ -35,5 +35,5 @@ fn rule_failure_tracingmacros_says_nothing_when_it_is_off() {
 #[test]
 fn rule_success_tracingmacros_traces_a_macro_with_no_arguments() {
     let it = run("\\def\\a{B}\\tracingmacros=1 \\a");
-    assert_eq!(it.transcript(), "\\a ->B\n");
+    assert_eq!(it.transcript(), "\\a ->B\n\n");
 }
