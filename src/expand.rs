@@ -15,6 +15,7 @@ use crate::eqtb::{
     MATH_FAMILIES, REGISTERS,
 };
 use crate::interp::{FileSource, Mode};
+use prelum_input::MEM_MAX;
 use crate::print::{print_glue, print_int, print_mu_glue, print_roman_int};
 use prelum_box::{print_scaled, Node};
 use prelum_input::{Catcode, CatcodeTable, Cs, Lexer, Source, SourceSpan, Spanned, Token};
@@ -4210,6 +4211,14 @@ impl Expander {
         let mut body = Vec::new();
         let mut depth = 1;
         loop {
+            // A body that reaches `mem_max` is one that never closes --
+            // `\def\x{\x{...` or an `\edef` of a macro that expands to
+            // itself.  TeX stops with a capacity error; without this the
+            // list grows until the host runs out of memory.
+            if body.len() >= MEM_MAX {
+                self.diag(DiagnosticKind::CapacityExceeded);
+                return body;
+            }
             let part = if expand {
                 self.next_part()
             } else {

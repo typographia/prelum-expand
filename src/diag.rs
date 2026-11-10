@@ -6,7 +6,7 @@
 //! the way TeX's `error` routine does; `--strict` is a driver policy.
 
 use prelum_box::Scaled;
-use prelum_input::{SourceSpan, Token};
+use prelum_input::{SourceSpan, Token, MEM_MAX};
 
 /// What went wrong.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -108,6 +108,12 @@ pub enum DiagnosticKind {
     /// that is not a stream, which needs a keyboard this engine does not have
     /// (tex.web:9520).
     CannotReadFromTerminal,
+    /// "TeX capacity exceeded, sorry [main memory size=...]": `mem_max`
+    /// (tex.web:390).  A `\def` or `\edef` whose body never closes, or a
+    /// macro that expands to itself, would otherwise grow until the host's
+    /// memory ran out; TeX stops at a fixed word count instead, and so does
+    /// this.
+    CapacityExceeded,
     /// "Missing ) inserted for expression": a parenthesized expression met
     /// something that is not `)` (etex.ch:5078).
     MissingRightParen,
@@ -356,6 +362,9 @@ impl std::fmt::Display for DiagnosticKind {
             }
             Self::CannotReadFromTerminal => {
                 write!(f, "cannot \\read from terminal in nonstop modes")
+            }
+            Self::CapacityExceeded => {
+                write!(f, "TeX capacity exceeded, sorry [main memory size={MEM_MAX}]")
             }
             Self::MissingRightParen => write!(f, "Missing ) inserted for expression"),
             Self::ArithmeticOverflow => write!(f, "Arithmetic overflow"),

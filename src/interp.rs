@@ -1032,8 +1032,14 @@ impl Interpreter {
                 self.absorb();
                 // A scan that ran out of expansion budget gave up half way
                 // through its input; TeX's overflow is fatal too
-                // (tex.web:1183).
-                let stop = if self.ex.hit_expansion_limit() {
+                // (tex.web:1183).  A token stack past `mem_max` ends the
+                // input the same way, and says so: the alternative is a
+                // document that grows until the host's memory runs out.
+                let overflow = self.ex.lexer().overflowed();
+                if overflow {
+                    self.diag(DiagnosticKind::CapacityExceeded);
+                }
+                let stop = if overflow || self.ex.hit_expansion_limit() {
                     Stop::Fatal
                 } else {
                     Stop::EndOfInput
