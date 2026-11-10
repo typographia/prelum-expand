@@ -1041,7 +1041,12 @@ impl Interpreter {
                 self.stop = Some(stop);
                 self.close_streams();
                 if timing {
-                    eprintln!("prelum: {steps} steps, {spent:?} expanding");
+                    let (save, groups) = self.ex.depths();
+                            let (assigns, scanned) = self.ex.save_work();
+                            eprintln!(
+                                "prelum: {steps} steps, {spent:?} expanding, save {save}, \
+                                 groups {groups}, assigns {assigns}, scanned {scanned}"
+                            );
                 }
                 return stop;
             };
@@ -1078,7 +1083,12 @@ impl Interpreter {
                             self.close_streams();
                         }
                         if timing {
-                            eprintln!("prelum: {steps} steps, {spent:?} expanding");
+                            let (save, groups) = self.ex.depths();
+                            let (assigns, scanned) = self.ex.save_work();
+                            eprintln!(
+                                "prelum: {steps} steps, {spent:?} expanding, save {save}, \
+                                 groups {groups}, assigns {assigns}, scanned {scanned}"
+                            );
                         }
                         return stop;
                     }

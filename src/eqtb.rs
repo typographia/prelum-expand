@@ -1308,6 +1308,9 @@ impl PageSoFar {
 pub struct Eqtb {
     meanings: Vec<Meaning>,
     save: Vec<Save>,
+    /// `PRELUM_TIMING` counters: assignments made, and save entries walked.
+    assigns: u64,
+    scanned: u64,
     boundaries: Vec<usize>,
     macros: Vec<Macro>,
     /// `token_ref_count` (tex.web:5962): how many eqtb slots and save entries
@@ -1426,6 +1429,8 @@ impl Eqtb {
         Self {
             meanings: Vec::new(),
             save: Vec::new(),
+            assigns: 0,
+            scanned: 0,
             boundaries: Vec::new(),
             macros: Vec::new(),
             macro_refs: Vec::new(),
@@ -1494,6 +1499,7 @@ impl Eqtb {
     /// `end_group` pop past the group's own entries.
     fn supersede(&mut self, same: impl Fn(&Save) -> bool) {
         let mut dropped = Vec::new();
+        self.scanned += self.save.len() as u64;
         for entry in &mut self.save {
             if same(entry) {
                 if let Save::Meaning(_, old, _) = entry {
@@ -1507,6 +1513,15 @@ impl Eqtb {
         for meaning in dropped {
             self.release(meaning);
         }
+        // Voided entries have to be discarded, or every later supersede walks
+        // them again: a document that assigns globally in a long group made
+        // the stack grow without bound and the scan quadratic.  Entries
+        // above the innermost boundary are thrown away by `end_group`
+        // anyway, so dropping them here changes nothing but the cost.
+        let floor = self.boundaries.last().copied().unwrap_or(0);
+        while self.save.len() > floor && matches!(self.save.last(), Some(Save::Nothing)) {
+            self.save.pop();
+        }
     }
 
     /// Whether an assignment has to be saved on the stack.
@@ -1515,6 +1530,21 @@ impl Eqtb {
     /// top-level assignment is never undone: there is no group to end.  A save
     /// entry pushed there would also make every later group boundary one index
     /// too high, so the group's own entries would never be popped.
+    /// How deep the save stack and the group nesting are, for
+    /// `PRELUM_TIMING`.
+    #[must_use]
+    pub fn depths(&self) -> (usize, usize) {
+        (self.save.len(), self.boundaries.len())
+    }
+
+    /// How much work the save stack has been asked to do, for
+    /// `PRELUM_TIMING`: assignments, and entries walked looking for one to
+    /// supersede.
+    #[must_use]
+    pub fn save_work(&self) -> (u64, u64) {
+        (self.assigns, self.scanned)
+    }
+
     fn saves_locally(&self, global: bool) -> bool {
         !global && !self.boundaries.is_empty()
     }
@@ -1648,8 +1678,22 @@ impl Eqtb {
         if global {
             self.supersede(|entry| matches!(entry, Save::Dimen(other, _) if *other == i));
         } else if self.saves_locally(global) {
-            self.save.push(Save::Dimen(i, self.dimens[slot]));
+            // `eq_define` saves a value once per group: a second assignment
+            // at the same level only replaces the register, so the stack
+            // holds one entry per slot rather than one per assignment
+            // (tex.web:5995).  Without this a document that assigns a
+            // register a million times inside one group makes a million
+            // entries, and every `\global` assignment afterwards walks all
+            // of them.
+            let floor = self.boundaries.last().copied().unwrap_or(0);
+            let saved = self.save[floor..]
+                .iter()
+                .any(|entry| matches!(entry, Save::Dimen(other, _) if *other == i));
+            if !saved {
+                self.save.push(Save::Dimen(i, self.dimens[slot]));
+            }
         }
+        self.assigns += 1;
         self.dimens[slot] = value;
     }
 

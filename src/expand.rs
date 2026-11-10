@@ -460,6 +460,18 @@ impl Expander {
         }
     }
 
+    /// The save stack's depth and the group nesting, for `PRELUM_TIMING`.
+    #[must_use]
+    pub fn depths(&self) -> (usize, usize) {
+        self.eqtb.depths()
+    }
+
+    /// `PRELUM_TIMING`'s save-stack counters.
+    #[must_use]
+    pub fn save_work(&self) -> (u64, u64) {
+        self.eqtb.save_work()
+    }
+
     /// Whether the last scan stopped because the expansion budget ran out.
     /// The interpreter ends the run on it: TeX's overflow is fatal
     /// (tex.web:1183), and a scan that gave up half way has no tokens to
