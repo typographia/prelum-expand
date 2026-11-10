@@ -944,6 +944,13 @@ impl Expander {
         }
         // `macro_call` ends each trace with an empty line.
         self.trace_log.push('\n');
+        // `\tracingonline` sends the trace to the terminal as it happens
+        // (tex.web:7972), which is the only way to see one from a run that
+        // never finishes.
+        if self.eqtb.int_par(crate::eqtb::IntPar::TracingOnline) > 0 {
+            eprint!("{}", self.trace_log);
+            self.trace_log.clear();
+        }
     }
 
     fn call(&mut self, id: MacroId, name: Option<Cs>) {
