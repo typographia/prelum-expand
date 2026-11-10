@@ -1100,7 +1100,7 @@ enum Save {
     Catcode(u8, Catcode),
     Endlinechar(Option<u8>),
     Count(u16, i32),
-    Dimen(u16, i32),
+    Dimen(u16, i32, u16),
     IntPar(IntPar, i32),
     Code(Code, u8, i32),
     Toks(u16, Vec<Spanned>),
@@ -1326,6 +1326,9 @@ pub struct Eqtb {
     levels: Vec<u16>,
     counts: Vec<i32>,
     dimens: Vec<i32>,
+    /// The level each dimension was saved at (`xeq_level`, tex.web:5975),
+    /// so a second assignment in the same group need not look for its save.
+    dimen_levels: Vec<u16>,
     int_pars: [i32; INT_PARS],
     dimen_pars: [i32; DIMEN_PARS],
     glue_pars: [Glue; GLUE_PARS],
@@ -1438,6 +1441,7 @@ impl Eqtb {
             levels: Vec::new(),
             counts: vec![0; REGISTERS],
             dimens: vec![0; REGISTERS],
+            dimen_levels: vec![0; REGISTERS],
             int_pars,
             dimen_pars,
             glue_pars,
@@ -1676,21 +1680,19 @@ impl Eqtb {
     pub fn set_dimen(&mut self, i: u16, value: i32, global: bool) {
         let slot = usize::from(i);
         if global {
-            self.supersede(|entry| matches!(entry, Save::Dimen(other, _) if *other == i));
+            self.supersede(|entry| matches!(entry, Save::Dimen(other, ..) if *other == i));
+            self.dimen_levels[slot] = 1;
         } else if self.saves_locally(global) {
             // `eq_define` saves a value once per group: a second assignment
-            // at the same level only replaces the register, so the stack
-            // holds one entry per slot rather than one per assignment
-            // (tex.web:5995).  Without this a document that assigns a
-            // register a million times inside one group makes a million
-            // entries, and every `\global` assignment afterwards walks all
-            // of them.
-            let floor = self.boundaries.last().copied().unwrap_or(0);
-            let saved = self.save[floor..]
-                .iter()
-                .any(|entry| matches!(entry, Save::Dimen(other, _) if *other == i));
-            if !saved {
-                self.save.push(Save::Dimen(i, self.dimens[slot]));
+            // at the same level only replaces the register, and the level
+            // it was saved at is what says so (tex.web:5995).  Without the
+            // level a document that assigns a register a million times in
+            // one group makes a million entries, and every `\global`
+            // assignment afterwards walks all of them.
+            let level = self.current_level();
+            if self.dimen_levels[slot] != level {
+                self.save.push(Save::Dimen(i, self.dimens[slot], self.dimen_levels[slot]));
+                self.dimen_levels[slot] = level;
             }
         }
         self.assigns += 1;
@@ -2028,7 +2030,12 @@ impl Eqtb {
                 Save::Catcode(ch, old) => undos.push(Undo::Catcode(ch, old)),
                 Save::Endlinechar(old) => undos.push(Undo::Endlinechar(old)),
                 Save::Count(i, old) => self.counts[usize::from(i)] = old,
-                Save::Dimen(i, old) => self.dimens[usize::from(i)] = old,
+                Save::Dimen(i, old, level) => {
+                    self.dimens[usize::from(i)] = old;
+                    if let Some(slot) = self.dimen_levels.get_mut(usize::from(i)) {
+                        *slot = level;
+                    }
+                }
                 Save::IntPar(p, old) => self.int_pars[p.index()] = old,
                 Save::Code(kind, ch, old) => self.codes[kind.index()][usize::from(ch)] = old,
                 Save::Toks(i, old) => self.toks[usize::from(i)] = old,
