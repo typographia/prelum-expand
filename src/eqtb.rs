@@ -522,6 +522,11 @@ prelum_macros::named_enum! {
         /// undefined, and packages probe for exactly that.
         Luatexversion => b"luatexversion",
         Luatexrevision => b"luatexrevision",
+        /// LuaTeX's `\initcatcodetable` and `\savecatcodetable`
+        /// (`maincontrol.c:636`): table `n` becomes the initial one, or a
+        /// copy of the one in force.
+        Initcatcodetable => b"initcatcodetable",
+        Savecatcodetable => b"savecatcodetable",
     }
 }
 
@@ -819,7 +824,11 @@ prelum_macros::named_enum! {
         TracingGroups => b"tracinggroups",
         TracingIfs => b"tracingifs",
         TracingNesting => b"tracingnesting",
-        TracingScanTokens => b"tracingscantokens",
+        TracingScanTokens => b"tracingscantokens",        /// LuaTeX's `\catcodetable`: an integer parameter that names the
+        /// table in force (`assign_int_cmd`, `int_base+cat_code_table_code`).
+        /// Assigning it switches; a group that restores it switches back,
+        /// because the value is what the scanner reads.
+        Catcodetable => b"catcodetable",
     }
 }
 

@@ -108,6 +108,10 @@ pub enum DiagnosticKind {
     /// that is not a stream, which needs a keyboard this engine does not have
     /// (tex.web:9520).
     CannotReadFromTerminal,
+    /// "Invalid \catcode table": `\catcodetable` named a table that no
+    /// `\initcatcodetable` or `\savecatcodetable` created
+    /// (`maincontrol.c:3520`).
+    InvalidCatcodeTable,
     /// LuaTeX's `\directlua` with no interpreter behind it: the build
     /// has no `lua` feature, or runs where a C library cannot be linked.
     LuaUnavailable,
@@ -369,6 +373,7 @@ impl std::fmt::Display for DiagnosticKind {
             Self::CannotReadFromTerminal => {
                 write!(f, "cannot \\read from terminal in nonstop modes")
             }
+            Self::InvalidCatcodeTable => write!(f, "Invalid \\catcode table"),
             Self::LuaUnavailable => {
                 write!(f, "Lua is not available in this build")
             }

@@ -1827,6 +1827,8 @@ impl Interpreter {
             Primitive::Muexpr => self.cant_use_last_item("muexpr"),
             Primitive::Pdftexversion => self.cant_use_last_item("pdftexversion"),
             Primitive::Luatexversion => self.cant_use_last_item("luatexversion"),
+            Primitive::Initcatcodetable => self.do_catcode_table(true),
+            Primitive::Savecatcodetable => self.do_catcode_table(false),
             // `\endcsname` outside a name (tex.web:7873).
             Primitive::Endcsname => self.diag(DiagnosticKind::ExtraEndcsname),
             // The expandable primitives are consumed by `next_expanded`, and a
@@ -4781,6 +4783,25 @@ impl Interpreter {
     }
 
     /// \closein<n>.
+    /// `\initcatcodetable` and `\savecatcodetable` (maincontrol.c:636):
+    /// a number between 0 and 0x7FFF, and never the table in force.
+    fn do_catcode_table(&mut self, init: bool) {
+        let number = self.ex.scan_int();
+        let Ok(number) = u16::try_from(number) else {
+            self.diag(DiagnosticKind::InvalidCatcodeTable);
+            return;
+        };
+        if number > 0x7FFF || number == self.ex.lexer().catcode_table() {
+            self.diag(DiagnosticKind::InvalidCatcodeTable);
+            return;
+        }
+        if init {
+            self.ex.lexer_mut().init_catcode_table(number);
+        } else {
+            self.ex.lexer_mut().save_catcode_table(number);
+        }
+    }
+
     fn do_closein(&mut self) {
         let number = self.scan_stream_number();
         let at = stream_index(number).expect("a stream number is 0 to 15");

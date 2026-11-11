@@ -305,6 +305,8 @@ impl Expander {
                     | Primitive::Luaescapestring
                     | Primitive::Luatexversion
                     | Primitive::Luatexrevision
+                    | Primitive::Initcatcodetable
+                    | Primitive::Savecatcodetable
             ) {
                 continue;
             }
@@ -316,6 +318,10 @@ impl Expander {
         // The parameters are meanings too, one per named slot, so that \let
         // copies the parameter and \ifx compares two of them (tex.web:5109).
         for &p in IntPar::ALL {
+            // `\catcodetable` is LuaTeX's; `install_luatex` enters it.
+            if p == IntPar::Catcodetable {
+                continue;
+            }
             let cs = lexer.interner_mut().intern_multi(p.name());
             eqtb.set(cs, Meaning::IntPar(p), true);
         }
@@ -486,6 +492,11 @@ impl Expander {
         self.define_primitive(b"luaescapestring", Primitive::Luaescapestring);
         self.define_primitive(b"luatexversion", Primitive::Luatexversion);
         self.define_primitive(b"luatexrevision", Primitive::Luatexrevision);
+        self.define_primitive(b"initcatcodetable", Primitive::Initcatcodetable);
+        self.define_primitive(b"savecatcodetable", Primitive::Savecatcodetable);
+        let cs = self.lexer.interner_mut().intern_multi(b"catcodetable");
+        self.eqtb
+            .set(cs, Meaning::IntPar(IntPar::Catcodetable), true);
     }
 
     /// Bind `name` to `primitive`, as `\let\name<primitive>` would but
@@ -1017,12 +1028,35 @@ impl Expander {
     /// next one come out as it is, and the reader that would have expanded it
     /// must not: `\edef\x{\noexpand\a}` stores `\a`, not its body.
     fn next_raw(&mut self) -> Option<(Token, SourceSpan, bool)> {
+        self.sync_catcode_table();
         let token = self.lexer.next_token()?;
         if token == Token::DontExpand {
             let token = self.lexer.next_token()?;
             return Some((token, self.lexer.span(), true));
         }
         Some((token, self.lexer.span(), false))
+    }
+
+    /// Follow `\catcodetable`: the value in the eqtb names the table in
+    /// force, so an assignment -- or a group that restores one -- switches
+    /// by being read (`assign_internal_value`, `maincontrol.c:3520`).
+    fn sync_catcode_table(&mut self) {
+        let wanted = self.eqtb.int_par(IntPar::Catcodetable);
+        let Ok(wanted) = u16::try_from(wanted) else {
+            return;
+        };
+        if wanted == self.lexer.catcode_table() {
+            return;
+        }
+        if !self.lexer.switch_catcode_table(wanted) {
+            // LuaTeX: "You can only switch to a \catcode table that is
+            // initialized".  The value goes back to the table in force, so
+            // the error is reported once and not on every token.
+            self.diag(DiagnosticKind::InvalidCatcodeTable);
+            let current = self.lexer.catcode_table();
+            self.eqtb
+                .set_int_par(IntPar::Catcodetable, i32::from(current), true);
+        }
     }
 
     /// Put a token back, as back_input does (tex.web:3244).
