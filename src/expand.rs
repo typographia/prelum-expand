@@ -268,6 +268,13 @@ impl Expander {
             if primitive == Primitive::Mbox && !cfg!(feature = "native-plain") {
                 continue;
             }
+            // `\directlua` exists only where a Lua does: LaTeX asks
+            // `\ifx\directlua\undefined` to tell LuaTeX from the other
+            // engines, and a pdfTeX-personality run must answer undefined
+            // (`install_directlua` puts it back when a host has Lua).
+            if primitive == Primitive::Directlua {
+                continue;
+            }
             // `\ ` is a control symbol, so the name goes to the single-character
             // namespace; every other primitive name is longer.
             let cs = lexer.interner_mut().intern(primitive.name());
@@ -424,6 +431,17 @@ impl Expander {
 
     pub fn take_diagnostics(&mut self) -> Vec<Diagnostic> {
         std::mem::take(&mut self.diags)
+    }
+
+    /// Enter `\directlua` into the eqtb.
+    ///
+    /// The name is LuaTeX's alone: `latex.ltx` uses
+    /// `\ifx\directlua\undefined` to tell the engines apart, so a build
+    /// that defines it always would make every format take the Lua path.
+    /// A host with an interpreter calls this once, before the run.
+    pub fn install_directlua(&mut self) {
+        let cs = self.lexer.interner_mut().intern_multi(b"directlua");
+        self.eqtb.set(cs, Meaning::Primitive(Primitive::Directlua), true);
     }
 
     /// The next token, unexpanded.
@@ -3764,7 +3782,7 @@ impl Expander {
 
     /// A general text, expanded, as the string it would be written as
     /// (`tokens_to_string`, pdftex.web:34173).
-    fn general_text_string(&mut self) -> String {
+    pub(crate) fn general_text_string(&mut self) -> String {
         let tokens = self.scan_tokens(true);
         crate::print::show_tokens(self.lexer(), self.eqtb(), &tokens)
     }

@@ -506,6 +506,11 @@ prelum_macros::named_enum! {
         /// `\dump`: write the tables and stop (`stop`, tex.web:20471).  The
         /// interpreter only ends the run; the host writes the file.
         Dump => b"dump",
+        /// LuaTeX's `\directlua` (luatex: `do_directlua`): a general text
+        /// is the chunk, and what `tex.print` wrote is read back as input.
+        /// The interpreter has no Lua of its own -- a host that wants one
+        /// hands over a [`LuaSource`](crate::interp::LuaSource).
+        Directlua => b"directlua",
     }
 }
 

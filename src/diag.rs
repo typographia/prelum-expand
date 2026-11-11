@@ -108,6 +108,12 @@ pub enum DiagnosticKind {
     /// that is not a stream, which needs a keyboard this engine does not have
     /// (tex.web:9520).
     CannotReadFromTerminal,
+    /// LuaTeX's `\directlua` with no interpreter behind it: the build
+    /// has no `lua` feature, or runs where a C library cannot be linked.
+    LuaUnavailable,
+    /// A `\directlua` chunk that raised.  The message is Lua's own, with
+    /// the chunk's name and the line it failed on.
+    LuaError { message: String },
     /// "TeX capacity exceeded, sorry [main memory size=...]": `mem_max`
     /// (tex.web:390).  A `\def` or `\edef` whose body never closes, or a
     /// macro that expands to itself, would otherwise grow until the host's
@@ -363,6 +369,10 @@ impl std::fmt::Display for DiagnosticKind {
             Self::CannotReadFromTerminal => {
                 write!(f, "cannot \\read from terminal in nonstop modes")
             }
+            Self::LuaUnavailable => {
+                write!(f, "Lua is not available in this build")
+            }
+            Self::LuaError { message } => write!(f, "Lua error: {message}"),
             Self::CapacityExceeded => {
                 write!(f, "TeX capacity exceeded, sorry [main memory size={MEM_MAX}]")
             }
