@@ -30,4 +30,6 @@ pub mod show;
 pub use diag::{Diagnostic, DiagnosticKind};
 pub use eqtb::{Code, Eqtb, Font, Interaction, Macro, MacroId, MathSize, Meaning, Primitive, Undo};
 pub use expand::{DefKind, Expander, Value};
-pub use interp::{FileSink, FileSource, FontSource, Interpreter, LuaSource, Mode, Stop};
+pub use interp::{
+    FileSink, FileSource, FontSource, Interpreter, LuaChunk, LuaOutput, LuaSource, Mode, Stop,
+};

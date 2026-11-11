@@ -77,13 +77,34 @@ pub trait FileSink {
 /// primitive still exists -- it is LuaTeX's, and a document may test for
 /// it -- and reports that Lua is not available.
 pub trait LuaSource {
-    /// Run `code` and return the bytes it wrote, which are read back as
-    /// input.  The message is what the document is told when it raised.
+    /// Run `code` and return what it wrote and what it asked for.  The
+    /// message is what the document is told when it raised.
     ///
     /// # Errors
     ///
     /// When the chunk raised, or when the host has no interpreter.
-    fn run(&mut self, code: &[u8]) -> Result<Vec<u8>, String>;
+    fn run(&mut self, code: &[u8]) -> Result<LuaOutput, String>;
+}
+
+/// What a chunk wrote, and what it asked the engine to do.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct LuaOutput {
+    /// What the chunk wrote, in order.
+    pub chunks: Vec<LuaChunk>,
+    /// The primitives `tex.enableprimitives` asked for, as `(prefix, name)`.
+    /// LuaTeX defines `\<prefix><name>`; the engine does that once the
+    /// chunk is done, because a chunk cannot hold the eqtb.
+    pub primitives: Vec<(String, String)>,
+}
+
+/// One thing a chunk wrote and how it is read back.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LuaChunk {
+    /// The bytes written.
+    pub text: Vec<u8>,
+    /// Whether they are other characters: `tex.write` writes them, and
+    /// LuaTeX turns each into one, while `tex.print` writes a line of TeX.
+    pub other: bool,
 }
 
 /// One open write stream: the file it will become and the lines so far.
@@ -708,8 +729,6 @@ pub struct Interpreter {
     streams: [Option<Stream>; 16],
     /// Where a closed stream's file goes.
     sink: Option<Box<dyn FileSink>>,
-    /// Where `\directlua` runs its chunk, when the host has Lua.
-    lua: Option<Box<dyn LuaSource>>,
     /// `\immediate` was seen: the next command is not deferred.
     immediate: bool,
     /// The insertion classes the current page has taken, and how full each
@@ -771,7 +790,6 @@ impl Interpreter {
             end_output,
             after_token: None,
             font_source: None,
-            lua: None,
             streams: Default::default(),
             sink: None,
             immediate: false,
@@ -926,8 +944,7 @@ impl Interpreter {
     /// is also what defines it: without one, `\ifx\directlua\undefined`
     /// is true and a format takes its pdfTeX path, as it must.
     pub fn set_lua_source(&mut self, source: Box<dyn LuaSource>) {
-        self.ex.install_directlua();
-        self.lua = Some(source);
+        self.ex.set_lua_source(source);
     }
 
     /// The name `\jobname` reports.  TeX takes it from the first file it
@@ -1575,7 +1592,6 @@ impl Interpreter {
             Primitive::Endgroup => self.do_endgroup(),
             Primitive::Message => self.do_message(),
             Primitive::Scantokens => self.do_scantokens(),
-            Primitive::Directlua => self.do_directlua(),
             Primitive::Errmessage => self.do_errmessage(),
             Primitive::Dump => self.do_dump(),
             Primitive::Show => self.do_show(),
@@ -1810,6 +1826,7 @@ impl Interpreter {
             Primitive::Glueexpr => self.cant_use_last_item("glueexpr"),
             Primitive::Muexpr => self.cant_use_last_item("muexpr"),
             Primitive::Pdftexversion => self.cant_use_last_item("pdftexversion"),
+            Primitive::Luatexversion => self.cant_use_last_item("luatexversion"),
             // `\endcsname` outside a name (tex.web:7873).
             Primitive::Endcsname => self.diag(DiagnosticKind::ExtraEndcsname),
             // The expandable primitives are consumed by `next_expanded`, and a
@@ -1828,6 +1845,9 @@ impl Interpreter {
             | Primitive::Pdffilesize
             | Primitive::Number
             | Primitive::String
+            | Primitive::Luaescapestring
+            | Primitive::Directlua
+            | Primitive::Luatexrevision
             | Primitive::Meaning
             | Primitive::Romannumeral
             | Primitive::Jobname
@@ -4761,25 +4781,6 @@ impl Interpreter {
     }
 
     /// \closein<n>.
-    /// `\directlua` (luatex: `do_directlua`): the argument is a general
-    /// text, and its characters are the chunk.  What the chunk wrote is
-    /// read back as if it had been typed here, which is what `tex.print`
-    /// promises a document.
-    fn do_directlua(&mut self) {
-        let code = self.ex.general_text_string();
-        let Some(lua) = self.lua.as_mut() else {
-            self.diag(DiagnosticKind::LuaUnavailable);
-            return;
-        };
-        match lua.run(code.as_bytes()) {
-            Ok(bytes) if !bytes.is_empty() => {
-                self.push_source(Box::new(BytesSource::new("<lua>", bytes)));
-            }
-            Ok(_) => {}
-            Err(message) => self.diag(DiagnosticKind::LuaError { message }),
-        }
-    }
-
     fn do_closein(&mut self) {
         let number = self.scan_stream_number();
         let at = stream_index(number).expect("a stream number is 0 to 15");

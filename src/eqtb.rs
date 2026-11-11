@@ -511,10 +511,27 @@ prelum_macros::named_enum! {
         /// The interpreter has no Lua of its own -- a host that wants one
         /// hands over a [`LuaSource`](crate::interp::LuaSource).
         Directlua => b"directlua",
+        /// LuaTeX's `\luaescapestring` (luatex: `lua_escape_string_code`):
+        /// a general text as characters, with what Lua reads specially
+        /// inside a string literal escaped, ready to sit between quotes in
+        /// a chunk.
+        Luaescapestring => b"luaescapestring",
+        /// LuaTeX's identity: `\luatexversion` is 122 for LuaTeX 1.22, and
+        /// `\luatexrevision` is the character `0`.  Like `\directlua`,
+        /// they exist only where a Lua does -- a pdfTeX run leaves them
+        /// undefined, and packages probe for exactly that.
+        Luatexversion => b"luatexversion",
+        Luatexrevision => b"luatexrevision",
     }
 }
 
 impl Primitive {
+    /// The primitive with this name, if the table has one.
+    #[must_use]
+    pub fn from_name(name: &[u8]) -> Option<Primitive> {
+        Self::ALL.iter().copied().find(|p| p.name() == name)
+    }
+
     /// The slot in `ALL`.
     ///
     /// A format writes this number instead of the name, and the engine hash in

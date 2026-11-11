@@ -14,11 +14,13 @@ use crate::eqtb::{
     Code, DimenPar, Eqtb, Glue, GluePar, IntPar, Macro, MacroId, Meaning, Primitive, ToksPar, Undo,
     MATH_FAMILIES, REGISTERS,
 };
-use crate::interp::{FileSource, Mode};
+use crate::interp::{FileSource, LuaSource, Mode};
 use prelum_input::MEM_MAX;
 use crate::print::{print_glue, print_int, print_mu_glue, print_roman_int};
 use prelum_box::{print_scaled, Node};
-use prelum_input::{Catcode, CatcodeTable, Cs, Lexer, Source, SourceSpan, Spanned, Token};
+use prelum_input::{
+    BytesSource, Catcode, CatcodeTable, Cs, Lexer, Source, SourceSpan, Spanned, Token,
+};
 
 /// Which of the four definition commands was read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -181,6 +183,8 @@ pub struct Expander {
     reads: [Option<ReadStream>; 16],
     /// Where `\input`, `\openin` and `\pdffilesize` read their files.
     file_source: Option<Box<dyn FileSource>>,
+    /// Where `\directlua` runs its chunk, when the host has Lua.
+    lua: Option<Box<dyn LuaSource>>,
     /// The mode the current list is being built in (`tex.web:20320`).
     ///
     /// The interpreter owns the list stack, but the four mode tests
@@ -227,6 +231,14 @@ enum Part {
 /// and its revision are the only place the claim is made.
 pub const PDFTEX_VERSION: i32 = 140;
 
+/// LuaTeX's version, as `\luatexversion` reports it: 122 is LuaTeX 1.22,
+/// the release this engine's Lua personality follows.  It is a number and
+/// not a string, because a package tests it with `\ifnum`.
+pub const LUATEX_VERSION: i32 = 122;
+
+/// `\luatexrevision`, as characters: LuaTeX 1.22's is `0`.
+pub const LUATEX_REVISION: &str = "0";
+
 /// The revision the engine reports, as `\pdftexrevision` prints it.
 ///
 /// `pdftex.web:310` in the reference tree already says 29, but the oracle,
@@ -252,6 +264,21 @@ pub const ETEX_REVISION: &str = ".6";
 /// that is the target where 1 is true (docs/08-open-decisions.md, B2).
 pub const PDFOUTPUT: i32 = 0;
 
+/// One byte of `\luaescapestring`'s output: the characters Lua reads
+/// specially inside a string literal get a backslash in front, and a line
+/// ending becomes the two characters `\n` or `\r` (luatex: `lua_str_toks`).
+fn escape_lua(out: &mut Vec<u8>, byte: u8) {
+    match byte {
+        b'\\' | b'"' | b'\'' => {
+            out.push(b'\\');
+            out.push(byte);
+        }
+        b'\n' => out.extend_from_slice(b"\\n"),
+        b'\r' => out.extend_from_slice(b"\\r"),
+        _ => out.push(byte),
+    }
+}
+
 impl Expander {
     #[must_use]
     pub fn new(catcodes: CatcodeTable) -> Self {
@@ -268,11 +295,17 @@ impl Expander {
             if primitive == Primitive::Mbox && !cfg!(feature = "native-plain") {
                 continue;
             }
-            // `\directlua` exists only where a Lua does: LaTeX asks
-            // `\ifx\directlua\undefined` to tell LuaTeX from the other
-            // engines, and a pdfTeX-personality run must answer undefined
-            // (`install_directlua` puts it back when a host has Lua).
-            if primitive == Primitive::Directlua {
+            // The LuaTeX names exist only where a Lua does: LaTeX asks
+            // `\ifx\directlua\undefined` to tell the engines apart, and
+            // a pdfTeX-personality run must answer undefined
+            // (`install_luatex` puts them back when a host has Lua).
+            if matches!(
+                primitive,
+                Primitive::Directlua
+                    | Primitive::Luaescapestring
+                    | Primitive::Luatexversion
+                    | Primitive::Luatexrevision
+            ) {
                 continue;
             }
             // `\ ` is a control symbol, so the name goes to the single-character
@@ -332,6 +365,7 @@ impl Expander {
             unless_at: None,
             reads: std::array::from_fn(|_| None),
             file_source: None,
+            lua: None,
             mode: Mode::Vertical,
             space_factor: 1000,
             in_csname: false,
@@ -352,6 +386,13 @@ impl Expander {
     }
 
     /// Where files are read.
+    /// Give `\directlua` an interpreter, which is also what defines the
+    /// name: it is LuaTeX's alone (see `install_luatex`).
+    pub fn set_lua_source(&mut self, source: Box<dyn LuaSource>) {
+        self.install_luatex();
+        self.lua = Some(source);
+    }
+
     pub fn file_source_mut(&mut self) -> Option<&mut Box<dyn FileSource>> {
         self.file_source.as_mut()
     }
@@ -433,15 +474,30 @@ impl Expander {
         std::mem::take(&mut self.diags)
     }
 
-    /// Enter `\directlua` into the eqtb.
+    /// Enter the LuaTeX names into the eqtb: `\directlua`,
+    /// `\luaescapestring`, `\luatexversion` and `\luatexrevision`.
     ///
-    /// The name is LuaTeX's alone: `latex.ltx` uses
+    /// They are LuaTeX's alone: `latex.ltx` uses
     /// `\ifx\directlua\undefined` to tell the engines apart, so a build
-    /// that defines it always would make every format take the Lua path.
+    /// that defined them always would make every format take the Lua path.
     /// A host with an interpreter calls this once, before the run.
-    pub fn install_directlua(&mut self) {
-        let cs = self.lexer.interner_mut().intern_multi(b"directlua");
-        self.eqtb.set(cs, Meaning::Primitive(Primitive::Directlua), true);
+    pub fn install_luatex(&mut self) {
+        self.define_primitive(b"directlua", Primitive::Directlua);
+        self.define_primitive(b"luaescapestring", Primitive::Luaescapestring);
+        self.define_primitive(b"luatexversion", Primitive::Luatexversion);
+        self.define_primitive(b"luatexrevision", Primitive::Luatexrevision);
+    }
+
+    /// Bind `name` to `primitive`, as `\let\name<primitive>` would but
+    /// with the meaning itself.
+    ///
+    /// `tex.enableprimitives` is how a LuaTeX package reaches a primitive
+    /// the format did not predefine: `tex.enableprimitives('pgfutil@',
+    /// {'luaescapestring'})` is what makes `\pgfutil@luaescapestring`
+    /// exist.
+    pub fn define_primitive(&mut self, name: &[u8], primitive: Primitive) {
+        let cs = self.lexer.interner_mut().intern_multi(name);
+        self.eqtb.set(cs, Meaning::Primitive(primitive), true);
     }
 
     /// The next token, unexpanded.
@@ -630,12 +686,19 @@ impl Expander {
             }
             // e-TeX's `\detokenize`: the text becomes characters, which
             // the loop then reads like any other token.
+            Meaning::Primitive(Primitive::Directlua) => self.directlua(),
+            Meaning::Primitive(Primitive::Luaescapestring) => self.lua_escape_string(),
             Meaning::Primitive(Primitive::Detokenize) => {
                 let tokens = self.detokenize();
                 self.push_back_all(tokens);
             }
             // pdfTeX's identity: `\pdftexrevision` is a `convert`, so it
             // expands to the revision as characters (pdftex.web:10857).
+            Meaning::Primitive(Primitive::Luatexrevision) => {
+                let span = self.lexer.span();
+                let tokens = string_tokens(LUATEX_REVISION, span);
+                self.push_back_all(tokens);
+            }
             Meaning::Primitive(Primitive::Pdftexrevision) => {
                 let span = self.lexer.span();
                 let tokens = string_tokens(PDFTEX_REVISION, span);
@@ -708,6 +771,139 @@ impl Expander {
         true
     }
 
+    /// `\directlua` (luatex: `lua_code`): a convert, so it expands -- inside
+    /// an `\edef` its output is part of the body -- and the chunk's
+    /// `tex.print` output is read back as input.
+    fn directlua(&mut self) {
+        self.scan_lua_state();
+        let code = self.general_text_string();
+        let Some(lua) = self.lua.as_mut() else {
+            self.diag(DiagnosticKind::LuaUnavailable);
+            return;
+        };
+        match lua.run(code.as_bytes()) {
+            Ok(output) => {
+                for (prefix, name) in &output.primitives {
+                    self.enable_primitive(prefix, name);
+                }
+                for chunk in output.chunks {
+                    if chunk.other {
+                        self.push_lua_text(&chunk.text);
+                    } else if !chunk.text.is_empty() {
+                        self.push_source(Box::new(BytesSource::new("<lua>", chunk.text)));
+                    }
+                }
+            }
+            Err(message) => self.diag(DiagnosticKind::LuaError { message }),
+        }
+    }
+
+    /// The optional state a LuaTeX command takes before its chunk
+    /// (luatex: `scan_lua_state`): `\directlua0 {...}` runs in state 0,
+    /// `\directlua name {shared} {...}` in a named one, and a chunk that
+    /// begins with a brace uses the default.  The state itself is not
+    /// modelled -- this engine has one Lua -- but the number is part of the
+    /// syntax and has to be read, or `\directlua0 {x}` runs the chunk `0`.
+    pub fn scan_lua_state(&mut self) {
+        loop {
+            let Some((token, span)) = self.next_expanded_nonspace() else {
+                return;
+            };
+            if let Token::Cs(cs) = token {
+                if self.eqtb.get(cs) == Meaning::Relax {
+                    continue;
+                }
+            }
+            self.push_back((token, span));
+            if matches!(token, Token::Char(_, Catcode::BeginGroup)) {
+                return;
+            }
+            if self.scan_keyword(b"name") {
+                let _ = self.scan_tokens(true);
+            } else {
+                let _ = self.scan_int();
+            }
+            return;
+        }
+    }
+
+    /// Read back what a chunk wrote.
+    ///
+    /// The characters arrive as tokens, not as a file: LuaTeX turns the
+    /// string into other characters and spaces (`luacstring`), which is why
+    /// `\edef\y{\directlua{tex.write("v0.33")}}` is `\ifx`-equal to the
+    /// same text written as other characters, and why a chunk that writes
+    /// nothing leaves no space behind.  A line ending is a space.
+    fn push_lua_text(&mut self, text: &[u8]) {
+        let mut tokens = Vec::with_capacity(text.len());
+        let mut at = 0;
+        while at < text.len() {
+            let byte = text[at];
+            at += 1;
+            let token = match byte {
+                b'\r' => {
+                    if text.get(at) == Some(&b'\n') {
+                        at += 1;
+                    }
+                    Token::Char(b' ', Catcode::Space)
+                }
+                b'\n' | b' ' => Token::Char(b' ', Catcode::Space),
+                _ => Token::Char(byte, Catcode::Other),
+            };
+            tokens.push((token, SourceSpan::SYNTHETIC));
+        }
+        self.push_back_all(tokens);
+    }
+
+    /// `tex.enableprimitives(name, list)`: LuaTeX defines
+    /// `\<name><primitive>` for every one it has, and silently skips the
+    /// rest (`prim_lookup` returning `undefined_primitive`, `ltexlib.c:2770`).
+    fn enable_primitive(&mut self, prefix: &str, name: &str) {
+        let Some(primitive) = Primitive::from_name(name.as_bytes()) else {
+            return;
+        };
+        let full = format!("{prefix}{name}");
+        self.define_primitive(full.as_bytes(), primitive);
+    }
+
+    /// `\luaescapestring` (luatex: `lua_escape_string_code`): the general
+    /// text as characters, with the ones Lua reads specially inside a
+    /// string literal escaped by a backslash.  The result is pushed back as
+    /// other characters and spaces, which is what TeX reads again:
+    /// `\luaescapestring{a"b}` is the five tokens `a`, `\`, `"`, `b` and
+    /// nothing else.
+    fn lua_escape_string(&mut self) {
+        let tokens = self.scan_tokens(true);
+        let mut text = Vec::new();
+        for (token, _) in &tokens {
+            match token {
+                Token::Char(byte, _) => escape_lua(&mut text, *byte),
+                // A control sequence is its backslash and its name, and the
+                // backslash is escaped like any other.
+                Token::Cs(cs) => {
+                    escape_lua(&mut text, b'\\');
+                    let name = self.lexer.interner().name(*cs).to_vec();
+                    for byte in name {
+                        escape_lua(&mut text, byte);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let decoded: Vec<Spanned> = text
+            .into_iter()
+            .map(|byte| {
+                let catcode = if byte == b' ' {
+                    Catcode::Space
+                } else {
+                    Catcode::Other
+                };
+                (Token::Char(byte, catcode), SourceSpan::SYNTHETIC)
+            })
+            .collect();
+        self.push_back_all(decoded);
+    }
+
     /// Print the last control sequences expanded, oldest first, when a
     /// runaway stops the run.
     fn report_runaway(&self) {
@@ -763,6 +959,9 @@ impl Expander {
                 | Primitive::Unexpanded
                 | Primitive::Expanded
                 | Primitive::Detokenize
+                | Primitive::Directlua
+                | Primitive::Luaescapestring
+                | Primitive::Luatexrevision
                 | Primitive::Number
                 | Primitive::String
                 | Primitive::Meaning
@@ -3626,6 +3825,7 @@ impl Expander {
             // `\numexpr` read it and `\message` does not expand it
             // (pdftex.web:9867).
             Primitive::Pdftexversion => Value::Int(PDFTEX_VERSION),
+            Primitive::Luatexversion => Value::Int(LUATEX_VERSION),
             Primitive::Dimexpr => {
                 let v = self.scan_dimexpr();
                 if level == Level::Int {
@@ -4120,7 +4320,9 @@ impl Expander {
                 Meaning::Primitive(Primitive::Unexpanded) => {
                     return Some(Part::Spliced(self.scan_tokens(false)));
                 }
-                Meaning::Primitive(Primitive::Detokenize) => {
+                Meaning::Primitive(Primitive::Directlua) => self.directlua(),
+            Meaning::Primitive(Primitive::Luaescapestring) => self.lua_escape_string(),
+            Meaning::Primitive(Primitive::Detokenize) => {
                     return Some(Part::Spliced(self.detokenize()));
                 }
                 Meaning::Primitive(Primitive::The) => {
