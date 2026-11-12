@@ -817,7 +817,11 @@ impl Expander {
                     self.enable_primitive(prefix, name);
                 }
                 self.move_lua_boxes(&output.boxes);
-                for chunk in output.chunks {
+                // Each chunk goes in front of the input, so the *last* one
+                // pushed is read first; pushing in order would read a
+                // chunk's output backwards.  TeX reads them in the order
+                // they were written.
+                for chunk in output.chunks.iter().rev() {
                     if self.scan_trace.is_some() {
                         eprintln!(
                             "LUA SAID [{}] {:?}",
@@ -828,7 +832,10 @@ impl Expander {
                     if chunk.other {
                         self.push_lua_text(&chunk.text);
                     } else if !chunk.text.is_empty() {
-                        self.push_source(Box::new(BytesSource::new("<lua>", chunk.text)));
+                        self.push_source(Box::new(BytesSource::new(
+                            "<lua>",
+                            chunk.text.clone(),
+                        )));
                     }
                 }
             }
