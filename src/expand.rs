@@ -492,6 +492,7 @@ impl Expander {
         self.define_primitive(b"luaescapestring", Primitive::Luaescapestring);
         self.define_primitive(b"luatexversion", Primitive::Luatexversion);
         self.define_primitive(b"luatexrevision", Primitive::Luatexrevision);
+        self.define_primitive(b"outputmode", Primitive::Outputmode);
         self.define_primitive(b"initcatcodetable", Primitive::Initcatcodetable);
         self.define_primitive(b"savecatcodetable", Primitive::Savecatcodetable);
         let cs = self.lexer.interner_mut().intern_multi(b"catcodetable");
@@ -3860,6 +3861,9 @@ impl Expander {
             // (pdftex.web:9867).
             Primitive::Pdftexversion => Value::Int(PDFTEX_VERSION),
             Primitive::Luatexversion => Value::Int(LUATEX_VERSION),
+            // LuaTeX writes a DVI here, as it does wherever dvips is the
+            // driver; `\outputmode` is 1 only for a PDF run.
+            Primitive::Outputmode => Value::Int(0),
             Primitive::Dimexpr => {
                 let v = self.scan_dimexpr();
                 if level == Level::Int {

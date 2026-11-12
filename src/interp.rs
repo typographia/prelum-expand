@@ -1827,6 +1827,7 @@ impl Interpreter {
             Primitive::Muexpr => self.cant_use_last_item("muexpr"),
             Primitive::Pdftexversion => self.cant_use_last_item("pdftexversion"),
             Primitive::Luatexversion => self.cant_use_last_item("luatexversion"),
+            Primitive::Outputmode => self.cant_use_last_item("outputmode"),
             Primitive::Initcatcodetable => self.do_catcode_table(true),
             Primitive::Savecatcodetable => self.do_catcode_table(false),
             // `\endcsname` outside a name (tex.web:7873).

@@ -522,6 +522,9 @@ prelum_macros::named_enum! {
         /// undefined, and packages probe for exactly that.
         Luatexversion => b"luatexversion",
         Luatexrevision => b"luatexrevision",
+        /// LuaTeX's `\outputmode`: 0 for DVI, 1 for PDF.  The format is
+        /// asked for it before any drawing, and pgf's drivers branch on it.
+        Outputmode => b"outputmode",
         /// LuaTeX's `\initcatcodetable` and `\savecatcodetable`
         /// (`maincontrol.c:636`): table `n` becomes the initial one, or a
         /// copy of the one in force.
