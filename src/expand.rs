@@ -799,6 +799,9 @@ impl Expander {
     fn directlua(&mut self) {
         self.scan_lua_state();
         let code = self.general_text_string();
+        if self.scan_trace.is_some() {
+            eprintln!("LUA RUN {:?}", String::from_utf8_lossy(code.as_bytes()));
+        }
         let Some(lua) = self.lua.as_mut() else {
             self.diag(DiagnosticKind::LuaUnavailable);
             return;
