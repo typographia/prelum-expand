@@ -138,6 +138,9 @@ pub struct Expander {
     /// `PRELUM_TRACE_EXPANSION` is set: a runaway names itself in the
     /// diagnostic instead of stopping the run with no clue.
     trace: Option<(Vec<Cs>, usize)>,
+    /// The last tokens read, when `PRELUM_TRACE_SCAN` asks for them: a
+    /// diagnostic that says only "missing number" leaves nothing to go on.
+    scan_trace: Option<std::collections::VecDeque<Token>>,
     /// What `\tracingmacros` has printed, waiting for the interpreter to
     /// move it into the transcript.
     trace_log: String,
@@ -360,6 +363,8 @@ impl Expander {
             arith_error: false,
             expr_depth: 0,
             relax,
+            scan_trace: std::env::var_os("PRELUM_TRACE_SCAN")
+                .map(|_| std::collections::VecDeque::new()),
             trace: std::env::var_os("PRELUM_TRACE_EXPANSION")
                 .map(|_| (Vec::with_capacity(32), 0)),
             trace_log: String::new(),
@@ -1079,6 +1084,12 @@ impl Expander {
     fn next_raw(&mut self) -> Option<(Token, SourceSpan, bool)> {
         self.sync_catcode_table();
         let token = self.lexer.next_token()?;
+        if let Some(trace) = &mut self.scan_trace {
+            trace.push_back(token);
+            if trace.len() > 40 {
+                trace.pop_front();
+            }
+        }
         if token == Token::DontExpand {
             let token = self.lexer.next_token()?;
             return Some((token, self.lexer.span(), true));
@@ -1952,6 +1963,36 @@ impl Expander {
                 // all, so the token goes back and the number is missing.
                 Some(Value::Ident(_) | Value::Tokens(_)) => return None,
                 None => {
+                    if self.scan_trace.is_some() {
+                        let name = match token {
+                            Token::Cs(cs) => String::from_utf8_lossy(
+                                self.lexer.interner_mut().name(cs),
+                            )
+                            .into_owned(),
+                            Token::Char(c, _) => (c as char).to_string(),
+                            other => format!("{other:?}"),
+                        };
+                        let recent: Vec<String> = self
+                            .scan_trace
+                            .as_ref()
+                            .map(|trace| {
+                                trace
+                                    .iter()
+                                    .map(|token| match token {
+                                        Token::Cs(cs) => format!(
+                                            "\\{}",
+                                            String::from_utf8_lossy(
+                                                self.lexer.interner_mut().name(*cs)
+                                            )
+                                        ),
+                                        Token::Char(c, _) => (char::from(*c)).to_string(),
+                                        other => format!("{other:?}"),
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        eprintln!("MISSING NUMBER at [{name}] before: {}", recent.join(" "));
+                    }
                     self.push_back((token, span));
                     self.diag_at(DiagnosticKind::MissingNumber, span);
                     return None;
