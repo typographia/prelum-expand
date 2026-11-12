@@ -4798,7 +4798,13 @@ impl Expander {
         self.diag_at(kind, span);
     }
 
+    #[track_caller]
     fn diag_at(&mut self, kind: DiagnosticKind, span: SourceSpan) {
+        if matches!(kind, DiagnosticKind::MissingNumber)
+            && std::env::var_os("PRELUM_TRACE_SCAN").is_some()
+        {
+            eprintln!("MISSING from {}", std::panic::Location::caller());
+        }
         self.diags.push(Diagnostic { kind, span });
     }
 }
