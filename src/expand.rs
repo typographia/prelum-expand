@@ -365,8 +365,13 @@ impl Expander {
             relax,
             scan_trace: std::env::var_os("PRELUM_TRACE_SCAN")
                 .map(|_| std::collections::VecDeque::new()),
-            trace: std::env::var_os("PRELUM_TRACE_EXPANSION")
-                .map(|_| (Vec::with_capacity(32), 0)),
+            trace: if std::env::var_os("PRELUM_TRACE_EXPANSION").is_some()
+                || std::env::var_os("PRELUM_TRACE_SCAN").is_some()
+            {
+                Some((Vec::with_capacity(32), 0))
+            } else {
+                None
+            },
             trace_log: String::new(),
             int_ended_on_space: false,
             radix: 10,
@@ -2007,6 +2012,18 @@ impl Expander {
                             })
                             .unwrap_or_default();
                         eprintln!("MISSING NUMBER at [{name}] before: {}", recent.join(" "));
+                        if let Some((stack, next)) = &self.trace {
+                            let (a, b) = stack.split_at((*next).min(stack.len()));
+                            let names: Vec<String> = b
+                                .iter()
+                                .chain(a.iter())
+                                .map(|cs| {
+                                    String::from_utf8_lossy(self.lexer.interner().name(*cs))
+                                        .into_owned()
+                                })
+                                .collect();
+                            eprintln!("  expanding: {}", names.join(" "));
+                        }
                     }
                     self.push_back((token, span));
                     self.diag_at(DiagnosticKind::MissingNumber, span);
@@ -4463,8 +4480,8 @@ impl Expander {
                     return Some(Part::Spliced(self.scan_tokens(false)));
                 }
                 Meaning::Primitive(Primitive::Directlua) => self.directlua(),
-            Meaning::Primitive(Primitive::Luaescapestring) => self.lua_escape_string(),
-            Meaning::Primitive(Primitive::Detokenize) => {
+                Meaning::Primitive(Primitive::Luaescapestring) => self.lua_escape_string(),
+                Meaning::Primitive(Primitive::Detokenize) => {
                     return Some(Part::Spliced(self.detokenize()));
                 }
                 Meaning::Primitive(Primitive::The) => {
