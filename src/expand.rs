@@ -1985,7 +1985,9 @@ impl Expander {
                                                 self.lexer.interner_mut().name(*cs)
                                             )
                                         ),
-                                        Token::Char(c, _) => (char::from(*c)).to_string(),
+                                        Token::Char(c, cat) => {
+                                            format!("{}/{cat:?}", char::from(*c))
+                                        }
                                         other => format!("{other:?}"),
                                     })
                                     .collect()
