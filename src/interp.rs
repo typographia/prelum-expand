@@ -482,6 +482,7 @@ struct Level {
 ///
 /// A plain brace and a box both open a group, but only the box has a list to
 /// pack when the matching brace arrives.
+#[derive(Debug)]
 enum Group {
     /// A `{` in the input.
     Plain,
@@ -1921,6 +1922,16 @@ impl Interpreter {
     fn begin_semi_simple_group(&mut self) {
         self.ex.begin_group();
         self.push_group(Group::SemiSimple);
+        self.trace_groups("begingroup");
+    }
+
+    /// Print the group nesting when `PRELUM_TRACE_GROUPS` asks: a picture
+    /// that closes a level too early shows as a depth that does not match
+    /// the ledger, and nothing else does.
+    fn trace_groups(&self, what: &str) {
+        if std::env::var_os("PRELUM_TRACE_GROUPS").is_some() {
+            eprintln!("GROUP {what} nesting={}", self.groups.len());
+        }
     }
 
     /// A `}`: close the innermost group.  A box group packs its list first.
@@ -2128,6 +2139,7 @@ impl Interpreter {
 
     /// `\endgroup`: a group that a brace did not open.
     fn do_endgroup(&mut self) {
+        self.trace_groups("endgroup");
         // Only a `\begingroup` is closed by it: a `{` group gives "Extra
         // \endgroup" (tex.web:20645, `off_save`).
         if !matches!(self.groups.last(), Some(Group::SemiSimple)) {
@@ -2569,6 +2581,7 @@ impl Interpreter {
     /// Open a group and tell the expander what kind it is, because
     /// `\currentgrouptype` is read while tokens expand.
     fn push_group(&mut self, group: Group) {
+        self.trace_groups(&format!("{group:?}"));
         self.groups.push(group);
         let kind = self.group_type();
         self.ex.set_group_type(kind);
