@@ -95,6 +95,27 @@ pub struct LuaOutput {
     /// LuaTeX defines `\<prefix><name>`; the engine does that once the
     /// chunk is done, because a chunk cannot hold the eqtb.
     pub primitives: Vec<(String, String)>,
+    /// The box registers the chunk moved, in the order it moved them.
+    ///
+    /// A chunk cannot hold the eqtb either, so `tex.box[n]` hands out a
+    /// second-class handle and the engine resolves it here.  pgf's graph
+    /// drawing needs exactly this and nothing more: it copies a node's
+    /// typeset box out, keeps it in a Lua table, and puts it back when the
+    /// node is shipped.
+    pub boxes: Vec<BoxMove>,
+}
+
+/// One move of a box register a chunk asked for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BoxMove {
+    /// `tex.box[n]` was read; the register's contents belong to `handle`.
+    Read { register: u16, handle: u32 },
+    /// `node.copy_list(h)`; `to` is a copy of `from`.
+    Copy { from: u32, to: u32 },
+    /// `tex.box[n] = h`; the register takes the handle's contents.
+    Write { register: u16, handle: u32 },
+    /// `tex.box[n] = nil`; the register is emptied.
+    Clear { register: u16 },
 }
 
 /// One thing a chunk wrote and how it is read back.

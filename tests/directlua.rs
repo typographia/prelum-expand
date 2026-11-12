@@ -59,6 +59,7 @@ fn what_the_chunk_wrote_is_read_as_input() {
                 other: false,
             }],
             primitives: Vec::new(),
+            boxes: Vec::new(),
         }),
     );
     assert_eq!(it.transcript(), "lua after");
@@ -107,6 +108,7 @@ fn enableprimitives_defines_the_alias_the_chunk_asks_for() {
         Ok(LuaOutput {
             chunks: Vec::new(),
             primitives: vec![("pgfutil@".to_string(), "luaescapestring".to_string())],
+            boxes: Vec::new(),
         }),
     );
     assert_eq!(it.transcript(), "a\\\"b");
@@ -130,6 +132,7 @@ fn an_unknown_primitive_name_is_skipped() {
         Ok(LuaOutput {
             chunks: Vec::new(),
             primitives: vec![(String::new(), "nosuchprimitive".to_string())],
+            boxes: Vec::new(),
         }),
     );
     assert!(it.diagnostics().is_empty());
@@ -150,6 +153,7 @@ fn directlua_expands_inside_an_edef() {
                 other: true,
             }],
             primitives: Vec::new(),
+            boxes: Vec::new(),
         }),
     );
     assert_eq!(it.transcript().trim_end(), "v0.33");
@@ -169,6 +173,7 @@ fn write_output_is_other_characters() {
                 other: true,
             }],
             primitives: Vec::new(),
+            boxes: Vec::new(),
         }),
     );
     assert!(it
@@ -187,6 +192,7 @@ fn print_output_is_read_as_tex() {
                 other: false,
             }],
             primitives: Vec::new(),
+            boxes: Vec::new(),
         }),
     );
     assert_eq!(it.transcript(), "printed");

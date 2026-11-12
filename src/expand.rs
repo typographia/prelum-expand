@@ -185,6 +185,10 @@ pub struct Expander {
     file_source: Option<Box<dyn FileSource>>,
     /// Where `\directlua` runs its chunk, when the host has Lua.
     lua: Option<Box<dyn LuaSource>>,
+    /// The boxes a chunk has copied out, by the handle it was given.  They
+    /// outlive the chunk: pgf copies a node's box in one `\directlua` and
+    /// ships it in a later one.
+    lua_boxes: Vec<Option<prelum_box::Node>>,
     /// The mode the current list is being built in (`tex.web:20320`).
     ///
     /// The interpreter owns the list stack, but the four mode tests
@@ -372,6 +376,7 @@ impl Expander {
             reads: std::array::from_fn(|_| None),
             file_source: None,
             lua: None,
+            lua_boxes: Vec::new(),
             mode: Mode::Vertical,
             space_factor: 1000,
             in_csname: false,
@@ -798,6 +803,7 @@ impl Expander {
                 for (prefix, name) in &output.primitives {
                     self.enable_primitive(prefix, name);
                 }
+                self.move_lua_boxes(&output.boxes);
                 for chunk in output.chunks {
                     if chunk.other {
                         self.push_lua_text(&chunk.text);
@@ -876,6 +882,48 @@ impl Expander {
         };
         let full = format!("{prefix}{name}");
         self.define_primitive(full.as_bytes(), primitive);
+    }
+
+    /// Apply the box moves a chunk asked for, in the order it asked.
+    ///
+    /// The handles are the chunk's own, so they only mean something here:
+    /// the store is kept across chunks because pgf copies a box in one
+    /// `\directlua` and puts it back in a later one.
+    fn move_lua_boxes(&mut self, moves: &[crate::BoxMove]) {
+        for moved in moves {
+            match *moved {
+                crate::BoxMove::Read { register, handle } => {
+                    let slot = handle as usize;
+                    if self.lua_boxes.len() <= slot {
+                        self.lua_boxes.resize(slot + 1, None);
+                    }
+                    self.lua_boxes[slot] = self.eqtb.box_register(register).cloned();
+                }
+                crate::BoxMove::Copy { from, to } => {
+                    let source = self
+                        .lua_boxes
+                        .get(from as usize)
+                        .cloned()
+                        .flatten();
+                    let slot = to as usize;
+                    if self.lua_boxes.len() <= slot {
+                        self.lua_boxes.resize(slot + 1, None);
+                    }
+                    self.lua_boxes[slot] = source;
+                }
+                crate::BoxMove::Write { register, handle } => {
+                    let value = self
+                        .lua_boxes
+                        .get(handle as usize)
+                        .cloned()
+                        .flatten();
+                    self.eqtb.set_box_register(register, value, false);
+                }
+                crate::BoxMove::Clear { register } => {
+                    self.eqtb.set_box_register(register, None, false);
+                }
+            }
+        }
     }
 
     /// `\luaescapestring` (luatex: `lua_escape_string_code`): the general
