@@ -140,7 +140,7 @@ pub struct Expander {
     trace: Option<(Vec<Cs>, usize)>,
     /// The last tokens read, when `PRELUM_TRACE_SCAN` asks for them: a
     /// diagnostic that says only "missing number" leaves nothing to go on.
-    scan_trace: Option<std::collections::VecDeque<Token>>,
+    scan_trace: Option<std::collections::VecDeque<(Token, SourceSpan)>>,
     /// What `\tracingmacros` has printed, waiting for the interpreter to
     /// move it into the transcript.
     trace_log: String,
@@ -810,6 +810,13 @@ impl Expander {
                 }
                 self.move_lua_boxes(&output.boxes);
                 for chunk in output.chunks {
+                    if self.scan_trace.is_some() {
+                        eprintln!(
+                            "LUA SAID [{}] {:?}",
+                            if chunk.other { "write" } else { "print" },
+                            String::from_utf8_lossy(&chunk.text)
+                        );
+                    }
                     if chunk.other {
                         self.push_lua_text(&chunk.text);
                     } else if !chunk.text.is_empty() {
@@ -1085,8 +1092,8 @@ impl Expander {
         self.sync_catcode_table();
         let token = self.lexer.next_token()?;
         if let Some(trace) = &mut self.scan_trace {
-            trace.push_back(token);
-            if trace.len() > 40 {
+            trace.push_back((token, self.lexer.span()));
+            if trace.len() > 120 {
                 trace.pop_front();
             }
         }
@@ -1978,17 +1985,20 @@ impl Expander {
                             .map(|trace| {
                                 trace
                                     .iter()
-                                    .map(|token| match token {
-                                        Token::Cs(cs) => format!(
-                                            "\\{}",
-                                            String::from_utf8_lossy(
-                                                self.lexer.interner_mut().name(*cs)
-                                            )
-                                        ),
-                                        Token::Char(c, cat) => {
-                                            format!("{}/{cat:?}", char::from(*c))
-                                        }
-                                        other => format!("{other:?}"),
+                                    .map(|(token, span)| {
+                                        let text = match token {
+                                            Token::Cs(cs) => format!(
+                                                "\\{}",
+                                                String::from_utf8_lossy(
+                                                    self.lexer.interner_mut().name(*cs)
+                                                )
+                                            ),
+                                            Token::Char(c, cat) => {
+                                                format!("{}/{cat:?}", char::from(*c))
+                                            }
+                                            other => format!("{other:?}"),
+                                        };
+                                        format!("{text}^{}", span.source.0)
                                     })
                                     .collect()
                             })
