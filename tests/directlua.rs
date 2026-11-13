@@ -197,3 +197,23 @@ fn print_output_is_read_as_tex() {
     );
     assert_eq!(it.transcript(), "printed");
 }
+
+#[test]
+fn ustack_passes_its_field_through() {
+    // `amsmath` picks its Lua form of `\frac` whenever `\directlua` exists
+    // -- `{\Ustack{\begingroup#1\endgroup\over#2}}` -- so without the name
+    // every block that uses `\frac` under `--lua` stops at "Undefined
+    // control sequence".  LuaTeX's `\Ustack` stacks with the current math
+    // style; this engine's math model is TeX's, where the field is already
+    // a braced list, so the definition hands the argument on unchanged.
+    let (it, _seen) = run("\\setbox0=\\hbox{\\Ustack{ok}}\\message{done}", Ok(LuaOutput::default()));
+    assert!(
+        !it
+            .diagnostics()
+            .iter()
+            .any(|d| matches!(d.kind, DiagnosticKind::UndefinedControlSequence { .. })),
+        "{:?}",
+        it.diagnostics()
+    );
+    assert_eq!(it.transcript(), "done");
+}

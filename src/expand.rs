@@ -510,6 +510,28 @@ impl Expander {
         self.define_primitive(b"outputmode", Primitive::Outputmode);
         self.define_primitive(b"initcatcodetable", Primitive::Initcatcodetable);
         self.define_primitive(b"savecatcodetable", Primitive::Savecatcodetable);
+        // `\Ustack` is LuaTeX's math primitive, and `amsmath` chooses its
+        // Lua form of `\frac` whenever `\directlua` exists:
+        // `{\Ustack{\begingroup#1\endgroup\over#2}}`.  This engine's math
+        // model is TeX's, where that field is already a braced list, so
+        // the argument is handed on unchanged -- a definition, not a
+        // primitive, because the primitive's stacking rule is LuaTeX's
+        // revised math model and this engine has no such model to stack in.
+        let ustack = self.lexer.interner_mut().intern_multi(b"Ustack");
+        let span = SourceSpan::SYNTHETIC;
+        let id = self.eqtb.add_macro(Macro {
+            param_text: vec![Token::Param(1)],
+            body: vec![
+                (Token::Char(b'{', Catcode::BeginGroup), span),
+                (Token::Param(1), span),
+                (Token::Char(b'}', Catcode::EndGroup), span),
+            ],
+            long: false,
+            outer: false,
+            protected: true,
+        });
+        self.eqtb.set(ustack, Meaning::Macro(id), false);
+        self.eqtb.release_macro(id);
         let cs = self.lexer.interner_mut().intern_multi(b"catcodetable");
         self.eqtb
             .set(cs, Meaning::IntPar(IntPar::Catcodetable), true);
