@@ -278,7 +278,7 @@ fn rule_failure_the_insertion_split_trace_names_the_room_1() {
 }
 
 #[test]
-fn rule_success_holding_inserts_keeps_the_nodes_in_box_255() {
+fn rule_success_holding_inserts_leaves_them_in_box255() {
     // `\holdinginserts>0` leaves every insertion node where it is: the class
     // is never filled and nothing is held over, so `\insertpenalties` stays
     // zero (tex.web:19759).  pdftex prints "> 0." and a void \box0 here.
@@ -295,4 +295,20 @@ fn rule_success_holding_inserts_keeps_the_nodes_in_box_255() {
     assert!(text.starts_with("> 0.\n"), "{text}");
     assert!(text.contains("\\insert0, natural size 20.0"), "{text}");
     assert!(text.ends_with("> 0.\n> \\box0=void\n"), "{text}");
+}
+
+#[test]
+fn rule_failure_holding_inserts_leaves_them_in_box255_1() {
+    // With \holdinginserts at zero the insertion is taken out of the page
+    // and split into its own box before the routine runs, so \box255 holds
+    // the text alone.
+    let it = run(&page(
+        r"\output={\showbox255\shipout\box255}
+          \dimen0=100pt \count0=1000
+          \insert0{\vskip 20pt}\penalty-10000
+          \showthe\insertpenalties",
+    ));
+    let text = it.transcript();
+    assert!(text.contains("\\vbox(80.0+0.0)x1.0"), "{text}");
+    assert!(!text.contains("\\insert0"), "{text}");
 }

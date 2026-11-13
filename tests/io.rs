@@ -163,7 +163,7 @@ fn rule_success_a_file_is_read_a_line_at_a_time() {
 }
 
 #[test]
-fn a_carriage_return_is_a_line_end_too() {
+fn rule_success_a_line_ends_at_a_carriage_return_too() {
     // The manual's EPS images use classic-Mac line ends (CR only).  A
     // `\read` that broke only at LF gave `graphics` one enormous line, so
     // the `%%BoundingBox:` it looks for at the start of a line was never
@@ -177,6 +177,19 @@ fn a_carriage_return_is_a_line_end_too() {
         &[("eps", "%!PS-Adobe-3.0\r%%BoundingBox: 0 0 342 387\r%%EndComments\r")],
     );
     assert_eq!(it.transcript(), "[%!PS-Adobe-3.0 ] [%%BoundingBox: 0 0 342 387 ]");
+}
+
+#[test]
+fn rule_failure_a_line_ends_at_a_carriage_return_too_1() {
+    // A file whose lines end at LF does not need the rule at all: the split
+    // is the same either way, and this says so rather than leaving the
+    // other branch of the rule untested.
+    let it = run_with(
+        r"\openin0=cfg \read0 to\line \message{[\line]}
+          \read0 to\line \message{[\line]}",
+        &[("cfg", "one\ntwo\n")],
+    );
+    assert_eq!(it.transcript(), "[one ] [two ]");
 }
 
 // ----------------------------------------------------------------
