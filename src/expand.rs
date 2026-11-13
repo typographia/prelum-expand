@@ -1445,7 +1445,7 @@ impl Expander {
     /// at a time, so the split is the file's line ends and the endline
     /// character is added again when a line is read (`tex.web:10470`).
     ///
-    /// A line ends at CR, LF or CRLF alike (`input_ln`, tex.web:31): pgf's
+    /// A line ends at CR, LF or CRLF alike (`input_ln`, tex.web:948): pgf's
     /// manual ships its EPS images with classic-Mac line ends, and a
     /// `\read` that only broke at LF gave LaTeX one enormous line, so the
     /// `%%BoundingBox:` that `graphics` looks for at the start of a line
