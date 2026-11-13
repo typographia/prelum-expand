@@ -1444,14 +1444,34 @@ impl Expander {
     /// `\openin<n>`: the bytes become the stream's lines.  TeX reads a line
     /// at a time, so the split is the file's line ends and the endline
     /// character is added again when a line is read (`tex.web:10470`).
+    ///
+    /// A line ends at CR, LF or CRLF alike (`input_ln`, tex.web:31): pgf's
+    /// manual ships its EPS images with classic-Mac line ends, and a
+    /// `\read` that only broke at LF gave LaTeX one enormous line, so the
+    /// `%%BoundingBox:` that `graphics` looks for at the start of a line
+    /// was never found and the image had no size.
     pub fn open_read(&mut self, n: usize, bytes: &[u8]) {
-        let mut lines: Vec<Vec<u8>> = bytes
-            .split(|&b| b == b'\n')
-            .map(|line| line.strip_suffix(b"\r").unwrap_or(line).to_vec())
-            .collect();
-        // A file that ends with a newline has no line after it.
-        if lines.last().is_some_and(Vec::is_empty) {
-            lines.pop();
+        let mut lines: Vec<Vec<u8>> = Vec::new();
+        let (mut start, mut at) = (0, 0);
+        while at < bytes.len() {
+            if bytes[at] != b'\r' && bytes[at] != b'\n' {
+                at += 1;
+                continue;
+            }
+            lines.push(bytes[start..at].to_vec());
+            let first = bytes[at];
+            at += 1;
+            // CRLF and LFCR are one line end, not two.
+            if at < bytes.len()
+                && (bytes[at] == b'\r' || bytes[at] == b'\n')
+                && bytes[at] != first
+            {
+                at += 1;
+            }
+            start = at;
+        }
+        if start < bytes.len() {
+            lines.push(bytes[start..].to_vec());
         }
         self.reads[n] = Some(ReadStream { lines, at: 0 });
     }

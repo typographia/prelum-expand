@@ -162,6 +162,23 @@ fn rule_success_a_file_is_read_a_line_at_a_time() {
     assert_eq!(it.transcript(), "[first line ] [second ] eof");
 }
 
+#[test]
+fn a_carriage_return_is_a_line_end_too() {
+    // The manual's EPS images use classic-Mac line ends (CR only).  A
+    // `\read` that broke only at LF gave `graphics` one enormous line, so
+    // the `%%BoundingBox:` it looks for at the start of a line was never
+    // found and the image had no size.
+    // `graphics` reads these files with every special character made
+    // "other", so `%` is data there and not a comment; do the same here or
+    // the line reads as empty for the wrong reason.
+    let it = run_with(
+        r"\catcode`\%=12 \openin0=eps \read0 to\line \message{[\line]}
+          \read0 to\line \message{[\line]}",
+        &[("eps", "%!PS-Adobe-3.0\r%%BoundingBox: 0 0 342 387\r%%EndComments\r")],
+    );
+    assert_eq!(it.transcript(), "[%!PS-Adobe-3.0 ] [%%BoundingBox: 0 0 342 387 ]");
+}
+
 // ----------------------------------------------------------------
 // rule-failure.AFileIsReadALineAtATime.1
 // ----------------------------------------------------------------
