@@ -137,6 +137,22 @@ fn if_type_code(p: Primitive) -> i32 {
     }
 }
 
+/// A file time as a PDF date string: local time and its offset, the way
+/// pdfTeX's `\pdffilemoddate` prints it.
+fn pdf_date(time: std::time::SystemTime) -> String {
+    let dt = chrono::DateTime::<chrono::Local>::from(time);
+    let offset = dt.offset().local_minus_utc();
+    let sign = if offset < 0 { '-' } else { '+' };
+    let abs = offset.abs();
+    format!(
+        "D:{}{}{:02}'{:02}'",
+        dt.format("%Y%m%d%H%M%S"),
+        sign,
+        abs / 3600,
+        (abs % 3600) / 60
+    )
+}
+
 /// Which delimiter `pass_text` stopped at.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Delim {
@@ -957,6 +973,9 @@ impl Expander {
             }
             Meaning::Primitive(Primitive::Pdfmdfivesum | Primitive::Mdfivesum) => {
                 self.file_md5()
+            }
+            Meaning::Primitive(Primitive::Pdffilemoddate | Primitive::Filemoddate) => {
+                self.file_moddate()
             }
             Meaning::Primitive(Primitive::Number) => self.number(),
             Meaning::Primitive(Primitive::String) => self.string(),
@@ -5133,6 +5152,21 @@ impl Expander {
                 text.push_str(&format!("{byte:02x}"));
             }
         }
+        let span = self.lexer.span();
+        self.push_back_all(string_tokens(&text, span));
+    }
+
+    /// `\pdffilemoddate`/`\filemoddate`: the named file's modification time
+    /// in local time, as a PDF date string (`D:YYYYMMDDhhmmss+hh'mm'`).  A
+    /// missing file, or a source that cannot report a time, inserts nothing.
+    fn file_moddate(&mut self) {
+        let name = self.general_text_string();
+        let text = self
+            .file_source
+            .as_mut()
+            .and_then(|source| source.modified(&name))
+            .map(pdf_date)
+            .unwrap_or_default();
         let span = self.lexer.span();
         self.push_back_all(string_tokens(&text, span));
     }

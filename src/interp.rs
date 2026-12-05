@@ -61,6 +61,12 @@ pub trait FontSource {
 pub trait FileSource {
     /// The bytes of `name`, or `None` when there is no such file.
     fn read(&mut self, name: &str) -> Option<Vec<u8>>;
+    /// The modification time of `name`, when the source can supply it.
+    /// `\pdffilemoddate` and `\filemoddate` use it; a virtual source that
+    /// only holds bytes leaves it `None`.
+    fn modified(&mut self, _name: &str) -> Option<std::time::SystemTime> {
+        None
+    }
 }
 
 /// Where a write stream's file goes.
@@ -2118,6 +2124,8 @@ impl Interpreter {
             | Primitive::Filedump
             | Primitive::Pdfmdfivesum
             | Primitive::Mdfivesum
+            | Primitive::Pdffilemoddate
+            | Primitive::Filemoddate
             | Primitive::Number
             | Primitive::String
             | Primitive::Luaescapestring

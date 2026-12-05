@@ -16,6 +16,13 @@ impl FileSource for Files {
             _ => None,
         }
     }
+
+    fn modified(&mut self, name: &str) -> Option<std::time::SystemTime> {
+        match name {
+            "f.bin" => Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)),
+            _ => None,
+        }
+    }
 }
 
 fn run_for(personality: Personality, src: &str) -> Interpreter {
@@ -64,4 +71,21 @@ fn xetex_has_the_same_readers() {
         "\\message{\\mdfivesum file {f.bin}}",
     );
     assert_eq!(it.transcript(), "900150983CD24FB0D6963F7D28E17F72");
+}
+
+#[test]
+fn filemoddate_is_a_pdf_date_string() {
+    let it = run("\\message{\\pdffilemoddate{f.bin}}");
+    let text = it.transcript();
+    assert!(text.starts_with("D:"), "{text}");
+    assert!(text.ends_with('\''), "{text}");
+    assert_eq!(text.len(), 23, "{text}");
+    assert!(text[2..16].chars().all(|c| c.is_ascii_digit()), "{text}");
+    assert!(text.as_bytes()[16] == b'+' || text.as_bytes()[16] == b'-', "{text}");
+    assert!(text[17..19].chars().all(|c| c.is_ascii_digit()), "{text}");
+    assert!(text[20..22].chars().all(|c| c.is_ascii_digit()), "{text}");
+    let missing = run("\\message{[\\pdffilemoddate{nosuch}]}");
+    assert_eq!(missing.transcript(), "[]");
+    let xe = run_for(Personality::XeTeX, "\\message{\\filemoddate{f.bin}}");
+    assert!(xe.transcript().starts_with("D:"));
 }

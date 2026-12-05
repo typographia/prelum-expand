@@ -698,6 +698,10 @@ prelum_macros::named_enum! {
         /// optional `offset` and `length` (pdftex web, convert codes).
         Pdffiledump => b"pdffiledump" [pdftex],
         Filedump => b"filedump" [xetex],
+        /// `\pdffilemoddate`/`\filemoddate`: the file's modification time
+        /// as a PDF date string, `D:YYYYMMDDhhmmss+hh'mm'`.
+        Pdffilemoddate => b"pdffilemoddate" [pdftex],
+        Filemoddate => b"filemoddate" [xetex],
         /// `\pdfmdfivesum`/`\mdfivesum`: the uppercase MD5 of a file's
         /// contents (with the `file` keyword) or of the text itself.
         Pdfmdfivesum => b"pdfmdfivesum" [pdftex],
