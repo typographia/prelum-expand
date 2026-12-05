@@ -165,6 +165,14 @@ impl Interpreter {
             omit: false,
             saved_align_state,
         });
+        // `new_save_level(align_group)` (tex.web:15338): the alignment keeps
+        // two groups open, this one for the body and the one opened above it
+        // for the specification and the preamble.  The first cell runs in
+        // this group and `fin_col` replaces it with the next cell's, so the
+        // preamble's assignments survive until `fin_align` and each cell's
+        // end with the cell.
+        self.ex.begin_group();
+        self.groups.push(super::Group::Align);
         // The alignment's own level: the rows are appended to it in the
         // alignment's mode, and they are set when the closing brace arrives.
         // In vertical modes the alignment keeps the enclosing list's
@@ -293,7 +301,7 @@ impl Interpreter {
         let mut out = Vec::new();
         loop {
             let Some(token) = self.get_preamble_token() else {
-                return (out, Token::Char(b'}', Catcode::EndGroup));
+                return (out, Token::Char('}', Catcode::EndGroup));
             };
             if self.is_tab(&token) || self.is_cr(&token) {
                 out.push(self.end_template());
@@ -323,9 +331,12 @@ impl Interpreter {
                 token = self.char_token(raw);
             }
             if let Some(glue) = self.tabskip_assignment(&token) {
-                self.ex
-                    .eqtb_mut()
-                    .set_glue_par(GluePar::TabSkip, glue, false);
+                // `if global_defs>0 then geq_define else eq_define`
+                // (tex.web:15436): a positive `\globaldefs` makes the
+                // preamble's `\tabskip` global, and a negative one leaves
+                // it local.
+                let global = self.ex.eqtb().int_par(IntPar::GlobalDefs) > 0;
+                self.ex.eqtb_mut().set_glue_par(GluePar::TabSkip, glue, global);
                 continue;
             }
             return Some(token);
@@ -472,6 +483,17 @@ impl Interpreter {
             None => return,
         };
         if end != ColumnEnd::Span {
+            // `unsave; new_save_level(align_group)` (tex.web:15615): the
+            // cell's group ends as the column does, and the next column gets
+            // a fresh one.  TeX's save stack keeps the alignment's own group
+            // below this one, so only what the cell assigned is restored --
+            // not the preamble's `\tabskip` changes, which belong to the
+            // alignment.  A `\span` column continues in the same group
+            // (tex.web:15612), which is why this sits inside the test.
+            self.pop_group();
+            self.close_group();
+            self.ex.begin_group();
+            self.push_group(super::Group::Align);
             // A `\valign` entry is vertical material, so a character in it
             // opens a paragraph; it ends here.
             if self.mode() == Mode::Horizontal {
@@ -673,12 +695,17 @@ impl Interpreter {
         // that is what makes a display alignment's rows sit on the page with
         // the same vertical structure as TeX's.
         let rows = level.list;
-        // The alignment's group is the innermost one here.  Whether the
-        // alignment belongs to a formula is not a property of the group but
-        // of the level under it: the formula keeps its own level, and the
-        // packed alignment joins its mlist (tex.web:21680).
-        self.groups.pop();
+        // Two `align_group`s are open here (tex.web:15750): the one the last
+        // `fin_col` opened for the cell that just ended, and the alignment's
+        // own.  TeX unsaves both, and so restores what the alignment set in
+        // its preamble along with the last cell's assignments.
+        self.pop_group();
         self.close_group();
+        self.pop_group();
+        self.close_group();
+        // Whether the alignment belongs to a formula is not a property of the
+        // group but of the level under it: the formula keeps its own level,
+        // and the packed alignment joins its mlist (tex.web:21680).
         let in_math = self.math().is_some();
         // `<Finish an alignment in a display>` (tex.web:22622): the
         // alignment is the display, so the `$$` is read here, and the
@@ -932,6 +959,10 @@ impl Interpreter {
         };
         match self.meaning(token) {
             Some(Primitive::EndTemplate) => {
+                // The `endv` command that `get_x_token` made from
+                // `\endtemplate`: `main_control` traces it and then runs
+                // `do_endv`, which is `fin_col` here.
+                self.trace_alignment_end();
                 self.fin_col();
                 true
             }

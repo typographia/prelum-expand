@@ -269,6 +269,7 @@ fn kinds(list: &[Node]) -> Vec<&'static str> {
             Node::Rule(_) => "rule",
             Node::Glyph(_) => "glyph",
             Node::Ligature(_) => "ligature",
+            Node::Word(_) => "word",
             Node::Discretionary(_) => "disc",
             Node::Ins(_) => "insert",
             Node::Leaders(_) => "leaders",
@@ -535,7 +536,9 @@ fn rule_success_the_output_routine_runs_in_a_group() {
           \setbox0=\hbox{\vrule height 6pt width 1pt}\box0 \penalty-10000
           \showthe\count0 \showthe\count1",
     ));
-    assert_eq!(it.transcript(), "> 0.\n> 9.\n");
+    // The routine ran in a group, so `\count0` is plain's `\pageno` (1)
+    // again; the `\global` assignment survived.
+    assert_eq!(it.transcript(), "> 1.\n> 9.\n");
 }
 
 // ----------------------------------------------------------------

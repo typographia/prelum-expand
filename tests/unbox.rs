@@ -206,7 +206,7 @@ fn rule_success_an_unvbox_is_refused_in_an_hbox() {
     };
     assert_eq!(
         diagnostics(&it),
-        [format!("You can't use {ESC}\\unvbox' in horizontal mode")]
+        [format!("You can't use {ESC}\\unvbox' in restricted horizontal mode")]
     );
     assert_eq!(glyphs_of(&it, 1), [u32::from(b'A')]);
     assert!(matches!(

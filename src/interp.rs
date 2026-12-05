@@ -18,8 +18,8 @@ use std::collections::VecDeque;
 
 use crate::diag::{Diagnostic, DiagnosticKind};
 use crate::eqtb::{
-    Code, DimenPar, Eqtb, Font, Glue, GluePar, IntPar, Interaction, MathSize, Meaning, Primitive,
-    ToksPar, Undo,
+    AssignVerb, Code, DimenPar, Eqtb, Font, FontMetrics, Glue, GluePar, IntPar, Interaction,
+    MathSize, Meaning, Primitive, ToksPar, Undo, ACTIVE_MATH_CHAR, CHAR_FIELD,
 };
 use crate::expand::{
     add_glue, div_glue, mul_glue, mult_and_add, trap_zero_glue, x_over_n, DefKind, Expander, Value,
@@ -31,7 +31,10 @@ use prelum_box::{
     NULL_DIMEN,
 };
 use prelum_hyphen::{Hyphenation, MAX_PATTERN};
-use prelum_input::{BytesSource, Catcode, CatcodeTable, Cs, Source, SourceSpan, Spanned, Token};
+use prelum_input::{
+    BytesSource, Catcode, CatcodeTable, Cs, NameKind, Personality, Source, SourceSpan, Spanned,
+    Token,
+};
 use prelum_math::{Atom, Class, Item, Nucleus};
 
 mod align;
@@ -181,6 +184,14 @@ impl Mode {
     pub const fn is_horizontal(self) -> bool {
         matches!(self, Mode::Horizontal | Mode::RestrictedHorizontal)
     }
+
+    /// Whether the list is vertical, inside a `\vbox` or not.  `\prevdepth`
+    /// and `\prevgraf` are `abs(mode)=vmode` tests (tex.web:8465), and both
+    /// vertical modes answer.
+    #[must_use]
+    pub const fn is_vertical(self) -> bool {
+        matches!(self, Mode::Vertical | Mode::InternalVertical)
+    }
 }
 
 /// Which dimension of a box `\wd`, `\ht` and `\dp` write.
@@ -201,7 +212,7 @@ fn void_box() -> Node {
 /// node type plus one, with a character node as zero.
 fn node_type(node: &Node) -> i32 {
     match node {
-        Node::Glyph(_) => 0,
+        Node::Glyph(_) | Node::Word(_) => 0,
         Node::HList(_) => 1,
         Node::VList(_) => 2,
         Node::Rule(_) => 3,
@@ -319,6 +330,7 @@ fn collect_writes(node: &Node, out: &mut Vec<(i32, Vec<Token>)>) {
         Node::Rule(_)
         | Node::Glyph(_)
         | Node::Ligature(_)
+        | Node::Word(_)
         | Node::Glue(_)
         | Node::Kern(_)
         | Node::Penalty(_)
@@ -342,6 +354,10 @@ fn discretionary_item(node: &Node) -> bool {
             | Node::Rule(_)
             | Node::Glyph(_)
             | Node::Ligature(_)
+            // A native word is a run of characters, so it may stand in a
+            // discretionary list as a character may; `pro\-gramming` under
+            // `xetex` is what put one there and read as improper.
+            | Node::Word(_)
             | Node::Kern(_)
     )
 }
@@ -735,6 +751,11 @@ pub struct Interpreter {
     hold_page: bool,
     /// The `\prelum@endoutput` sentinel that ends an output routine.
     end_output: Cs,
+    /// The opening brace of the output routine's list is about to be read.
+    /// `fire_up` consumes it with `scan_left_brace` (tex.web:19926), so
+    /// `main_control` never sees it and `\tracingcommands` prints no line;
+    /// this port executes it as an ordinary token and only hides the trace.
+    output_brace_pending: bool,
     /// The one token saved by `\afterassignment` (tex.web:23464).  It is a
     /// single halfword, not a list, so a second `\afterassignment` replaces it.
     after_token: Option<Spanned>,
@@ -772,18 +793,35 @@ pub struct Interpreter {
 
 /// The metrics the paragraph builder reads when a hyphen falls inside a
 /// ligature and the word has to be set again.
-struct FontMetrics<'a>(&'a Eqtb);
+struct ParagraphMetrics<'a>(&'a Eqtb);
 
-impl prelum_par::FontMetrics for FontMetrics<'_> {
+impl prelum_par::FontMetrics for ParagraphMetrics<'_> {
     fn tfm(&self, font: u16) -> Option<&prelum_font_tfm::Tfm> {
-        self.0.font(font).metrics.as_ref()
+        self.0.font(font).metrics.as_ref()?.tfm()
+    }
+}
+
+impl prelum_par::Reshape for ParagraphMetrics<'_> {
+    /// Set a native word again after a hyphen breaks it.
+    fn reshape(&self, font: u16, chars: &[u32]) -> Option<Node> {
+        match self.0.font(font).metrics.as_ref()? {
+            FontMetrics::OpenType(otf) => Some(lig::native_word(font, otf, chars)),
+            FontMetrics::Tfm(_) => None,
+        }
     }
 }
 
 impl Interpreter {
+    /// An iniTeX engine under the pdfTeX personality.
     #[must_use]
     pub fn new(catcodes: CatcodeTable) -> Self {
-        let mut ex = Expander::new(catcodes);
+        Self::with_personality(Personality::PdfTeX, catcodes)
+    }
+
+    /// An iniTeX engine under `personality`, chosen once (docs/08 F1).
+    #[must_use]
+    pub fn with_personality(personality: Personality, catcodes: CatcodeTable) -> Self {
+        let mut ex = Expander::with_personality(personality, catcodes);
         // \nullfont exists before any \font runs (tex.web:10784).
         let nullfont = ex.lexer_mut().interner_mut().intern_multi(b"nullfont");
         ex.eqtb_mut().set(nullfont, Meaning::Font(0), true);
@@ -811,6 +849,7 @@ impl Interpreter {
             deferred_break: None,
             hold_page: false,
             end_output,
+            output_brace_pending: false,
             after_token: None,
             font_source: None,
             streams: Default::default(),
@@ -849,12 +888,25 @@ impl Interpreter {
     /// `mu` skips, and the display skips.
     #[must_use]
     pub fn plain(catcodes: CatcodeTable) -> Self {
+        Self::plain_with_personality(Personality::PdfTeX, catcodes)
+    }
+
+    /// The state plain.tex leaves behind, under `personality`.
+    #[must_use]
+    pub fn plain_with_personality(personality: Personality, catcodes: CatcodeTable) -> Self {
         /// One point, in scaled points.
         const UNITY: i32 = 65_536;
-        let mut it = Self::new(catcodes);
+        let mut it = Self::with_personality(personality, catcodes);
         {
             let eqtb = it.ex.eqtb_mut();
             for (parameter, value) in [
+                // plain.tex:339, 352.  A paragraph with neither of these is
+                // set at width zero and unindented, which is what the engine
+                // had until it mattered.  hsize is 6.5in, and an inch is
+                // 72.27pt, so 469.755pt -- 30,785,863 scaled points, which is
+                // what tex prints as 469.75499pt.
+                (DimenPar::HSize, 30_785_863),
+                (DimenPar::ParIndent, 20 * UNITY),
                 (DimenPar::MaxDepth, 4 * UNITY),
                 (DimenPar::SplitMaxDepth, prelum_box::MAX_DIMEN),
                 (DimenPar::BoxMaxDepth, prelum_box::MAX_DIMEN),
@@ -862,6 +914,10 @@ impl Interpreter {
                 // 1.2pt, which is 12/10 of a point.
                 (DimenPar::NullDelimiterSpace, 12 * UNITY / 10),
                 (DimenPar::ScriptSpace, UNITY / 2),
+                // 0.1pt: what hides a small overfull box by default
+                // (plain.tex:336-337).  iniTeX has no fuzz at all.
+                (DimenPar::HFuzz, UNITY / 10),
+                (DimenPar::VFuzz, UNITY / 10),
             ] {
                 eqtb.set_dimen_par(parameter, value, true);
             }
@@ -870,6 +926,31 @@ impl Interpreter {
             // which one does (plain.tex:326).
             eqtb.set_int_par(IntPar::NewLineChar, -1, true);
             eqtb.set_int_par(IntPar::DelimiterFactor, 901, true);
+            // The paragraph parameters plain.tex installs.  iniTeX leaves
+            // `\tolerance` at 10000 (tex.web:5235), so without these the
+            // second pass accepts lines that plain's 200 rejects and the
+            // last pass never runs; a narrow measure then gets one line too
+            // many (plain.tex:281-301).
+            for (parameter, value) in [
+                (IntPar::Pretolerance, 100), // plain.tex:281
+                (IntPar::Tolerance, 200),    // plain.tex:282
+                (IntPar::HBadness, 1000),    // plain.tex:283
+                (IntPar::VBadness, 1000),    // plain.tex:284
+                (IntPar::LinePenalty, 10),   // plain.tex:285
+                (IntPar::HyphenPenalty, 50), // plain.tex:286
+                (IntPar::ExHyphenPenalty, 50), // plain.tex:287
+                (IntPar::ClubPenalty, 150),  // plain.tex:290
+                (IntPar::WidowPenalty, 150), // plain.tex:291
+                (IntPar::BrokenPenalty, 100), // plain.tex:293
+                (IntPar::DoubleHyphenDemerits, 10_000), // plain.tex:299
+                (IntPar::FinalHyphenDemerits, 5_000), // plain.tex:300
+                (IntPar::AdjDemerits, 10_000), // plain.tex:301
+                // Upper case words are hyphenated (plain.tex:315); iniTeX
+                // leaves it off, so a paragraph of capitals sets differently.
+                (IntPar::UCHyph, 1),
+            ] {
+                eqtb.set_int_par(parameter, value, true);
+            }
             // The penalties plain.tex sets for breaks around a display
             // (plain.tex:294): a line is broken before a display off a
             // widow's neck only reluctantly.
@@ -985,6 +1066,12 @@ impl Interpreter {
     #[must_use]
     pub fn expander(&self) -> &Expander {
         &self.ex
+    }
+
+    /// Which engine this run is, as chosen when it was built.
+    #[must_use]
+    pub fn personality(&self) -> Personality {
+        self.ex.lexer().personality()
     }
 
     /// The names the run has interned, so a caller holding a `Cs` can print
@@ -1130,6 +1217,10 @@ impl Interpreter {
             if timing {
                 mark = std::time::Instant::now();
             }
+            // `if tracing_commands>0 then show_cur_cmd_chr` at `big_switch`
+            // (tex.web:20074): the line names the command that is about to
+            // run, with the mode prefix when the mode has changed.
+            self.trace_command(&token);
             // A tab mark, `\span` or `\cr` at `align_state` zero is consumed
             // by the alignment before it can be executed (tex.web:15460).
             if self.align_intercept(&token) {
@@ -1315,6 +1406,13 @@ impl Interpreter {
                     | Primitive::Dimendef
                     | Primitive::Chardef
                     | Primitive::Mathchardef
+                    | Primitive::XeTeXmathCode
+                    | Primitive::XeTeXmathCodeNum
+                    | Primitive::XeTeXmathCharDef
+                    | Primitive::XeTeXmathCharNumDef
+                    | Primitive::XeTeXdelCode
+                    | Primitive::XeTeXdelCodeNum
+                    | Primitive::XeTeXinterCharToks
                     | Primitive::Toks
                     | Primitive::Toksdef
                     | Primitive::Skip
@@ -1414,7 +1512,7 @@ impl Interpreter {
                 true
             }
             // A math character needs a math list, which does not exist yet.
-            Meaning::MathChar(_) => true,
+            Meaning::MathChar(_) | Meaning::UMathChar(_) => true,
             // A token register used as a command is an assignment, never a
             // value: \the\toks0 is the way to read one.
             Meaning::Toks(i) => {
@@ -1477,6 +1575,43 @@ impl Interpreter {
         }
     }
 
+    /// The spelling of a XeTeX last_item, for the message TeX prints when one
+    /// is used as a command.  Primitive::name is bytes; this is the same table
+    /// as a static str, which the diagnostic type wants.
+    fn xetex_last_item_name(p: Primitive) -> &'static str {
+        match p {
+            Primitive::XeTeXcountGlyphs => "XeTeXcountglyphs",
+            Primitive::XeTeXcountVariations => "XeTeXcountvariations",
+            Primitive::XeTeXvariation => "XeTeXvariation",
+            Primitive::XeTeXfindVariationByName => "XeTeXfindvariationbyname",
+            Primitive::XeTeXvariationMin => "XeTeXvariationmin",
+            Primitive::XeTeXvariationMax => "XeTeXvariationmax",
+            Primitive::XeTeXvariationDefault => "XeTeXvariationdefault",
+            Primitive::XeTeXcountFeatures => "XeTeXcountfeatures",
+            Primitive::XeTeXfeatureCode => "XeTeXfeaturecode",
+            Primitive::XeTeXfindFeatureByName => "XeTeXfindfeaturebyname",
+            Primitive::XeTeXisExclusiveFeature => "XeTeXisexclusivefeature",
+            Primitive::XeTeXcountSelectors => "XeTeXcountselectors",
+            Primitive::XeTeXselectorCode => "XeTeXselectorcode",
+            Primitive::XeTeXfindSelectorByName => "XeTeXfindselectorbyname",
+            Primitive::XeTeXisDefaultSelector => "XeTeXisdefaultselector",
+            Primitive::XeTeXOTcountScripts => "XeTeXOTcountscripts",
+            Primitive::XeTeXOTcountLanguages => "XeTeXOTcountlanguages",
+            Primitive::XeTeXOTcountFeatures => "XeTeXOTcountfeatures",
+            Primitive::XeTeXOTscriptTag => "XeTeXOTscripttag",
+            Primitive::XeTeXOTlanguageTag => "XeTeXOTlanguagetag",
+            Primitive::XeTeXOTfeatureTag => "XeTeXOTfeaturetag",
+            Primitive::XeTeXcharGlyph => "XeTeXcharglyph",
+            Primitive::XeTeXglyphIndex => "XeTeXglyphindex",
+            Primitive::XeTeXglyphBounds => "XeTeXglyphbounds",
+            Primitive::XeTeXfontType => "XeTeXfonttype",
+            Primitive::XeTeXfirstFontChar => "XeTeXfirstfontchar",
+            Primitive::XeTeXlastFontChar => "XeTeXlastfontchar",
+            Primitive::XeTeXpdfPageCount => "XeTeXpdfpagecount",
+            _ => "XeTeX",
+        }
+    }
+
     fn primitive(&mut self, p: Primitive, immediate: bool, cs: Cs) -> bool {
         // A \leaders must be followed by the glue that says how much room
         // there is to fill (tex.web:20915).  Any other command drops the
@@ -1506,6 +1641,20 @@ impl Interpreter {
             Primitive::Dimendef => self.do_dimendef(),
             Primitive::Chardef => self.do_chardef(),
             Primitive::Mathchardef => self.do_mathchardef(),
+            Primitive::XeTeXmathCode => self.do_umathcode(false),
+            Primitive::XeTeXmathCodeNum => self.do_umathcode(true),
+            Primitive::XeTeXmathCharDef => self.do_umathchardef(false),
+            Primitive::XeTeXmathCharNumDef => self.do_umathchardef(true),
+            Primitive::XeTeXdelCode => self.do_udelcode(false),
+            Primitive::XeTeXdelCodeNum => self.do_udelcode(true),
+            Primitive::XeTeXinterCharToks => self.do_inter_char_toks(),
+            // Outside a formula \Udelimiter reads its three numbers and
+            // drops them, as \delimiter does (tex.web:23036).
+            Primitive::XeTeXdelimiter => {
+                let _ = self.scan_math_class();
+                let _ = self.scan_math_fam();
+                let _ = self.scan_usv();
+            }
             // `\radical<24-bit code>` starts a radical atom in math mode
             // (tex.web:23036).  There is no math list to put it in yet, so
             // the code is scanned and dropped, the way a math character is
@@ -1529,6 +1678,19 @@ impl Interpreter {
             }
             // The math commands are handled by `math_primitive` before this
             // match; outside a formula they are misplaced and do nothing.
+            // `\eqno` and `\leqno` exist in a display only: outside a formula
+            // `you_cant` names the mode in force (tex.web:21730).
+            Primitive::EqNo | Primitive::LeqNo => {
+                let command = if matches!(p, Primitive::LeqNo) {
+                    "leqno"
+                } else {
+                    "eqno"
+                };
+                self.diag(DiagnosticKind::CantUseInMode {
+                    command,
+                    mode: self.mode(),
+                });
+            }
             Primitive::Over
             | Primitive::Atop
             | Primitive::Above
@@ -1557,8 +1719,6 @@ impl Interpreter {
             | Primitive::Nonscript
             | Primitive::Overline
             | Primitive::Underline
-            | Primitive::EqNo
-            | Primitive::LeqNo
             | Primitive::Mathaccent
             | Primitive::Mathchoice => {}
             Primitive::Toks => self.do_toks(),
@@ -1584,6 +1744,7 @@ impl Interpreter {
             // value, not a place, so using it as a command is an error and
             // reads nothing.
             Primitive::Pdfshellescape => self.cant_use_last_item("pdfshellescape"),
+            Primitive::Shellescape => self.cant_use_last_item("shellescape"),
             // `\pdflastxpos` and `\pdflastypos` are `last_item`s too: the
             // position the last shipped page recorded.
             Primitive::Pdflastxpos => self.cant_use_last_item("pdflastxpos"),
@@ -1706,7 +1867,7 @@ impl Interpreter {
             Primitive::Vadjust => self.do_vadjust(),
             Primitive::Discretionary => self.do_discretionary(cs),
             Primitive::ExplicitHyphen => self.do_explicit_hyphen(cs),
-            Primitive::ExSpace => self.do_control_space(),
+            Primitive::ExSpace => self.do_control_space(cs),
             Primitive::ItalicCorr => self.do_italic_correction(),
             Primitive::Parshape => self.do_par_shape(),
             // `\\currentgrouptype` is read as a value, not executed; the
@@ -1717,6 +1878,10 @@ impl Interpreter {
             Primitive::Unskip => self.do_unskip(),
             Primitive::Unpenalty => self.do_unpenalty(),
             Primitive::Lastkern => self.cant_use_last_item("lastkern"),
+            Primitive::Fontcharwd => self.cant_use_last_item("fontcharwd"),
+            Primitive::Fontcharht => self.cant_use_last_item("fontcharht"),
+            Primitive::Fontchardp => self.cant_use_last_item("fontchardp"),
+            Primitive::Fontcharic => self.cant_use_last_item("fontcharic"),
             Primitive::Lastskip => self.cant_use_last_item("lastskip"),
             Primitive::Lastpenalty => self.cant_use_last_item("lastpenalty"),
             Primitive::Lastnodetype => self.cant_use_last_item("lastnodetype"),
@@ -1849,6 +2014,56 @@ impl Interpreter {
             Primitive::Glueexpr => self.cant_use_last_item("glueexpr"),
             Primitive::Muexpr => self.cant_use_last_item("muexpr"),
             Primitive::Pdftexversion => self.cant_use_last_item("pdftexversion"),
+            Primitive::XeTeXversion => self.cant_use_last_item("XeTeXversion"),
+            // XeTeX's last_items are values too (xetex.web:30921-30955):
+            // using one as a command is the same error, and the name in the
+            // message is the primitive's own.
+            Primitive::XeTeXcountGlyphs
+            | Primitive::XeTeXcountVariations
+            | Primitive::XeTeXvariation
+            | Primitive::XeTeXfindVariationByName
+            | Primitive::XeTeXvariationMin
+            | Primitive::XeTeXvariationMax
+            | Primitive::XeTeXvariationDefault
+            | Primitive::XeTeXcountFeatures
+            | Primitive::XeTeXfeatureCode
+            | Primitive::XeTeXfindFeatureByName
+            | Primitive::XeTeXisExclusiveFeature
+            | Primitive::XeTeXcountSelectors
+            | Primitive::XeTeXselectorCode
+            | Primitive::XeTeXfindSelectorByName
+            | Primitive::XeTeXisDefaultSelector
+            | Primitive::XeTeXOTcountScripts
+            | Primitive::XeTeXOTcountLanguages
+            | Primitive::XeTeXOTcountFeatures
+            | Primitive::XeTeXOTscriptTag
+            | Primitive::XeTeXOTlanguageTag
+            | Primitive::XeTeXOTfeatureTag
+            | Primitive::XeTeXcharGlyph
+            | Primitive::XeTeXglyphIndex
+            | Primitive::XeTeXglyphBounds
+            | Primitive::XeTeXfontType
+            | Primitive::XeTeXfirstFontChar
+            | Primitive::XeTeXlastFontChar
+            | Primitive::XeTeXpdfPageCount => {
+                self.cant_use_last_item(Self::xetex_last_item_name(p));
+            }
+            // XeTeXcharclass is a code assignment on the space-factor table,
+            // as it is in xetex.web (sf_code_base, 27887).
+            Primitive::XeTeXcharClass => self.do_code(Code::SpaceFactor),
+            // The extension commands and the extended math primitives that
+            // this phase does not implement stop the run with Unsupported.
+            // Reading their arguments first would only move the failure.
+            Primitive::XeTeXpicFile
+            | Primitive::XeTeXpdfFile
+            | Primitive::XeTeXglyph
+            | Primitive::XeTeXlinebreakLocale
+            | Primitive::XeTeXinputEncoding
+            | Primitive::XeTeXdefaultEncoding
+            | Primitive::XeTeXmathChar
+            | Primitive::XeTeXmathCharNum
+            | Primitive::XeTeXmathAccent
+            | Primitive::XeTeXradical => return false,
             Primitive::Luatexversion => self.cant_use_last_item("luatexversion"),
             Primitive::Outputmode => self.cant_use_last_item("outputmode"),
             Primitive::Initcatcodetable => self.do_catcode_table(true),
@@ -1866,9 +2081,12 @@ impl Interpreter {
             | Primitive::Expanded
             | Primitive::Detokenize
             | Primitive::Pdftexrevision
+            | Primitive::XeTeXrevision
             | Primitive::Pdfcreationdate
             | Primitive::Pdfstrcmp
             | Primitive::Pdffilesize
+            | Primitive::Strcmp
+            | Primitive::Filesize
             | Primitive::Number
             | Primitive::String
             | Primitive::Luaescapestring
@@ -1880,11 +2098,18 @@ impl Interpreter {
             | Primitive::EtexVersion
             | Primitive::EtexRevision
             | Primitive::Fontname
+            | Primitive::XeTeXvariationName
+            | Primitive::XeTeXfeatureName
+            | Primitive::XeTeXselectorName
+            | Primitive::XeTeXglyphName
+            | Primitive::Uchar
+            | Primitive::Ucharcat
             | Primitive::If
             | Primitive::Ifcat
             | Primitive::Ifx
             | Primitive::Ifdefined
             | Primitive::Ifcsname
+            | Primitive::Iffontchar
             | Primitive::Ifincsname
             | Primitive::Ifeof
             | Primitive::Ifnum
@@ -2013,9 +2238,19 @@ impl Interpreter {
                     // list after the discretionary, so the tail — and what
                     // `\lastkern` reads — is its last node.
                     _ => {
+                        // The third part must be empty in a formula: TeX says
+                        // so and drops the part (tex.web:21440).
+                        let mut cleared = false;
+                        if !list.is_empty() && self.math().is_some() {
+                            self.diag(DiagnosticKind::IllegalMathDiscretionary);
+                            list.clear();
+                            cleared = true;
+                        }
                         let tail = tail_measure(list.last());
                         self.push_node(Node::disc(pre, post, list));
-                        self.remember(tail);
+                        if !cleared {
+                            self.remember(tail);
+                        }
                         return;
                     }
                 }
@@ -2152,10 +2387,35 @@ impl Interpreter {
     }
 
     fn close_group(&mut self) {
-        match self.ex.end_group() {
-            Some(u) => self.apply(u),
+        match self.ex.end_group_with_restores() {
+            Some((undos, events)) => {
+                // An assignment made inside the group prints its `{into ...}`
+                // line before the `{restoring ...}` lines that undo it.
+                self.drain_assigns();
+                // The tokenizer's tables are restored first: a
+                // `{restoring \catcode...}` line prints the value the
+                // group is going back to.
+                self.apply(undos);
+                for event in &events {
+                    let what = if event.retained {
+                        "retaining"
+                    } else {
+                        "restoring"
+                    };
+                    let value = self.restore_value(&event.key);
+                    self.write_line(&format!("{{{what} {value}}}"));
+                }
+            }
             None => self.diag(DiagnosticKind::ExtraBrace { forgotten: "" }),
         }
+    }
+
+    /// `show_eqtb` (tex.web:5444): the slot name and the value a group
+    /// just put back, for a tracingrestores line.  `print` owns the
+    /// rendering because tracingassigns prints the same text for both
+    /// sides of an assignment.
+    fn restore_value(&self, key: &crate::eqtb::SaveKey) -> String {
+        print::show_eqtb(self.ex.lexer(), self.ex.eqtb(), key)
     }
 
     /// A token that is not a control sequence: a brace opens or closes a
@@ -2183,7 +2443,7 @@ impl Interpreter {
     /// recorded.
     fn append_token(&mut self, token: Token) {
         match &token {
-            Token::Char(b' ', Catcode::Space) => {
+            Token::Char(' ', Catcode::Space) => {
                 if self.mode().is_horizontal() {
                     self.append_space();
                 }
@@ -2222,16 +2482,26 @@ impl Interpreter {
 
     /// A character in a horizontal list.  The ligature loop owns the run of
     /// characters that follows it, so this appends a word, not a glyph.
-    fn append_char(&mut self, ch: u8) {
+    fn append_char(&mut self, ch: char) {
         self.ligature(ch);
     }
 
     /// A character the font has no metrics for.  \tracinglostchars decides
     /// whether the warning is printed at all (char_warning, tex.web:11299),
     /// and it starts at zero.
-    fn missing_character(&mut self, ch: u8) {
+    fn missing_character(&mut self, ch: char) {
         if self.ex.eqtb().int_par(IntPar::TracingLostChars) > 0 {
-            self.diag(DiagnosticKind::MissingCharacter(ch));
+            // `char_warning` names the font the character was looked for in
+            // (tex.web:11303), which is the current one: the scan is looking
+            // at a glyph of `cur_f`.
+            let font = {
+                let eqtb = self.ex.eqtb();
+                String::from_utf8_lossy(&eqtb.font(eqtb.cur_font()).name).into_owned()
+            };
+            self.diag(DiagnosticKind::MissingCharacter {
+                ch: u32::from(ch),
+                font,
+            });
         }
     }
 
@@ -2316,7 +2586,7 @@ impl Interpreter {
     /// The character an accent goes over: a letter, another character, a
     /// `\chardef` name or `\char<n>`.  Anything else is put back and there
     /// is no such character (tex.web:21519).
-    fn accent_body(&mut self) -> Option<(u16, u8, i32, i32, i32)> {
+    fn accent_body(&mut self) -> Option<(u16, char, i32, i32, i32)> {
         let (token, span) = self.ex.next_expanded_nonspace()?;
         let font = self.ex.eqtb().cur_font();
         let ch = match token {
@@ -2343,14 +2613,18 @@ impl Interpreter {
 
     /// A character's width, height and depth in one font, if it has metrics
     /// for it.
-    fn char_metrics(&self, font: u16, ch: u8) -> Option<(i32, i32, i32)> {
-        let info = self
-            .ex
-            .eqtb()
-            .font(font)
-            .metrics
-            .as_ref()?
-            .char_info(u16::from(ch))?;
+    fn char_metrics(&self, font: u16, ch: char) -> Option<(i32, i32, i32)> {
+        let metrics = self.ex.eqtb().font(font).metrics.as_ref()?;
+        // A TFM code is the character; a native font's codes are glyph ids,
+        // so the character goes through the cmap first.
+        let info = match metrics {
+            FontMetrics::Tfm(_) => {
+                metrics.metrics().char_info(u16::try_from(u32::from(ch)).ok()?)?
+            }
+            FontMetrics::OpenType(otf) => {
+                otf.glyph_info(otf.glyph(ch)?)?
+            }
+        };
         Some((info.width, info.height, info.depth))
     }
 
@@ -2438,6 +2712,7 @@ impl Interpreter {
         // The mode tests and `\the\spacefactor` are expandable, so the
         // expander has to see the change (`tex.web:9885`).
         self.ex.set_mode(mode);
+        self.ex.set_display_math(false);
         self.ex.set_space_factor(space_factor);
         self.ex
             .eqtb_mut()
@@ -2467,8 +2742,10 @@ impl Interpreter {
     /// `adjust_space_factor` (tex.web:20123): the space factor takes the new
     /// character's `\sfcode`, except that a value below 1000 is never raised
     /// above 1000 and an `\sfcode` of zero changes nothing.
-    fn adjust_space_factor(&mut self, ch: u8) {
-        let sf = self.ex.eqtb().code(Code::SpaceFactor, ch);
+    fn adjust_space_factor(&mut self, ch: char) {
+        // The table is 256 entries; a scalar above it has no space factor,
+        // which leaves the current one in force, as a zero entry does.
+        let sf = u8::try_from(ch).map_or(0, |code| self.ex.eqtb().code(Code::SpaceFactor, code));
         let current = self.space_factor();
         let next = if sf == 1000 {
             1000
@@ -2491,9 +2768,9 @@ impl Interpreter {
     /// assignment is global.
     fn do_spacefactor(&mut self) {
         if !self.mode().is_horizontal() {
-            // `report_illegal_case` reports and leaves the value alone.
-            self.maybe_equals();
-            let _ = self.ex.scan_int();
+            // `report_illegal_case` reports and reads nothing at all: the
+            // value that follows stays in the input, so `\spacefactor=5` in
+            // vertical mode reports once and then typesets `=5`.
             let kind = if self.mode() == Mode::Math {
                 DiagnosticKind::CantUseInMathMode {
                     name: "spacefactor",
@@ -2524,6 +2801,12 @@ impl Interpreter {
                 .last()
                 .map_or(Mode::Vertical, |level| level.mode),
         );
+        let display = self
+            .levels
+            .last()
+            .and_then(|level| level.math.as_ref())
+            .is_some_and(|state| state.display);
+        self.ex.set_display_math(display);
         let space_factor = self.levels.last().map_or(1000, |level| level.space_factor);
         self.ex.set_space_factor(space_factor);
         self.ex
@@ -2703,7 +2986,13 @@ impl Interpreter {
                     Node::VList(v) => v.list,
                     other => vec![other],
                 };
-                self.push_node(Node::Adjust(list));
+                // In a formula the adjust node is a node of the mlist, kept
+                // as it stands (tex.web:14358).
+                if self.math().is_some() {
+                    self.math_push(Item::Node(Node::Adjust(list)));
+                } else {
+                    self.push_node(Node::Adjust(list));
+                }
             }
             BoxTarget::Ship { .. } => {
                 if matches!(node, Node::HList(_) | Node::VList(_)) {
@@ -2722,11 +3011,11 @@ impl Interpreter {
         let dimension = self.ex.scan_dimen();
         let vertical_mode = matches!(self.mode(), Mode::Vertical | Mode::InternalVertical);
         if vertical && !vertical_mode {
-            self.diag(DiagnosticKind::CantUseInHorizontalMode { name });
+            self.cant_use_here(name);
             return;
         }
         if !vertical && vertical_mode {
-            self.diag(DiagnosticKind::CantUseInVerticalMode { name });
+            self.cant_use_here(name);
             return;
         }
         // TeX reads the box here, with the shift as its box context
@@ -2797,7 +3086,7 @@ impl Interpreter {
             Token::Cs(cs) => matches!(
                 self.ex.eqtb().get(*cs),
                 Meaning::CharToken {
-                    ch: b'{',
+                    ch: '{',
                     cat: Catcode::BeginGroup
                 }
             ),
@@ -3060,7 +3349,7 @@ impl Interpreter {
             (BoxKind::Hbox, Mode::Vertical | Mode::InternalVertical) => self.new_graf(true),
             (BoxKind::Vbox, Mode::Horizontal) => self.end_graf(),
             (BoxKind::Vbox, Mode::RestrictedHorizontal) => {
-                self.diag(DiagnosticKind::CantUseInHorizontalMode { name: "unvbox" });
+                self.cant_use_here("unvbox");
                 return;
             }
             _ => {}
@@ -3177,7 +3466,7 @@ impl Interpreter {
                 Mode::Horizontal => self.end_graf(),
                 // Inside an \hbox there is no paragraph to end.
                 Mode::RestrictedHorizontal => {
-                    self.diag(DiagnosticKind::CantUseInHorizontalMode { name: "hrule" });
+                    self.cant_use_here("hrule");
                     return None;
                 }
                 _ => {}
@@ -3218,7 +3507,7 @@ impl Interpreter {
             // Only a \vskip inside an \hbox is out of place; in a paragraph
             // the caller ended it first.
             if self.mode() == Mode::RestrictedHorizontal {
-                self.diag(DiagnosticKind::CantUseInHorizontalMode { name: "vskip" });
+                self.cant_use_here("vskip");
                 self.pending_leader = None;
                 return;
             }
@@ -3260,11 +3549,12 @@ impl Interpreter {
     /// The group is set in internal vertical mode like a `\vbox`, and what
     /// it holds is spliced into the enclosing list when the line ends.
     fn do_vadjust(&mut self) {
-        // \vadjust is allowed in both horizontal modes and forbidden in
-        // vertical mode (tex.web:21189, 21244).  The material goes into the
-        // current list as an adjust node; hpack moves it out when a line is
-        // packed, and in a restricted horizontal list it simply stays.
-        if !self.mode().is_horizontal() {
+        // \vadjust is allowed in both horizontal modes and in a formula,
+        // and forbidden in the two vertical ones (tex.web:21191, 21195).
+        // The material goes into the current list as an adjust node; hpack
+        // moves it out when a line is packed, and in a restricted horizontal
+        // list it simply stays.
+        if matches!(self.mode(), Mode::Vertical | Mode::InternalVertical) {
             let name = "vadjust";
             self.diag(DiagnosticKind::CantUseInVerticalMode { name });
             return;
@@ -3274,6 +3564,11 @@ impl Interpreter {
         }
         self.push_level(Mode::InternalVertical, self.ex.lexer().line() as i32);
         self.ex.begin_group();
+        // `begin_insert_or_adjust` calls `normal_paragraph` once the brace is
+        // scanned and before the list is built (tex.web:21209), so the
+        // paragraph shape belongs to the enclosing paragraph and a
+        // `\looseness` is cleared *before* anything inside the braces runs.
+        self.normal_paragraph();
         self.push_group(Group::Box {
             target: BoxTarget::Vadjust {
                 spec: Target::Natural,
@@ -3286,7 +3581,17 @@ impl Interpreter {
     /// the space factor.  In vertical mode TeX ignores it, as it ignores any
     /// space, so it does not start a paragraph (append_normal_space,
     /// tex.web:20330).
-    fn do_control_space(&mut self) {
+    fn do_control_space(&mut self, cs: Cs) {
+        // `\ ` is horizontal material, so in a vertical mode it starts a
+        // paragraph with itself put back and is read again there
+        // (tex.web:21105, `vmode+ex_space`).  Dropping the space instead --
+        // which this did -- loses the word space and hides the paragraph.
+        if matches!(self.mode(), Mode::Vertical | Mode::InternalVertical) {
+            let span = self.ex.lexer().span();
+            self.ex.push_back((Token::Cs(cs), span));
+            self.new_graf(true);
+            return;
+        }
         if self.mode().is_horizontal() {
             self.append_space();
         }
@@ -3302,7 +3607,7 @@ impl Interpreter {
     /// thing here: the main loop reads it again and executes it.
     fn do_ignorespaces(&mut self) {
         while let Some((token, span)) = self.ex.next_expanded_spanned() {
-            if !matches!(token, Token::Char(b' ', Catcode::Space)) {
+            if !matches!(token, Token::Char(' ', Catcode::Space)) {
                 self.ex.push_back((token, span));
                 return;
             }
@@ -3317,11 +3622,14 @@ impl Interpreter {
     /// the closing brace of one is the opening brace of the next, and the
     /// third appends the node (build_discretionary, tex.web:21412).
     fn do_discretionary(&mut self, cs: Cs) {
-        // A discretionary is horizontal material, so in vertical mode it
-        // starts a paragraph first, as a character does — with the token put
-        // back, so the braces are read from the document after the page
-        // builder has finished (tex.web:21104).
-        if !self.mode().is_horizontal() {
+        // In a vertical mode it is horizontal material and starts a
+        // paragraph, with the token put back so the braces are read after the
+        // page builder has finished (tex.web:21104).  In a formula it is
+        // built where it stands -- `mmode+discretionary` (tex.web:21394) --
+        // so this must not fire for math mode: that would leave math mode
+        // behind and the third list would look like an hlist of the text
+        // font.
+        if matches!(self.mode(), Mode::Vertical | Mode::InternalVertical) {
             let span = self.ex.lexer().span();
             self.ex.push_back((Token::Cs(cs), span));
             self.new_graf(true);
@@ -3434,7 +3742,11 @@ impl Interpreter {
             .font(font)
             .metrics
             .as_ref()
-            .and_then(|metrics| metrics.char_info(u16::try_from(ch).ok()?))
+            .and_then(|metrics| {
+                metrics
+                    .metrics()
+                    .char_info(u16::try_from(ch).ok()?)
+            })
             .map_or(0, |info| info.italic);
         if italic > 0 {
             self.push_node(Node::Kern(italic));
@@ -3510,7 +3822,7 @@ impl Interpreter {
         }
         if vskip && self.mode() == Mode::RestrictedHorizontal {
             let name = std::str::from_utf8(p.name()).unwrap_or("vskip");
-            self.diag(DiagnosticKind::CantUseInHorizontalMode { name });
+            self.cant_use_here(name);
             self.pending_leader = None;
             return;
         }
@@ -3553,7 +3865,7 @@ impl Interpreter {
             Token::Char(c, Catcode::Letter | Catcode::Other) => Some(c),
             Token::Cs(cs) => match self.ex.eqtb().get(cs) {
                 Meaning::Char(c) => Some(c),
-                Meaning::Primitive(Primitive::Char) => Some(0),
+                Meaning::Primitive(Primitive::Char) => Some('\u{0}'),
                 _ => None,
             },
             _ => None,
@@ -3745,6 +4057,13 @@ impl Interpreter {
     /// Returns where the last line box landed in the enclosing list, which is
     /// what a display needs to measure `\predisplaysize` (tex.web:21760).
     fn break_paragraph(&mut self) -> Option<usize> {
+        // `line_break` numbers the lines from `prev_graf+1` and leaves
+        // `best_line-1` behind (tex.web:17272, 17283), so a paragraph that a
+        // display interrupted keeps the lines the display counted: the value
+        // is a running count, not just this segment's length.  The level's
+        // own value is read before the pop, which restores the one the
+        // enclosing level saved.
+        let prev_graf = self.ex.eqtb().int_par(IntPar::PrevGraf);
         let level = self
             .pop_level()
             .expect("a paragraph level is always pushed");
@@ -3770,7 +4089,7 @@ impl Interpreter {
         for k in 0..=255u8 {
             lccode[usize::from(k)] = self.ex.eqtb().code(Code::Lower, k) as u8;
         }
-        let metrics = FontMetrics(self.ex.eqtb());
+        let metrics = ParagraphMetrics(self.ex.eqtb());
         let hyphenator = self.hyphen_glyph().map(|hyphen| prelum_par::Hyphenator {
             table: &self.hyphen,
             lccode: &lccode,
@@ -3779,6 +4098,7 @@ impl Interpreter {
             right: norm_min(self.ex.eqtb().int_par(IntPar::RightHyphenMin)),
             hyphen,
             metrics: Some(&metrics),
+            reshape: Some(&metrics),
         });
         // The shape is copied out of the eqtb because packing the lines
         // needs the interpreter mutably.  It is one entry for the shape
@@ -3798,7 +4118,9 @@ impl Interpreter {
         // 17283).
         self.ex.eqtb_mut().set_int_par(
             IntPar::PrevGraf,
-            i32::try_from(count).unwrap_or(i32::MAX),
+            i32::try_from(count)
+                .unwrap_or(i32::MAX)
+                .saturating_add(prev_graf),
             true,
         );
         let mut last_line = None;
@@ -3880,14 +4202,19 @@ impl Interpreter {
         if !(0..=255).contains(&ch) {
             return None;
         }
-        let info = e
-            .font(font)
-            .metrics
-            .as_ref()?
-            .char_info(u16::from(ch as u8))?;
+        let metrics = e.font(font).metrics.as_ref()?;
+        // A TFM code is the character; a native font's code is a glyph id,
+        // so the hyphen character goes through the cmap first.
+        let code = match metrics {
+            FontMetrics::Tfm(_) => u32::from(ch as u8),
+            FontMetrics::OpenType(otf) => {
+                u32::from(otf.glyph(char::from(u8::try_from(ch).ok()?))?)
+            }
+        };
+        let info = metrics.metrics().char_info(u16::try_from(code).ok()?)?;
         Some(Node::glyph(
             font,
-            ch as u32,
+            code,
             Dimensions::new(info.width, info.height, info.depth),
         ))
     }
@@ -3978,11 +4305,12 @@ impl Interpreter {
             match self.char_token(token) {
                 Token::Char(c, Catcode::Letter | Catcode::Other) => {
                     if digit_sensed || !c.is_ascii_digit() {
-                        let ch = if c == b'.' {
+                        let ch = if c == '.' {
                             // The edge of the word (tex.web:18780).
                             0
                         } else {
-                            let lc = self.ex.eqtb().code(Code::Lower, c);
+                            let lc = u8::try_from(c)
+                                .map_or(0, |code| self.ex.eqtb().code(Code::Lower, code));
                             if lc == 0 {
                                 self.diag_at(DiagnosticKind::Nonletter, span);
                             }
@@ -3995,7 +4323,7 @@ impl Interpreter {
                             digit_sensed = false;
                         }
                     } else if k < MAX_PATTERN {
-                        values[k] = c - b'0';
+                        values[k] = c as u8 - b'0';
                         digit_sensed = true;
                     }
                 }
@@ -4080,7 +4408,12 @@ impl Interpreter {
 
     /// One character of an exception: a hyphen records a position, anything
     /// else is lowercased and appended (tex.web:18290).
-    fn hyph_char(&mut self, ch: u8, word: &mut Vec<u8>, positions: &mut Vec<u8>) {
+    fn hyph_char(&mut self, ch: char, word: &mut Vec<u8>, positions: &mut Vec<u8>) {
+        // Hyphenation is still byte-based: an exception is a word of bytes
+        // (docs/12 phase 2 owns the Unicode case).
+        let Ok(ch) = u8::try_from(ch) else {
+            return;
+        };
         if ch == b'-' {
             if word.len() < MAX_PATTERN {
                 positions.push(word.len() as u8);
@@ -4115,10 +4448,33 @@ impl Interpreter {
             }
             self.transcript.push_str(&trace);
         }
+        // `\tracingassigns`: the eqtb reported each `{changing ...}` and
+        // `{into ...}` line with its values, and the lexer renders them
+        // (etex.ch:5365).  The queue is empty unless a document turned the
+        // parameter on.
+        self.drain_assigns();
         let diags = self.ex.take_diagnostics();
         self.complaints
             .extend(diags.iter().map(|d| d.kind.to_string()));
         self.diags.extend(diags);
+    }
+
+    /// Render and write the `\tracingassigns` lines the eqtb has queued.
+    /// The eqtb captured each value, so a line can still be printed after
+    /// the slot has moved on (etex.ch:5365).
+    fn drain_assigns(&mut self) {
+        let events = self.ex.eqtb_mut().take_assign_events();
+        for event in &events {
+            let text =
+                print::show_value(self.ex.lexer(), self.ex.eqtb(), &event.key, &event.value);
+            let word = match event.verb {
+                AssignVerb::Changing => "changing",
+                AssignVerb::GloballyChanging => "globally changing",
+                AssignVerb::Into => "into",
+                AssignVerb::Reassigning => "reassigning",
+            };
+            self.write_line(&format!("{{{word} {text}}}"));
+        }
     }
 
     fn apply(&mut self, undos: Vec<Undo>) {
@@ -4143,10 +4499,12 @@ impl Interpreter {
             self.diag(DiagnosticKind::InvalidCatcode(v));
             return;
         };
-        let old = self.ex.lexer().catcodes().get(ch);
+        let old = self.ex.lexer().catcodes().get(u32::from(ch));
         let global = self.ex.take_global();
-        self.ex.eqtb_mut().assign_catcode(ch, old, global);
-        self.ex.lexer_mut().catcodes_mut().set(ch, cat);
+        self.ex
+            .eqtb_mut()
+            .assign_catcode(u32::from(ch), old, cat, global);
+        self.ex.lexer_mut().catcodes_mut().set(u32::from(ch), cat);
     }
 
     fn do_endlinechar(&mut self) {
@@ -4159,7 +4517,7 @@ impl Interpreter {
         };
         let old = self.ex.lexer().endlinechar();
         let global = self.ex.take_global();
-        self.ex.eqtb_mut().assign_endlinechar(old, global);
+        self.ex.eqtb_mut().assign_endlinechar(old, new, global);
         self.ex.lexer_mut().set_endlinechar(new);
     }
 
@@ -4171,7 +4529,7 @@ impl Interpreter {
 
     fn maybe_equals(&mut self) {
         if let Some((token, span)) = self.ex.next_nonspace() {
-            if token != Token::Char(b'=', Catcode::Other) {
+            if token != Token::Char('=', Catcode::Other) {
                 self.ex.push_back((token, span));
             }
         }
@@ -4214,9 +4572,13 @@ impl Interpreter {
         let Some(cs) = self.ex.scan_cs() else {
             return;
         };
+        // shorthand_def reserves the name with a local/global relax first,
+        // so a failed operand leaves a usable control sequence and
+        // \tracingassigns shows both definitions (tex.web:22908).
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set(cs, Meaning::Relax, global);
         self.maybe_equals();
         let i = self.ex.scan_register();
-        let global = self.ex.take_global();
         self.ex.eqtb_mut().set(cs, Meaning::Count(i), global);
     }
 
@@ -4225,9 +4587,13 @@ impl Interpreter {
         let Some(cs) = self.ex.scan_cs() else {
             return;
         };
+        // shorthand_def reserves the name with a local/global relax first,
+        // so a failed operand leaves a usable control sequence and
+        // \tracingassigns shows both definitions (tex.web:22908).
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set(cs, Meaning::Relax, global);
         self.maybe_equals();
         let i = self.ex.scan_register();
-        let global = self.ex.take_global();
         self.ex.eqtb_mut().set(cs, Meaning::Dimen(i), global);
     }
 
@@ -4238,20 +4604,155 @@ impl Interpreter {
         let Some(cs) = self.ex.scan_cs() else {
             return;
         };
+        // shorthand_def reserves the name with a relax first (tex.web:22908).
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set(cs, Meaning::Relax, global);
         self.maybe_equals();
         let n = self.ex.scan_int();
         let ch = self.ex.char_code(n);
-        let global = self.ex.take_global();
         self.ex.eqtb_mut().set(cs, Meaning::Char(ch), global);
     }
 
     /// \mathchardef\cs<number> (\math_char_def_code\, tex.web:22911): the
     /// number is fifteen bits — class, family and character — and a value
     /// outside that range is a bad mathchar, not a bad character code.
+    /// scan_math_class_int (xetex.web:10338): 0..=7, or zero with a
+    /// complaint.
+    fn scan_math_class(&mut self) -> u32 {
+        let v = self.ex.scan_int();
+        if (0..=7).contains(&v) {
+            v as u32
+        } else {
+            self.diag(DiagnosticKind::BadNumber(v));
+            0
+        }
+    }
+
+    /// scan_math_fam_int (xetex.web:10348): 0..=255.
+    fn scan_math_fam(&mut self) -> u32 {
+        let v = self.ex.scan_int();
+        if (0..=255).contains(&v) {
+            v as u32
+        } else {
+            self.diag(DiagnosticKind::BadNumber(v));
+            0
+        }
+    }
+
+    /// scan_usv_num (xetex.web:10295): one Unicode scalar.
+    fn scan_usv(&mut self) -> u32 {
+        let n = self.ex.scan_int();
+        u32::from(self.ex.char_code(n))
+    }
+
+    /// One inter-character class: 0..=255, or zero with a complaint
+    /// (xetex.web scan_char_class).
+    fn scan_char_class(&mut self) -> u32 {
+        let v = self.ex.scan_int();
+        if (0..=255).contains(&v) {
+            v as u32
+        } else {
+            self.diag(DiagnosticKind::BadNumber(v));
+            0
+        }
+    }
+
+    /// \XeTeXinterchartoks<before><after>=<list> (xetex.web:29686 and the
+    /// assign_toks case that reads two classes).
+    fn do_inter_char_toks(&mut self) {
+        let before = self.scan_char_class();
+        let after = self.scan_char_class();
+        self.maybe_equals();
+        let Some(value) = self.scan_token_list() else {
+            return;
+        };
+        let global = self.ex.take_global();
+        self.ex
+            .eqtb_mut()
+            .set_inter_char_toks((before << 8) | after, value, global);
+    }
+
+    /// \Umathcode and \Umathcodenum (xetex.web:27905-27918).  The first
+    /// reads class, family and scalar; the second reads one 32-bit number.
+    fn do_umathcode(&mut self, numeric: bool) {
+        let n = self.ex.scan_int();
+        let ch = self.ex.char_code(n);
+        self.maybe_equals();
+        let value = if numeric {
+            self.scan_math_code_number()
+        } else {
+            let class = self.scan_math_class();
+            let family = self.scan_math_fam();
+            let scalar = self.scan_usv();
+            (class << 21) | (family << 24) | scalar
+        };
+        let global = self.ex.take_global();
+        self.ex
+            .eqtb_mut()
+            .set_wide_math_code(u32::from(ch), value, global);
+    }
+
+    /// \Umathchardef and \Umathcharnumdef: the same two forms, defining a
+    /// control sequence (xetex.web:27670-27685).
+    fn do_umathchardef(&mut self, numeric: bool) {
+        let Some(cs) = self.ex.scan_cs() else {
+            return;
+        };
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set(cs, Meaning::Relax, global);
+        self.maybe_equals();
+        let value = if numeric {
+            self.scan_math_code_number()
+        } else {
+            let class = self.scan_math_class();
+            let family = self.scan_math_fam();
+            let scalar = self.scan_usv();
+            (class << 21) | (family << 24) | scalar
+        };
+        self.ex
+            .eqtb_mut()
+            .set(cs, Meaning::UMathChar(value), global);
+    }
+
+    /// A whole math code, validated the way scan_xetex_math_char_int is
+    /// (xetex.web:10322): the active code, or a scalar that fits 21 bits.
+    fn scan_math_code_number(&mut self) -> u32 {
+        let v = self.ex.scan_int() as u32;
+        if v != ACTIVE_MATH_CHAR && (v & CHAR_FIELD) > 0x10FFFF {
+            self.diag(DiagnosticKind::BadMathChar(v as i32));
+            0
+        } else {
+            v
+        }
+    }
+
+    /// \Udelcode and \Udelcodenum (xetex.web:27904-27918).  A wide
+    /// delimiter code is 0x40000000 plus family in bits 21..28 and the
+    /// scalar in 0..20 (xetex.web:27954).
+    fn do_udelcode(&mut self, numeric: bool) {
+        let n = self.ex.scan_int();
+        let ch = self.ex.char_code(n);
+        self.maybe_equals();
+        let value = if numeric {
+            self.ex.scan_int() as u32
+        } else {
+            let family = self.scan_math_fam();
+            let scalar = self.scan_usv();
+            0x4000_0000 | (family << 21) | scalar
+        };
+        let global = self.ex.take_global();
+        self.ex
+            .eqtb_mut()
+            .set_wide_del_code(u32::from(ch), value, global);
+    }
+
     fn do_mathchardef(&mut self) {
         let Some(cs) = self.ex.scan_cs() else {
             return;
         };
+        // shorthand_def reserves the name with a relax first (tex.web:22908).
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set(cs, Meaning::Relax, global);
         self.maybe_equals();
         let n = self.ex.scan_int();
         let value = if (0..=0x7FFF).contains(&n) {
@@ -4260,8 +4761,7 @@ impl Interpreter {
             self.diag(DiagnosticKind::BadMathChar(n));
             0
         };
-        let global = self.ex.take_global();
-        self.ex.eqtb_mut().set(cs, Meaning::MathChar(value), global);
+        self.ex.eqtb_mut().set(cs, Meaning::MathChar(u32::from(value)), global);
     }
 
     /// The primitive `\skip<n>`.
@@ -4282,13 +4782,25 @@ impl Interpreter {
     /// optional and any integer constant is accepted (`tex.web:23253`).
     /// A `last_item` used as a command: forbidden in every mode, and it
     /// reads nothing, so the token after it is untouched (tex.web:20430).
-    fn cant_use_last_item(&mut self, name: &'static str) {
-        let kind = if self.mode().is_horizontal() {
-            DiagnosticKind::CantUseInHorizontalMode { name }
-        } else {
-            DiagnosticKind::CantUseInVerticalMode { name }
+    /// `report_illegal_case` (tex.web:20545): report the command as used in
+    /// the list it does not belong to, naming the list the way `print_mode`
+    /// does -- `\\hbox` is a *restricted* horizontal list and a `\\vbox` an
+    /// internal vertical one.
+    fn cant_use_here(&mut self, name: &'static str) {
+        let kind = match self.mode() {
+            Mode::Vertical => DiagnosticKind::CantUseInVerticalMode { name },
+            Mode::InternalVertical => DiagnosticKind::CantUseInInternalVerticalMode { name },
+            Mode::Horizontal => DiagnosticKind::CantUseInHorizontalMode { name },
+            Mode::RestrictedHorizontal => {
+                DiagnosticKind::CantUseInRestrictedHorizontalMode { name }
+            }
+            Mode::Math => DiagnosticKind::CantUseInMathMode { name },
         };
         self.diag(kind);
+    }
+
+    fn cant_use_last_item(&mut self, name: &'static str) {
+        self.cant_use_here(name);
     }
 
     fn do_int_par_assign(&mut self, p: IntPar) {
@@ -4317,6 +4829,14 @@ impl Interpreter {
 
     /// Assign one dimension parameter.
     fn do_dimen_par_assign(&mut self, p: DimenPar) {
+        // `alter_aux` (tex.web:23207): `\prevdepth` is written only in a
+        // vertical list, and outside one TeX reports and reads nothing -- the
+        // value that follows stays in the input, as it does for
+        // `\spacefactor`.
+        if p == DimenPar::Prevdepth && !self.mode().is_vertical() {
+            self.cant_use_here("prevdepth");
+            return;
+        }
         self.maybe_equals();
         let v = self.ex.scan_dimen();
         let global = self.ex.take_global();
@@ -4355,9 +4875,13 @@ impl Interpreter {
         let Some(cs) = self.ex.scan_cs() else {
             return;
         };
+        // shorthand_def reserves the name with a local/global relax first,
+        // so a failed operand leaves a usable control sequence and
+        // \tracingassigns shows both definitions (tex.web:22908).
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set(cs, Meaning::Relax, global);
         self.maybe_equals();
         let i = self.ex.scan_register();
-        let global = self.ex.take_global();
         self.ex.eqtb_mut().set(cs, Meaning::MuSkip(i), global);
     }
 
@@ -4451,6 +4975,27 @@ impl Interpreter {
         Some(place)
     }
 
+    /// Read a font's bytes.  Under `xetex` a bracket name may leave the
+    /// extension off -- `[lmroman10-regular]` names a font, not a TFM -- and
+    /// the host that resolves the name has no way to know that, so the three
+    /// OpenType extensions are tried here.  A name with an extension, and
+    /// every TFM name (the whole `pdftex` path), is read once, as before.
+    fn read_font_file(&mut self, file: &[u8], native: bool) -> Option<Vec<u8>> {
+        let source = self.font_source.as_mut()?;
+        if !native || file.contains(&b'.') {
+            return source.read(file);
+        }
+        for extension in ["otf", "ttf", "ttc"] {
+            let mut name = file.to_vec();
+            name.push(b'.');
+            name.extend_from_slice(extension.as_bytes());
+            if let Some(bytes) = source.read(&name) {
+                return Some(bytes);
+            }
+        }
+        source.read(file)
+    }
+
     fn cant_use_after(&mut self, token: Token, span: SourceSpan, op: RegOp) {
         // A control word prints with a space after it, which the quote
         // would otherwise pick up.
@@ -4471,9 +5016,13 @@ impl Interpreter {
         let Some(cs) = self.ex.scan_cs() else {
             return;
         };
+        // shorthand_def reserves the name with a local/global relax first,
+        // so a failed operand leaves a usable control sequence and
+        // \tracingassigns shows both definitions (tex.web:22908).
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set(cs, Meaning::Relax, global);
         self.maybe_equals();
         let i = self.ex.scan_register();
-        let global = self.ex.take_global();
         self.ex.eqtb_mut().set(cs, Meaning::Skip(i), global);
     }
 
@@ -4505,8 +5054,8 @@ impl Interpreter {
         };
         if p == ToksPar::Output && !value.is_empty() {
             let span = value[0].1;
-            value.insert(0, (Token::Char(b'{', Catcode::BeginGroup), span));
-            value.push((Token::Char(b'}', Catcode::EndGroup), span));
+            value.insert(0, (Token::Char('{', Catcode::BeginGroup), span));
+            value.push((Token::Char('}', Catcode::EndGroup), span));
         }
         let global = self.ex.take_global();
         self.ex.eqtb_mut().set_toks_par(p, value, global);
@@ -4560,37 +5109,73 @@ impl Interpreter {
         let Some(cs) = self.ex.scan_cs() else {
             return;
         };
+        // shorthand_def reserves the name with a local/global relax first,
+        // so a failed operand leaves a usable control sequence and
+        // \tracingassigns shows both definitions (tex.web:22908).
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set(cs, Meaning::Relax, global);
         self.maybe_equals();
         let i = self.ex.scan_register();
-        let global = self.ex.take_global();
         self.ex.eqtb_mut().set(cs, Meaning::Toks(i), global);
     }
 
     /// \lccode, \uccode, \sfcode, \mathcode and \delcode (\def_code\,
-    /// tex.web:23044).  Each table has its own range; an illegal value is
-    /// reported and 0 is stored instead.
+    /// tex.web:23044).  Each table has its own range -- and under xetex the
+    /// two case tables widen to every scalar (`xetex.web:27996`) -- so an
+    /// illegal value is reported and 0 is stored instead.
     fn do_code(&mut self, kind: Code) {
         let n = self.ex.scan_int();
         let ch = self.ex.char_code(n);
         self.maybe_equals();
         let v = self.ex.scan_int();
-        let legal = if kind.allows_negative() {
-            v <= kind.max()
+        // xetex widens the two case mappings to any scalar
+        // (`xetex.web:27996`); the other tables keep TeX's bound.
+        let max = if self.personality() == Personality::XeTeX {
+            kind.max_xetex()
         } else {
-            (0..=kind.max()).contains(&v)
+            kind.max()
+        };
+        let legal = if kind.allows_negative() {
+            v <= max
+        } else {
+            (0..=max).contains(&v)
         };
         let value = if legal {
             v
         } else {
             self.diag(DiagnosticKind::InvalidCode {
                 value: v,
-                max: kind.max(),
+                max,
                 nonnegative: !kind.allows_negative(),
             });
             0
         };
         let global = self.ex.take_global();
-        self.ex.eqtb_mut().set_code(kind, ch, value, global);
+        if self.personality() == Personality::XeTeX {
+            match kind {
+                // XeTeX keeps these two tables by scalar (xetex.web:27875-27894).
+                Code::Math => {
+                    let wide = crate::eqtb::pack_math_code(value);
+                    self.ex
+                        .eqtb_mut()
+                        .set_wide_math_code(u32::from(ch), wide, global);
+                    return;
+                }
+                Code::Delimiter => {
+                    self.ex
+                        .eqtb_mut()
+                        .set_wide_del_code(u32::from(ch), value as u32, global);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        // The other three tables are 256 entries under pdftex and scalar-keyed
+        // under xetex, where `set_code_at` keeps the wide entries in a sparse
+        // map; below 256 it is the same dense table as before.
+        self.ex
+            .eqtb_mut()
+            .set_code_at(kind, u32::from(ch), value, global);
     }
 
     // ------------------------------------------------------------
@@ -4622,6 +5207,19 @@ impl Interpreter {
             self.ex.eqtb_mut().set(target, Meaning::Font(0), global);
             return;
         }
+        // `xetex` reads a quoted name as the name itself (`tex.ch:1670`),
+        // which is how a native font with spaces in it can be named; the
+        // brackets that mark a file are then the first thing inside the
+        // quotes.  `pdftex` keeps the quotes in the name, as it always has.
+        let name = if self.personality() == Personality::XeTeX
+            && name.len() >= 2
+            && name.first() == Some(&b'"')
+            && name.last() == Some(&b'"')
+        {
+            name[1..name.len() - 1].to_vec()
+        } else {
+            name
+        };
         let spec = if self.ex.scan_keyword(b"at") {
             SizeSpec::At(self.ex.scan_dimen())
         } else if self.ex.scan_keyword(b"scaled") {
@@ -4644,11 +5242,36 @@ impl Interpreter {
             SizeSpec::At(v) => format!(" at {}pt", prelum_box::print_scaled(v)),
             SizeSpec::Scaled(n) => format!(" scaled {n}"),
         };
-        let escape = crate::print::escape_char(self.ex.eqtb());
+        // An active character names itself: `sprint_cs` prints it with no
+        // escape in front (tex.web:5622), so `\catcode`?=13 \font?xyzzy`
+        // says "Font ?=xyzzy", not "Font \\?=xyzzy".
+        let escape = match self.ex.lexer().interner().kind(target) {
+            Some(NameKind::Active) => None,
+            _ => crate::print::escape_char(self.ex.eqtb()),
+        };
         let shown = String::from_utf8_lossy(&name).into_owned();
         let target_name =
             String::from_utf8_lossy(self.ex.lexer().interner().name(target)).into_owned();
-        let Some(bytes) = self.font_source.as_mut().and_then(|s| s.read(&name)) else {
+        // Under `xetex`, a name in brackets is a file: `\font\x="[lmmono12.otf]"`
+        // (xetex.web:28340-28346).  The brackets are not part of the name the
+        // host resolves; under `pdftex` they stay in it and the load fails, as
+        // it did before the personality existed.
+        // XeTeX's `[file]` may carry a feature list after it, separated by a
+        // colon: LaTeX's TU branch asks for
+        // `"[lmroman10-regular]:mapping=tex-text"` (xetex.web:28340-28346
+        // parses the brackets and then the `:` list).  The port does not
+        // apply OpenType features yet -- the shaper runs the font's default
+        // lookups -- so the list is dropped here and the file between the
+        // brackets is what the provider is asked for.  A name that is not
+        // bracketed is a TFM name, colon and all.
+        let native = self.personality() == Personality::XeTeX && name.starts_with(b"[");
+        let file: &[u8] = if native {
+            let close = name.iter().position(|&b| b == b']').unwrap_or(name.len());
+            &name[1..close]
+        } else {
+            &name[..]
+        };
+        let Some(bytes) = self.read_font_file(file, native) else {
             self.diag(DiagnosticKind::FontNotLoadable {
                 target: target_name,
                 name: shown,
@@ -4659,6 +5282,59 @@ impl Interpreter {
             self.ex.eqtb_mut().set(target, Meaning::Font(0), global);
             return;
         };
+        if native {
+            // A native font has no design size of its own; XeTeX reports 10pt
+            // and lets `scaled n` multiply it (`load_native_font`,
+            // xetex.web:16766-16774).
+            let design = prelum_font::DESIGN_SIZE;
+            let at = match spec {
+                SizeSpec::Design => design,
+                SizeSpec::At(v) => v,
+                SizeSpec::Scaled(n) if n > 0 && n <= 32_768 => {
+                    ((i64::from(design) * i64::from(n)) / 1000) as i32
+                }
+                SizeSpec::Scaled(_) => {
+                    self.diag(DiagnosticKind::IllegalMagnification);
+                    design
+                }
+            };
+            let name = file.to_vec().into_boxed_slice();
+            if let Some(existing) = self.ex.eqtb().font_loaded(&name, at) {
+                self.ex.eqtb_mut().font_mut(existing).id = Some(target);
+                self.ex
+                    .eqtb_mut()
+                    .set(target, Meaning::Font(existing), global);
+                return;
+            }
+            let metrics = match prelum_font_otf::OtfFont::parse(&bytes, at) {
+                Ok(font) => {
+                    FontMetrics::OpenType(std::sync::Arc::new(font))
+                }
+                Err(_) => {
+                    self.diag(DiagnosticKind::FontNotLoadable {
+                        target: target_name,
+                        name: shown,
+                        found: true,
+                        size,
+                        escape,
+                    });
+                    self.ex.eqtb_mut().set(target, Meaning::Font(0), global);
+                    return;
+                }
+            };
+            let font = Font {
+                id: Some(target),
+                name,
+                params: metrics.params(),
+                hyphen_char: self.ex.eqtb().int_par(IntPar::DefaultHyphenchar),
+                skew_char: self.ex.eqtb().int_par(IntPar::DefaultSkewchar),
+                size: at,
+                metrics: Some(metrics),
+            };
+            let id = self.ex.eqtb_mut().add_font(font);
+            self.ex.eqtb_mut().set(target, Meaning::Font(id), global);
+            return;
+        }
         let Ok(tfm) = prelum_font_tfm::Tfm::parse(&bytes) else {
             self.diag(DiagnosticKind::FontNotLoadable {
                 target: target_name,
@@ -4695,7 +5371,8 @@ impl Interpreter {
                 .set(target, Meaning::Font(existing), global);
             return;
         }
-        let metrics = if at == design { tfm } else { tfm.at(at) };
+        let tfm = if at == design { tfm } else { tfm.at(at) };
+        let metrics = FontMetrics::Tfm(tfm);
         let font = Font {
             id: Some(target),
             name: name.into_boxed_slice(),
@@ -4919,12 +5596,17 @@ impl Interpreter {
         // `\write` scans its list without expanding it (tex.web:24708): the
         // macros are expanded when the text is written, which is now for
         // `\immediate` and at shipout for a whatsit.
+        // `old_mode:=mode; mode:=0` around the scan (tex.web:24881): the
+        // text is not in any list, and a `\tracingcommands` line says
+        // `no mode` until the braces are balanced again.
+        self.ex.set_no_mode(true);
         let tokens: Vec<Token> = self
             .ex
             .scan_tokens(false)
             .into_iter()
             .map(|(token, _)| token)
             .collect();
+        self.ex.set_no_mode(false);
         if immediate {
             self.write_token_list(stream, &tokens);
         } else {
@@ -4937,7 +5619,9 @@ impl Interpreter {
     /// sees the meanings \protect and its macros have when the page ships,
     /// which is what LaTeX's `\protected@write` relies on.
     fn write_token_list(&mut self, stream: i32, tokens: &[Token]) {
+        self.ex.set_no_mode(true);
         let expanded = self.ex.expand_token_list(tokens);
+        self.ex.set_no_mode(false);
         let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &expanded);
         self.write_to(stream, &text);
     }
@@ -5158,7 +5842,7 @@ impl Interpreter {
     /// The `=` between a stream number and a file name, if there is one.
     fn skip_optional_equals(&mut self) {
         if let Some(token) = self.ex.next_expanded() {
-            if !matches!(token, Token::Char(b'=', _)) {
+            if !matches!(token, Token::Char('=', _)) {
                 let span = self.ex.lexer().span();
                 self.ex.push_back((token, span));
             }
@@ -5211,9 +5895,9 @@ impl Interpreter {
             match token {
                 // A quote delimits the name and is not part of it; inside a
                 // quoted name a space is a character.
-                Token::Char(b'"', _) => quoted = !quoted,
+                Token::Char('"', _) => quoted = !quoted,
                 // A space ends the name, and leading spaces are skipped.
-                Token::Char(b' ', _) if !quoted => {
+                Token::Char(' ', _) if !quoted => {
                     if !name.is_empty() {
                         break;
                     }
@@ -5388,6 +6072,130 @@ impl Interpreter {
         self.complaints.push("OK".to_string());
     }
 
+    /// `show_cur_cmd_chr` for a token about to run (`if
+    /// tracing_commands>0`, tex.web:20074).  A token that a prefix command
+    /// or `\immediate` reads for itself is not traced: TeX never fetches
+    /// it at `big_switch`.
+    fn trace_command(&mut self, token: &Token) {
+        let level = self.ex.eqtb().int_par(IntPar::TracingCommands);
+        if level <= 0 {
+            return;
+        }
+        // `\endtemplate` is converted to the internal `endv` command by
+        // `get_x_token` and never reaches `main_control` as itself
+        // (tex.web:7833); `endv` is the token that is traced, and
+        // `align_intercept` prints its line.
+        if matches!(
+            token,
+            Token::Cs(cs)
+                if matches!(
+                    self.ex.eqtb().get(*cs),
+                    Meaning::Primitive(Primitive::EndTemplate)
+                )
+        ) {
+            return;
+        }
+        // A tab or `\cr` that ends an alignment entry is consumed by
+        // `get_next` (`@<If an alignment entry has just ended...@>`,
+        // tex.web:7264), so `main_control` never traces it.
+        if self.ex.align_state() == 0 && !self.aligns.is_empty() {
+            let ends_entry = matches!(token, Token::Char(_, Catcode::AlignTab))
+                || matches!(
+                    token,
+                    Token::Cs(cs)
+                        if matches!(
+                            self.ex.eqtb().get(*cs),
+                            Meaning::Primitive(
+                                Primitive::Cr | Primitive::Crcr | Primitive::Span
+                            )
+                        )
+                );
+            if ends_entry {
+                return;
+            }
+        }
+        // The output routine's opening brace was read by `scan_left_brace`
+        // in TeX, not by `main_control`; the closing one is still an
+        // ordinary token there, and is traced.
+        if std::mem::take(&mut self.output_brace_pending)
+            && matches!(token, Token::Char(_, Catcode::BeginGroup))
+        {
+            return;
+        }
+        let is_prefix = matches!(
+            token,
+            Token::Cs(cs)
+                if matches!(
+                    self.ex.eqtb().get(*cs),
+                    Meaning::Primitive(
+                        Primitive::Global
+                            | Primitive::Long
+                            | Primitive::Outer
+                            | Primitive::Protected
+                    )
+                )
+        );
+        // `prefixed_command` reads the assignment (and any further prefix)
+        // itself.  e-TeX traces the assignment it finally runs
+        // (etex.ch:2743), but never a second prefix.
+        if self.ex.prefix_pending() && (is_prefix || level <= 2) {
+            return;
+        }
+        if self.immediate && !is_prefix {
+            // `do_extension` reads the `\write` or `\openout` itself.
+            return;
+        }
+        // The glue after a `\leaders` is read by `scan_glue`, not by
+        // `main_control` (tex.web:20902), so it has no trace line.
+        if self.pending_leader.is_some()
+            && matches!(
+                token,
+                Token::Cs(cs)
+                    if matches!(
+                        self.ex.eqtb().get(*cs),
+                        Meaning::Primitive(
+                            Primitive::Hskip
+                                | Primitive::Vskip
+                                | Primitive::Hfil
+                                | Primitive::Hfill
+                                | Primitive::Hss
+                                | Primitive::Hfilneg
+                                | Primitive::Vfil
+                                | Primitive::Vfill
+                                | Primitive::Vss
+                                | Primitive::Vfilneg
+                                | Primitive::Kern
+                        )
+                    )
+            )
+        {
+            return;
+        }
+        if matches!(token, Token::DontExpand | Token::Param(_)) {
+            return;
+        }
+        // The synthetic token that ends the output routine has no command
+        // in TeX's table.
+        if matches!(token, Token::Cs(cs) if *cs == self.end_output) {
+            return;
+        }
+        let text = print::trace_token(self.ex.lexer(), self.ex.eqtb(), *token);
+        let prefix = self.ex.trace_prefix();
+        self.write_line(&format!("{{{prefix}{text}}}"));
+    }
+
+    /// The line for `endv`, the command `get_x_token` makes out of
+    /// `\endtemplate`: `print_cmd_chr` prints `end of alignment template`
+    /// with no escape (tex.web:6410).  `align_intercept` runs that command,
+    /// so it prints the line before it does.
+    fn trace_alignment_end(&mut self) {
+        if self.ex.eqtb().int_par(IntPar::TracingCommands) <= 0 {
+            return;
+        }
+        let prefix = self.ex.trace_prefix();
+        self.write_line(&format!("{{{prefix}end of alignment template}}"));
+    }
+
     /// `print_nl` plus `print_ln` (tex.web:1464): a diagnostic starts on a
     /// fresh line and ends with one.
     fn write_line(&mut self, line: &str) {
@@ -5409,6 +6217,14 @@ impl Interpreter {
     }
 
     fn diag_at(&mut self, kind: DiagnosticKind, span: SourceSpan) {
+        // The scanners report into the expander's own list, which reaches this
+        // one when `absorb` runs -- a coarser step than the scan itself.  Take
+        // them first, so that `complaints` is in the order TeX reports: a
+        // scanner's "Missing number" comes before the error the caller raises
+        // after the scan returns.
+        let earlier = self.ex.take_diagnostics();
+        self.complaints.extend(earlier.iter().map(|d| d.kind.to_string()));
+        self.diags.extend(earlier);
         self.complaints.push(kind.to_string());
         self.diags.push(Diagnostic { kind, span });
     }

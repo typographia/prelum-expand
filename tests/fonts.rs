@@ -161,7 +161,7 @@ fn rule_success_a_failed_load_leaves_the_null_font() {
         .expander_mut()
         .lexer_mut()
         .interner_mut()
-        .intern_single(b'a');
+        .intern_single(u32::from(b'a'));
     assert_eq!(it.expander().eqtb().get(a), Meaning::Font(0));
     assert_eq!(it.expander().eqtb().font_count(), 1);
 }
@@ -407,7 +407,9 @@ fn rule_failure_font_parameters_are_not_saved_by_groups_1() {
     // The group is real: a register assigned in it is restored, while the
     // font parameter is not.
     let it = run("{\\count0=5\\fontdimen1\\nullfont=5pt}");
-    assert_eq!(it.expander().eqtb().count(0), 0);
+    // plain's `\pageno` is `\count0` and starts at 1 (plain.tex:1144), so
+    // the group puts back 1, not the 5 the cell assigned.
+    assert_eq!(it.expander().eqtb().count(0), 1);
     assert_eq!(font(&it, 0).params[0], 327_680);
 }
 // ----------------------------------------------------------------
@@ -463,6 +465,160 @@ fn rule_failure_font_integers_are_not_saved_by_groups_1() {
     // A register assigned in the same group *is* undone, which is what makes
     // the font integer's survival a fact about the save stack.
     let it = run("{\\count0=5\\hyphenchar\\nullfont=1}");
-    assert_eq!(it.expander().eqtb().count(0), 0);
+    // 1 is plain's first page number, which is what `\count0` held before
+    // the group.
+    assert_eq!(it.expander().eqtb().count(0), 1);
     assert_eq!(font(&it, 0).hyphen_char, 1);
+}
+
+// ----------------------------------------------------------------
+// \fontcharwd, \fontcharht, \fontchardp, \fontcharic
+// ----------------------------------------------------------------
+
+/// The metrics cmr10 gives a character, straight from the metric file.
+fn cmr10_info(ch: u8) -> Option<prelum_font_tfm::CharInfo> {
+    let bytes = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../refs/engines/texlive-source/texk/dvipdfm-x/tests/cmr10.tfm"),
+    )
+    .ok()?;
+    prelum_font_tfm::Tfm::parse(&bytes).ok()?.char_info(u16::from(ch))
+}
+
+#[test]
+fn font_char_ht_reads_the_height_of_a_character() {
+    // e-TeX reads a font identifier and a character (etex.ch:3444); the
+    // height is what the TFM says, and amsmath sizes \Mathstrutbox@ from
+    // exactly this under XeTeX.  \number prints scaled points.
+    let Some(info) = cmr10_info(b'(') else {
+        return;
+    };
+    let Some(it) = run_with_cmr10(r#"\font\a=cmr10 \message{\number\fontcharht\a"28}"#) else {
+        return;
+    };
+    assert_eq!(it.transcript().trim(), info.height.to_string());
+    assert_eq!(it.diagnostics().len(), 0);
+}
+
+#[test]
+fn font_char_dp_reads_the_depth_of_a_character() {
+    let Some(info) = cmr10_info(b'(') else {
+        return;
+    };
+    let Some(it) = run_with_cmr10(r#"\font\a=cmr10 \message{\number\fontchardp\a"28}"#) else {
+        return;
+    };
+    assert_eq!(it.transcript().trim(), info.depth.to_string());
+}
+
+#[test]
+fn font_char_wd_and_ic_read_the_other_two_metrics() {
+    let Some(info) = cmr10_info(b'(') else {
+        return;
+    };
+    let Some(it) = run_with_cmr10(
+        r#"\font\a=cmr10 \message{\number\fontcharwd\a"28,\number\fontcharic\a"28}"#,
+    ) else {
+        return;
+    };
+    assert_eq!(
+        it.transcript().trim(),
+        format!("{},{}", info.width, info.italic)
+    );
+}
+
+#[test]
+fn font_char_ht_is_zero_for_a_character_the_font_lacks() {
+    // A code outside the font's range reads zero rather than reporting
+    // (etex.ch:3450).
+    let Some(it) = run_with_cmr10(r#"\font\a=cmr10 \message{\number\fontcharht\a"FF}"#) else {
+        return;
+    };
+    assert_eq!(it.transcript().trim(), "0");
+    assert_eq!(it.diagnostics().len(), 0);
+}
+
+#[test]
+fn font_char_ht_is_a_dimension() {
+    // It is read at dimen level, so it is a unit and an assignment works; at
+    // int level it converts to scaled points.
+    let Some(info) = cmr10_info(b'(') else {
+        return;
+    };
+    let Some(it) = run_with_cmr10(
+        r#"\font\a=cmr10 \dimen0=\fontcharht\a"28 \count0=\fontcharht\a"28
+           \message{\the\count0}"#,
+    ) else {
+        return;
+    };
+    assert_eq!(it.transcript().trim(), info.height.to_string());
+    assert_eq!(it.diagnostics().len(), 0);
+}
+
+#[test]
+fn font_char_iffonthchar_tests_whether_the_font_has_the_character() {
+    // e-TeX's conditional (etex.ch:3444): cmr10 has `(` and no character
+    // outside its range, and each test keeps the branch it names.
+    // `\relax` ends the `\font` assignment's `scan_keyword("at")`, which
+    // expands what follows while the name still means the null font; TeX
+    // reads a `\iffontchar` there against font 0 too.
+    let Some(it) = run_with_cmr10(
+        r#"\font\a=cmr10 \relax%
+           \iffontchar\a"28 \message{has}\else\message{lacks}\fi%
+           \iffontchar\a"FF \message{has}\else\message{lacks}\fi"#,
+    ) else {
+        return;
+    };
+    assert_eq!(it.transcript().split_whitespace().collect::<Vec<_>>(), ["has", "lacks"]);
+    assert_eq!(it.diagnostics().len(), 0);
+}
+/// Latin Modern Roman, as a native OpenType font.
+const LM_ROMAN: &str = "/usr/share/texmf/fonts/opentype/public/lm/lmroman10-regular.otf";
+
+struct LmRoman;
+
+impl FontSource for LmRoman {
+    fn read(&mut self, name: &[u8]) -> Option<Vec<u8>> {
+        if name == LM_ROMAN.as_bytes() {
+            return std::fs::read(LM_ROMAN).ok();
+        }
+        None
+    }
+}
+
+fn run_with_lm_roman(src: &str) -> Option<Interpreter> {
+    if !std::path::Path::new(LM_ROMAN).exists() {
+        return None;
+    }
+    let mut it = Interpreter::plain_with_personality(
+        prelum_input::Personality::XeTeX,
+        CatcodeTable::plain(),
+    );
+    it.set_font_source(Box::new(LmRoman));
+    it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    it.run();
+    Some(it)
+}
+
+#[test]
+fn font_char_ht_takes_a_character_code_for_a_native_font() {
+    // A native font's metrics are keyed by glyph id but the primitive takes a
+    // character code, so the cmap runs first.  xelatex reads the same font the
+    // same way: the height of "A" is positive, and asking for the glyph id the
+    // cmap gives reads zero, because a glyph id is not a character.
+    let Some(it) = run_with_lm_roman(
+        &format!(
+            r#"\font\a="[{LM_ROMAN}]" at 10pt
+               \message{{\number\fontcharht\a"41|\number\fontcharht\a\XeTeXcharglyph"41}}"#
+        ),
+    ) else {
+        return;
+    };
+    let text = it.transcript();
+    let (height, by_glyph) = text.trim().split_once('|').expect("two numbers");
+    assert!(
+        height.parse::<i32>().expect("a height") > 0,
+        "the height of A must be positive: {text}"
+    );
+    assert_eq!(by_glyph, "0", "a glyph id must not be read as a character");
 }

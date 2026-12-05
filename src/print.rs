@@ -8,7 +8,7 @@
 //! Everything here returns a `String` rather than writing to a file: the only
 //! consumer is the transcript, and a `String` is what a test can compare.
 
-use crate::eqtb::{Eqtb, Glue, IntPar, Meaning};
+use crate::eqtb::{AssignValue, Eqtb, Glue, IntPar, Macro, MathSize, Meaning, SaveKey};
 use prelum_box::print_scaled;
 use prelum_input::{Catcode, Cs, Lexer, Spanned, Token};
 
@@ -54,6 +54,19 @@ pub fn print_roman_int(mut n: i32) -> String {
 #[must_use]
 pub fn print_hex(v: u32) -> String {
     format!("{v:X}")
+}
+
+/// `print_cmd_chr` for `XeTeX_math_given` (xetex.web:27712): the escape
+/// and then the class, the family and the character, each through
+/// `print_hex`, which supplies its own `"`.
+#[must_use]
+pub fn print_umathchar(escape: &str, m: u32) -> String {
+    format!(
+        "{escape}Umathchar\"{}\"{}\"{}",
+        print_hex((m >> 21) & 0x07),
+        print_hex((m >> 24) & 0xFF),
+        print_hex(m & 0x1F_FFFF)
+    )
 }
 
 /// A glue component with its unit: the unit for order 0, and `fil`, `fill`
@@ -134,7 +147,12 @@ fn esc(eqtb: &Eqtb) -> String {
 /// character and never a trailing space.
 #[must_use]
 pub fn sprint_cs(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
-    let mut out = esc(eqtb);
+    // An active character is one of the three namespaces, and it prints as
+    // itself: `sprint_cs` takes the `p<single_base` branch and prints
+    // `p-active_base` with no escape (tex.web:5622).  Only a control symbol
+    // and a hashed name go through `print_esc`.
+    let active = lexer.interner().kind(cs) == Some(prelum_input::NameKind::Active);
+    let mut out = if active { String::new() } else { esc(eqtb) };
     out.push_str(&String::from_utf8_lossy(lexer.interner().name(cs)));
     out
 }
@@ -145,7 +163,18 @@ pub fn sprint_cs(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
 /// header is the only difference between the two forms.
 #[must_use]
 pub fn meaning_inline(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
-    let mut text = meaning(lexer, eqtb, cs);
+    meaning_value_inline(lexer, eqtb, eqtb.get(cs), None)
+}
+
+/// The inline form for an explicit meaning.
+#[must_use]
+pub fn meaning_value_inline(
+    lexer: &Lexer,
+    eqtb: &Eqtb,
+    meaning: Meaning,
+    macro_body: Option<&Macro>,
+) -> String {
+    let mut text = meaning_value(lexer, eqtb, meaning, macro_body);
     if let Some(i) = text.find('\n') {
         text.remove(i);
     }
@@ -160,7 +189,7 @@ pub fn print_cs(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
     let name = lexer.interner().name(cs);
     let mut out = sprint_cs(lexer, eqtb, cs);
     let spaced = match name {
-        [c] => lexer.catcodes().get(*c) == Catcode::Letter,
+        [c] => lexer.catcodes().get(u32::from(*c)) == Catcode::Letter,
         _ => true,
     };
     if spaced {
@@ -187,7 +216,7 @@ pub fn show_token(lexer: &Lexer, eqtb: &Eqtb, token: Token) -> String {
             out.push(char::from(c));
             out
         }
-        Token::Char(c, _) => print_char_with(eqtb, c),
+        Token::Char(c, _) => print_char_with(eqtb, c as u32),
     }
 }
 
@@ -196,8 +225,8 @@ pub fn show_token(lexer: &Lexer, eqtb: &Eqtb, token: Token) -> String {
 /// `\newlinechar` to 10 and writes `^^J` in its error messages, which is how
 /// a one-line `\PackageError` becomes several lines in the log.
 #[must_use]
-pub fn print_char_with(eqtb: &Eqtb, c: u8) -> String {
-    if eqtb.int_par(IntPar::NewLineChar) == i32::from(c) {
+pub fn print_char_with(eqtb: &Eqtb, c: u32) -> String {
+    if u32::try_from(eqtb.int_par(IntPar::NewLineChar)).ok() == Some(c) {
         return String::from("\n");
     }
     print_char(c)
@@ -207,7 +236,13 @@ pub fn print_char_with(eqtb: &Eqtb, c: u8) -> String {
 /// no visible glyph is written in TeX's `^^` notation, so byte 128 is
 /// `^^80` and byte 200 is `^^c8`.
 #[must_use]
-pub fn print_char(c: u8) -> String {
+pub fn print_char(c: u32) -> String {
+    // Above a byte there is no `^^` spelling: a XeTeX transcript prints the
+    // scalar itself.
+    if c > 255 {
+        return char::from_u32(c).map_or_else(|| format!("U+{c:04X}"), String::from);
+    }
+    let c = u8::try_from(c).expect("at most a byte");
     if c < 32 {
         let mut s = String::from("^^");
         s.push(char::from(c + 64));
@@ -238,11 +273,25 @@ pub fn show_tokens(lexer: &Lexer, eqtb: &Eqtb, tokens: &[Spanned]) -> String {
 /// `tex.web:6290`), then its body — all on the line after `macro:`.
 #[must_use]
 pub fn meaning(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
-    match eqtb.get(cs) {
+    meaning_value(lexer, eqtb, eqtb.get(cs), None)
+}
+
+/// The meaning itself, with the macro body supplied when the caller already
+/// has it.  `{changing ...}` and `{into ...}` print the value on either side
+/// of an assignment, and the old one may no longer be in the eqtb by the time
+/// the transcript is written (`assign_trace`, etex.ch:6017).
+#[must_use]
+pub fn meaning_value(
+    lexer: &Lexer,
+    eqtb: &Eqtb,
+    meaning: Meaning,
+    macro_body: Option<&Macro>,
+) -> String {
+    match meaning {
         Meaning::Undefined => String::from("undefined"),
         Meaning::Relax => format!("{}relax", esc(eqtb)),
         Meaning::Macro(id) => {
-            let m = eqtb.macro_(id);
+            let m = macro_body.unwrap_or_else(|| eqtb.macro_(id));
             let e = esc(eqtb);
             // The prefixes print in TeX's order: `\protected`, then
             // `\long`, then `\outer` (etex.ch:3053).
@@ -286,10 +335,11 @@ pub fn meaning(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
         // `print_cmd_chr` prints the primitive's name and then the value in
         // hex (`tex.web:6355`), so a character and a math character stay
         // distinguishable in the transcript.
-        Meaning::Char(c) => format!("{}char\"{}", esc(eqtb), print_hex(u32::from(c))),
+        Meaning::Char(c) => format!("{}char\"{}", esc(eqtb), print_hex(c as u32)),
         Meaning::MathChar(m) => {
-            format!("{}mathchar\"{}", esc(eqtb), print_hex(u32::from(m)))
+            format!("{}mathchar\"{}", esc(eqtb), print_hex(m))
         }
+        Meaning::UMathChar(m) => print_umathchar(&esc(eqtb), m),
         // `print_cmd_chr` prints a token register as `\toks<n>`
         // (`tex.web:6355`), whatever the list holds.
         Meaning::Toks(i) => format!("{}toks{i}", esc(eqtb)),
@@ -318,21 +368,172 @@ pub fn meaning(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
                 print_glue(&g)
             }
         }
-        Meaning::Font(f) => {
-            let font = eqtb.font(f);
-            let name = String::from_utf8_lossy(&font.name).into_owned();
-            // `print_cmd_chr` (tex.web:23423) appends the size when the font
-            // is used at one other than its design size.  expl3's intarray is
-            // a font used at a few scaled points, and it recognises its own
-            // tables by looking for this suffix, so the distinction is load
-            // bearing rather than cosmetic.
-            match font.metrics.as_ref() {
-                Some(metrics) if font.size != metrics.design_size() => {
-                    format!("select font {name} at {}pt", print_scaled(font.size))
-                }
-                _ => format!("select font {name}"),
+        Meaning::Font(f) => select_font(eqtb, f),
+    }
+}
+
+/// The printed form of a font identifier, `select font xyz`, with the size
+/// when it is not the design size (`print_cmd_chr`, tex.web:23423).
+fn select_font(eqtb: &Eqtb, f: u16) -> String {
+    let font = eqtb.font(f);
+    let name = String::from_utf8_lossy(&font.name).into_owned();
+    // expl3's intarray is a font used at a few scaled points, and it
+    // recognises its own tables by looking for this suffix, so the
+    // distinction is load bearing rather than cosmetic.
+    match font.metrics.as_ref() {
+        Some(metrics) if font.size != metrics.design_size() => {
+            format!("select font {name} at {}pt", print_scaled(font.size))
+        }
+        _ => format!("select font {name}"),
+    }
+}
+
+/// `show_token_list(p,q,l)` (tex.web:6273): print tokens until `tally`
+/// reaches `limit` characters, then `\ETC.` if any are left.  The limit
+/// counts the characters printed, not the tokens.
+fn limited_list(
+    lexer: &Lexer,
+    eqtb: &Eqtb,
+    first: &[Token],
+    arrow: bool,
+    second: &[Spanned],
+    limit: usize,
+) -> String {
+    let mut out = String::new();
+    let mut tally = 0usize;
+    let mut truncated = false;
+    for token in first {
+        if tally >= limit {
+            truncated = true;
+            break;
+        }
+        let text = show_token(lexer, eqtb, *token);
+        tally += text.chars().count();
+        out.push_str(&text);
+    }
+    if !truncated && arrow {
+        // The `end_match` token prints as `->` and counts like any other.
+        if tally >= limit {
+            truncated = true;
+        } else {
+            tally += 2;
+            out.push_str("->");
+        }
+    }
+    if !truncated {
+        for (token, _) in second {
+            if tally >= limit {
+                truncated = true;
+                break;
+            }
+            let text = show_token(lexer, eqtb, *token);
+            tally += text.chars().count();
+            out.push_str(&text);
+        }
+    }
+    if truncated {
+        out.push_str(&esc(eqtb));
+        out.push_str("ETC.");
+    }
+    out
+}
+
+/// The value `show_eqtb` prints for a token list: at most 32 characters,
+/// then `\ETC.` (`show_token_list(...,32)`, tex.web:4860).
+#[must_use]
+pub fn show_tokens_limited(lexer: &Lexer, eqtb: &Eqtb, tokens: &[Spanned]) -> String {
+    limited_list(lexer, eqtb, &[], false, tokens, 32)
+}
+
+/// The value `show_eqtb` prints for a macro: `macro:`, then the parameter
+/// text, `->` and the body, cut at 32 characters.
+#[must_use]
+pub fn meaning_inline_limited(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
+    meaning_value_limited(lexer, eqtb, eqtb.get(cs), None)
+}
+
+/// The 32-character form for an explicit meaning, used by `show_eqtb`.
+#[must_use]
+pub fn meaning_value_limited(
+    lexer: &Lexer,
+    eqtb: &Eqtb,
+    meaning: Meaning,
+    macro_body: Option<&Macro>,
+) -> String {
+    let Meaning::Macro(id) = meaning else {
+        return meaning_value_inline(lexer, eqtb, meaning, macro_body);
+    };
+    let m = macro_body.unwrap_or_else(|| eqtb.macro_(id));
+    let e = esc(eqtb);
+    let mut out = String::new();
+    if m.protected {
+        out.push_str(&format!("{e}protected"));
+    }
+    if m.long {
+        out.push_str(&format!("{e}long"));
+    }
+    if m.outer {
+        out.push_str(&format!("{e}outer"));
+    }
+    if !out.is_empty() {
+        out.push(' ');
+    }
+    out.push_str("macro:");
+    out.push_str(&limited_list(lexer, eqtb, &m.param_text, true, &m.body, 32));
+    out
+}
+
+/// The text `show_cur_cmd_chr` prints for a token `main_control` is about
+/// to execute (`print_cmd_chr`, tex.web:6355).
+#[must_use]
+pub fn trace_token(lexer: &Lexer, eqtb: &Eqtb, token: Token) -> String {
+    match token {
+        Token::Cs(cs) => trace_cs(lexer, eqtb, cs),
+        Token::Char(c, cat) => describe_token(lexer, eqtb, Token::Char(c, cat)),
+        // Neither marker reaches `main_control` in TeX; printing the token
+        // is the least surprising thing to do if one ever does.
+        Token::DontExpand | Token::Param(_) => show_token(lexer, eqtb, token),
+    }
+}
+
+/// `print_cmd_chr` for a control sequence: the command its meaning stands
+/// for, without the operand a scanner would read.
+#[must_use]
+pub fn trace_cs(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
+    let e = esc(eqtb);
+    match eqtb.get(cs) {
+        // `call: print("macro")`, `long_call: print_esc("long macro")`
+        // and the outer variants (tex.web:23707).  The parameter text and
+        // body belong to `\tracingmacros`, not here.
+        Meaning::Macro(id) => {
+            let m = eqtb.macro_(id);
+            match (m.long, m.outer) {
+                (true, true) => format!("{e}long{e}outer macro"),
+                (true, false) => format!("{e}long macro"),
+                (false, true) => format!("{e}outer macro"),
+                (false, false) => String::from("macro"),
             }
         }
+        // `undefined_cs: print("undefined")` (tex.web:23706): no escape.
+        Meaning::Undefined => String::from("undefined"),
+        Meaning::Relax => format!("{e}relax"),
+        Meaning::Primitive(p) => {
+            format!("{e}{}", String::from_utf8_lossy(p.name()))
+        }
+        Meaning::Count(i) => format!("{e}count{i}"),
+        Meaning::Dimen(i) => format!("{e}dimen{i}"),
+        Meaning::Font(f) => select_font(eqtb, f),
+        Meaning::Char(c) => format!("{e}char\"{}", print_hex(c as u32)),
+        Meaning::MathChar(m) => format!("{e}mathchar\"{}", print_hex(m)),
+        Meaning::UMathChar(m) => print_umathchar(&e, m),
+        Meaning::CharToken { ch, cat } => describe_token(lexer, eqtb, Token::Char(ch, cat)),
+        Meaning::Toks(i) => format!("{e}toks{i}"),
+        Meaning::Skip(i) => format!("{e}skip{i}"),
+        Meaning::MuSkip(i) => format!("{e}muskip{i}"),
+        Meaning::IntPar(p) => format!("{e}{}", String::from_utf8_lossy(p.name())),
+        Meaning::DimenPar(p) => format!("{e}{}", String::from_utf8_lossy(p.name())),
+        Meaning::GluePar(p) => format!("{e}{}", String::from_utf8_lossy(p.name())),
+        Meaning::ToksPar(p) => format!("{e}{}", String::from_utf8_lossy(p.name())),
     }
 }
 
@@ -368,5 +569,134 @@ pub fn describe_token(lexer: &Lexer, eqtb: &Eqtb, token: Token) -> String {
                 | Catcode::Invalid => String::from("[unknown command code!]"),
             }
         }
+    }
+}
+
+/// The identifier a font is printed by: `print_esc(font_id_text(f))`
+/// (tex.web:4879).
+fn font_id(lexer: &Lexer, eqtb: &Eqtb, f: u16) -> String {
+    let font = eqtb.font(f);
+    match font.id {
+        Some(cs) => sprint_cs(lexer, eqtb, cs),
+        None => format!("{}{}", esc(eqtb), String::from_utf8_lossy(&font.name)),
+    }
+}
+
+/// The value a slot holds now, in the form `show_value` renders.
+#[must_use]
+fn current_value(lexer: &Lexer, eqtb: &Eqtb, key: &SaveKey) -> AssignValue {
+    match *key {
+        SaveKey::Meaning(cs) => {
+            let meaning = eqtb.get(cs);
+            let body = match meaning {
+                Meaning::Macro(id) => Some(eqtb.macro_(id).clone()),
+                _ => None,
+            };
+            AssignValue::Meaning(meaning, body)
+        }
+        SaveKey::Catcode(ch) => {
+            AssignValue::Catcode(u32::from(lexer.catcodes().get(ch).as_u8()))
+        }
+        SaveKey::Endlinechar => {
+            AssignValue::Endlinechar(lexer.endlinechar().map_or(-1, i32::from))
+        }
+        SaveKey::Count(i) => AssignValue::Count(eqtb.count(i)),
+        SaveKey::Dimen(i) => AssignValue::Dimen(eqtb.dimen(i)),
+        SaveKey::IntPar(p) => AssignValue::IntPar(eqtb.int_par(p)),
+        SaveKey::Code(kind, ch) => AssignValue::Code(eqtb.code(kind, ch)),
+        SaveKey::Toks(i) => AssignValue::Toks(eqtb.toks(i).to_vec()),
+        SaveKey::Skip(i) => AssignValue::Skip(eqtb.skip(i)),
+        SaveKey::MuSkip(i) => AssignValue::MuSkip(eqtb.mu_skip(i)),
+        SaveKey::DimenPar(p) => AssignValue::DimenPar(eqtb.dimen_par(p)),
+        SaveKey::GluePar(p) => AssignValue::GluePar(eqtb.glue_par(p)),
+        SaveKey::ToksPar(p) => AssignValue::ToksPar(eqtb.toks_par(p).to_vec()),
+        SaveKey::ParShape => AssignValue::ParShape(eqtb.par_shape().len()),
+        SaveKey::MathFont(size, family) => AssignValue::MathFont(eqtb.math_font(size, family)),
+        SaveKey::CurFont => AssignValue::CurFont(eqtb.cur_font()),
+        SaveKey::Box(i) => AssignValue::Box(eqtb.box_register(i).cloned()),
+    }
+}
+
+/// `show_eqtb` (tex.web:5444): the name and value of a slot in the table of
+/// equivalents.  `\tracingrestores` prints it for a value a group put back,
+/// and `\tracingassigns` for both sides of an assignment (etex.ch:5365,
+/// `show_sa`).
+#[must_use]
+pub fn show_eqtb(lexer: &Lexer, eqtb: &Eqtb, key: &SaveKey) -> String {
+    show_value(lexer, eqtb, key, &current_value(lexer, eqtb, key))
+}
+
+/// What `show_eqtb` prints for `value`, where the caller supplies the value
+/// instead of reading it back from the table.  That is what lets the eqtb
+/// report the old value of an assignment after it has already written the new
+/// one.
+#[must_use]
+pub fn show_value(lexer: &Lexer, eqtb: &Eqtb, key: &SaveKey, value: &AssignValue) -> String {
+    let esc = esc(eqtb);
+    match (key, value) {
+        (SaveKey::Meaning(cs), AssignValue::Meaning(meaning, body)) => format!(
+            "{}={}",
+            sprint_cs(lexer, eqtb, *cs),
+            meaning_value_limited(lexer, eqtb, *meaning, body.as_ref())
+        ),
+        (SaveKey::Catcode(ch), AssignValue::Catcode(c)) => {
+            format!("{esc}catcode{}={c}", *ch as i32)
+        }
+        (SaveKey::Endlinechar, AssignValue::Endlinechar(v)) => {
+            format!("{esc}endlinechar={v}")
+        }
+        (SaveKey::Count(i), AssignValue::Count(v)) => format!("{esc}count{i}={v}"),
+        (SaveKey::Dimen(i), AssignValue::Dimen(v)) => {
+            format!("{esc}dimen{i}={}pt", print_scaled(*v))
+        }
+        (SaveKey::IntPar(p), AssignValue::IntPar(v)) => {
+            format!("{esc}{}={v}", String::from_utf8_lossy(p.name()))
+        }
+        (SaveKey::Code(kind, ch), AssignValue::Code(v)) => {
+            format!("{esc}{}{}={v}", kind.name(), i32::from(*ch))
+        }
+        (SaveKey::Toks(i), AssignValue::Toks(list)) => {
+            format!("{esc}toks{i}={}", show_tokens_limited(lexer, eqtb, list))
+        }
+        (SaveKey::Skip(i), AssignValue::Skip(g)) => {
+            format!("{esc}skip{i}={}", print_glue(g))
+        }
+        (SaveKey::MuSkip(i), AssignValue::MuSkip(g)) => {
+            format!("{esc}muskip{i}={}", print_mu_glue(g))
+        }
+        (SaveKey::DimenPar(p), AssignValue::DimenPar(v)) => {
+            format!("{esc}{}={}pt", String::from_utf8_lossy(p.name()), print_scaled(*v))
+        }
+        (SaveKey::GluePar(p), AssignValue::GluePar(g)) => {
+            let spec = if p.is_mu() {
+                print_mu_glue(g)
+            } else {
+                print_glue(g)
+            };
+            format!("{esc}{}={spec}", String::from_utf8_lossy(p.name()))
+        }
+        (SaveKey::ToksPar(p), AssignValue::ToksPar(list)) => format!(
+            "{esc}{}={}",
+            String::from_utf8_lossy(p.name()),
+            show_tokens_limited(lexer, eqtb, list)
+        ),
+        (SaveKey::ParShape, AssignValue::ParShape(n)) => format!("{esc}parshape={n}"),
+        (SaveKey::MathFont(size, family), AssignValue::MathFont(f)) => {
+            let table = match size {
+                MathSize::Text => "textfont",
+                MathSize::Script => "scriptfont",
+                MathSize::ScriptScript => "scriptscriptfont",
+            };
+            format!("{esc}{table}{family}={}", font_id(lexer, eqtb, *f))
+        }
+        (SaveKey::CurFont, AssignValue::CurFont(f)) => {
+            format!("current font={}", font_id(lexer, eqtb, *f))
+        }
+        (SaveKey::Box(i), AssignValue::Box(b)) => {
+            let value = crate::show::Printer::new(lexer, eqtb).box_value(b.as_ref());
+            format!("{esc}box{i}={value}")
+        }
+        // The key and the value always agree; this arm keeps the match total.
+        _ => String::new(),
     }
 }

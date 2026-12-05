@@ -174,7 +174,8 @@ fn rule_success_showlists_prints_every_level() {
         [
             r"",
             r"### horizontal mode entered at line 1",
-            r"\hbox(0.0+0.0)x0.0",
+            // plain's parindent makes the indent box 20pt wide.
+            r"\hbox(0.0+0.0)x20.0",
             r"\a A",
             r"### vertical mode entered at line 0",
             // The \parskip before the first paragraph is discarded by the

@@ -160,6 +160,10 @@ fn show(nodes: &[Node], depth: usize, out: &mut String) {
                     char::from(l.ch as u8)
                 );
             }
+            Node::Word(w) => {
+                let text: String = w.chars.iter().filter_map(|&c| char::from_u32(c)).collect();
+                let _ = writeln!(out, "{pad}{text}");
+            }
             Node::Glue(g) => {
                 let _ = writeln!(
                     out,
@@ -484,6 +488,43 @@ fn a_hyphenated_line_ends_with_the_hyphen() {
         "{}",
         dump(&it, 0)
     );
+}
+
+#[test]
+fn an_explicit_hyphen_is_a_breakpoint() {
+    // `wrapup`'s `ins_disc` (tex.web:20182): a typed hyphen is a break
+    // opportunity, and the hyphen stays at the end of the line.  Nothing
+    // here is hyphenated by pattern, so this break is the only one there is.
+    let Some(it) = run_with_cmr10(
+        // plain's \tolerance of 200 rejects a line with no stretch, so ask
+        // for the loose pass explicitly: this test is about the typed hyphen
+        // being a breakpoint, not about the default tolerance.
+        r"\defaulthyphenchar=45 \hsize=20pt \tolerance=10000 \parindent=0pt \parfillskip=0pt plus 1fil \font\a=cmr10 \a \setbox0=\vbox{xx-yy}",
+    ) else {
+        return;
+    };
+    let boxes = boxes_of(list_of(&it, 0));
+    assert_eq!(boxes.len(), 2, "the hyphen was not a breakpoint: {}", dump(&it, 0));
+    assert_eq!(
+        glyphs(boxes[0]).last().copied(),
+        Some(b'-'),
+        "{}",
+        dump(&it, 0)
+    );
+    assert_eq!(glyphs(boxes[1]).first().copied(), Some(b'y'), "{}", dump(&it, 0));
+}
+
+#[test]
+fn a_hyphen_in_an_hbox_is_not_a_breakpoint() {
+    // The same rule is off in restricted horizontal mode (tex.web:20164),
+    // so an `\hbox` keeps its hyphen as a plain character.
+    let Some(it) = par(r"\setbox0=\hbox{xx-yy}") else {
+        return;
+    };
+    let has_disc = list_of(&it, 0)
+        .iter()
+        .any(|n| matches!(n, Node::Discretionary(_)));
+    assert!(!has_disc, "a discretionary in an \\hbox: {}", dump(&it, 0));
 }
 
 #[test]

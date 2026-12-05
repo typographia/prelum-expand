@@ -50,14 +50,17 @@ fn rule_success_count_assignment_takes_effect() {
 fn rule_failure_count_assignment_takes_effect_1() {
     // Only the named register changes.
     let it = run("\\count1=5");
-    assert_eq!(count(&it, 0), 0);
+    // `\count0` is plain's `\pageno`, which stays at its first page
+    // number.
+    assert_eq!(count(&it, 0), 1);
     assert_eq!(count(&it, 1), 5);
 }
 
 #[test]
 fn rule_success_count_assignment_is_local() {
+    // Back to plain's `\pageno`, which is 1 on the first page.
     let it = run("{\\count0=5}");
-    assert_eq!(count(&it, 0), 0);
+    assert_eq!(count(&it, 0), 1);
 }
 
 #[test]
@@ -99,7 +102,7 @@ fn rule_success_count_def_aliases_a_register() {
 fn rule_failure_count_def_aliases_a_register_1() {
     // The alias is slot 3, not slot 0.
     let it = run("\\countdef\\c=3 \\c=7");
-    assert_eq!(count(&it, 0), 0);
+    assert_eq!(count(&it, 0), 1);
 }
 
 // ----------------------------------------------------------------
@@ -323,6 +326,6 @@ fn rule_success_globaldefs_makes_assignments_global() {
 fn rule_success_negative_globaldefs_makes_global_local() {
     // A negative one makes even `\global` local.
     let it = run("{\\globaldefs=-1 \\global\\count0=7}\\message{\\the\\count0}");
-    assert_eq!(count(&it, 0), 0);
-    assert_eq!(it.transcript(), "0");
+    assert_eq!(count(&it, 0), 1);
+    assert_eq!(it.transcript(), "1");
 }

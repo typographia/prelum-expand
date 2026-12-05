@@ -8,8 +8,10 @@
 //! Spec §7.3: slots are dense and numeric, never a name-keyed map, because the
 //! hot path must not hash.
 
+use std::collections::BTreeMap;
+
 use prelum_box::{Node, Scaled, MAX_DIMEN};
-use prelum_input::{Catcode, Cs, Spanned, Token};
+use prelum_input::{Catcode, Cs, Personality, Spanned, Token};
 
 /// What a control sequence means.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -32,13 +34,23 @@ pub enum Meaning {
     Font(u16),
     /// `\chardef\a=65`: a character.  Used as a command it appends that
     /// character in horizontal mode.
-    Char(u8),
+    Char(char),
     /// `\let\x=a`: a character *token*, with the catcode it had.  It behaves
     /// as the token would, so `\let\x={` makes `\x` open a group.
-    CharToken { ch: u8, cat: Catcode },
+    CharToken { ch: char, cat: Catcode },
     /// `\mathchardef\a="2A`: a math character, class, family and character
-    /// packed into fifteen bits.
-    MathChar(u16),
+    /// packed into 32 bits: XeTeX puts class in bits 21..23, family in 24..31 and
+    /// the scalar in 0..20 (xetex.h:79-85).  The pdfTeX path produces the
+    /// same fifteen-bit value inside it.
+    MathChar(u32),
+    /// `\Umathchardef\a"4"0"28` and `\Umathcharnumdef\a"800028`: the
+    /// same field packing as `MathChar`, but XeTeX's command codes
+    /// `XeTeX_math_given` and `math_given` are distinct, so two of these
+    /// with equal fields are `\ifx`-equal to each other and not to a
+    /// `\mathchardef` of the same number (xetex.web:27712).  `\meaning`
+    /// prints the three fields separately under this name, which is what
+    /// `amsmath` reads to find the math axis height.
+    UMathChar(u32),
     /// `\toksdef\t=3`: a token register with a fixed index.  The list itself
     /// lives in the register file, not in the meaning, so two aliases of one
     /// register see the same list.
@@ -60,6 +72,35 @@ pub enum Meaning {
     ToksPar(ToksPar),
 }
 
+/// Which personalities bind a name in the tables below.
+///
+/// A personality is chosen once (docs/08 F1), and the tables stay one dense
+/// list with a mask per entry rather than a `dyn` dispatch: the mask is read
+/// when the name is installed, never while a token is read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PrimitiveMask(u8);
+
+impl PrimitiveMask {
+    /// Bound under the `pdftex` personality.
+    pub const PDFTEX: Self = Self(1);
+    /// Bound under the `xetex` personality.
+    pub const XETEX: Self = Self(2);
+    /// Bound only where a Lua is present (`--lua` installs these by name).
+    pub const LUATEX: Self = Self(4);
+    /// Bound under every personality.
+    pub const ALL: Self = Self(7);
+
+    /// Whether a run of this personality binds the name.
+    #[must_use]
+    pub const fn allows(self, personality: Personality) -> bool {
+        let bit = match personality {
+            Personality::PdfTeX => Self::PDFTEX.0,
+            Personality::XeTeX => Self::XETEX.0,
+        };
+        self.0 & bit != 0
+    }
+}
+
 prelum_macros::named_enum! {
     /// A primitive.
     ///
@@ -68,6 +109,7 @@ prelum_macros::named_enum! {
     /// name.  This enum is that meaning: `\let\x=\count` copies a value, not a
     /// name, and `\ifx\count\dimen` is false because the two values differ.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    @mask
     pub enum Primitive {
         /// Expansion: acted on by `Expander::next_expanded`.
         Expandafter => b"expandafter",
@@ -103,7 +145,12 @@ prelum_macros::named_enum! {
         Jobname => b"jobname",
         /// `\pdfshellescape` (pdftex.web:9889): 0 when a shell may not be
         /// run, 1 when it may, 2 when only restricted commands may.
-        Pdfshellescape => b"pdfshellescape",
+        Pdfshellescape => b"pdfshellescape" [pdftex],
+        /// XeTeX's name for the same question (xetex.web:9998).  expl3 asks
+        /// `\tex_shellescape:D`, which is `\shellescape` when the engine has
+        /// it; without the name a LaTeX document stops at an undefined
+        /// control sequence before its first paragraph.
+        Shellescape => b"shellescape" [xetex],
         /// `\interactionmode` (pdftex.web:37739): the interaction mode as a
         /// number, 0 to 3.
         Interactionmode => b"interactionmode",
@@ -237,6 +284,15 @@ prelum_macros::named_enum! {
         Multiply => b"multiply",
         Divide => b"divide",
         Fontdimen => b"fontdimen",
+        /// e-TeX's character metrics (etex.ch:3444): the width, height, depth
+        /// and italic correction of one character in one font.
+        /// `amsmath`'s XeTeX branch sizes `\Mathstrutbox@` from the height
+        /// and depth of the parenthesis in text family 0, so a build without
+        /// them cannot typeset a formula at all.
+        Fontcharwd => b"fontcharwd",
+        Fontcharht => b"fontcharht",
+        Fontchardp => b"fontchardp",
+        Fontcharic => b"fontcharic",
         Font => b"font",
         Textfont => b"textfont",
         Scriptfont => b"scriptfont",
@@ -433,6 +489,9 @@ prelum_macros::named_enum! {
         Ifdefined => b"ifdefined",
         /// `\ifcsname`: is the name built up to `\endcsname` defined?
         Ifcsname => b"ifcsname",
+        /// `\iffontchar` (etex.ch:3444): a font identifier and a character
+        /// code; true when the font has that character.
+        Iffontchar => b"iffontchar",
         /// `\unless`: invert the conditional that follows.
         Unless => b"unless",
         Ifnum => b"ifnum",
@@ -468,13 +527,102 @@ prelum_macros::named_enum! {
         /// `\fontname` (tex.web:9236): a `convert` that prints the name the
         /// font was loaded under.
         Fontname => b"fontname",
-        Pdftexversion => b"pdftexversion",
-        Pdftexrevision => b"pdftexrevision",
+        Pdftexversion => b"pdftexversion" [pdftex],
+        Pdftexrevision => b"pdftexrevision" [pdftex],
+        /// XeTeX's identity (xetex.web:321-322): \XeTeXversion is a
+        /// last_item, so it is read with \the and does not expand, and
+        /// \XeTeXrevision is a convert and expands to characters.  Neither
+        /// name exists under pdftex, so \ifdefined tells the two apart.
+        XeTeXversion => b"XeTeXversion" [xetex],
+        XeTeXrevision => b"XeTeXrevision" [xetex],
+        /// XeTeX's font and shaping inquiries (xetex.web:30834-30872).
+        /// They are last_items: read with \the, not expanding.  The ones that
+        /// ask a font for an OpenType feature return zero here because the
+        /// font reader does not expose layout tables; a zero is a value, not
+        /// a lie about a table that was never read.
+        XeTeXcountGlyphs => b"XeTeXcountglyphs" [xetex],
+        XeTeXcountVariations => b"XeTeXcountvariations" [xetex],
+        XeTeXvariation => b"XeTeXvariation" [xetex],
+        XeTeXfindVariationByName => b"XeTeXfindvariationbyname" [xetex],
+        XeTeXvariationMin => b"XeTeXvariationmin" [xetex],
+        XeTeXvariationMax => b"XeTeXvariationmax" [xetex],
+        XeTeXvariationDefault => b"XeTeXvariationdefault" [xetex],
+        XeTeXcountFeatures => b"XeTeXcountfeatures" [xetex],
+        XeTeXfeatureCode => b"XeTeXfeaturecode" [xetex],
+        XeTeXfindFeatureByName => b"XeTeXfindfeaturebyname" [xetex],
+        XeTeXisExclusiveFeature => b"XeTeXisexclusivefeature" [xetex],
+        XeTeXcountSelectors => b"XeTeXcountselectors" [xetex],
+        XeTeXselectorCode => b"XeTeXselectorcode" [xetex],
+        XeTeXfindSelectorByName => b"XeTeXfindselectorbyname" [xetex],
+        XeTeXisDefaultSelector => b"XeTeXisdefaultselector" [xetex],
+        XeTeXOTcountScripts => b"XeTeXOTcountscripts" [xetex],
+        XeTeXOTcountLanguages => b"XeTeXOTcountlanguages" [xetex],
+        XeTeXOTcountFeatures => b"XeTeXOTcountfeatures" [xetex],
+        XeTeXOTscriptTag => b"XeTeXOTscripttag" [xetex],
+        XeTeXOTlanguageTag => b"XeTeXOTlanguagetag" [xetex],
+        XeTeXOTfeatureTag => b"XeTeXOTfeaturetag" [xetex],
+        /// \XeTeXcharglyph and \XeTeXglyphindex (xetex.web:31082): the cmap
+        /// of the current font in both directions.  The first is implemented;
+        /// the second needs the glyph-name table and is a value of zero.
+        XeTeXcharGlyph => b"XeTeXcharglyph" [xetex],
+        XeTeXglyphIndex => b"XeTeXglyphindex" [xetex],
+        XeTeXglyphBounds => b"XeTeXglyphbounds" [xetex],
+        XeTeXfontType => b"XeTeXfonttype" [xetex],
+        XeTeXfirstFontChar => b"XeTeXfirstfontchar" [xetex],
+        XeTeXlastFontChar => b"XeTeXlastfontchar" [xetex],
+        XeTeXpdfPageCount => b"XeTeXpdfpagecount" [xetex],
+        /// The three name converts (xetex.web:30849-30853).  An AAT or
+        /// Graphite font names a variation, feature or selector; an OpenType
+        /// font has no such names, so these expand to nothing.
+        XeTeXvariationName => b"XeTeXvariationname" [xetex],
+        XeTeXfeatureName => b"XeTeXfeaturename" [xetex],
+        XeTeXselectorName => b"XeTeXselectorname" [xetex],
+        XeTeXglyphName => b"XeTeXglyphname" [xetex],
+        /// XeTeX's extension commands (xetex.web:29678-29686).  Each reads its
+        /// arguments and stops the run with Unsupported, which is the honest
+        /// answer until pictures, PDF inclusion and locale line breaking
+        /// exist.
+        XeTeXpicFile => b"XeTeXpicfile" [xetex],
+        XeTeXpdfFile => b"XeTeXpdffile" [xetex],
+        /// \XeTeXglyph (xetex.web:30836): set a glyph by its id, bypassing
+        /// the cmap.
+        XeTeXglyph => b"XeTeXglyph" [xetex],
+        XeTeXlinebreakLocale => b"XeTeXlinebreaklocale" [xetex],
+        XeTeXinputEncoding => b"XeTeXinputencoding" [xetex],
+        XeTeXdefaultEncoding => b"XeTeXdefaultencoding" [xetex],
+        /// The extended math codes (xetex.web:6767-6817).  Every one exists
+        /// under xetex and none exists under pdftex; the six that unicode-math
+        /// writes are implemented in phase 3, and the rest stop the run with
+        /// Unsupported rather than reading a number and pretending.
+        XeTeXmathCode => b"XeTeXmathcode" [xetex],
+        XeTeXmathCodeNum => b"XeTeXmathcodenum" [xetex],
+        XeTeXmathCharDef => b"XeTeXmathchardef" [xetex],
+        XeTeXmathChar => b"XeTeXmathchar" [xetex],
+        XeTeXmathCharNum => b"XeTeXmathcharnum" [xetex],
+        XeTeXmathCharNumDef => b"XeTeXmathcharnumdef" [xetex],
+        XeTeXmathAccent => b"XeTeXmathaccent" [xetex],
+        XeTeXradical => b"XeTeXradical" [xetex],
+        XeTeXdelCode => b"XeTeXdelcode" [xetex],
+        XeTeXdelCodeNum => b"XeTeXdelcodenum" [xetex],
+        XeTeXdelimiter => b"XeTeXdelimiter" [xetex],
+        /// \XeTeXcharclass (xetex.web:27887): the inter-character class of a
+        /// scalar.  XeTeX stores it in the space-factor table (sf_code);
+        /// here it is an ordinary code assignment on that table.
+        XeTeXcharClass => b"XeTeXcharclass" [xetex],
+        /// \XeTeXinterchartoks (xetex.web:29686): the token list inserted
+        /// between two character classes.  The classes are the two arguments,
+        /// so it is not a plain token parameter; the table is sparse, keyed by
+        /// the pair, and a \the reads the pair the same way.
+        XeTeXinterCharToks => b"XeTeXinterchartoks" [xetex],
+        /// \Uchar and \Ucharcat (xetex.web:11066): converts that turn a
+        /// scalar, and optionally a category, into one character token.
+        Uchar => b"Uchar" [xetex],
+        Ucharcat => b"Ucharcat" [xetex],
         /// pdfTeX's `\pdfcreationdate` (pdftex.web:10883): the PDF creation
         /// timestamp as characters.  The engine must not read the host clock,
         /// so the value is the same fixed date the parameters use -- noon on
         /// 4 July 1776, UTC -- in pdfTeX's `D:YYYYMMDDHHmmSS+HH'MM'` form.
-        Pdfcreationdate => b"pdfcreationdate",
+        Pdfcreationdate => b"pdfcreationdate" [pdftex],
         /// pdfTeX's `\pdfsavepos` (pdftex.web:35229): a whatsit that records
         /// where it sits when the page is shipped.
         Pdfsavepos => b"pdfsavepos",
@@ -485,10 +633,16 @@ prelum_macros::named_enum! {
         Pdflastypos => b"pdflastypos",
         /// pdfTeX's `\pdfstrcmp` (pdftex.web:34169): two general texts,
         /// compared byte by byte, as `-1`, `0` or `1`.
-        Pdfstrcmp => b"pdfstrcmp",
+        Pdfstrcmp => b"pdfstrcmp" [pdftex],
         /// pdfTeX's `\pdffilesize` (pdftex.web:11144): the size of a file in
         /// bytes, or nothing when there is no such file.
-        Pdffilesize => b"pdffilesize",
+        Pdffilesize => b"pdffilesize" [pdftex],
+        /// XeTeX's names for the same two (xetex.web:13532): `\strcmp` and
+        /// `\filesize`.  LaTeX's own engine test looks for `\filesize`
+        /// when `\pdffilesize` is undefined (ltvers.dtx), so without this
+        /// no LaTeX document loads under the `xetex` personality at all.
+        Strcmp => b"strcmp" [xetex],
+        Filesize => b"filesize" [xetex],
         /// Diagnostics.
         Message => b"message",
         /// e-TeX's `\scantokens`: a balanced text, rendered to characters
@@ -510,26 +664,26 @@ prelum_macros::named_enum! {
         /// is the chunk, and what `tex.print` wrote is read back as input.
         /// The interpreter has no Lua of its own -- a host that wants one
         /// hands over a [`LuaSource`](crate::interp::LuaSource).
-        Directlua => b"directlua",
+        Directlua => b"directlua" [luatex],
         /// LuaTeX's `\luaescapestring` (luatex: `lua_escape_string_code`):
         /// a general text as characters, with what Lua reads specially
         /// inside a string literal escaped, ready to sit between quotes in
         /// a chunk.
-        Luaescapestring => b"luaescapestring",
+        Luaescapestring => b"luaescapestring" [luatex],
         /// LuaTeX's identity: `\luatexversion` is 122 for LuaTeX 1.22, and
         /// `\luatexrevision` is the character `0`.  Like `\directlua`,
         /// they exist only where a Lua does -- a pdfTeX run leaves them
         /// undefined, and packages probe for exactly that.
-        Luatexversion => b"luatexversion",
-        Luatexrevision => b"luatexrevision",
+        Luatexversion => b"luatexversion" [luatex],
+        Luatexrevision => b"luatexrevision" [luatex],
         /// LuaTeX's `\outputmode`: 0 for DVI, 1 for PDF.  The format is
         /// asked for it before any drawing, and pgf's drivers branch on it.
         Outputmode => b"outputmode",
         /// LuaTeX's `\initcatcodetable` and `\savecatcodetable`
         /// (`maincontrol.c:636`): table `n` becomes the initial one, or a
         /// copy of the one in force.
-        Initcatcodetable => b"initcatcodetable",
-        Savecatcodetable => b"savecatcodetable",
+        Initcatcodetable => b"initcatcodetable" [luatex],
+        Savecatcodetable => b"savecatcodetable" [luatex],
     }
 }
 
@@ -656,7 +810,7 @@ impl Macro {
 /// stack; this is the same thing with the array split by owner.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Undo {
-    Catcode(u8, Catcode),
+    Catcode(u32, Catcode),
     Endlinechar(Option<u8>),
 }
 
@@ -699,6 +853,8 @@ impl Code {
     }
 
     /// The largest legal value (`@<Let |n| be the largest legal code value@>`).
+    /// Under xetex the two case tables are wider; `max_xetex` is the bound
+    /// that `\def_code` applies there.
     #[must_use]
     pub const fn max(self) -> i32 {
         match self {
@@ -706,6 +862,44 @@ impl Code {
             Self::SpaceFactor => 32_767,
             Self::Math => 32_768,
             Self::Delimiter => 16_777_215,
+        }
+    }
+
+    /// The largest legal value under xetex (`xetex.web:27996`): a case
+    /// mapping may name any scalar (`else n:=biggest_usv`), while the space
+    /// factor keeps TeX's `@'77777` and the math tables their own bounds.
+    #[must_use]
+    pub const fn max_xetex(self) -> i32 {
+        match self {
+            Self::Lower | Self::Upper => BIGGEST_USV as i32,
+            Self::SpaceFactor | Self::Math | Self::Delimiter => self.max(),
+        }
+    }
+
+    /// The slot in the sparse part, for the three tables that are eight-bit
+    /// under pdftex and scalar-keyed under xetex.  XeTeX keeps all five by
+    /// scalar (`xetex.web:5654`); the math tables already keep theirs in
+    /// `wide_math` and `wide_del`, in the packed layout, so they have no
+    /// slot here.
+    #[must_use]
+    pub const fn wide_index(self) -> Option<usize> {
+        match self {
+            Self::Lower => Some(0),
+            Self::Upper => Some(1),
+            Self::SpaceFactor => Some(2),
+            Self::Math | Self::Delimiter => None,
+        }
+    }
+
+    /// What a scalar above 255 reads as when nothing has been assigned to
+    /// it: the values INITEX gives the whole table (`xetex.web:5746-5749`
+    /// sets `sf_code(k):=1000` for every scalar; the case tables start at
+    /// zero and only the letters change).
+    #[must_use]
+    pub const fn wide_default(self) -> i32 {
+        match self {
+            Self::SpaceFactor => 1000,
+            _ => 0,
         }
     }
 
@@ -732,6 +926,36 @@ impl Code {
 /// How many code tables exist.
 pub const CODES: usize = 5;
 
+/// How many code tables keep a sparse part above 255 under xetex: the two
+/// case mappings and the space factor.  The math tables have their own
+/// scalar-keyed maps, in XeTeX's packed layout.
+pub const WIDE_CODES: usize = 3;
+
+/// The largest Unicode Scalar Value (`biggest_usv`, xetex.web:622): the
+/// bound on a character code where xetex addresses by scalar.
+pub const BIGGEST_USV: u32 = 0x10_FFFF;
+
+/// The mask of XeTeX's scalar field in a math or delimiter code (bits 0..20).
+pub const CHAR_FIELD: u32 = 0x1F_FFFF;
+
+/// The value xetex.web calls active_math_char: use the character's active
+/// meaning.
+pub const ACTIVE_MATH_CHAR: u32 = 0x1F_FFFF;
+
+/// A fifteen-bit TeX math code packed into XeTeX's 32-bit layout: class in
+/// bits 21..23, family in 24..31, character in 0..20.  A mathcode of hex 8000
+/// for an active character becomes ACTIVE_MATH_CHAR.
+#[must_use]
+pub const fn pack_math_code(narrow: i32) -> u32 {
+    let bits = narrow as u32;
+    if bits == 0x8000 {
+        return ACTIVE_MATH_CHAR;
+    }
+    let class = (bits >> 12) & 0x07;
+    let family = (bits >> 8) & 0x0F;
+    (class << 21) | (family << 24) | (bits & 0xFF)
+}
+
 prelum_macros::named_enum! {
     /// An integer parameter: the `int_par` region of the eqtb, which unlike a
     /// register has a fixed, named slot (`tex.web:5029`).
@@ -739,6 +963,7 @@ prelum_macros::named_enum! {
     /// The order is the order of `int_base+code` in `tex.web:4985`, so a slot
     /// number is a section of the source, not an accident of this file.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    @mask
     pub enum IntPar {
         Pretolerance => b"pretolerance",
         Tolerance => b"tolerance",
@@ -817,7 +1042,7 @@ prelum_macros::named_enum! {
         /// assign_int,...)` (pdftex.web:6071) makes it an ordinary integer
         /// there, assignable and restored by a group, which is what this table
         /// gives it.  The value is `expand::PDFOUTPUT`.
-        Pdfoutput => b"pdfoutput",
+        Pdfoutput => b"pdfoutput" [pdftex],
         /// e-TeX's tracing switches (`etex.ch:3140`).  The engine performs no
         /// tracing of its own for these, but they are `assign_int`
         /// primitives that LaTeX and expl3 probe for, so they must exist and
@@ -831,7 +1056,27 @@ prelum_macros::named_enum! {
         /// table in force (`assign_int_cmd`, `int_base+cat_code_table_code`).
         /// Assigning it switches; a group that restores it switches back,
         /// because the value is what the scanner reads.
-        Catcodetable => b"catcodetable",
+        Catcodetable => b"catcodetable" [luatex],
+        /// XeTeX's integer state variables (xetex.web:31930-31951).  They are
+        /// assign_int primitives: a package that writes one and reads it back
+        /// sees the value it wrote, a group restores it, and \ifdefined finds
+        /// the name.  Nothing acts on them yet, which is honest: the features
+        /// they switch on are not implemented, but the switch itself is state,
+        /// not a lie.
+        XeTeXupwardsMode => b"XeTeXupwardsmode" [xetex],
+        XeTeXuseGlyphMetrics => b"XeTeXuseglyphmetrics" [xetex],
+        XeTeXinterCharTokenState => b"XeTeXinterchartokenstate" [xetex],
+        XeTeXdashBreakState => b"XeTeXdashbreakstate" [xetex],
+        XeTeXinputNormalization => b"XeTeXinputnormalization" [xetex],
+        XeTeXtracingFonts => b"XeTeXtracingfonts" [xetex],
+        XeTeXinterwordSpaceShaping => b"XeTeXinterwordspaceshaping" [xetex],
+        XeTeXgenerateActualText => b"XeTeXgenerateactualtext" [xetex],
+        XeTeXhyphenatableLength => b"XeTeXhyphenatablelength" [xetex],
+        /// The two named TeX integer parameters XeTeX adds beside the state
+        /// variables.  They are not read by the line breaker here, but their
+        /// values are the document's.
+        XeTeXlinebreakPenalty => b"XeTeXlinebreakpenalty" [xetex],
+        XeTeXprotrudeChars => b"XeTeXprotrudechars" [xetex],
     }
 }
 
@@ -868,6 +1113,9 @@ impl IntPar {
             Self::Month => 7,
             Self::Year => 1776,
             Self::Pdfoutput => crate::expand::PDFOUTPUT,
+            // XeTeX_hyphenatable_length:=63 at startup (xetex.web:34278),
+            // for compatibility with plain TeX six-letter words.
+            Self::XeTeXhyphenatableLength => 63,
             _ => 0,
         }
     }
@@ -948,6 +1196,7 @@ prelum_macros::named_enum! {
     /// `glue_base+code`.  The last three hold muglue, whose numbers are in mu
     /// rather than points (spec/muglue.allium).
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    @mask
     pub enum GluePar {
         LineSkip => b"lineskip",
         BaselineSkip => b"baselineskip",
@@ -967,6 +1216,10 @@ prelum_macros::named_enum! {
         ThinMuSkip => b"thinmuskip",
         MedMuSkip => b"medmuskip",
         ThickMuSkip => b"thickmuskip",
+        /// XeTeX's \XeTeXlinebreakskip (xetex.web:5573): the glue its
+        /// locale-aware line breaker inserts.  Nothing breaks lines that way
+        /// yet, so the value is only stored and returned.
+        XeTeXLinebreakSkip => b"XeTeXlinebreakskip" [xetex],
     }
 }
 
@@ -1008,7 +1261,7 @@ impl GluePar {
 }
 
 /// How many glue parameters exist: 15 in points and 3 in mu.
-pub const GLUE_PARS: usize = 18;
+pub const GLUE_PARS: usize = GluePar::ALL.len();
 
 prelum_macros::named_enum! {
     /// A token parameter: the ten fixed token-list slots of region 4
@@ -1016,6 +1269,7 @@ prelum_macros::named_enum! {
     /// `\toks` registers but have a name instead of a number, and the paragraph
     /// builder and the page builder read them.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    @mask
     pub enum ToksPar {
         Output => b"output",
         EveryPar => b"everypar",
@@ -1128,19 +1382,31 @@ enum Save {
     /// A save a later global assignment made void (`supersede`).  The entry
     /// stays on the stack so that the indices in `boundaries` keep pointing
     /// at the right places, but `end_group` has nothing to restore for it.
-    Nothing,
+    /// The slot is kept so that `\tracingrestores` can print TeX's
+    /// `{retaining ...}` line (tex.web:6080).
+    Nothing(SaveKey),
     /// The meaning, and the level it was set at (`eq_level`, tex.web:5975).
     Meaning(Cs, Meaning, u16),
-    Catcode(u8, Catcode),
+    Catcode(u32, Catcode),
     Endlinechar(Option<u8>),
-    Count(u16, i32),
+    Count(u16, i32, u16),
     Dimen(u16, i32, u16),
-    IntPar(IntPar, i32),
+    IntPar(IntPar, i32, u16),
     Code(Code, u8, i32),
+    /// A wide math code keyed by scalar: the old value, or None when the
+    /// scalar had no entry and the dense table's initial value applies.
+    WideMath(u32, Option<u32>),
+    /// A wide delimiter code keyed by scalar, with the same None rule.
+    WideDelimiter(u32, Option<u32>),
+    /// A case-table or space-factor entry above 255, with the same None rule:
+    /// None means the scalar had no entry and `wide_default` applies.
+    WideCode(Code, u32, Option<i32>),
+    /// An inter-character token list: the pair key and the old list.
+    InterCharToks(u32, Option<Vec<Spanned>>),
     Toks(u16, Vec<Spanned>),
     Skip(u16, Glue),
     MuSkip(u16, Glue),
-    DimenPar(DimenPar, i32),
+    DimenPar(DimenPar, i32, u16),
     GluePar(GluePar, Glue),
     ToksPar(ToksPar, Vec<Spanned>),
     /// `\parshape` (tex.web:23285): the shape is a pointer in TeX, so the
@@ -1149,6 +1415,125 @@ enum Save {
     MathFont(MathSize, u8, i32),
     CurFont(u16),
     Box(u16, Option<Node>),
+}
+
+/// Which eqtb slot a save stack entry belongs to, without the value.
+///
+/// `end_group` reports one of these per slot it touches, so that the
+/// interpreter can print `{restoring \x=...}` when `\tracingrestores`
+/// is positive (`restore_trace`, tex.web:6095).  A save entry is what TeX
+/// prints, and TeX makes at most one save entry per slot per group
+/// (`eq_save`, tex.web:5995); this port pushes one per assignment, so the
+/// reporter collapses repeats to the slot's first entry in the group.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SaveKey {
+    Meaning(Cs),
+    Catcode(u32),
+    Endlinechar,
+    Count(u16),
+    Dimen(u16),
+    IntPar(IntPar),
+    Code(Code, u8),
+    Toks(u16),
+    Skip(u16),
+    MuSkip(u16),
+    DimenPar(DimenPar),
+    GluePar(GluePar),
+    ToksPar(ToksPar),
+    ParShape,
+    MathFont(MathSize, u8),
+    CurFont,
+    Box(u16),
+}
+
+/// One `{restoring ...}` or `{retaining ...}` line, waiting for the
+/// interpreter to render it with the restored value.
+#[derive(Clone, Debug)]
+pub struct RestoreEvent {
+    pub key: SaveKey,
+    /// `retaining`: a global assignment after the save kept its value, so
+    /// the save gives way instead of being restored (`restore_trace(p,
+    /// "retaining")`, tex.web:6080).
+    pub retained: bool,
+}
+
+/// A value captured while an assignment is being made, in the shape
+/// `show_eqtb` needs.  The eqtb keeps this so the interpreter can print
+/// `{changing ...}` with the *old* value after the table already holds the
+/// new one (`assign_trace`, etex.ch:6017).
+#[derive(Clone, Debug)]
+pub enum AssignValue {
+    /// The meaning, plus a copy of the macro body when the meaning is a
+    /// macro: the old body is released by the assignment and its slot may be
+    /// reused before the transcript is written.
+    Meaning(Meaning, Option<Macro>),
+    Catcode(u32),
+    Endlinechar(i32),
+    Count(i32),
+    Dimen(i32),
+    IntPar(i32),
+    Code(i32),
+    Toks(Vec<Spanned>),
+    Skip(Glue),
+    MuSkip(Glue),
+    DimenPar(i32),
+    GluePar(Glue),
+    ToksPar(Vec<Spanned>),
+    /// `show_eqtb` prints only how many lines the shape has.
+    ParShape(usize),
+    MathFont(u16),
+    CurFont(u16),
+    Box(Option<Node>),
+}
+
+/// The word an assignment puts in front of the slot: `changing`,
+/// `globally changing`, `into`, or `reassigning` (`show_sa`, etex.ch:5365).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AssignVerb {
+    Changing,
+    GloballyChanging,
+    Into,
+    Reassigning,
+}
+
+/// One `{changing ...}`/`{into ...}` line, waiting for the interpreter to
+/// render it.  The eqtb reports what happened rather than printing, because
+/// the names and token lists can only be printed with the lexer.
+#[derive(Clone, Debug)]
+pub struct AssignEvent {
+    pub key: SaveKey,
+    pub verb: AssignVerb,
+    pub value: AssignValue,
+}
+
+impl Save {
+    /// The slot this entry would restore.
+    fn key(&self) -> Option<SaveKey> {
+        Some(match self {
+            Save::Nothing(key) => *key,
+            Save::Meaning(cs, _, _) => SaveKey::Meaning(*cs),
+            Save::Catcode(ch, _) => SaveKey::Catcode(*ch),
+            Save::Endlinechar(_) => SaveKey::Endlinechar,
+            Save::Count(i, ..) => SaveKey::Count(*i),
+            Save::Dimen(i, _, _) => SaveKey::Dimen(*i),
+            Save::IntPar(p, ..) => SaveKey::IntPar(*p),
+            Save::Code(kind, ch, _) => SaveKey::Code(*kind, *ch),
+            // The wide tables have no print_cmd_chr spelling yet, so they are
+            // not reported by tracingrestores.
+            Save::WideMath(..) | Save::WideDelimiter(..) | Save::WideCode(..) => return None,
+            Save::InterCharToks(..) => return None,
+            Save::Toks(i, _) => SaveKey::Toks(*i),
+            Save::Skip(i, _) => SaveKey::Skip(*i),
+            Save::MuSkip(i, _) => SaveKey::MuSkip(*i),
+            Save::DimenPar(p, ..) => SaveKey::DimenPar(*p),
+            Save::GluePar(p, _) => SaveKey::GluePar(*p),
+            Save::ToksPar(p, _) => SaveKey::ToksPar(*p),
+            Save::ParShape(_) => SaveKey::ParShape,
+            Save::MathFont(size, family, _) => SaveKey::MathFont(*size, *family),
+            Save::CurFont(_) => SaveKey::CurFont,
+            Save::Box(i, _) => SaveKey::Box(*i),
+        })
+    }
 }
 
 /// How many registers of each kind exist (`tex.web:4091`).
@@ -1163,10 +1548,101 @@ enum Save {
 /// the format.
 pub const REGISTERS: usize = 32768;
 
+/// The metrics a font identifier holds.
+///
+/// An enum rather than `Box<dyn Metrics>` because the save stack needs
+/// [`Clone`] (a `\font` inside a group must be undoable) and this table derives
+/// [`PartialEq`] (docs/12 4.1).  The TFM arm is inline rather than boxed:
+/// a font table is a handful of records and an allocation per font would be
+/// paid on every clone the save stack makes.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug)]
+pub enum FontMetrics {
+    /// A metric file.
+    Tfm(prelum_font::Tfm),
+    /// An OpenType font used at one size.
+    OpenType(std::sync::Arc<prelum_font_otf::OtfFont>),
+}
+
+impl FontMetrics {
+    /// The metrics, as the trait `prelum-math` sees.
+    #[must_use]
+    pub fn metrics(&self) -> &dyn prelum_font::Metrics {
+        match self {
+            FontMetrics::Tfm(tfm) => tfm,
+            FontMetrics::OpenType(font) => font.as_ref(),
+        }
+    }
+
+    /// The metric file, when this is a TFM.
+    #[must_use]
+    pub fn tfm(&self) -> Option<&prelum_font::Tfm> {
+        match self {
+            FontMetrics::Tfm(tfm) => Some(tfm),
+            FontMetrics::OpenType(_) => None,
+        }
+    }
+
+    /// The OpenType font, when this is one.
+    #[must_use]
+    pub fn open_type(&self) -> Option<&prelum_font_otf::OtfFont> {
+        match self {
+            FontMetrics::OpenType(font) => Some(font.as_ref()),
+            FontMetrics::Tfm(_) => None,
+        }
+    }
+
+    /// Every parameter, in order.
+    #[must_use]
+    pub fn params(&self) -> Vec<Scaled> {
+        self.metrics().params()
+    }
+
+    /// The design size.
+    #[must_use]
+    pub fn design_size(&self) -> Scaled {
+        self.metrics().design_size()
+    }
+
+    /// The size the font is used at.
+    #[must_use]
+    pub fn size(&self) -> Scaled {
+        self.metrics().size()
+    }
+
+    /// The TFM checksum, or zero for a font that has no TFM.
+    ///
+    /// The DVI writer asks this of every font it defines; a native font has
+    /// no checksum and is written by the XDV writer instead.
+    #[must_use]
+    pub fn checksum(&self) -> u32 {
+        match self {
+            FontMetrics::Tfm(tfm) => tfm.checksum(),
+            FontMetrics::OpenType(_) => 0,
+        }
+    }
+}
+
+impl PartialEq for FontMetrics {
+    /// Two metrics are equal when they are the same program at the same
+    /// size.  The OpenType arm compares the parsed font's identity, because
+    /// `\ifx` on two font identifiers asks *which font*, not whether two
+    /// copies of a file have equal bytes.
+    fn eq(&self, other: &FontMetrics) -> bool {
+        match (self, other) {
+            (FontMetrics::Tfm(a), FontMetrics::Tfm(b)) => a == b,
+            (FontMetrics::OpenType(a), FontMetrics::OpenType(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for FontMetrics {}
+
 /// A font, as far as L1 needs one.
 ///
 /// Metrics — character widths, ligatures, kerns — belong to L2
-/// (`prelum-font-tfm`).  What L1 needs is the parameter list that
+/// (`prelum-font`).  What L1 needs is the parameter list that
 /// `\fontdimen` reads and writes, and an identity that `\ifx` can compare.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Font {
@@ -1184,8 +1660,8 @@ pub struct Font {
     pub skew_char: i32,
     /// The size the font is used at, in scaled points.
     pub size: i32,
-    /// The metric file, already scaled to `size`.
-    pub metrics: Option<prelum_font_tfm::Tfm>,
+    /// The metric file or native font, already scaled to `size`.
+    pub metrics: Option<FontMetrics>,
 }
 
 impl Font {
@@ -1359,15 +1835,40 @@ pub struct Eqtb {
     /// "set in an outer group".
     levels: Vec<u16>,
     counts: Vec<i32>,
+    /// The level each integer register was saved at (`xeq_level`,
+    /// tex.web:5975): `\advance` goes through `word_define`, which is
+    /// `eq_word_define` locally (tex.web:22774), so a second `\advance` in
+    /// the same group pushes nothing.
+    count_levels: Vec<u16>,
     dimens: Vec<i32>,
     /// The level each dimension was saved at (`xeq_level`, tex.web:5975),
     /// so a second assignment in the same group need not look for its save.
     dimen_levels: Vec<u16>,
+    /// The level each integer and dimension parameter was saved at
+    /// (`xeq_level`, tex.web:5975), so a second assignment in the same group
+    /// need not push a second save -- `eq_word_define` saves only while
+    /// `xeq_level[p]<>cur_level` (tex.web:6004).
+    int_par_levels: Vec<u16>,
+    dimen_par_levels: Vec<u16>,
     int_pars: [i32; INT_PARS],
     dimen_pars: [i32; DIMEN_PARS],
     glue_pars: [Glue; GLUE_PARS],
     toks_pars: Vec<Vec<Spanned>>,
     codes: [[i32; 256]; CODES],
+    /// XeTeX's math and delimiter codes are indexed by the scalar, not by an
+    /// eight-bit slot (xetex.web:5654).  A sparse map above the 256 dense
+    /// entries is what docs/08 F11 chose for catcodes, for the same reason:
+    /// the dense table keeps the pdftex path unchanged and the map holds what
+    /// a document actually writes.
+    wide_math: BTreeMap<u32, u32>,
+    wide_del: BTreeMap<u32, u32>,
+    /// The scalar-keyed part of `\lccode`, `\uccode` and `\sfcode`, which
+    /// xetex keeps over the whole scalar range (`xetex.web:5654`).  The dense
+    /// table stays the pdftex table and xetex's fast path below 256; this is
+    /// `docs/08` F11's shape one table further, for the same reason.
+    wide_codes: [BTreeMap<u32, i32>; WIDE_CODES],
+    /// XeTeX's inter-character token lists, keyed by before<<8 | after.
+    inter_char_toks: BTreeMap<u32, Vec<Spanned>>,
     toks: Vec<Vec<Spanned>>,
     skips: Vec<Glue>,
     mu_skips: Vec<Glue>,
@@ -1407,6 +1908,8 @@ pub struct Eqtb {
     /// date with `last_kern` and `last_skip`, because all three describe the
     /// same node.
     last_node_type: i32,
+    /// The `\tracingassigns` lines whose values have not been rendered yet.
+    assign_events: Vec<AssignEvent>,
 }
 
 /// The initial code tables (`tex.web:4838`): every character maps to itself,
@@ -1474,8 +1977,11 @@ impl Eqtb {
             free_macros: Vec::new(),
             levels: Vec::new(),
             counts: vec![0; REGISTERS],
+            count_levels: vec![0; REGISTERS],
             dimens: vec![0; REGISTERS],
             dimen_levels: vec![0; REGISTERS],
+            int_par_levels: vec![0; INT_PARS],
+            dimen_par_levels: vec![0; DIMEN_PARS],
             int_pars,
             dimen_pars,
             glue_pars,
@@ -1486,6 +1992,10 @@ impl Eqtb {
             last_skip: Glue::default(),
             last_node_type: -1,
             codes: initial_codes(),
+            wide_math: BTreeMap::new(),
+            wide_del: BTreeMap::new(),
+            wide_codes: [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()],
+            inter_char_toks: BTreeMap::new(),
             // 256 token registers, all undefined: an undefined list and an
             // empty one read the same, which is why one Vec is enough.
             toks: vec![Vec::new(); REGISTERS],
@@ -1501,6 +2011,7 @@ impl Eqtb {
             // Every box register starts void (tex.web:4831).
             boxes: vec![None; REGISTERS],
             page: PageSoFar::default(),
+            assign_events: Vec::new(),
         }
     }
 
@@ -1543,7 +2054,8 @@ impl Eqtb {
                 if let Save::Meaning(_, old, _) = entry {
                     dropped.push(*old);
                 }
-                *entry = Save::Nothing;
+                let key = entry.key().expect("a voided entry has a slot");
+                *entry = Save::Nothing(key);
             }
         }
         // The values that were waiting to be restored owned their references;
@@ -1556,9 +2068,16 @@ impl Eqtb {
         // the stack grow without bound and the scan quadratic.  Entries
         // above the innermost boundary are thrown away by `end_group`
         // anyway, so dropping them here changes nothing but the cost.
-        let floor = self.boundaries.last().copied().unwrap_or(0);
-        while self.save.len() > floor && matches!(self.save.last(), Some(Save::Nothing)) {
-            self.save.pop();
+        //
+        // Not while `\tracingrestores` is on: TeX keeps the voided entry
+        // and prints `{retaining ...}` when the group ends (tex.web:6080),
+        // so the entry has to survive to `end_group` for that line to
+        // exist.  The cost the pruning avoids only matters without tracing.
+        if self.int_par(IntPar::TracingRestores) <= 0 {
+            let floor = self.boundaries.last().copied().unwrap_or(0);
+            while self.save.len() > floor && matches!(self.save.last(), Some(Save::Nothing(_))) {
+                self.save.pop();
+            }
         }
     }
 
@@ -1595,6 +2114,75 @@ impl Eqtb {
             .saturating_add(1)
     }
 
+    /// Whether `\tracingassigns` asks for `{changing ...}` lines
+    /// (etex.ch:6017).
+    fn tracing_assigns(&self) -> bool {
+        self.int_par(IntPar::TracingAssigns) > 0
+    }
+
+    /// Take the assignment lines recorded since the last call, for the
+    /// interpreter to render with the lexer.
+    pub fn take_assign_events(&mut self) -> Vec<AssignEvent> {
+        std::mem::take(&mut self.assign_events)
+    }
+
+    /// Snapshot a meaning for a trace line, copying the macro body so the
+    /// value survives the assignment that releases it.
+    fn snapshot_meaning(&self, meaning: Meaning) -> AssignValue {
+        let body = match meaning {
+            Meaning::Macro(id) => Some(self.macro_(id).clone()),
+            _ => None,
+        };
+        AssignValue::Meaning(meaning, body)
+    }
+
+    /// The `{changing ...}` or `{reassigning ...}` line an assignment
+    /// prints before it happens.  Returns `true` when the line was
+    /// `reassigning`, which stands in place of `{into ...}`
+    /// (etex.ch:6017).
+    fn assign_before(
+        &mut self,
+        key: SaveKey,
+        global: bool,
+        same: bool,
+        old: AssignValue,
+    ) -> bool {
+        if !self.tracing_assigns() {
+            return false;
+        }
+        if !global && same {
+            self.assign_events.push(AssignEvent {
+                key,
+                verb: AssignVerb::Reassigning,
+                value: old,
+            });
+            return true;
+        }
+        let verb = if global {
+            AssignVerb::GloballyChanging
+        } else {
+            AssignVerb::Changing
+        };
+        self.assign_events.push(AssignEvent {
+            key,
+            verb,
+            value: old,
+        });
+        false
+    }
+
+    /// The `{into ...}` line.  Whether it prints is decided after the
+    /// assignment, because `\tracingassigns=1` turns itself on.
+    fn assign_after(&mut self, key: SaveKey, new: AssignValue) {
+        if self.tracing_assigns() {
+            self.assign_events.push(AssignEvent {
+                key,
+                verb: AssignVerb::Into,
+                value: new,
+            });
+        }
+    }
+
     /// Assign a meaning.  A local assignment saves the old value, which is what
     /// `\endgroup` restores.
     ///
@@ -1616,6 +2204,21 @@ impl Eqtb {
             self.meanings.resize(slot + 1, Meaning::Undefined);
             self.levels.resize(slot + 1, 0);
         }
+        // A macro is compared by pointer in TeX, and a fresh `\def` makes
+        // a new one even when the body prints the same, so only the same
+        // identifier reassigns (etex.ch:6017).
+        let old_meaning = self.get(cs);
+        let tracked = if self.tracing_assigns() {
+            Some(self.snapshot_meaning(old_meaning))
+        } else {
+            None
+        };
+        let skip_into = match tracked {
+            Some(old) => {
+                self.assign_before(SaveKey::Meaning(cs), global, old_meaning == meaning, old)
+            }
+            None => false,
+        };
         if let Meaning::Macro(id) = meaning {
             self.macro_refs[id.0 as usize] += 1;
         }
@@ -1641,6 +2244,10 @@ impl Eqtb {
             self.levels[slot] = 1;
         }
         self.meanings[slot] = meaning;
+        if !skip_into && self.tracing_assigns() {
+            let new = self.snapshot_meaning(meaning);
+            self.assign_after(SaveKey::Meaning(cs), new);
+        }
     }
 
     /// Drop one reference to a meaning.  A macro whose last reference goes
@@ -1663,20 +2270,40 @@ impl Eqtb {
 
     /// Record a `\catcode` assignment.  The caller writes the table; this only
     /// remembers the old value so that `end_group` can put it back.
-    pub fn assign_catcode(&mut self, ch: u8, old: Catcode, global: bool) {
+    pub fn assign_catcode(&mut self, ch: u32, old: Catcode, new: Catcode, global: bool) {
+        let skip_into = self.assign_before(
+            SaveKey::Catcode(ch),
+            global,
+            old == new,
+            AssignValue::Catcode(u32::from(old.as_u8())),
+        );
         if global {
             self.supersede(|entry| matches!(entry, Save::Catcode(other, _) if *other == ch));
         } else if self.saves_locally(global) {
             self.save.push(Save::Catcode(ch, old));
         }
+        if !skip_into {
+            self.assign_after(SaveKey::Catcode(ch), AssignValue::Catcode(u32::from(new.as_u8())));
+        }
     }
 
     /// Record an `\endlinechar` assignment.
-    pub fn assign_endlinechar(&mut self, old: Option<u8>, global: bool) {
+    pub fn assign_endlinechar(&mut self, old: Option<u8>, new: Option<u8>, global: bool) {
+        let old_value = old.map_or(-1, i32::from);
+        let new_value = new.map_or(-1, i32::from);
+        let skip_into = self.assign_before(
+            SaveKey::Endlinechar,
+            global,
+            old_value == new_value,
+            AssignValue::Endlinechar(old_value),
+        );
         if global {
             self.supersede(|entry| matches!(entry, Save::Endlinechar(_)));
         } else if self.saves_locally(global) {
             self.save.push(Save::Endlinechar(old));
+        }
+        if !skip_into {
+            self.assign_after(SaveKey::Endlinechar, AssignValue::Endlinechar(new_value));
         }
     }
 
@@ -1704,17 +2331,43 @@ impl Eqtb {
     /// is global.
     pub fn set_count(&mut self, i: u16, value: i32, global: bool) {
         let slot = usize::from(i);
+        let old = self.counts[slot];
+        let skip_into = self.assign_before(
+            SaveKey::Count(i),
+            global,
+            old == value,
+            AssignValue::Count(old),
+        );
         if global {
-            self.supersede(|entry| matches!(entry, Save::Count(other, _) if *other == i));
+            self.supersede(|entry| matches!(entry, Save::Count(other, ..) if *other == i));
+            self.count_levels[slot] = 1;
         } else if self.saves_locally(global) {
-            self.save.push(Save::Count(i, self.counts[slot]));
+            // `word_define` is `eq_word_define` locally (tex.web:22774), so a
+            // second assignment at the same level replaces the register and
+            // pushes nothing: `\advance\count15` twice in a group is one
+            // save, which is what fixes the restore order at trip.tex:57.
+            let level = self.current_level();
+            if self.count_levels[slot] != level {
+                self.save.push(Save::Count(i, self.counts[slot], self.count_levels[slot]));
+                self.count_levels[slot] = level;
+            }
         }
         self.counts[slot] = value;
+        if !skip_into {
+            self.assign_after(SaveKey::Count(i), AssignValue::Count(value));
+        }
     }
 
     /// Assign a dimension register, in scaled points.
     pub fn set_dimen(&mut self, i: u16, value: i32, global: bool) {
         let slot = usize::from(i);
+        let old = self.dimens[slot];
+        let skip_into = self.assign_before(
+            SaveKey::Dimen(i),
+            global,
+            old == value,
+            AssignValue::Dimen(old),
+        );
         if global {
             // `geq_word_define` sets `xeq_level:=level_one` and does not
             // look at the save stack at all (tex.web:6021); the restore at
@@ -1735,6 +2388,9 @@ impl Eqtb {
         }
         self.assigns += 1;
         self.dimens[slot] = value;
+        if !skip_into {
+            self.assign_after(SaveKey::Dimen(i), AssignValue::Dimen(value));
+        }
     }
 
     /// The contents of a token register, as a token list.
@@ -1751,6 +2407,19 @@ impl Eqtb {
     /// global.
     pub fn set_toks(&mut self, i: u16, value: Vec<Spanned>, global: bool) {
         let slot = usize::from(i);
+        // A token list is compared by identity in TeX: a fresh `\toks0={a}`
+        // is a different pointer even when it prints the same, so it is
+        // "changing" and never "reassigning" (etex.ch:6017).
+        let skip_into = if self.tracing_assigns() {
+            self.assign_before(
+                SaveKey::Toks(i),
+                global,
+                false,
+                AssignValue::Toks(self.toks[slot].clone()),
+            )
+        } else {
+            false
+        };
         if global {
             self.supersede(|entry| matches!(entry, Save::Toks(other, _) if *other == i));
         } else if self.saves_locally(global) {
@@ -1758,6 +2427,12 @@ impl Eqtb {
                 .push(Save::Toks(i, std::mem::take(&mut self.toks[slot])));
         }
         self.toks[slot] = value;
+        if !skip_into && self.tracing_assigns() {
+            self.assign_after(
+                SaveKey::Toks(i),
+                AssignValue::Toks(self.toks[slot].clone()),
+            );
+        }
     }
 
     /// The value of a glue register.
@@ -1774,12 +2449,23 @@ impl Eqtb {
     /// global.
     pub fn set_skip(&mut self, i: u16, value: Glue, global: bool) {
         let slot = usize::from(i);
+        // A glue specification is a pointer in TeX, so a fresh value is
+        // always "changing", even when it prints the same (etex.ch:6017).
+        let skip_into = self.assign_before(
+            SaveKey::Skip(i),
+            global,
+            false,
+            AssignValue::Skip(self.skips[slot]),
+        );
         if global {
             self.supersede(|entry| matches!(entry, Save::Skip(other, _) if *other == i));
         } else if self.saves_locally(global) {
             self.save.push(Save::Skip(i, self.skips[slot]));
         }
         self.skips[slot] = value;
+        if !skip_into {
+            self.assign_after(SaveKey::Skip(i), AssignValue::Skip(value));
+        }
     }
 
     /// The box in a box register, or `None` when the register is void.
@@ -1796,12 +2482,29 @@ impl Eqtb {
     /// assignment is global.
     pub fn set_box_register(&mut self, i: u16, value: Option<Node>, global: bool) {
         let slot = usize::from(i);
+        // A box is a pointer in TeX; every \setbox is "changing".
+        let skip_into = if self.tracing_assigns() {
+            self.assign_before(
+                SaveKey::Box(i),
+                global,
+                false,
+                AssignValue::Box(self.boxes[slot].clone()),
+            )
+        } else {
+            false
+        };
         if global {
             self.supersede(|entry| matches!(entry, Save::Box(other, _) if *other == i));
         } else if self.saves_locally(global) {
             self.save.push(Save::Box(i, self.boxes[slot].clone()));
         }
         self.boxes[slot] = value;
+        if !skip_into && self.tracing_assigns() {
+            self.assign_after(
+                SaveKey::Box(i),
+                AssignValue::Box(self.boxes[slot].clone()),
+            );
+        }
     }
 
     /// Empty a box register without saving it: `\box` takes the box "at the
@@ -1839,12 +2542,41 @@ impl Eqtb {
             self.int_pars[slot] = value;
             return;
         }
+        // \prevgraf lives in the current list in TeX (set_prev_graf,
+        // tex.web:5722), not in the eqtb, so its assignment is not traced.
+        let traced = p != IntPar::PrevGraf;
+        let skip_into = if traced {
+            self.assign_before(
+                SaveKey::IntPar(p),
+                global,
+                self.int_pars[slot] == value,
+                AssignValue::IntPar(self.int_pars[slot]),
+            )
+        } else {
+            false
+        };
         if global {
-            self.supersede(|entry| matches!(entry, Save::IntPar(other, _) if *other == p));
+            // `geq_word_define` sets `xeq_level:=level_one` and does not look
+            // at the save stack (tex.web:6021); the restore at the end of the
+            // group is what has to notice.
+            self.supersede(|entry| matches!(entry, Save::IntPar(other, ..) if *other == p));
+            self.int_par_levels[slot] = 1;
         } else if self.saves_locally(global) {
-            self.save.push(Save::IntPar(p, self.int_pars[slot]));
+            // One save per slot per group: `eq_word_define` saves only while
+            // `xeq_level[p]<>cur_level` (tex.web:6004).  Pushing on every
+            // assignment made a paragraph parameter that `normal_paragraph`
+            // clears save a second time, which is what put its `{restoring}`
+            // line in the wrong place.
+            let level = self.current_level();
+            if self.int_par_levels[slot] != level {
+                self.save.push(Save::IntPar(p, self.int_pars[slot], self.int_par_levels[slot]));
+                self.int_par_levels[slot] = level;
+            }
         }
         self.int_pars[slot] = value;
+        if traced && !skip_into {
+            self.assign_after(SaveKey::IntPar(p), AssignValue::IntPar(value));
+        }
     }
 
     /// The value of a dimension parameter, in scaled points.
@@ -1871,12 +2603,26 @@ impl Eqtb {
             self.dimen_pars[slot] = value;
             return;
         }
+        let skip_into = self.assign_before(
+            SaveKey::DimenPar(p),
+            global,
+            self.dimen_pars[slot] == value,
+            AssignValue::DimenPar(self.dimen_pars[slot]),
+        );
         if global {
-            self.supersede(|entry| matches!(entry, Save::DimenPar(other, _) if *other == p));
+            self.supersede(|entry| matches!(entry, Save::DimenPar(other, ..) if *other == p));
+            self.dimen_par_levels[slot] = 1;
         } else if self.saves_locally(global) {
-            self.save.push(Save::DimenPar(p, self.dimen_pars[slot]));
+            let level = self.current_level();
+            if self.dimen_par_levels[slot] != level {
+                self.save.push(Save::DimenPar(p, self.dimen_pars[slot], self.dimen_par_levels[slot]));
+                self.dimen_par_levels[slot] = level;
+            }
         }
         self.dimen_pars[slot] = value;
+        if !skip_into {
+            self.assign_after(SaveKey::DimenPar(p), AssignValue::DimenPar(value));
+        }
     }
 
     /// The value of a muglue register.
@@ -1892,12 +2638,21 @@ impl Eqtb {
     /// Assign a muglue register.
     pub fn set_mu_skip(&mut self, i: u16, value: Glue, global: bool) {
         let slot = usize::from(i);
+        let skip_into = self.assign_before(
+            SaveKey::MuSkip(i),
+            global,
+            false,
+            AssignValue::MuSkip(self.mu_skips[slot]),
+        );
         if global {
             self.supersede(|entry| matches!(entry, Save::MuSkip(other, _) if *other == i));
         } else if self.saves_locally(global) {
             self.save.push(Save::MuSkip(i, self.mu_skips[slot]));
         }
         self.mu_skips[slot] = value;
+        if !skip_into {
+            self.assign_after(SaveKey::MuSkip(i), AssignValue::MuSkip(value));
+        }
     }
 
     /// The value of a glue parameter.
@@ -1941,6 +2696,17 @@ impl Eqtb {
     /// environment sets one inside a group and expects the paragraph after
     /// it to be full width again (tex.web:23285).
     pub fn set_par_shape(&mut self, value: Vec<(Scaled, Scaled)>, global: bool) {
+        // The shape is a pointer in TeX; two lists with the same lines are
+        // still different pointers, so only the null shape reassigns.
+        let same = self.par_shape.is_empty() && value.is_empty();
+        let old_len = self.par_shape.len();
+        let new_len = value.len();
+        let skip_into = self.assign_before(
+            SaveKey::ParShape,
+            global,
+            same,
+            AssignValue::ParShape(old_len),
+        );
         if global {
             self.supersede(|entry| matches!(entry, Save::ParShape(_)));
         } else if self.saves_locally(global) {
@@ -1948,6 +2714,9 @@ impl Eqtb {
                 .push(Save::ParShape(std::mem::take(&mut self.par_shape)));
         }
         self.par_shape = value;
+        if !skip_into {
+            self.assign_after(SaveKey::ParShape, AssignValue::ParShape(new_len));
+        }
     }
 
     /// The value of the penalty node appended last (`\lastpenalty`).
@@ -1988,12 +2757,21 @@ impl Eqtb {
     /// Assign a glue parameter.
     pub fn set_glue_par(&mut self, p: GluePar, value: Glue, global: bool) {
         let slot = p.index();
+        let skip_into = self.assign_before(
+            SaveKey::GluePar(p),
+            global,
+            false,
+            AssignValue::GluePar(self.glue_pars[slot]),
+        );
         if global {
             self.supersede(|entry| matches!(entry, Save::GluePar(other, _) if *other == p));
         } else if self.saves_locally(global) {
             self.save.push(Save::GluePar(p, self.glue_pars[slot]));
         }
         self.glue_pars[slot] = value;
+        if !skip_into {
+            self.assign_after(SaveKey::GluePar(p), AssignValue::GluePar(value));
+        }
     }
 
     /// The contents of a token parameter, as a token list.  An unassigned
@@ -2010,6 +2788,16 @@ impl Eqtb {
     /// Assign a token parameter.
     pub fn set_toks_par(&mut self, p: ToksPar, value: Vec<Spanned>, global: bool) {
         let slot = p.index();
+        let skip_into = if self.tracing_assigns() {
+            self.assign_before(
+                SaveKey::ToksPar(p),
+                global,
+                false,
+                AssignValue::ToksPar(self.toks_pars[slot].clone()),
+            )
+        } else {
+            false
+        };
         if global {
             self.supersede(|entry| matches!(entry, Save::ToksPar(other, _) if *other == p));
         } else if self.saves_locally(global) {
@@ -2017,6 +2805,12 @@ impl Eqtb {
                 .push(Save::ToksPar(p, std::mem::take(&mut self.toks_pars[slot])));
         }
         self.toks_pars[slot] = value;
+        if !skip_into && self.tracing_assigns() {
+            self.assign_after(
+                SaveKey::ToksPar(p),
+                AssignValue::ToksPar(self.toks_pars[slot].clone()),
+            );
+        }
     }
 
     /// A character code from one of the five tables.
@@ -2033,6 +2827,13 @@ impl Eqtb {
     /// it, as with every other eqtb assignment.
     pub fn set_code(&mut self, kind: Code, ch: u8, value: i32, global: bool) {
         let slot = kind.index();
+        let old = self.codes[slot][usize::from(ch)];
+        let skip_into = self.assign_before(
+            SaveKey::Code(kind, ch),
+            global,
+            old == value,
+            AssignValue::Code(old),
+        );
         if global {
             self.supersede(
                 |entry| matches!(entry, Save::Code(other, ch2, _) if *other == kind && *ch2 == ch),
@@ -2042,6 +2843,174 @@ impl Eqtb {
                 .push(Save::Code(kind, ch, self.codes[slot][usize::from(ch)]));
         }
         self.codes[slot][usize::from(ch)] = value;
+        if !skip_into {
+            self.assign_after(SaveKey::Code(kind, ch), AssignValue::Code(value));
+        }
+    }
+
+    /// A character code from one of the five tables, keyed by scalar.
+    ///
+    /// Under xetex the three tables that have a sparse part look there first;
+    /// a scalar below 256 and the pdftex tables read the dense array, so the
+    /// common path is one index as before.  A scalar above 255 with no entry
+    /// reads `wide_default`.
+    #[must_use]
+    pub fn code_at(&self, kind: Code, ch: u32) -> i32 {
+        if let Some(slot) = kind.wide_index() {
+            if let Some(&value) = self.wide_codes[slot].get(&ch) {
+                return value;
+            }
+        }
+        match u8::try_from(ch) {
+            Ok(narrow) => self.codes[kind.index()][usize::from(narrow)],
+            Err(_) => kind.wide_default(),
+        }
+    }
+
+    /// Assign a character code, keyed by scalar.  A scalar below 256 goes to
+    /// the dense table through `set_code`; above it, the sparse part takes the
+    /// entry and the save stack restores it like any other assignment.
+    ///
+    /// The math tables keep their scalar-keyed entries in `wide_math` and
+    /// `wide_del`, so they are not handled here; `do_code` routes them first.
+    pub fn set_code_at(&mut self, kind: Code, ch: u32, value: i32, global: bool) {
+        if let Ok(narrow) = u8::try_from(ch) {
+            self.set_code(kind, narrow, value, global);
+            return;
+        }
+        let Some(slot) = kind.wide_index() else {
+            return;
+        };
+        if global {
+            self.supersede(
+                |entry| matches!(entry, Save::WideCode(other, ch2, _) if *other == kind && *ch2 == ch),
+            );
+        } else if self.saves_locally(global) {
+            let old = self.wide_codes[slot].get(&ch).copied();
+            self.save.push(Save::WideCode(kind, ch, old));
+        }
+        self.wide_codes[slot].insert(ch, value);
+    }
+
+    /// The sparse part of a code table, empty for the two math tables, whose
+    /// entries live in `wide_math_codes` and `wide_del_codes`.
+    #[must_use]
+    pub fn wide_codes(&self, kind: Code) -> &BTreeMap<u32, i32> {
+        static EMPTY: BTreeMap<u32, i32> = BTreeMap::new();
+        match kind.wide_index() {
+            Some(slot) => &self.wide_codes[slot],
+            None => &EMPTY,
+        }
+    }
+
+    /// Put one sparse entry back when a format is loaded.
+    pub fn restore_wide_code(&mut self, kind: Code, ch: u32, value: i32) {
+        if let Some(slot) = kind.wide_index() {
+            self.wide_codes[slot].insert(ch, value);
+        }
+    }
+    /// The wide math code of a scalar (XeTeX's math_code table).
+    ///
+    /// A scalar with no entry falls back to the dense table's initial value
+    /// packed into XeTeX's layout: class in bits 21..23, family in 24..31 and
+    /// the scalar in 0..20.  For a scalar above 255 the initial value is the
+    /// scalar in family and class zero, as xetex.web:5748 sets it.
+    #[must_use]
+    pub fn wide_math_code(&self, ch: u32) -> u32 {
+        if let Some(&value) = self.wide_math.get(&ch) {
+            return value;
+        }
+        if let Ok(narrow) = u8::try_from(ch) {
+            return pack_math_code(self.codes[Code::Math.index()][usize::from(narrow)]);
+        }
+        ch & CHAR_FIELD
+    }
+
+    /// Assign the wide math code of a scalar.
+    pub fn set_wide_math_code(&mut self, ch: u32, value: u32, global: bool) {
+        if global {
+            self.supersede(|entry| matches!(entry, Save::WideMath(c, _) if *c == ch));
+        } else if self.saves_locally(global) {
+            let old = self.wide_math.get(&ch).copied();
+            self.save.push(Save::WideMath(ch, old));
+        }
+        self.wide_math.insert(ch, value);
+    }
+
+    /// The wide delimiter code of a scalar.
+    #[must_use]
+    pub fn wide_del_code(&self, ch: u32) -> u32 {
+        if let Some(&value) = self.wide_del.get(&ch) {
+            return value;
+        }
+        match u8::try_from(ch) {
+            Ok(narrow) => self.codes[Code::Delimiter.index()][usize::from(narrow)] as u32,
+            // del_code starts at -1, "no delimiter" (xetex.web:6194).
+            Err(_) => u32::MAX,
+        }
+    }
+
+    /// Assign the wide delimiter code of a scalar.
+    pub fn set_wide_del_code(&mut self, ch: u32, value: u32, global: bool) {
+        if global {
+            self.supersede(|entry| matches!(entry, Save::WideDelimiter(c, _) if *c == ch));
+        } else if self.saves_locally(global) {
+            let old = self.wide_del.get(&ch).copied();
+            self.save.push(Save::WideDelimiter(ch, old));
+        }
+        self.wide_del.insert(ch, value);
+    }
+
+    /// The wide math table, for the format writer.
+    #[must_use]
+    pub fn wide_math_codes(&self) -> &BTreeMap<u32, u32> {
+        &self.wide_math
+    }
+
+    /// The wide delimiter table, for the format writer.
+    #[must_use]
+    pub fn wide_del_codes(&self) -> &BTreeMap<u32, u32> {
+        &self.wide_del
+    }
+
+    /// Put one entry back when a format is loaded.
+    pub fn restore_wide_math(&mut self, ch: u32, value: u32) {
+        self.wide_math.insert(ch, value);
+    }
+
+    /// Put one delimiter entry back when a format is loaded.
+    pub fn restore_wide_del(&mut self, ch: u32, value: u32) {
+        self.wide_del.insert(ch, value);
+    }
+
+    /// The token list between two character classes, empty when unset.
+    #[must_use]
+    pub fn inter_char_toks(&self, key: u32) -> &[Spanned] {
+        self.inter_char_toks
+            .get(&key)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Assign the token list between two character classes.
+    pub fn set_inter_char_toks(&mut self, key: u32, value: Vec<Spanned>, global: bool) {
+        if global {
+            self.supersede(|entry| matches!(entry, Save::InterCharToks(k, _) if *k == key));
+        } else if self.saves_locally(global) {
+            let old = self.inter_char_toks.get(&key).cloned();
+            self.save.push(Save::InterCharToks(key, old));
+        }
+        self.inter_char_toks.insert(key, value);
+    }
+
+    /// The sparse table, for the format writer.
+    #[must_use]
+    pub fn inter_char_toks_map(&self) -> &BTreeMap<u32, Vec<Spanned>> {
+        &self.inter_char_toks
+    }
+
+    /// Put one list back when a format is loaded.
+    pub fn restore_inter_char_toks(&mut self, key: u32, value: Vec<Spanned>) {
+        self.inter_char_toks.insert(key, value);
     }
 
     /// Open a group: everything assigned from now on is undone by `end_group`.
@@ -2052,54 +3021,301 @@ impl Eqtb {
     /// Close a group.  Returns the restorations the caller must apply, or
     /// `None` if no group was open.
     pub fn end_group(&mut self) -> Option<Vec<Undo>> {
+        self.end_group_with_restores().map(|(undos, _)| undos)
+    }
+
+    /// Close a group, reporting what was restored so that the interpreter
+    /// can print `{restoring ...}` lines when `\tracingrestores` is
+    /// positive (`restore_trace`, tex.web:6095).
+    ///
+    /// TeX keeps one save entry per slot per group (`eq_save`,
+    /// tex.web:5995) and prints one line for it; this port pushes an entry
+    /// for every local assignment, so the reporter keeps only the first
+    /// entry of each slot in the group.  That entry holds the value from
+    /// before the group, which is what `show_eqtb` prints when the group
+    /// ends.
+    pub fn end_group_with_restores(&mut self) -> Option<(Vec<Undo>, Vec<RestoreEvent>)> {
         let boundary = self.boundaries.pop()?;
+        let tracing = self.int_par(IntPar::TracingRestores) > 0;
+        // A slot's first save in this group is the one TeX would have
+        // written; later saves of the same slot restore intermediate values
+        // and print nothing.
+        let span = self.save.len() - boundary;
+        let mut reported = if tracing {
+            vec![false; span]
+        } else {
+            Vec::new()
+        };
+        if tracing {
+            let mut seen: Vec<SaveKey> = Vec::new();
+            for pos in (boundary..self.save.len()).rev() {
+                let Some(key) = self.save[pos].key() else {
+                    continue;
+                };
+                if !seen.contains(&key) {
+                    seen.push(key);
+                    reported[pos - boundary] = true;
+                }
+            }
+        }
         let mut undos = Vec::new();
-        while self.save.len() > boundary {
+        let mut events = Vec::new();
+        let mut pos = self.save.len();
+        while pos > boundary {
+            pos -= 1;
+            let report = tracing && reported[pos - boundary];
             match self.save.pop().expect("length checked") {
-                Save::Nothing => {}
+                Save::Nothing(key) => {
+                    if report {
+                        events.push(RestoreEvent {
+                            key,
+                            retained: true,
+                        });
+                    }
+                }
                 Save::Meaning(cs, old, level) => {
                     let slot = cs.index() as usize;
+                    let mut retained = false;
                     if slot >= self.meanings.len() {
                     } else if self.levels[slot] == 1 {
                         // Set globally after the save: the save gives way.
                         self.release(old);
+                        retained = true;
                     } else {
                         let current = std::mem::replace(&mut self.meanings[slot], old);
                         self.release(current);
                         self.levels[slot] = level;
                     }
+                    if report {
+                        events.push(RestoreEvent {
+                            key: SaveKey::Meaning(cs),
+                            retained,
+                        });
+                    }
                 }
-                Save::Catcode(ch, old) => undos.push(Undo::Catcode(ch, old)),
-                Save::Endlinechar(old) => undos.push(Undo::Endlinechar(old)),
-                Save::Count(i, old) => self.counts[usize::from(i)] = old,
+                Save::Catcode(ch, old) => {
+                    undos.push(Undo::Catcode(ch, old));
+                    if report {
+                        events.push(RestoreEvent {
+                            key: SaveKey::Catcode(ch),
+                            retained: false,
+                        });
+                    }
+                }
+                Save::Endlinechar(old) => {
+                    undos.push(Undo::Endlinechar(old));
+                    if report {
+                        events.push(RestoreEvent {
+                            key: SaveKey::Endlinechar,
+                            retained: false,
+                        });
+                    }
+                }
+                Save::Count(i, old, level) => {
+                    let slot = usize::from(i);
+                    let mut retained = false;
+                    if self.count_levels.get(slot).copied() != Some(1) {
+                        self.counts[slot] = old;
+                        if let Some(at) = self.count_levels.get_mut(slot) {
+                            *at = level;
+                        }
+                    } else {
+                        retained = true;
+                    }
+                    if report {
+                        events.push(RestoreEvent {
+                            key: SaveKey::Count(i),
+                            retained,
+                        });
+                    }
+                }
                 Save::Dimen(i, old, level) => {
                     // A value set `\global` after the save is at level one
                     // and stays: the save is what has to give way.
                     let slot = usize::from(i);
+                    let mut retained = false;
                     if self.dimen_levels.get(slot).copied() != Some(1) {
                         self.dimens[slot] = old;
                         if let Some(at) = self.dimen_levels.get_mut(slot) {
                             *at = level;
                         }
+                    } else {
+                        retained = true;
+                    }
+                    if report {
+                        events.push(RestoreEvent {
+                            key: SaveKey::Dimen(i),
+                            retained,
+                        });
                     }
                 }
-                Save::IntPar(p, old) => self.int_pars[p.index()] = old,
-                Save::Code(kind, ch, old) => self.codes[kind.index()][usize::from(ch)] = old,
-                Save::Toks(i, old) => self.toks[usize::from(i)] = old,
-                Save::Skip(i, old) => self.skips[usize::from(i)] = old,
-                Save::MuSkip(i, old) => self.mu_skips[usize::from(i)] = old,
-                Save::DimenPar(p, old) => self.dimen_pars[p.index()] = old,
-                Save::GluePar(p, old) => self.glue_pars[p.index()] = old,
-                Save::ToksPar(p, old) => self.toks_pars[p.index()] = old,
-                Save::ParShape(old) => self.par_shape = old,
+                Save::IntPar(p, old, level) => {
+                    // A value set `\global` after the save is at level one
+                    // and stays: the save is what has to give way.
+                    let slot = p.index();
+                    let mut retained = false;
+                    if self.int_par_levels.get(slot).copied() != Some(1) {
+                        self.int_pars[slot] = old;
+                        if let Some(at) = self.int_par_levels.get_mut(slot) {
+                            *at = level;
+                        }
+                    } else {
+                        retained = true;
+                    }
+                    if report {
+                        events.push(RestoreEvent {
+                            key: SaveKey::IntPar(p),
+                            retained,
+                        });
+                    }
+                }
+                Save::Code(kind, ch, old) => {
+                    self.codes[kind.index()][usize::from(ch)] = old;
+                    if report {
+                        events.push(RestoreEvent {
+                            key: SaveKey::Code(kind, ch),
+                            retained: false,
+                        });
+                    }
+                }
+                Save::WideMath(ch, old) => match old {
+                    Some(value) => {
+                        self.wide_math.insert(ch, value);
+                    }
+                    None => {
+                        self.wide_math.remove(&ch);
+                    }
+                },
+                Save::WideDelimiter(ch, old) => match old {
+                    Some(value) => {
+                        self.wide_del.insert(ch, value);
+                    }
+                    None => {
+                        self.wide_del.remove(&ch);
+                    }
+                },
+                Save::WideCode(kind, ch, old) => {
+                    if let Some(slot) = kind.wide_index() {
+                        match old {
+                            Some(value) => {
+                                self.wide_codes[slot].insert(ch, value);
+                            }
+                            None => {
+                                self.wide_codes[slot].remove(&ch);
+                            }
+                        }
+                    }
+                }
+                Save::InterCharToks(key, old) => match old {
+                    Some(value) => {
+                        self.inter_char_toks.insert(key, value);
+                    }
+                    None => {
+                        self.inter_char_toks.remove(&key);
+                    }
+                },
+                Save::Toks(i, old) => {
+                    self.toks[usize::from(i)] = old;
+                    if report {
+                        events.push(RestoreEvent {
+                            key: SaveKey::Toks(i),
+                            retained: false,
+                        });
+                    }
+                }
+                Save::Skip(i, old) => {
+                    self.skips[usize::from(i)] = old;
+                    if report {
+                        events.push(RestoreEvent {
+                            key: SaveKey::Skip(i),
+                            retained: false,
+                        });
+                    }
+                }
+                Save::MuSkip(i, old) => {
+                    self.mu_skips[usize::from(i)] = old;
+                    if report {
+                        events.push(RestoreEvent {
+                            key: SaveKey::MuSkip(i),
+                            retained: false,
+                        });
+                    }
+                }
+                Save::DimenPar(p, old, level) => {
+                    let slot = p.index();
+                    let mut retained = false;
+                    if self.dimen_par_levels.get(slot).copied() != Some(1) {
+                        self.dimen_pars[slot] = old;
+                        if let Some(at) = self.dimen_par_levels.get_mut(slot) {
+                            *at = level;
+                        }
+                    } else {
+                        retained = true;
+                    }
+                    if report {
+                        events.push(RestoreEvent {
+                            key: SaveKey::DimenPar(p),
+                            retained,
+                        });
+                    }
+                }
+                Save::GluePar(p, old) => {
+                    self.glue_pars[p.index()] = old;
+                    if report {
+                        events.push(RestoreEvent {
+                            key: SaveKey::GluePar(p),
+                            retained: false,
+                        });
+                    }
+                }
+                Save::ToksPar(p, old) => {
+                    self.toks_pars[p.index()] = old;
+                    if report {
+                        events.push(RestoreEvent {
+                            key: SaveKey::ToksPar(p),
+                            retained: false,
+                        });
+                    }
+                }
+                Save::ParShape(old) => {
+                    self.par_shape = old;
+                    if report {
+                        events.push(RestoreEvent {
+                            key: SaveKey::ParShape,
+                            retained: false,
+                        });
+                    }
+                }
                 Save::MathFont(size, family, old) => {
                     self.math_fonts[size.index()][usize::from(family)] = old;
+                    if report {
+                        events.push(RestoreEvent {
+                            key: SaveKey::MathFont(size, family),
+                            retained: false,
+                        });
+                    }
                 }
-                Save::CurFont(old) => self.cur_font = old,
-                Save::Box(i, old) => self.boxes[usize::from(i)] = old,
+                Save::CurFont(old) => {
+                    self.cur_font = old;
+                    if report {
+                        events.push(RestoreEvent {
+                            key: SaveKey::CurFont,
+                            retained: false,
+                        });
+                    }
+                }
+                Save::Box(i, old) => {
+                    self.boxes[usize::from(i)] = old;
+                    if report {
+                        events.push(RestoreEvent {
+                            key: SaveKey::Box(i),
+                            retained: false,
+                        });
+                    }
+                }
             }
         }
-        Some(undos)
+        Some((undos, events))
     }
 
     /// How many groups are open.
@@ -2158,12 +3374,25 @@ impl Eqtb {
     /// font, so an untouched slot reads as the null font.
     #[must_use]
     pub fn math_font(&self, size: MathSize, family: u8) -> u16 {
-        self.math_fonts[size.index()][usize::from(family)] as u16
+        // XeTeX has 256 families; this table has the sixteen TeX82 kept, so a
+        // family above that is the null font rather than an out-of-bounds
+        // index.  A wide math code can name one, and prelum-math then reports
+        // the family as lost instead of the engine panicking.
+        self.math_fonts
+            .get(size.index())
+            .and_then(|slots| slots.get(usize::from(family)))
+            .map_or(0, |font| *font as u16)
     }
 
     /// Assign a math font slot.  Like every eqtb entry, a group restores it.
     pub fn set_math_font(&mut self, size: MathSize, family: u8, font: u16, global: bool) {
         let old = self.math_fonts[size.index()][usize::from(family)];
+        let skip_into = self.assign_before(
+            SaveKey::MathFont(size, family),
+            global,
+            old == i32::from(font),
+            AssignValue::MathFont(old as u16),
+        );
         if global {
             self.supersede(
                 |entry| matches!(entry, Save::MathFont(s, f, _) if *s == size && *f == family),
@@ -2172,6 +3401,12 @@ impl Eqtb {
             self.save.push(Save::MathFont(size, family, old));
         }
         self.math_fonts[size.index()][usize::from(family)] = i32::from(font);
+        if !skip_into {
+            self.assign_after(
+                SaveKey::MathFont(size, family),
+                AssignValue::MathFont(font),
+            );
+        }
     }
 
     /// The font a font identifier selects.  Font 0 is the null font, so before
@@ -2184,10 +3419,20 @@ impl Eqtb {
     /// Select a font.  `set_font` goes through `define`, so a group restores
     /// the previous one (`tex.web:22815`).
     pub fn set_cur_font(&mut self, font: u16) {
+        let old = self.cur_font;
+        let skip_into = self.assign_before(
+            SaveKey::CurFont,
+            false,
+            old == font,
+            AssignValue::CurFont(old),
+        );
         if !self.boundaries.is_empty() {
             self.save.push(Save::CurFont(self.cur_font));
         }
         self.cur_font = font;
+        if !skip_into {
+            self.assign_after(SaveKey::CurFont, AssignValue::CurFont(font));
+        }
     }
 
     /// The current interaction mode.

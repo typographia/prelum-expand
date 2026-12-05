@@ -28,7 +28,9 @@ pub mod print;
 pub mod show;
 
 pub use diag::{Diagnostic, DiagnosticKind};
-pub use eqtb::{Code, Eqtb, Font, Interaction, Macro, MacroId, MathSize, Meaning, Primitive, Undo};
+pub use eqtb::{
+    Code, Eqtb, Font, FontMetrics, Interaction, Macro, MacroId, MathSize, Meaning, Primitive, Undo,
+};
 pub use expand::{DefKind, Expander, Value};
 pub use interp::{
     BoxMove, FileSink, FileSource, FontSource, Interpreter, LuaChunk, LuaOutput, LuaSource, Mode,

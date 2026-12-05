@@ -91,10 +91,11 @@ fn rule_success_the_rejects_a_non_internal() {
 
 #[test]
 fn rule_failure_the_rejects_a_non_internal_1() {
-    // An internal quantity is accepted, and zero is a value like any other.
+    // An internal quantity is accepted, and plain's first page number is a
+    // value like any other.
     let it = run("\\the\\count0");
     assert_eq!(it.diagnostics().len(), 0);
-    assert_eq!(inserted(&it), "0");
+    assert_eq!(inserted(&it), "1");
 }
 
 // ----------------------------------------------------------------
@@ -109,8 +110,8 @@ fn rule_success_number_prints_an_integer() {
 
 #[test]
 fn rule_failure_number_prints_an_integer_1() {
-    // Zero is one digit, and no unit is ever printed.
-    assert_eq!(inserted(&run("\\number\\count0")), "0");
+    // No unit is ever printed, and zero is one digit.
+    assert_eq!(inserted(&run("\\number\\count0")), "1");
     assert_eq!(inserted(&run("\\number 0")), "0");
 }
 

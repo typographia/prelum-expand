@@ -33,7 +33,7 @@ fn last_non_space(it: &Interpreter) -> Option<&Token> {
     it.tokens()
         .iter()
         .rev()
-        .find(|t| **t != Token::Char(b' ', Catcode::Space))
+        .find(|t| **t != Token::Char(' ', Catcode::Space))
 }
 
 // ----------------------------------------------------------------
@@ -84,7 +84,7 @@ fn entity_fields_interpreter() {
 #[test]
 fn rule_success_catcode_assignment_takes_effect() {
     let it = run("\\catcode\u{60}z=13 z");
-    assert_eq!(it.expander().lexer().catcodes().get(b'z'), Catcode::Active);
+    assert_eq!(it.expander().lexer().catcodes().get(u32::from(b'z')), Catcode::Active);
     // The character after the assignment was tokenized with the new table, so
     // it is converted to the active z and, being undefined, is reported as an
     // undefined control sequence (tex.web:22915).
@@ -99,20 +99,20 @@ fn rule_success_catcode_assignment_takes_effect() {
 fn rule_failure_catcode_assignment_takes_effect_1() {
     // Only the named character changes.
     let it = run("\\catcode\u{60}z=13 +");
-    assert_eq!(it.expander().lexer().catcodes().get(b'z'), Catcode::Active);
+    assert_eq!(it.expander().lexer().catcodes().get(u32::from(b'z')), Catcode::Active);
     assert_eq!(
         last_non_space(&it),
-        Some(&Token::Char(b'+', Catcode::Other))
+        Some(&Token::Char('+', Catcode::Other))
     );
 }
 
 #[test]
 fn rule_success_catcode_is_restored_by_a_group() {
     let it = run("{\\catcode\u{60}z=13}z");
-    assert_eq!(it.expander().lexer().catcodes().get(b'z'), Catcode::Letter);
+    assert_eq!(it.expander().lexer().catcodes().get(u32::from(b'z')), Catcode::Letter);
     assert_eq!(
         last_non_space(&it),
-        Some(&Token::Char(b'z', Catcode::Letter))
+        Some(&Token::Char('z', Catcode::Letter))
     );
 }
 
@@ -120,7 +120,7 @@ fn rule_success_catcode_is_restored_by_a_group() {
 fn rule_failure_catcode_is_restored_by_a_group_1() {
     // Outside a group there is nothing to restore.
     let it = run("\\catcode\u{60}z=13");
-    assert_eq!(it.expander().lexer().catcodes().get(b'z'), Catcode::Active);
+    assert_eq!(it.expander().lexer().catcodes().get(u32::from(b'z')), Catcode::Active);
 }
 
 #[test]
@@ -132,14 +132,14 @@ fn a_definition_outside_a_group_does_not_disturb_the_next_group() {
     // where `end_group` never pops it: `\catcode` inside the group would then
     // outlive the `\endgroup`.
     let it = run("\\def\\a{x}\\begingroup\\catcode\u{60}z=13\\global\\let\\a\\relax\\endgroup z");
-    assert_eq!(it.expander().lexer().catcodes().get(b'z'), Catcode::Letter);
+    assert_eq!(it.expander().lexer().catcodes().get(u32::from(b'z')), Catcode::Letter);
 }
 
 #[test]
 fn rule_success_catcode_accepts_a_control_symbol_argument() {
     // The character constant: \u{60}\@ is 64, and \u{60}\^^@ is 0.
     let it = run("\\catcode\u{60}\\@=15 \\catcode\u{60}\\^^@=11");
-    assert_eq!(it.expander().lexer().catcodes().get(b'@'), Catcode::Invalid);
+    assert_eq!(it.expander().lexer().catcodes().get(u32::from(b'@')), Catcode::Invalid);
     assert_eq!(it.expander().lexer().catcodes().get(0), Catcode::Letter);
 }
 
@@ -150,7 +150,7 @@ fn rule_failure_catcode_accepts_a_control_symbol_argument_1() {
     // more input and `\ab` is an undefined name (pdftex reports the same
     // two errors in this order).
     let it = run("\\catcode\u{60}\\ab=15");
-    assert_ne!(it.expander().lexer().catcodes().get(b'@'), Catcode::Invalid);
+    assert_ne!(it.expander().lexer().catcodes().get(u32::from(b'@')), Catcode::Invalid);
     assert!(matches!(
         it.diagnostics()[0].kind,
         DiagnosticKind::ImproperAlphabeticConstant
@@ -162,7 +162,7 @@ fn rule_success_catcode_can_be_queried_as_a_number() {
     // The right-hand side of the second assignment is a query.
     let it = run("\\catcode\u{60}#=6 \\catcode\u{60}U=\\catcode\u{60}#");
     assert_eq!(
-        it.expander().lexer().catcodes().get(b'U'),
+        it.expander().lexer().catcodes().get(u32::from(b'U')),
         Catcode::Parameter
     );
 }
@@ -172,7 +172,7 @@ fn rule_failure_catcode_can_be_queried_as_a_number_1() {
     // A bare # is not a number.  TeX reports that and uses zero, so U becomes
     // an escape character rather than staying a letter (tex.web:8803).
     let it = run("\\catcode\u{60}U=#");
-    assert_eq!(it.expander().lexer().catcodes().get(b'U'), Catcode::Escape);
+    assert_eq!(it.expander().lexer().catcodes().get(u32::from(b'U')), Catcode::Escape);
     assert_eq!(it.diagnostics().len(), 1);
 }
 
@@ -233,10 +233,10 @@ fn rule_failure_number_scan_discards_a_trailing_space_1() {
     // Without the space the z is read while the number is being scanned and is
     // backed up as a letter; the assignment comes too late to affect it.
     let it = run("\\catcode\u{60}z=13z");
-    assert_eq!(it.expander().lexer().catcodes().get(b'z'), Catcode::Active);
+    assert_eq!(it.expander().lexer().catcodes().get(u32::from(b'z')), Catcode::Active);
     assert_eq!(
         last_non_space(&it),
-        Some(&Token::Char(b'z', Catcode::Letter))
+        Some(&Token::Char('z', Catcode::Letter))
     );
 }
 
@@ -883,7 +883,7 @@ fn trip_dumps_at_line_92() {
     assert!(it.transcript().contains("on line 60"));
 
     let lexer = it.expander().lexer();
-    let cat = |c: u8| lexer.catcodes().get(c);
+    let cat = |c: u8| lexer.catcodes().get(u32::from(c));
 
     // Lines 2-5: the braces, the dollar, the alignment tab.
     assert_eq!(cat(b'{'), Catcode::BeginGroup);
@@ -1027,6 +1027,10 @@ fn trip_dumps_at_line_92() {
             "Bad \\patterns",
             "Nonletter",
             "Duplicate pattern",
+            // Line 78's alignment cell sets `1Z1pts`, and the trip font's
+            // Z has a zero width index -- `char_exists` is `b0>0`
+            // (tex.web:10837) -- so the character is not there.
+            "Missing character: There is no Z in font trip!",
         ]
     );
 }
@@ -1049,7 +1053,7 @@ fn trip_dol_body_holds_an_active_dollar() {
         Meaning::Macro(id) => {
             let body = &ex.eqtb().macro_(id).body;
             assert_eq!(body.len(), 1);
-            assert_eq!(body[0].0, Token::Char(b'$', Catcode::Active));
+            assert_eq!(body[0].0, Token::Char('$', Catcode::Active));
         }
         other => panic!("\\dol should be a macro, got {other:?}"),
     }

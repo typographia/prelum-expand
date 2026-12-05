@@ -78,7 +78,7 @@ fn run(src: &str) -> Run {
 
 fn render(ex: &Expander, token: Token) -> String {
     match token {
-        Token::Char(b' ', _) => SP.to_string(),
+        Token::Char(' ', _) => SP.to_string(),
         Token::Char(c, _) => char::from(c).to_string(),
         Token::Cs(cs) => format!(
             "\\{}",
@@ -580,7 +580,7 @@ fn rule_failure_let_copies_the_meaning_1() {
 fn rule_success_let_of_undefined_stays_undefined() {
     let mut r = run("\\let\\b=\\a\\b");
     assert_eq!(r.out, ["\\b"]);
-    let cs_b = r.ex.lexer_mut().interner_mut().intern_single(b'b');
+    let cs_b = r.ex.lexer_mut().interner_mut().intern_single(u32::from(b'b'));
     assert_eq!(r.ex.eqtb().get(cs_b), Meaning::Undefined);
 }
 
@@ -589,11 +589,11 @@ fn rule_success_let_skips_one_space_after_the_equals() {
     // The body of \body ends in a space and \sp supplies another, so the
     // operand is the second one: \a becomes a space, not the token after it.
     let mut r = run("\\def\\tmp{\\let\\a= }\\def\\two{ \\relax}\\expandafter\\tmp\\two");
-    let cs_a = r.ex.lexer_mut().interner_mut().intern_single(b'a');
+    let cs_a = r.ex.lexer_mut().interner_mut().intern_single(u32::from(b'a'));
     assert_eq!(
         r.ex.eqtb().get(cs_a),
         Meaning::CharToken {
-            ch: b' ',
+            ch: ' ',
             cat: Catcode::Space
         }
     );
@@ -604,7 +604,7 @@ fn rule_failure_let_skips_one_space_after_the_equals_1() {
     // One space only: the operand is the token after it, so \a copies
     // \relax and the run goes on.
     let mut r = run("\\let\\a= \\relax");
-    let cs_a = r.ex.lexer_mut().interner_mut().intern_single(b'a');
+    let cs_a = r.ex.lexer_mut().interner_mut().intern_single(u32::from(b'a'));
     assert_eq!(r.ex.eqtb().get(cs_a), Meaning::Relax);
 }
 
@@ -614,7 +614,7 @@ fn rule_failure_let_of_undefined_stays_undefined_1() {
     // token is still \b — copying a meaning does not rename it.
     let mut r = run("\\let\\b=\\relax\\b");
     assert_eq!(r.out, ["\\b"]);
-    let cs_b = r.ex.lexer_mut().interner_mut().intern_single(b'b');
+    let cs_b = r.ex.lexer_mut().interner_mut().intern_single(u32::from(b'b'));
     assert_eq!(r.ex.eqtb().get(cs_b), Meaning::Relax);
 }
 

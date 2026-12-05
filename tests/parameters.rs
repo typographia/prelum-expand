@@ -67,9 +67,11 @@ fn rule_success_an_integer_parameter_takes_an_integer() {
 
 #[test]
 fn rule_failure_an_integer_parameter_takes_an_integer_1() {
-    // The assignment names one slot, so its neighbour keeps its own value.
-    let it = run("\\tolerance=100 \\showthe\\pretolerance");
-    assert_eq!(it.transcript(), "> 0.\n");
+    // The assignment names one slot, so its neighbour keeps its own value --
+    // plain.tex sets \pretolerance to 100 (plain.tex:281) and the 300 here
+    // must not reach it.
+    let it = run("\\tolerance=300 \\showthe\\pretolerance");
+    assert_eq!(it.transcript(), "> 100.\n");
 }
 
 #[test]
@@ -171,7 +173,7 @@ fn rule_success_the_reads_a_parameter() {
 fn rule_failure_the_reads_a_parameter_1() {
     // \the reads the parameter that follows it, and nothing else.
     let it = run("\\parindent=1pt \\message{\\the\\tolerance}");
-    assert_eq!(it.transcript(), "10000");
+    assert_eq!(it.transcript(), "200");
 }
 
 #[test]
@@ -201,10 +203,10 @@ fn rule_success_show_prints_the_parameter_and_its_value() {
     assert_eq!(it.transcript(), "> \\parskip=0.0pt plus 1.0pt.\n");
 
     let it = run("\\show\\tolerance");
-    assert_eq!(it.transcript(), "> \\tolerance=10000.\n");
+    assert_eq!(it.transcript(), "> \\tolerance=200.\n");
 
     let it = run("\\show\\parindent");
-    assert_eq!(it.transcript(), "> \\parindent=0.0pt.\n");
+    assert_eq!(it.transcript(), "> \\parindent=20.0pt.\n");
 }
 
 #[test]
@@ -396,8 +398,10 @@ fn rule_failure_a_dimension_may_be_given_in_em_or_ex_1() {
     let Some(it) = run_with_cmr10("\\font\\x=cmr10 \\x \\muskip0=2em \\showthe\\muskip0") else {
         return;
     };
+    // The complaint names the measure the scan wanted (TeX prints
+    // "(mu inserted)" for `2em` here).
     assert!(
-        has(&it, &DiagnosticKind::IllegalUnit),
+        has(&it, &DiagnosticKind::IllegalMuUnit),
         "{}",
         it.transcript()
     );

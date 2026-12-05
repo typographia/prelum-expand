@@ -15,9 +15,9 @@
 \chardef\active=13
 
 % The register allocator (plain.tex:147): counters 10 to 22 are the allocation
-% counters, so a document's own `\count0` still starts at zero, and new
-% registers are allocated from 10 upwards.  plain's `\wlog` writes to the log
-% file; this engine has no log stream, so the line is dropped.
+% counters, so a document's own registers are allocated above them.  plain's
+% `\wlog` writes to the log file; this engine has no log stream, so the line
+% is dropped.
 \count10=22 \count11=9 \count12=9 \count13=9 \count14=9 \count15=9
 \count16=-1 \count17=-1 \count18=3 \count19=0 \count20=255
 \countdef\insc@unt=20 \countdef\allocationnumber=21 \countdef\m@ne=22 \m@ne=-1
@@ -46,6 +46,11 @@
   \ch@ck2\insc@unt\skip \ch@ck4\insc@unt\box
   \allocationnumber=\insc@unt
   \global\chardef#1=\allocationnumber}
+
+% The page number (plain.tex:1144): `\count0` is `\pageno`, and plain
+% starts the first page at 1.  The DVI's `bop` carries it and `\the\count0`
+% reads it, so without this line a run would number its pages from zero.
+\countdef\pageno=0 \pageno=1 % first page is number 1
 
 % The registers plain.tex allocates first, so the numbers a macro sees are
 % the ones a plain document has.

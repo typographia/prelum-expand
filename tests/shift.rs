@@ -90,7 +90,9 @@ fn rule_success_a_shift_needs_its_mode() {
     assert!(
         it.diagnostics()
             .iter()
-            .any(|d| d.kind == DiagnosticKind::CantUseInHorizontalMode { name: "moveleft" }),
+            // Inside an `\hbox`, which is a restricted horizontal list.
+            .any(|d| d.kind
+                == DiagnosticKind::CantUseInRestrictedHorizontalMode { name: "moveleft" }),
         "{:?}",
         it.diagnostics()
     );
@@ -100,7 +102,9 @@ fn rule_success_a_shift_needs_its_mode() {
     assert!(
         it.diagnostics()
             .iter()
-            .any(|d| d.kind == DiagnosticKind::CantUseInVerticalMode { name: "raise" }),
+            // Inside a `\vbox`, which is an internal vertical list.
+            .any(|d| d.kind
+                == DiagnosticKind::CantUseInInternalVerticalMode { name: "raise" }),
         "{:?}",
         it.diagnostics()
     );

@@ -105,7 +105,23 @@ impl<'a> Printer<'a> {
         self.out
     }
 
-    /// \showlists (show_activities, tex.web:4394): every level, from the top
+    /// The value `show_eqtb` prints after a box register's `=`
+    /// (tex.web:4866): `void`, or the node at depth zero and breadth one.
+    /// The node list starts with a newline, as `show_node_list` does.
+    #[must_use]
+    pub fn box_value(mut self, node: Option<&Node>) -> String {
+        match node {
+            None => String::from("void"),
+            Some(node) => {
+                self.depth = 0;
+                self.breadth = 1;
+                self.list(std::slice::from_ref(node), 0);
+                self.out
+            }
+        }
+    }
+
+    /// `\showlists` (show_activities, tex.web:4394): every level, from the top
     /// of the nest down to the page, with the line it was entered on.
     #[must_use]
     pub fn show_lists(mut self, levels: &[LevelView<'_>]) -> String {
@@ -230,12 +246,22 @@ impl<'a> Printer<'a> {
                     self.out.push('|');
                 }
                 for &c in &l.components {
-                    self.out.push_str(&print::print_char_with(self.eqtb, c));
+                    self.out
+                        .push_str(&print::print_char_with(self.eqtb, u32::from(c)));
                 }
                 if l.boundaries % 2 == 1 {
                     self.out.push('|');
                 }
                 self.out.push(')');
+            }
+            // A native word is a run of characters: the font, then the text
+            // (xetex.web:4366).
+            Node::Word(w) => {
+                self.font_and_char(w.font, w.chars.first().copied().unwrap_or(0));
+                for &c in w.chars.iter().skip(1) {
+                    self.out
+                        .push_str(&print::print_char_with(self.eqtb, c));
+                }
             }
             Node::HList(b) => {
                 self.box_line("h", b.dims, b.shift, b.setting);
@@ -445,7 +471,7 @@ impl<'a> Printer<'a> {
         }
         self.out.push(' ');
         self.out
-            .push_str(&print::print_char_with(self.eqtb, ch as u8));
+            .push_str(&print::print_char_with(self.eqtb, ch));
     }
 }
 
@@ -474,7 +500,7 @@ fn spec(g: &Glue) -> String {
 
 /// print_ASCII (tex.web:3720): a character of the font's own encoding.
 /// print_mode (tex.web:3752): the mode's name, without the word "mode".
-fn mode_name(mode: Mode) -> &'static str {
+pub(crate) fn mode_name(mode: Mode) -> &'static str {
     match mode {
         Mode::Vertical => "vertical mode",
         Mode::InternalVertical => "internal vertical mode",

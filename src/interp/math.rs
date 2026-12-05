@@ -15,12 +15,14 @@
 //! what the formula sees.  `prelum-math` itself never reads a token or an
 //! eqtb entry.
 
+use std::cell::RefCell;
+
 use prelum_box::{Glue, GlueSetting, HList, MathNode, Node, Order, Sign, Target, MAX_DIMEN};
-use prelum_font_tfm::Tfm;
-use prelum_input::{Catcode, Cs, SourceSpan, Token};
+use prelum_font::Metrics;
+use prelum_input::{Catcode, Cs, Personality, SourceSpan, Token};
 use prelum_math::{
-    mlist_to_hlist, mlist_to_hlist_with, Atom, Bar, Class, Delimiter, Fraction, Item, LeftRight, Limits, MathChar,
-    MathFonts, Nucleus, Parameters, Radical, Script, Size, Style,
+    mlist_to_hlist_with, Atom, Bar, Class, Delimiter, Fraction, Item, LeftRight, Limits, Lost,
+    MathChar, MathFonts, Nucleus, Parameters, Radical, Script, Size, Style,
 };
 
 /// The null delimiter `.`, which `off_save` (tex.web:20687)
@@ -30,7 +32,9 @@ fn null_delimiter() -> Delimiter {
 }
 
 use crate::diag::DiagnosticKind;
-use crate::eqtb::{Code, DimenPar, Eqtb, GluePar, IntPar, MathSize, Meaning, Primitive};
+use crate::eqtb::{
+    Code, DimenPar, Eqtb, GluePar, IntPar, MathSize, Meaning, Primitive, ACTIVE_MATH_CHAR,
+};
 
 use super::{box_glue, infinite_glue, Group, Interpreter, Mode};
 
@@ -92,17 +96,41 @@ pub(super) enum MathDest {
 
 /// The three `\textfont`/`\scriptfont`/`\scriptscriptfont` tables as
 /// [`MathFonts`].
-struct EqtbFonts<'a>(&'a Eqtb);
+struct EqtbFonts<'a> {
+    eqtb: &'a Eqtb,
+    /// The fields `fetch` complained about, in the order the conversion met
+    /// them.  The eqtb is borrowed for the whole conversion, so they are
+    /// reported once the box is made.
+    lost: RefCell<Vec<Lost>>,
+}
+
+impl<'a> EqtbFonts<'a> {
+    fn new(eqtb: &'a Eqtb) -> EqtbFonts<'a> {
+        EqtbFonts {
+            eqtb,
+            lost: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Take what the conversion found, leaving it empty.
+    fn take_lost(&self) -> Vec<Lost> {
+        std::mem::take(&mut self.lost.borrow_mut())
+    }
+}
 
 impl MathFonts for EqtbFonts<'_> {
-    fn font(&self, size: Size, family: u8) -> Option<(u16, &Tfm)> {
-        let id = self.0.math_font(math_size(size), family);
-        self.0.font(id).metrics.as_ref().map(|tfms| (id, tfms))
+    fn font(&self, size: Size, family: u8) -> Option<(u16, &dyn Metrics)> {
+        let id = self.eqtb.math_font(math_size(size), family);
+        self.eqtb.font(id).metrics.as_ref().map(|m| (id, m.metrics()))
     }
 
     fn skew_char(&self, size: Size, family: u8) -> i32 {
-        let id = self.0.math_font(math_size(size), family);
-        self.0.font(id).skew_char
+        let id = self.eqtb.math_font(math_size(size), family);
+        self.eqtb.font(id).skew_char
+    }
+
+    fn lost(&self, lost: Lost) {
+        self.lost.borrow_mut().push(lost);
     }
 }
 
@@ -143,6 +171,23 @@ fn class_of(code: u16) -> Class {
     }
 }
 
+/// The class a wide math code names: bits 21..23 (xetex.h:80).
+///
+/// Class 7 is the *variable* class of a letter or digit, which TeX sets as
+/// an ordinary noad in the current family (tex.web:13540); it is not the
+/// inner class of `\mathinner`.
+fn class_of_wide(code: u32) -> Class {
+    match (code >> 21) & 0x07 {
+        1 => Class::Op,
+        2 => Class::Bin,
+        3 => Class::Rel,
+        4 => Class::Open,
+        5 => Class::Close,
+        6 => Class::Punct,
+        _ => Class::Ord,
+    }
+}
+
 /// The two variants a 27-bit delimiter code packs
 /// (tex.web:22052).
 fn delimiter_of(code: u32) -> Delimiter {
@@ -150,6 +195,16 @@ fn delimiter_of(code: u32) -> Delimiter {
         MathChar::new(((code >> 20) & 0x0F) as u8, (code >> 12) & 0xFF),
         MathChar::new(((code >> 8) & 0x0F) as u8, code & 0xFF),
     )
+}
+
+/// A wide delimiter code as a Delimiter: family in bits 21..28 and the
+/// scalar in 0..20, with the same character used at both sizes
+/// (xetex.web:27954).
+fn delimiter_of_wide(code: u32) -> Delimiter {
+    let family = ((code >> 21) & 0xFF) as u8;
+    let scalar = code & 0x1F_FFFF;
+    let ch = MathChar::new(family, scalar);
+    Delimiter::new(ch, ch)
 }
 
 /// Close one math list: a bar that took the list turns the atoms on both
@@ -223,10 +278,24 @@ impl Interpreter {
     /// `push_math` (tex.web:21923): a formula is a level of the nest, so the
     /// enclosing one needs no saving.
     fn push_math_level(&mut self, state: MathState) {
+        let display = state.display;
+        // `push_nest` starts every level at `prev_graf:=0` (tex.web:4379),
+        // but the reference engine reports the enclosing line count inside a
+        // formula: after a two-line paragraph `$$\message{[\the\prevgraf]}$$`
+        // prints 2, an inline `$...$` in that paragraph prints 2 as well, and
+        // a `{...}` or `\left...\right` inside the display prints 2; only a
+        // `\vcenter` resets it, because that is a box level.
+        let prev_graf = self.ex.eqtb().int_par(IntPar::PrevGraf);
         self.push_level(Mode::Math, self.ex.lexer().line() as i32);
+        self.ex
+            .eqtb_mut()
+            .set_int_par(IntPar::PrevGraf, prev_graf, true);
         if let Some(level) = self.levels.last_mut() {
             level.math = Some(state);
         }
+        // `\tracingcommands` prints `display math mode` or `math mode`
+        // from the sign of TeX's `mode`, which `Mode::Math` merges.
+        self.ex.set_display_math(display);
     }
 
     /// `pop_nest` for a formula: the mlist the level was building.
@@ -293,7 +362,7 @@ impl Interpreter {
                 self.diag(DiagnosticKind::ExtraMathShift);
             } else {
                 // `off_save` (tex.web:20659): the token cannot be used here.
-                self.off_save(Token::Char(b'$', Catcode::MathShift), SourceSpan::SYNTHETIC);
+                self.off_save(Token::Char('$', Catcode::MathShift), SourceSpan::SYNTHETIC);
             }
             return;
         }
@@ -303,7 +372,7 @@ impl Interpreter {
         // text mode and not inside the formula.
         if !self.mode().is_horizontal() {
             self.ex
-                .push_back((Token::Char(b'$', Catcode::MathShift), SourceSpan::SYNTHETIC));
+                .push_back((Token::Char('$', Catcode::MathShift), SourceSpan::SYNTHETIC));
             self.new_graf(true);
             return;
         }
@@ -315,18 +384,29 @@ impl Interpreter {
         // restricted and `$$` is two empty inline formulas, as in TeX
         // (tex.web:21715 tests `mode>0`).
         let display = self.mode() == Mode::Horizontal && self.take_display_shift();
-        if display {
-            self.start_display();
-        }
+        let display_params = if display {
+            Some(self.start_display())
+        } else {
+            None
+        };
         self.open_math_group(MathDest::Formula);
         if let Some(state) = self.math_mut() {
             state.display = display;
         }
-        // `Go into ordinary math mode` (tex.web:21720) and its display
-        // counterpart: `\fam` starts at -1, so a letter keeps the family its
-        // math code names, and `\everymath`/`\everydisplay` is read inside
-        // the formula.  LaTeX puts `\check@mathfonts` there.
+        self.ex.set_display_math(display);
+        // `push_math` then writes four values in this order (tex.web:21770):
+        // `\fam`, `\predisplaysize`, `\displaywidth`, `\displayindent`.
+        // The order is what `\tracingrestores` prints, reversed.
+        // `\fam` starts at -1, so a letter keeps the family its math code
+        // names; `\everymath`/`\everydisplay` is read inside the formula,
+        // which is where LaTeX puts `\check@mathfonts`.
         self.ex.eqtb_mut().set_int_par(IntPar::Fam, -1, false);
+        if let Some((indent, width, size)) = display_params {
+            let eqtb = self.ex.eqtb_mut();
+            eqtb.set_dimen_par(DimenPar::PreDisplaySize, size, false);
+            eqtb.set_dimen_par(DimenPar::DisplayWidth, width, false);
+            eqtb.set_dimen_par(DimenPar::DisplayIndent, indent, false);
+        }
         let every = if display {
             crate::eqtb::ToksPar::EveryDisplay
         } else {
@@ -343,7 +423,13 @@ impl Interpreter {
     ///
     /// The display counts as three lines, so its width and indent are those
     /// `\parshape` or `\hangindent` give line `\prevgraf+2` (tex.web:21836).
-    fn start_display(&mut self) {
+    /// Returns the `\displayindent`, `\displaywidth` and `\predisplaysize`
+    /// the display runs with.  They are set *inside* the display's group --
+    /// `push_math` opens `math_shift_group` and then writes them
+    /// (tex.web:21770) -- so the caller sets them once the group exists and
+    /// a `{restoring \displaywidth=...}` line comes out where tex prints
+    /// one.
+    fn start_display(&mut self) -> (i32, i32, i32) {
         let last_line = if self.list().is_empty() {
             // `\noindent$$` or a display that opens a paragraph: there is
             // nothing to break, and TeX drops the empty level.
@@ -374,10 +460,7 @@ impl Interpreter {
             hang_indent: self.ex.eqtb().dimen_par(DimenPar::HangIndent),
         };
         let (indent, width) = shape.at(prev_graf + 2, hsize);
-        let eqtb = self.ex.eqtb_mut();
-        eqtb.set_dimen_par(DimenPar::DisplayWidth, width, false);
-        eqtb.set_dimen_par(DimenPar::DisplayIndent, indent, false);
-        eqtb.set_dimen_par(DimenPar::PreDisplaySize, size, false);
+        (indent, width, size)
     }
 
     /// `\quad` of the current text font: fontdimen 6, which is the em a
@@ -425,7 +508,7 @@ impl Interpreter {
             Token::Char(_, Catcode::Subscript) => self.math_scripts(false),
             // A space in a formula is ignored; `\ ` is the way to ask for
             // one.
-            Token::Char(b' ', Catcode::Space) => {}
+            Token::Char(' ', Catcode::Space) => {}
             Token::Char(ch, Catcode::Letter | Catcode::Other) => self.set_math_char(*ch),
             // A tab mark outside one of an alignment's cells is misplaced
             // (tex.web:21600).
@@ -436,22 +519,44 @@ impl Interpreter {
 
     /// `set_math_char` (tex.web:21930): a character of the formula, with the
     /// class, family and glyph its math code names.
-    pub(super) fn set_math_char(&mut self, ch: u8) {
-        let code = self.ex.eqtb().code(Code::Math, ch);
-        if code >= 0x8000 {
-            // A math code that large says "use the character's active
-            // meaning" (tex.web:21910), which is how plain.tex turns `'`
-            // into a prime.  An active character with no meaning — the
-            // space of plain.tex's table — is simply skipped.
-            let cs = self.ex.lexer_mut().interner_mut().intern_active(ch);
+    pub(super) fn set_math_char(&mut self, ch: char) {
+        let xetex = self.personality() == Personality::XeTeX;
+        let code = self.math_code_of(ch);
+        let active = if xetex {
+            code == ACTIVE_MATH_CHAR
+        } else {
+            code >= 0x8000
+        };
+        if active {
+            // An active math code says "use the character's active meaning"
+            // (tex.web:21910, xetex.web:26538).  A character with no
+            // meaning -- the space of plain.tex's table -- is skipped.
+            let cs = self
+                .ex
+                .lexer_mut()
+                .interner_mut()
+                .intern_active(u32::from(ch));
             if !matches!(self.ex.eqtb().get(cs), Meaning::Relax | Meaning::Undefined) {
                 self.ex
                     .push_back((Token::Char(ch, Catcode::Active), SourceSpan::SYNTHETIC));
             }
             return;
         }
-        let item = self.math_item(code as u16);
+        let item = self.math_item(code);
         self.math_push(item);
+    }
+
+    /// The math code of a scalar in the encoding the personality uses: the
+    /// dense 256-entry table under pdftex, and XeTeX's scalar-keyed table
+    /// under xetex (xetex.web:5748).
+    fn math_code_of(&self, ch: char) -> u32 {
+        if self.personality() == Personality::XeTeX {
+            self.ex.eqtb().wide_math_code(u32::from(ch))
+        } else {
+            self.ex
+                .eqtb()
+                .code(Code::Math, u8::try_from(ch).unwrap_or(0)) as u32
+        }
     }
 
     /// `sub_sup` (tex.web:22176): `^` or `_` attaches a field to the atom at
@@ -502,11 +607,18 @@ impl Interpreter {
                     self.ex.push_back((token, SourceSpan::SYNTHETIC));
                     return;
                 }
-                Token::Char(b' ', Catcode::Space) => {}
+                Token::Char(' ', Catcode::Space) => {}
                 Token::Char(ch, Catcode::Letter | Catcode::Other) => {
-                    let code = self.ex.eqtb().code(Code::Math, ch);
+                    let code = self
+                        .ex
+                        .eqtb()
+                        .code(Code::Math, u8::try_from(ch).unwrap_or(0));
                     if code >= 0x8000 {
-                        let cs = self.ex.lexer_mut().interner_mut().intern_active(ch);
+                        let cs = self
+                            .ex
+                            .lexer_mut()
+                            .interner_mut()
+                            .intern_active(u32::from(ch));
                         if !matches!(self.ex.eqtb().get(cs), Meaning::Relax | Meaning::Undefined) {
                             self.ex.push_back((
                                 Token::Char(ch, Catcode::Active),
@@ -515,7 +627,7 @@ impl Interpreter {
                         }
                         continue;
                     }
-                    let item = self.math_item(code as u16);
+                    let item = self.math_item(code as u32);
                     self.place_math_item(dest, item);
                     return;
                 }
@@ -527,21 +639,33 @@ impl Interpreter {
                         self.ex
                             .push_back((Token::Char(ch, cat), SourceSpan::SYNTHETIC));
                     }
-                    Meaning::MathChar(code) => {
+                    Meaning::MathChar(code) | Meaning::UMathChar(code) => {
                         let item = self.math_item(code);
                         self.place_math_item(dest, item);
                         return;
                     }
                     Meaning::Char(ch) => {
-                        let code = self.ex.eqtb().code(Code::Math, ch);
-                        let item = self.math_item(code as u16);
+                        let code = self
+                            .ex
+                            .eqtb()
+                            .code(Code::Math, u8::try_from(ch).unwrap_or(0));
+                        let item = self.math_item(code as u32);
                         self.place_math_item(dest, item);
                         return;
+                    }
+                    // `char_num` (tex.web:21893): `\char<8-bit>` is read
+                    // again as `char_given`, which is the same field a plain
+                    // character sets -- including the active-character test.
+                    Meaning::Primitive(Primitive::Char) => {
+                        let value = self.ex.scan_int();
+                        let ch = self.ex.char_code(value);
+                        self.ex
+                            .push_back((Token::Char(char::from(ch), Catcode::Other), SourceSpan::SYNTHETIC));
                     }
                     // `\mathchar` in a field sets the field's character
                     // (`math_char_num` in `scan_math`).
                     Meaning::Primitive(Primitive::Mathchar) => {
-                        let code = self.ex.scan_int() as u16;
+                        let code = self.ex.scan_int() as u32;
                         let item = self.math_item(code);
                         self.place_math_item(dest, item);
                         return;
@@ -554,7 +678,19 @@ impl Interpreter {
                         // "426830A.  Dividing by 0x10000 dropped a digit and
                         // read the family as 4, which is unset.
                         let code = self.ex.scan_int();
-                        let item = self.math_item((code / 0x1000) as u16);
+                        let item = self.math_item((code / 0x1000) as u32);
+                        self.place_math_item(dest, item);
+                        return;
+                    }
+                    Meaning::Primitive(Primitive::XeTeXdelimiter) => {
+                        // \Udelimiter takes class, family and scalar and is
+                        // an ordinary math character in a formula
+                        // (xetex.web:26624).
+                        let class = self.scan_math_class();
+                        let family = self.scan_math_fam();
+                        let scalar = self.scan_usv();
+                        let code = (class << 21) | (family << 24) | scalar;
+                        let item = self.math_item(code);
                         self.place_math_item(dest, item);
                         return;
                     }
@@ -562,7 +698,19 @@ impl Interpreter {
                         let name = self.control_sequence_name(cs);
                         self.diag(DiagnosticKind::UndefinedControlSequence { name });
                     }
-                    _ => return,
+                    // `scan_math`'s `othercases` (tex.web:21915): anything
+                    // that is not a math character is a braced subformula --
+                    // `back_input; scan_left_brace` -- so `\mathord
+                    // \radical"161` is `\mathord {\radical"161}` with a
+                    // `Missing { inserted` said about the brace.  A field of
+                    // one character is the common case and never gets here.
+                    _ => {
+                        self.ex.push_back((token, SourceSpan::SYNTHETIC));
+                        if self.scan_left_brace() {
+                            self.open_math_group(dest);
+                        }
+                        return;
+                    }
                 },
                 _ => {}
             }
@@ -791,7 +939,7 @@ impl Interpreter {
             Meaning::Primitive(Primitive::Mathchar) => {
                 // `\mathchar<15-bit code>`: class, family and character in
                 // one number (tex.web:13537).
-                let code = self.ex.scan_int() as u16;
+                let code = self.ex.scan_int() as u32;
                 let item = self.math_item(code);
                 self.math_push(item);
                 true
@@ -833,10 +981,13 @@ impl Interpreter {
                         let right = self.scan_math_delimiter();
                         self.finish_left(left, right);
                     }
-                    // `\right` with no `\left` in sight: TeX ignores the
-                    // delimiter (tex.web:22388).
+                    // `<Try to recover from a mismatched \right>`
+                    // (tex.web:22386): the delimiter is scanned into nothing --
+                    // which is where its own complaint comes from -- and then
+                    // the command itself is complained about.
                     None => {
                         let _ = self.scan_math_delimiter();
+                        self.diag(crate::diag::DiagnosticKind::ExtraRight);
                     }
                 }
                 true
@@ -965,7 +1116,15 @@ impl Interpreter {
             // never come through here.
             Meaning::Primitive(Primitive::Delimiter) => {
                 let code = self.ex.scan_int();
-                let item = self.math_item((code / 0x1000) as u16);
+                let item = self.math_item((code / 0x1000) as u32);
+                self.math_push(item);
+                true
+            }
+            Meaning::Primitive(Primitive::XeTeXdelimiter) => {
+                let class = self.scan_math_class();
+                let family = self.scan_math_fam();
+                let scalar = self.scan_usv();
+                let item = self.math_item((class << 21) | (family << 24) | scalar);
                 self.math_push(item);
                 true
             }
@@ -979,6 +1138,14 @@ impl Interpreter {
     fn math_eqno(&mut self, left: bool) {
         let misplaced = {
             let Some(state) = self.math_mut() else {
+                // Outside a formula the command exists in no mode at all:
+                // TeX's `mmode+eq_no` case is the only one that handles it, so
+                // anywhere else `you_cant` names the mode (tex.web:21730).
+                let command = if left { "leqno" } else { "eqno" };
+                self.diag(DiagnosticKind::CantUseInMode {
+                    command,
+                    mode: self.mode(),
+                });
                 return;
             };
             // Only a display formula at its own level has a line to number
@@ -998,17 +1165,31 @@ impl Interpreter {
         };
         if misplaced {
             self.diag(DiagnosticKind::MisplacedEqNo);
+            return;
         }
+        // `start_eq_no` goes into *ordinary* math mode for the number
+        // (`push_math`, tex.web:21721): the trace says `math mode` from
+        // here, and `close_math` turns the display back on when it converts
+        // the body.
+        self.ex.set_display_math(false);
     }
 
     /// `\limits` and `\nolimits`: where the operator at the tail puts its
     /// scripts.  A command with no operator in front of it does nothing.
     fn math_limits(&mut self, limits: Limits) {
-        let Some(state) = self.math_mut() else {
-            return;
-        };
-        if let Some(Item::Atom(atom)) = state.items.last_mut() {
-            atom.limits = limits;
+        // `math_limit_switch` (tex.web:22024): the last noad must be an
+        // operator, or the command is ignored with a complaint.
+        let mut switched = false;
+        if let Some(state) = self.math_mut() {
+            if let Some(Item::Atom(atom)) = state.items.last_mut() {
+                if atom.class == Class::Op {
+                    atom.limits = limits;
+                    switched = true;
+                }
+            }
+        }
+        if !switched {
+            self.diag(crate::diag::DiagnosticKind::LimitSwitch);
         }
     }
 
@@ -1041,36 +1222,80 @@ impl Interpreter {
     /// `\delimiter<27-bit code>`.  A character without one is the null
     /// delimiter, as TeX's error recovery does.
     fn scan_math_delimiter(&mut self) -> Delimiter {
-        let Some(token) = self.ex.next_expanded() else {
-            return Delimiter::NULL;
+        // `@<Get the next non-blank non-relax...@>` (tex.web:22064): blanks
+        // and `\relax` are not delimiters, they are looked past.
+        let token = loop {
+            match self.ex.next_expanded() {
+                None => return Delimiter::NULL,
+                Some(Token::Cs(cs)) if matches!(self.ex.eqtb().get(cs), Meaning::Relax) => {
+                    continue;
+                }
+                Some(Token::Char(' ', _)) => continue,
+                Some(token) => break token,
+            }
         };
         match token {
             Token::Char(ch, _) => {
-                let code = self.ex.eqtb().code(Code::Delimiter, ch);
-                if code < 0 {
-                    Delimiter::NULL
+                let xetex = self.personality() == Personality::XeTeX;
+                let code = if xetex {
+                    self.ex.eqtb().wide_del_code(u32::from(ch))
                 } else {
-                    delimiter_of(code as u32)
+                    self.ex
+                        .eqtb()
+                        .code(Code::Delimiter, u8::try_from(ch).unwrap_or(0)) as u32
+                };
+                let none = if xetex {
+                    code == u32::MAX
+                } else {
+                    (code as i32) < 0
+                };
+                if none {
+                    // A character that is not a delimiter: complain and read
+                    // it again, where it becomes an ordinary atom.
+                    self.ex.push_back((token, SourceSpan::SYNTHETIC));
+                    self.diag(crate::diag::DiagnosticKind::MissingDelimiter);
+                    Delimiter::NULL
+                } else if xetex && code >= 0x4000_0000 {
+                    delimiter_of_wide(code)
+                } else {
+                    delimiter_of(code)
                 }
             }
             Token::Cs(cs) => match self.ex.eqtb().get(cs) {
                 Meaning::Primitive(Primitive::Delimiter) => delimiter_of(self.ex.scan_int() as u32),
-                _ => Delimiter::NULL,
+                Meaning::Primitive(Primitive::XeTeXdelimiter) => {
+                    let _class = self.scan_math_class();
+                    let family = self.scan_math_fam();
+                    let scalar = self.scan_usv();
+                    delimiter_of_wide((family << 21) | scalar)
+                }
+                _ => {
+                    self.ex.push_back((token, SourceSpan::SYNTHETIC));
+                    self.diag(crate::diag::DiagnosticKind::MissingDelimiter);
+                    Delimiter::NULL
+                }
             },
-            _ => Delimiter::NULL,
+            _ => {
+                self.ex.push_back((token, SourceSpan::SYNTHETIC));
+                self.diag(crate::diag::DiagnosticKind::MissingDelimiter);
+                Delimiter::NULL
+            }
         }
     }
-
     /// `\over` and its two relatives: the list so far becomes the
     /// numerator.  A second bar in one list is TeX's "Ambiguous" case; the
     /// first one wins and the rest stays in the denominator.
     fn math_bar(&mut self, bar: Bar, delims: (Delimiter, Delimiter)) {
+        // `<Ignore the fraction operation and complain about this ambiguous
+        // case>` (tex.web:22283): the second operator's delimiters and
+        // thickness have already been scanned, and the first one stays.
+        if self.math_mut().is_some_and(|state| state.numerator.is_some()) {
+            self.diag(crate::diag::DiagnosticKind::AmbiguousFraction);
+            return;
+        }
         let Some(state) = self.math_mut() else {
             return;
         };
-        if state.numerator.is_some() {
-            return;
-        }
         state.numerator = Some(std::mem::take(&mut state.items));
         state.bar = Some(bar);
         state.delims = delims;
@@ -1088,9 +1313,9 @@ impl Interpreter {
     /// a `\chardef` one read through its `\mathcode`.
     pub(super) fn math_command(&mut self, cs: Cs) -> Option<Item> {
         match self.ex.eqtb().get(cs) {
-            Meaning::MathChar(code) => Some(self.math_item(code)),
+            Meaning::MathChar(code) | Meaning::UMathChar(code) => Some(self.math_item(code)),
             Meaning::Char(ch) => {
-                let code = self.ex.eqtb().code(Code::Math, ch) as u16;
+                let code = self.math_code_of(ch);
                 Some(self.math_item(code))
             }
             _ => None,
@@ -1098,23 +1323,65 @@ impl Interpreter {
     }
 
     /// The atom a packed math code makes.
-    fn math_item(&mut self, code: u16) -> Item {
-        // A "variable" class takes the family `\fam` names, which is what
-        // `\rm`, `\bf` and their relatives set; any other class keeps the
-        // family its math code carries (tex.web:13500).
-        let family = if (code >> 12) & 0x0F == 7 {
-            match self.ex.eqtb().int_par(IntPar::Fam) {
-                0..=15 => self.ex.eqtb().int_par(IntPar::Fam) as u8,
-                _ => ((code >> 8) & 0x0F) as u8,
-            }
+    fn math_item(&mut self, code: u32) -> Item {
+        // TeX's own fifteen-bit code and XeTeX's 32-bit one both arrive here.
+        // A value at most 0x7FFF is the narrow form; a larger one carries
+        // class in bits 21..23, family in 24..31 and the scalar in 0..20
+        // (xetex.h:79-85).  The two encodings agree on the small values, so
+        // the test is exact rather than a guess.
+        let (class, mut family, ch) = if code <= 0x7FFF {
+            let narrow = code as u16;
+            (
+                class_of(narrow),
+                ((narrow >> 8) & 0x0F) as u8,
+                u32::from(narrow & 0xFF),
+            )
         } else {
-            ((code >> 8) & 0x0F) as u8
+            (
+                class_of_wide(code),
+                ((code >> 24) & 0xFF) as u8,
+                code & 0x1F_FFFF,
+            )
         };
-        let ch = u32::from(code & 0xFF);
-        Item::Atom(Atom::new(
-            class_of(code),
-            Nucleus::Char(MathChar::new(family, ch)),
-        ))
+        // A variable-class character takes the family \fam names (the class
+        // is 7 in both encodings), which is what \rm, \bf and their
+        // relatives set; any other class keeps the family its code carries
+        // (tex.web:13500).
+        let var = if code <= 0x7FFF {
+            (code >> 12) & 0x0F == 7
+        } else {
+            (code >> 21) & 0x07 == 7
+        };
+        if var {
+            family = match self.ex.eqtb().int_par(IntPar::Fam) {
+                0..=15 => self.ex.eqtb().int_par(IntPar::Fam) as u8,
+                _ => family,
+            };
+        }
+        // A native math font's code is a scalar, and its metrics are keyed by
+        // glyph id (docs/08 F13), so the cmap runs here.  All three sizes use
+        // the same face, so the id is valid at script sizes too.
+        let ch = self.math_glyph(family, ch);
+        Item::Atom(Atom::new(class, Nucleus::Char(MathChar::new(family, ch))))
+    }
+
+    /// The glyph id a math scalar names, when the family's font is an
+    /// OpenType font.  A TFM's code is already a slot, so it is unchanged.
+    fn math_glyph(&self, family: u8, scalar: u32) -> u32 {
+        let id = self.ex.eqtb().math_font(MathSize::Text, family);
+        let Some(font) = self
+            .ex
+            .eqtb()
+            .font(id)
+            .metrics
+            .as_ref()
+            .and_then(|m| m.open_type())
+        else {
+            return scalar;
+        };
+        char::from_u32(scalar)
+            .and_then(|c| font.glyph(c))
+            .map_or(scalar, u32::from)
     }
 
     // ------------------------------------------------------------
@@ -1133,7 +1400,11 @@ impl Interpreter {
     /// alignment's closing brace was the last token read, so both are still
     /// in the input.
     pub(super) fn close_display_pair(&mut self) {
-        if self.expect_math_shift() {
+        // `<Finish an alignment in a display>` checks `cur_cmd` -- the token
+        // that stopped `do_assignments` -- and pontificates when it is not a
+        // math shift (tex.web:22624); the check that follows reads the second
+        // `$` of the pair.
+        if self.expect_math_shift_or(DiagnosticKind::MissingDoubleDollar) {
             let _ = self.expect_math_shift();
         }
     }
@@ -1141,15 +1412,27 @@ impl Interpreter {
     /// Read one `$` and say whether it was there.  A token that is not one
     /// goes back into the input.
     fn expect_math_shift(&mut self) -> bool {
-        match self.ex.next_token() {
+        self.expect_math_shift_or(DiagnosticKind::DisplayMathNotClosed)
+    }
+
+    /// The same, naming the complaint: an alignment's end of display is
+    /// "Missing $$ inserted", a formula's is "Display math should end with
+    /// $$" (tex.web:22476, 22637).
+    ///
+    /// The token is read with `get_x_token` (tex.web:22477), so an
+    /// `\expandafter` before it is carried out first: trip.tex's
+    /// `$\expandafter$\csname!\endcsname` ends a display with a pair whose
+    /// second `$` only arrives after the `\csname` has been resolved.
+    fn expect_math_shift_or(&mut self, kind: DiagnosticKind) -> bool {
+        match self.ex.next_expanded() {
             Some(Token::Char(_, Catcode::MathShift)) => true,
             Some(token) => {
                 self.ex.push_back((token, SourceSpan::SYNTHETIC));
-                self.diag(DiagnosticKind::DisplayMathNotClosed);
+                self.diag(kind);
                 false
             }
             None => {
-                self.diag(DiagnosticKind::DisplayMathNotClosed);
+                self.diag(kind);
                 false
             }
         }
@@ -1205,6 +1488,45 @@ impl Interpreter {
             Class::Inner,
             Nucleus::LeftRight(Box::new(LeftRight { left, right, body })),
         )));
+    }
+
+    /// `mlist_to_hlist` with the eqtb's fonts, and `fetch`'s complaints.
+    ///
+    /// `fetch` says a family has no font where it meets the atom
+    /// (tex.web:14235).  The conversion borrows the eqtb, so the complaints
+    /// are collected and reported as soon as the box is made -- which is
+    /// still before the caller does anything with it.
+    fn to_hlist(&mut self, items: &[Item], style: Style, penalties: bool) -> HList {
+        let (boxed, lost) = {
+            let eqtb = self.ex.eqtb();
+            let fonts = EqtbFonts::new(eqtb);
+            let params = parameters(eqtb);
+            let boxed = mlist_to_hlist_with(items, style, &fonts, &params, penalties);
+            (boxed, fonts.take_lost())
+        };
+        for lost in lost {
+            match lost {
+                Lost::Family(field) => self.diag(DiagnosticKind::UndefinedFamily {
+                    size: field.size,
+                    family: field.family,
+                    ch: field.ch,
+                }),
+                Lost::Char(field) => {
+                    // `char_warning` names the font the character was looked
+                    // for in (tex.web:11303).
+                    let font = {
+                        let eqtb = self.ex.eqtb();
+                        let id = eqtb.math_font(math_size(field.size), field.family);
+                        String::from_utf8_lossy(&eqtb.font(id).name).into_owned()
+                    };
+                    self.diag(DiagnosticKind::MissingCharacter {
+                        ch: u32::from(field.ch),
+                        font,
+                    });
+                }
+            }
+        }
+        boxed
     }
 
     /// Whether a math font the formula needs is not there.
@@ -1272,24 +1594,31 @@ impl Interpreter {
         // `flush_math`: the list is gone, so `mlist_to_hlist` sets nothing
         // and the formula comes out as an empty box.
         let formula: &[Item] = if missing.is_some() { &[] } else { &formula };
-        // The equation number is a list of its own, and `after_math` checks
-        // the fonts again once that list is off the nest (tex.web:22422): a
-        // display with `\eqno` reports the deletion twice.
+        // The number is set before the formula.  `after_math` converts the
+        // list read after `\eqno`, packs it and unsaves that group before
+        // it returns to the formula (tex.web:22418), so a complaint from the
+        // number precedes every complaint from the body -- which is the
+        // order trip.tex's hairy display shows.
+        let number = number.map(|(left, items)| {
+            let items: &[Item] = if missing.is_some() { &[] } else { &items };
+            (left, self.to_hlist(items, Style::Text, false))
+        });
+        // The number's group is off the nest, so the body is converted in
+        // display math again (`unsave` returns to -mmode, tex.web:22418).
+        self.ex.set_display_math(display);
+        // `after_math` checks the fonts again once the number is off the
+        // nest (tex.web:22422): a display with `\eqno` reports the
+        // deletion twice.
         if number.is_some() {
             if let Some(extension) = missing {
                 self.diag(DiagnosticKind::MathFormulaDeleted { extension });
             }
         }
-        let boxed = {
-            let eqtb = self.ex.eqtb();
-            let fonts = EqtbFonts(eqtb);
-            let params = parameters(eqtb);
-            // Only a paragraph gets the penalties: `mlist_penalties` is
-            // `mode>0` in `Finish math in text` (tex.web:22463), so a
-            // formula in an \hbox has none.
-            let penalties = self.mode() == Mode::Horizontal;
-            mlist_to_hlist_with(formula, style, &fonts, &params, penalties)
-        };
+        // Only a paragraph gets the penalties: `mlist_penalties` is
+        // `mode>0` in `Finish math in text` (tex.web:22463), so a formula in
+        // an \hbox has none.
+        let penalties = self.mode() == Mode::Horizontal;
+        let boxed = self.to_hlist(formula, style, penalties);
         if !display {
             // `Finish math in text` (tex.web:22461): `\mathon`, the
             // formula's nodes, `\mathoff`.  The hlist is spliced rather than
@@ -1319,13 +1648,6 @@ impl Interpreter {
             self.end_formula_group();
             return;
         }
-        let number = number.map(|(left, items)| {
-            let eqtb = self.ex.eqtb();
-            let fonts = EqtbFonts(eqtb);
-            let params = parameters(eqtb);
-            let items: &[Item] = if missing.is_some() { &[] } else { &items };
-            (left, mlist_to_hlist(items, Style::Text, &fonts, &params))
-        });
         self.finish_display(boxed, number);
     }
 
@@ -1350,7 +1672,7 @@ impl Interpreter {
     fn finish_display(&mut self, body: HList, number: Option<(bool, HList)>) {
         let width = self.ex.eqtb().dimen_par(DimenPar::DisplayWidth);
         let indent = self.ex.eqtb().dimen_par(DimenPar::DisplayIndent);
-        let quad = EqtbFonts(self.ex.eqtb())
+        let quad = EqtbFonts::new(self.ex.eqtb())
             .font(Size::Text, 2)
             .and_then(|(_, tfm)| tfm.param(6))
             .unwrap_or(0);
@@ -1482,10 +1804,24 @@ impl Interpreter {
     /// no `\everypar`, one optional space after the `$$` ignored.
     pub(super) fn resume_after_display(&mut self) {
         self.end_formula_group();
+        // The display counts as three lines of the paragraph
+        // (`prev_graf:=prev_graf+3`, tex.web:22529), and the text that
+        // follows reads the raised count: after a two-line paragraph
+        // `$$...$$\message{[\the\prevgraf]}` prints 5.  `push_level` starts
+        // the new level at zero (tex.web:4379), so the value goes back after
+        // the push.
+        let prev_graf = self
+            .ex
+            .eqtb()
+            .int_par(IntPar::PrevGraf)
+            .saturating_add(3);
         self.push_level(Mode::Horizontal, self.ex.lexer().line() as i32);
+        self.ex
+            .eqtb_mut()
+            .set_int_par(IntPar::PrevGraf, prev_graf, true);
         let token = self.ex.next_token();
         match token {
-            Some(Token::Char(b' ', Catcode::Space)) => {}
+            Some(Token::Char(' ', Catcode::Space)) => {}
             Some(token) => self.ex.push_back((token, SourceSpan::SYNTHETIC)),
             None => {}
         }
@@ -1569,5 +1905,20 @@ fn stretches(glue: &Glue, setting: GlueSetting) -> bool {
         Sign::Stretching => glue.stretch_order == setting.order && glue.stretch != 0,
         Sign::Shrinking => glue.shrink_order == setting.order && glue.shrink != 0,
         Sign::Normal => false,
+    }
+}
+
+#[cfg(test)]
+mod wide_class_tests {
+    use super::class_of_wide;
+    use prelum_math::Class;
+
+    #[test]
+    fn a_variable_wide_code_is_an_ordinary_noad() {
+        // Class 7 of a wide math code is the variable class of a letter or
+        // digit; TeX sets it as an ordinary noad in the current family
+        // (tex.web:13540), not as the inner class.
+        assert_eq!(class_of_wide((7 << 21) | (1 << 24) | 0x32), Class::Ord);
+        assert_eq!(class_of_wide((2 << 21) | (2 << 24)), Class::Bin);
     }
 }

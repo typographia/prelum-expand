@@ -90,7 +90,9 @@ fn rule_success_a_leader_in_the_wrong_mode_is_reported() {
     assert!(
         it.diagnostics().iter().any(|d| matches!(
             d.kind,
-            DiagnosticKind::CantUseInHorizontalMode { name: "vskip" }
+            // The list is a `\\hbox`, which `print_mode` calls a restricted
+            // horizontal one.
+            DiagnosticKind::CantUseInRestrictedHorizontalMode { name: "vskip" }
         )),
         "{:?}",
         it.diagnostics()

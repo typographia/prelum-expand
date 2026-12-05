@@ -55,6 +55,18 @@ pub enum DiagnosticKind {
     ExtraMathShift,
     /// e-TeX's `\middle` with no `\left` to sit in (etex.ch:2637).
     ExtraMiddle,
+    /// "Limit controls must follow a math operator": `\limits` or
+    /// `\nolimits` whose last noad is not an operator (tex.web:22028).
+    LimitSwitch,
+    /// "Ambiguous; you need another { and }": a second `\over` or `\above`
+    /// in one list, whose meaning depends on the grouping (tex.web:22289).
+    AmbiguousFraction,
+    /// "Extra \right": a `\right` with no `\left` in sight (tex.web:22391).
+    ExtraRight,
+    /// "Missing delimiter (. inserted)": `\left`, `\right`, `\overwithdelims`
+    /// and friends want a delimiter and got something else.  TeX reads the
+    /// token again after saying so (tex.web:22058).
+    MissingDelimiter,
     /// "Extra \endcsname" (tex.web:7873): `\endcsname` outside a name.
     ExtraEndcsname,
     /// The delimiter of a delimited parameter did not appear.
@@ -96,6 +108,9 @@ pub enum DiagnosticKind {
     DimensionTooLarge,
     /// A dimension with a unit this engine does not know.
     IllegalUnit,
+    /// The same complaint while scanning math units: "(mu inserted)"
+    /// (tex.web:8973).
+    IllegalMuUnit,
     /// A `fil` with more than three `l`s: TeX clamps it to `filll`.
     IllegalUnitFilll,
     /// A mu value and a pt value were mixed: "Incompatible glue units", and
@@ -174,6 +189,9 @@ pub enum DiagnosticKind {
     /// than the alignment (tex.web:15350).  The formula is deleted and the
     /// alignment takes the display.
     ImproperHalignInDisplay,
+    /// "Missing $$ inserted": an alignment in a display ends the display, and
+    /// the token after it is not a `$` (tex.web:22637).
+    MissingDoubleDollar,
     /// "Display math should end with $$": a `$$` formula closed with a single
     /// `$`, which TeX reads as the first of the pair it wanted
     /// (tex.web:22473).
@@ -191,6 +209,10 @@ pub enum DiagnosticKind {
     /// `\the` followed by something that is not an internal quantity; the
     /// payload is `print_cmd_chr`'s name for it (tex.web:8597).
     CantUseAfterThe { what: String },
+    /// "You can't use `\eqno' in horizontal mode": a command that exists in
+    /// one mode only, met in another (`you_cant`, tex.web:20436).  The mode is
+    /// the one in force, so the message changes with it.
+    CantUseInMode { command: &'static str, mode: crate::interp::Mode },
     /// "You can't use `\inputlineno' in vertical mode": a `last_item` used
     /// as a command, which cannot be assigned.  Every command is in vertical
     /// mode here, because there is no paragraph builder yet, and this is the
@@ -199,6 +221,9 @@ pub enum DiagnosticKind {
     /// "You can't use `\\spacefactor' in math mode": a `set_aux` value read
     /// or written outside a horizontal list (tex.web:8465).
     ImproperSpacefactor,
+    /// "Improper \\prevdepth": `\prevdepth` read outside a vertical list
+    /// (tex.web:8465).  TeX forgets it and uses zero.
+    ImproperPrevdepth,
     /// "Bad space factor (n)": `\\spacefactor` takes 1 to 32767
     /// (tex.web:23227).
     BadSpaceFactor(i32),
@@ -208,6 +233,12 @@ pub enum DiagnosticKind {
     /// "You can't use `\\vskip' in horizontal mode": a vertical item in a
     /// horizontal list, or the reverse.
     CantUseInHorizontalMode { name: &'static str },
+    /// "You can't use `\\vskip' in restricted horizontal mode": the same,
+    /// inside an `\\hbox`, which `print_mode` names separately.
+    CantUseInRestrictedHorizontalMode { name: &'static str },
+    /// "You can't use `\\unvbox' in internal vertical mode": a horizontal
+    /// item in a `\\vbox`.
+    CantUseInInternalVerticalMode { name: &'static str },
     /// "A <box> was supposed to be here": `\\setbox0=` or `\\box` was
     /// followed by something that is not a box.
     BoxExpected,
@@ -221,6 +252,10 @@ pub enum DiagnosticKind {
     /// that is not a box, rule, kern, character or ligature, so TeX deleted
     /// the list from that node on (tex.web:21465).
     ImproperDiscretionaryList,
+    /// "Illegal math \discretionary": the third part of a discretionary is
+    /// not empty and the list is a formula's (tex.web:21442).  TeX deletes
+    /// that part.
+    IllegalMathDiscretionary,
     /// "Output loop---N consecutive dead cycles": the output routine ran and
     /// shipped nothing, too many times in a row (tex.web:1014).
     OutputLoop {
@@ -262,9 +297,26 @@ pub enum DiagnosticKind {
     BadInteractionMode(i32),
     /// The host could not write a file a stream closed.
     WriteFailed { name: String },
-    /// "Missing character: There is no character in the current font": a
-    /// character the font has no metrics for.
-    MissingCharacter(u8),
+    /// `fetch`'s complaint about an atom whose family has no font at the
+    /// size it is set in (tex.web:14235): "\(\scriptfont 0 is undefined
+    /// (character ?)".
+    UndefinedFamily {
+        /// Which of the three tables the family was looked up in.
+        size: prelum_math::Size,
+        /// The family, 0..=15.
+        family: u8,
+        /// The character that needed it.
+        ch: u8,
+    },
+    /// "Missing character: There is no v in font trip!": a character the
+    /// font has no metrics for (`char_warning`, tex.web:11299).  TeX prints
+    /// it only when `\tracinglostchars` is positive.
+    MissingCharacter {
+        /// The character the font lacks.
+        ch: u32,
+        /// The font's file name, as `\font` was given it.
+        font: String,
+    },
     /// "Bad \patterns": a token that is neither a letter nor a digit
     /// (tex.web:18773).
     BadPatterns,
@@ -291,6 +343,17 @@ pub enum DiagnosticKind {
     NumberTooBig,
     /// \mathchardef outside 0..=0x7FFF: TeX uses 0 instead.
     BadMathChar(i32),
+    /// A Unicode math code that does not fit the fifteen-bit \mathcode: XeTeX
+    /// reports it and reads zero (xetex.web:9841).
+    ExtendedMathchar,
+    /// A delimiter code that names a wide delimiter, read through \delcode:
+    /// XeTeX reports it and reads zero (xetex.web:9851).
+    ExtendedDelimiter,
+    /// Using \Umathcode where a number is read: only \Umathcodenum is a
+    /// number (xetex.web:9789).
+    UmathcodeNotANumber,
+    /// Using \Udelcode where a number is read (xetex.web:9798).
+    UdelcodeNotANumber,
     /// `\accent` used in a formula: TeX asks for `\mathaccent` and carries on
     /// as if it had been written (tex.web:22105).
     AccentInMath,
@@ -342,6 +405,14 @@ impl std::fmt::Display for DiagnosticKind {
             Self::MissingRightBrace => write!(f, "Missing }} inserted"),
             Self::ExtraMathShift => write!(f, "Extra $"),
             Self::ExtraMiddle => write!(f, "Extra \\middle"),
+            Self::ExtraRight => write!(f, "Extra \\right"),
+            Self::LimitSwitch => {
+                write!(f, "Limit controls must follow a math operator")
+            }
+            Self::AmbiguousFraction => {
+                write!(f, "Ambiguous; you need another {{ and }}")
+            }
+            Self::MissingDelimiter => write!(f, "Missing delimiter (. inserted)"),
             Self::ExtraEndcsname => write!(f, "Extra \\endcsname"),
             Self::DelimiterNotFound => write!(f, "Use of a macro did not match its definition"),
             Self::MissingToken => write!(f, "Missing token inserted"),
@@ -367,6 +438,7 @@ impl std::fmt::Display for DiagnosticKind {
             Self::BadCharacterCode(n) => write!(f, "Bad character code ({n})"),
             Self::DimensionTooLarge => write!(f, "Dimension too large"),
             Self::IllegalUnit => write!(f, "Illegal unit of measure (pt inserted)"),
+            Self::IllegalMuUnit => write!(f, "Illegal unit of measure (mu inserted)"),
             Self::CantUseAfter { what, command } => {
                 write!(f, "You can't use `{what}' after \\{command}")
             }
@@ -432,6 +504,16 @@ impl std::fmt::Display for DiagnosticKind {
             Self::DisplayMathNotClosed => {
                 write!(f, "Display math should end with $$")
             }
+            Self::CantUseInMode { command, mode } => {
+                write!(
+                    f,
+                    "You can't use `\\{command}' in {}",
+                    crate::show::mode_name(*mode)
+                )
+            }
+            Self::MissingDoubleDollar => {
+                write!(f, "Missing $$ inserted")
+            }
             Self::ImproperAtSize(size) => {
                 write!(
                     f,
@@ -454,13 +536,23 @@ impl std::fmt::Display for DiagnosticKind {
             Self::CantUseInHorizontalMode { name } => {
                 write!(f, "You can't use `\\{name}' in horizontal mode")
             }
+            Self::CantUseInRestrictedHorizontalMode { name } => {
+                write!(f, "You can't use `\\{name}' in restricted horizontal mode")
+            }
+            Self::CantUseInInternalVerticalMode { name } => {
+                write!(f, "You can't use `\\{name}' in internal vertical mode")
+            }
             Self::CantUseInMathMode { name } => {
                 write!(f, "You can't use `\\{name}' in math mode")
             }
             Self::ImproperSpacefactor => write!(f, "Improper \\spacefactor"),
+            Self::ImproperPrevdepth => write!(f, "Improper \\prevdepth"),
             Self::BadSpaceFactor(n) => write!(f, "Bad space factor ({n})"),
             Self::BoxExpected => write!(f, "A <box> was supposed to be here"),
             Self::ImproperDiscretionaryList => write!(f, "Improper discretionary list"),
+            Self::IllegalMathDiscretionary => {
+                write!(f, "Illegal math \\discretionary")
+            }
             Self::IncompatibleList => write!(f, "Incompatible list can't be unboxed"),
             Self::CantDumpInGroup => write!(f, "You can't dump inside a group"),
             Self::OutputLoop { cycles } => {
@@ -471,10 +563,9 @@ impl std::fmt::Display for DiagnosticKind {
                 write!(f, "Output routine didn't use all of \\box255")
             }
             Self::FileNotFound { name } => write!(f, "I can't find file `{name}'"),
-            Self::Insert255 => write!(
-                f,
-                "You can't \\insert255; I'm changing to \\insert0, because box 255 is special"
-            ),
+            // The rest of what TeX says here is `help1` text, not part of
+            // the message (tex.web:21203).
+            Self::Insert255 => write!(f, "You can't \\insert255"),
             Self::InsertionNotVbox => {
                 write!(f, "Insertions can only be added to a vbox")
             }
@@ -497,9 +588,16 @@ impl std::fmt::Display for DiagnosticKind {
                 write!(f, "Stream {number} is already open")
             }
             Self::WriteFailed { name } => write!(f, "I can't write `{name}'"),
-            Self::MissingCharacter(n) => write!(
+            Self::UndefinedFamily { size, family, ch } => write!(
                 f,
-                "Missing character: there is no character {n} in the current font"
+                "\\{} {family} is undefined (character {})",
+                size_name(*size),
+                print_ascii(u32::from(*ch))
+            ),
+            Self::MissingCharacter { ch, font } => write!(
+                f,
+                "Missing character: There is no {} in font {font}!",
+                print_ascii(*ch)
             ),
             Self::BadPatterns => write!(f, "Bad \\patterns"),
             Self::Nonletter => write!(f, "Nonletter"),
@@ -511,6 +609,14 @@ impl std::fmt::Display for DiagnosticKind {
             }
             Self::NumberTooBig => write!(f, "Number too big"),
             Self::BadMathChar(n) => write!(f, "Bad mathchar ({n})"),
+            Self::ExtendedMathchar => write!(f, "Extended mathchar used as mathchar"),
+            Self::ExtendedDelimiter => write!(f, "Extended delcode used as delcode"),
+            Self::UmathcodeNotANumber => {
+                write!(f, "Can't use \\Umathcode as a number (try \\Umathcodenum)")
+            }
+            Self::UdelcodeNotANumber => {
+                write!(f, "Can't use \\Udelcode as a number (try \\Udelcodenum)")
+            }
             Self::AccentInMath => {
                 write!(f, "Please use \\mathaccent for accents in math mode")
             }
@@ -528,5 +634,33 @@ impl std::fmt::Display for DiagnosticKind {
                 }
             }
         }
+    }
+}
+
+/// The name `print_size` gives one of the three tables (tex.web:13798),
+/// without the escape: `print_esc` puts the current `\escapechar` first.
+fn size_name(size: prelum_math::Size) -> &'static str {
+    match size {
+        prelum_math::Size::Text => "textfont",
+        prelum_math::Size::Script => "scriptfont",
+        prelum_math::Size::ScriptScript => "scriptscriptfont",
+    }
+}
+
+/// A character code as `print` puts it out.
+///
+/// `print_ASCII` is `print` (tex.web:1661), and `print` of a number below
+/// 256 prints the string with that number -- which for the codes above 127
+/// is the `^^` form, as trip.log's `^^c8` shows.  The codes below 32 and 127
+/// are the other three `^^` forms.
+pub fn print_ascii(ch: u32) -> String {
+    match ch {
+        32..=126 => char::from(u8::try_from(ch).expect("below 127")).to_string(),
+        127 => "^^?".to_string(),
+        c if c < 32 => format!("^^{}", char::from(u8::try_from(c + 64).expect("below 96"))),
+        // Above 255 TeX82 has no spelling: print the scalar, which is what a
+        // XeTeX transcript shows.
+        c if c > 255 => char::from_u32(c).map_or_else(|| format!("U+{c:04X}"), String::from),
+        c => format!("^^{c:02x}"),
     }
 }

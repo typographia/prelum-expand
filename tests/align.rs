@@ -3,7 +3,7 @@
 //! Test names follow the obligations in spec/align.allium.
 
 use prelum_box::{Dimensions, Node};
-use prelum_expand::{DiagnosticKind, FontSource, Interpreter};
+use prelum_expand::{DiagnosticKind, FontSource, Interpreter, Meaning};
 use prelum_font_tfm::Tfm;
 use prelum_input::{BytesSource, CatcodeTable};
 
@@ -133,6 +133,10 @@ fn show(nodes: &[Node], depth: usize, out: &mut String) {
                     "{pad}{} (ligature {components})",
                     char::from(l.ch as u8)
                 );
+            }
+            Node::Word(w) => {
+                let text: String = w.chars.iter().filter_map(|&c| char::from_u32(c)).collect();
+                let _ = writeln!(out, "{pad}{text}");
             }
             Node::Glue(g) => {
                 let _ = writeln!(
@@ -741,5 +745,73 @@ fn rule_failure_each_entry_takes_the_rows_height_and_depth_1() {
         metrics(b'a').height,
         "{}",
         dump(&it, 0)
+    );
+}
+// ----------------------------------------------------------------
+// AnAlignmentCellIsAGroup
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_cell_assignment_ends_with_the_cell() {
+    // `fin_col` ends the cell's group and opens the next one
+    // (tex.web:15615: `unsave; new_save_level(align_group)`), so the first
+    // cell's `\count0=7` is gone before the second cell reads it.  The
+    // alignment keeps a group of its own below the cells', which is why
+    // `\count0` is back to 1 -- its value before the alignment -- in the
+    // second cell and after the alignment.  TeX prints exactly this.
+    let Some(it) = run_with_cmr10(
+        r"\count0=1 \halign{#&#\cr \count0=7\message{A=\the\count0} & \message{B=\the\count0}\cr}\message{C=\the\count0}",
+    ) else {
+        return;
+    };
+    assert_eq!(it.transcript(), "A=7 B=1 C=1");
+}
+
+#[test]
+fn rule_success_a_cell_assignment_does_not_outlive_the_alignment() {
+    // `fin_align` unsaves what is left of the alignment (tex.web:15750):
+    // the last cell's group and the alignment's own.
+    let Some(it) = run_with_cmr10(
+        r"\count1=5 \halign{#\cr \count1=9\message{A=\the\count1}\cr}\message{D=\the\count1}",
+    ) else {
+        return;
+    };
+    assert_eq!(it.transcript(), "A=9 D=5");
+}
+
+#[test]
+fn rule_success_a_span_keeps_the_cells_group() {
+    // `\span` continues the entry in the group it already has: TeX's
+    // `fin_col` only unsaves when the cell ends with a tab or a `\cr`
+    // (tex.web:15612), so both columns of one entry share the group.
+    let Some(it) = run_with_cmr10(
+        r"\count1=5 \halign{#&#\cr \count1=9\span\message{S=\the\count1}\cr}\message{D=\the\count1}",
+    ) else {
+        return;
+    };
+    assert_eq!(it.transcript(), "S=9 D=5");
+}
+
+#[test]
+fn rule_success_a_font_change_in_a_cell_ends_with_the_cell() {
+    // A `\font` definition is a local assignment like any other; the cell's
+    // group restores it when the column ends, so the font is gone when the
+    // alignment is over although the glyph it set is still in the box.
+    let Some(mut it) =
+        par(r"\setbox0=\vbox{\halign{#\cr \font\cellfont=cmr10 \cellfont a\cr}}")
+    else {
+        return;
+    };
+    let cells = hboxes(boxes_of(alignment(&it))[0]);
+    assert_eq!(glyphs(&cells[0].list), [b'a'], "{}", dump(&it, 0));
+    let cs = it
+        .expander_mut()
+        .lexer_mut()
+        .interner_mut()
+        .intern_multi(b"cellfont");
+    assert_eq!(
+        it.expander().eqtb().get(cs),
+        Meaning::Undefined,
+        "the cell's \\font must not survive the column"
     );
 }

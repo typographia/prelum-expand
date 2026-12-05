@@ -11,15 +11,16 @@
 
 use crate::diag::{Diagnostic, DiagnosticKind};
 use crate::eqtb::{
-    Code, DimenPar, Eqtb, Glue, GluePar, IntPar, Macro, MacroId, Meaning, Primitive, ToksPar, Undo,
-    MATH_FAMILIES, REGISTERS,
+    Code, DimenPar, Eqtb, FontMetrics, Glue, GluePar, IntPar, Macro, MacroId, Meaning, Primitive,
+    ToksPar, Undo, ACTIVE_MATH_CHAR, CHAR_FIELD, MATH_FAMILIES, REGISTERS,
 };
 use crate::interp::{FileSource, LuaSource, Mode};
-use prelum_input::MEM_MAX;
 use crate::print::{print_glue, print_int, print_mu_glue, print_roman_int};
+use prelum_input::MEM_MAX;
 use prelum_box::{print_scaled, Node};
 use prelum_input::{
-    BytesSource, Catcode, CatcodeTable, Cs, Lexer, Source, SourceSpan, Spanned, Token,
+    push_char_code, BytesSource, Catcode, CatcodeTable, Cs, Lexer, Personality, Source,
+    SourceSpan, Spanned, Token,
 };
 
 /// Which of the four definition commands was read.
@@ -141,9 +142,23 @@ pub struct Expander {
     /// The last tokens read, when `PRELUM_TRACE_SCAN` asks for them: a
     /// diagnostic that says only "missing number" leaves nothing to go on.
     scan_trace: Option<std::collections::VecDeque<(Token, SourceSpan)>>,
-    /// What `\tracingmacros` has printed, waiting for the interpreter to
-    /// move it into the transcript.
+    /// What `\tracingmacros` and `\tracingcommands` have printed, waiting
+    /// for the interpreter to move it into the transcript.
     trace_log: String,
+    /// The mode of the last `{...}` line `\tracingcommands` printed, TeX's
+    /// `shown_mode` (tex.web:4346).  Zero in TeX means "no mode shown yet";
+    /// `None` here.  The interpreter prints its own lines through this
+    /// field too, so the mode prefix is shared between the command traces
+    /// and the expansion traces.
+    shown_mode: Option<(Mode, bool, bool)>,
+    /// Whether the innermost formula is displayed, which decides between
+    /// TeX's `display math mode` and `math mode` prefixes.  `Mode::Math`
+    /// stands for both `mmode` and `-mmode`.
+    display_math: bool,
+    /// Whether TeX's `mode` is zero: the scanning of a `\write` text sets
+    /// `mode:=0` (`scan_toks` from tex.web:24881), and a trace line then
+    /// says `no mode`.
+    no_mode: bool,
     /// Whether the last `scan_int` ended by dropping a space (`tex.web:8770`).
     /// `scan_dimen` needs it: a space ends a number, so no point may follow.
     int_ended_on_space: bool,
@@ -253,6 +268,14 @@ pub const LUATEX_REVISION: &str = "0";
 /// what the engine prints.
 pub const PDFTEX_REVISION: &str = "28";
 
+/// XeTeX's version, as `\XeTeXversion` reports it: `XeTeX_version` is 0
+/// (xetex.web:321), which is what XeTeX releases print.
+pub const XETEX_VERSION: i32 = 0;
+
+/// `\XeTeXrevision`, as characters: `.999998` (xetex.web:322).  The
+/// leading dot is part of the value, as it is for `\eTeXrevision`.
+pub const XETEX_REVISION: &str = ".999998";
+
 /// What `\pdfcreationdate` reports: noon on 4 July 1776, UTC, in pdfTeX's
 /// `D:YYYYMMDDHHmmSS+HH'MM'` form.  The engine must not read the host clock
 /// (RULEBOOK §2), and iniTeX's date parameters say the same thing.
@@ -287,9 +310,16 @@ fn escape_lua(out: &mut Vec<u8>, byte: u8) {
 }
 
 impl Expander {
+    /// A pdfTeX expander: the personality every existing document runs under.
     #[must_use]
     pub fn new(catcodes: CatcodeTable) -> Self {
-        let mut lexer = Lexer::new(catcodes);
+        Self::with_personality(Personality::PdfTeX, catcodes)
+    }
+
+    #[must_use]
+    pub fn with_personality(personality: Personality, catcodes: CatcodeTable) -> Self {
+        let mut lexer = Lexer::with_personality(personality, catcodes);
+        let personality = lexer.personality();
         let mut eqtb = Eqtb::new();
         // Every primitive is a meaning in the eqtb, as in TeX
         // (`primitive`, `tex.web:12480`), so `\let` copies behaviour rather
@@ -302,19 +332,11 @@ impl Expander {
             if primitive == Primitive::Mbox && !cfg!(feature = "native-plain") {
                 continue;
             }
-            // The LuaTeX names exist only where a Lua does: LaTeX asks
-            // `\ifx\directlua\undefined` to tell the engines apart, and
-            // a pdfTeX-personality run must answer undefined
-            // (`install_luatex` puts them back when a host has Lua).
-            if matches!(
-                primitive,
-                Primitive::Directlua
-                    | Primitive::Luaescapestring
-                    | Primitive::Luatexversion
-                    | Primitive::Luatexrevision
-                    | Primitive::Initcatcodetable
-                    | Primitive::Savecatcodetable
-            ) {
+            // The table's mask says which personalities bind a name: the
+            // LuaTeX names exist only where a Lua does (`install_luatex`
+            // puts them back), and the pdfTeX and XeTeX identities exclude
+            // each other (docs/08 F1, F4).
+            if !primitive.mask().allows(personality) {
                 continue;
             }
             // `\ ` is a control symbol, so the name goes to the single-character
@@ -322,11 +344,33 @@ impl Expander {
             let cs = lexer.interner_mut().intern(primitive.name());
             eqtb.set(cs, Meaning::Primitive(primitive), true);
         }
+        // XeTeX binds both spellings of each extended math command to the
+        // same command and character (xetex.web:27875-27895), so \Umathcode
+        // and \XeTeXmathcode are the same meaning, as \ifx says they are.
+        if personality == Personality::XeTeX {
+            for (name, primitive) in [
+                (b"Umathcodenum".as_slice(), Primitive::XeTeXmathCodeNum),
+                (b"Umathcode", Primitive::XeTeXmathCode),
+                (b"Umathchardef", Primitive::XeTeXmathCharDef),
+                (b"Umathcharnumdef", Primitive::XeTeXmathCharNumDef),
+                (b"Umathchar", Primitive::XeTeXmathChar),
+                (b"Umathcharnum", Primitive::XeTeXmathCharNum),
+                (b"Umathaccent", Primitive::XeTeXmathAccent),
+                (b"Uradical", Primitive::XeTeXradical),
+                (b"Udelcodenum", Primitive::XeTeXdelCodeNum),
+                (b"Udelcode", Primitive::XeTeXdelCode),
+                (b"Udelimiter", Primitive::XeTeXdelimiter),
+            ] {
+                let cs = lexer.interner_mut().intern_multi(name);
+                eqtb.set(cs, Meaning::Primitive(primitive), true);
+            }
+        }
         // The parameters are meanings too, one per named slot, so that \let
         // copies the parameter and \ifx compares two of them (tex.web:5109).
         for &p in IntPar::ALL {
+            // `\pdfoutput` does not exist under `xetex` (docs/08 F4), and
             // `\catcodetable` is LuaTeX's; `install_luatex` enters it.
-            if p == IntPar::Catcodetable {
+            if !p.mask().allows(personality) {
                 continue;
             }
             let cs = lexer.interner_mut().intern_multi(p.name());
@@ -337,10 +381,16 @@ impl Expander {
             eqtb.set(cs, Meaning::DimenPar(p), true);
         }
         for &p in GluePar::ALL {
+            if !p.mask().allows(personality) {
+                continue;
+            }
             let cs = lexer.interner_mut().intern_multi(p.name());
             eqtb.set(cs, Meaning::GluePar(p), true);
         }
         for &p in ToksPar::ALL {
+            if !p.mask().allows(personality) {
+                continue;
+            }
             let cs = lexer.interner_mut().intern_multi(p.name());
             eqtb.set(cs, Meaning::ToksPar(p), true);
         }
@@ -373,6 +423,9 @@ impl Expander {
                 None
             },
             trace_log: String::new(),
+            shown_mode: None,
+            display_math: false,
+            no_mode: false,
             int_ended_on_space: false,
             radix: 10,
             budget: EXPANSION_BUDGET,
@@ -522,9 +575,9 @@ impl Expander {
         let id = self.eqtb.add_macro(Macro {
             param_text: vec![Token::Param(1)],
             body: vec![
-                (Token::Char(b'{', Catcode::BeginGroup), span),
+                (Token::Char('{', Catcode::BeginGroup), span),
                 (Token::Param(1), span),
-                (Token::Char(b'}', Catcode::EndGroup), span),
+                (Token::Char('}', Catcode::EndGroup), span),
             ],
             long: false,
             outer: false,
@@ -612,7 +665,7 @@ impl Expander {
     fn active_to_cs(&mut self, token: Token) -> Token {
         match token {
             Token::Char(c, Catcode::Active) => {
-                Token::Cs(self.lexer.interner_mut().intern_active(c))
+                Token::Cs(self.lexer.interner_mut().intern_active(u32::from(c)))
             }
             other => other,
         }
@@ -634,7 +687,31 @@ impl Expander {
                 *next = (*next + 1) % 32;
             }
         }
-        match self.eqtb.get(cs) {
+        // `if tracing_commands>1 then show_cur_cmd_chr` (tex.web:7682):
+        // `expand` traces the token it is about to expand.  A macro is not
+        // traced here -- `macro_call` is a different path, and
+        // `\tracingmacros` is what prints it -- and neither is a token
+        // that `main_control` executes, so the trace is rolled back if the
+        // match below turns out to be the `othercases` branch.
+        let meaning = self.eqtb.get(cs);
+        let tracing = self.eqtb.int_par(IntPar::TracingCommands) > 1;
+        let traced = tracing
+            && !matches!(
+                meaning,
+                Meaning::Macro(_)
+                    | Meaning::Relax
+                    | Meaning::CharToken { .. }
+                    | Meaning::Undefined
+            );
+        let rollback = if traced {
+            Some((self.trace_log.len(), self.shown_mode))
+        } else {
+            None
+        };
+        if traced {
+            self.show_command(cs);
+        }
+        match meaning {
             Meaning::Macro(id) => self.call(id, Some(cs)),
             // `top_bot_mark` (tex.web:7907): the mark's text is read as if it
             // stood in the input, so `\botmark` expands to the tokens of the
@@ -753,13 +830,80 @@ impl Expander {
                 let tokens = string_tokens(PDFTEX_REVISION, span);
                 self.push_back_all(tokens);
             }
+            // `\XeTeXrevision` is the same kind of `convert` in XeTeX
+            // (xetex.web:31230), so the revision is characters too.
+            Meaning::Primitive(Primitive::XeTeXrevision) => {
+                let span = self.lexer.span();
+                let tokens = string_tokens(XETEX_REVISION, span);
+                self.push_back_all(tokens);
+            }
+            // The three name converts and \XeTeXglyphname (xetex.web:30849)
+            // read a font identifier and one or two indices, then expand to
+            // the name the font gives.  An OpenType font has no AAT/Grahpite
+            // names, so the expansion is empty; scanning keeps the input in
+            // step.
+            Meaning::Primitive(Primitive::XeTeXvariationName)
+            | Meaning::Primitive(Primitive::XeTeXfeatureName) => {
+                let _ = self.scan_font_ident();
+                let _ = self.scan_int();
+            }
+            Meaning::Primitive(Primitive::XeTeXselectorName) => {
+                let _ = self.scan_font_ident();
+                let _ = self.scan_int();
+                let _ = self.scan_int();
+            }
+            Meaning::Primitive(Primitive::XeTeXglyphName) => {
+                let _ = self.scan_font_ident();
+                let _ = self.scan_int();
+            }
+            // \Uchar<n>: the scalar as a character of category other
+            // (xetex.web:11330).  \Ucharcat also reads the category and
+            // refuses the ones a document may not create.
+            Meaning::Primitive(Primitive::Uchar) => {
+                let n = self.scan_int();
+                let ch = self.char_code(n);
+                let span = self.lexer.span();
+                self.push_back((Token::Char(ch, Catcode::Other), span));
+            }
+            Meaning::Primitive(Primitive::Ucharcat) => {
+                let n = self.scan_int();
+                let ch = self.char_code(n);
+                let cat = self.scan_int();
+                let cat = match u8::try_from(cat).ok().and_then(Catcode::from_u8) {
+                    // `illegal_Ucharcat_catcode`: below `left_brace`, above
+                    // `active_char`, `out_param` or `ignore`
+                    // (xetex.web:11129).  So active characters are allowed and
+                    // the end-of-line, comment and invalid codes are not.
+                    Some(
+                        cat @ (Catcode::BeginGroup
+                        | Catcode::EndGroup
+                        | Catcode::MathShift
+                        | Catcode::AlignTab
+                        | Catcode::Parameter
+                        | Catcode::Superscript
+                        | Catcode::Subscript
+                        | Catcode::Space
+                        | Catcode::Letter
+                        | Catcode::Other
+                        | Catcode::Active),
+                    ) => cat,
+                    _ => {
+                        self.diag(DiagnosticKind::InvalidCatcode(cat));
+                        Catcode::Other
+                    }
+                };
+                let span = self.lexer.span();
+                self.push_back((Token::Char(ch, cat), span));
+            }
             Meaning::Primitive(Primitive::Pdfcreationdate) => {
                 let span = self.lexer.span();
                 let tokens = string_tokens(PDFTEX_CREATION_DATE, span);
                 self.push_back_all(tokens);
             }
-            Meaning::Primitive(Primitive::Pdfstrcmp) => self.pdf_strcmp(),
-            Meaning::Primitive(Primitive::Pdffilesize) => self.pdf_file_size(),
+            Meaning::Primitive(Primitive::Pdfstrcmp | Primitive::Strcmp) => self.pdf_strcmp(),
+            Meaning::Primitive(Primitive::Pdffilesize | Primitive::Filesize) => {
+                self.pdf_file_size()
+            }
             Meaning::Primitive(Primitive::Number) => self.number(),
             Meaning::Primitive(Primitive::String) => self.string(),
             Meaning::Primitive(Primitive::Meaning) => self.meaning(),
@@ -796,6 +940,7 @@ impl Expander {
                 | Primitive::Ifx
                 | Primitive::Ifdefined
                 | Primitive::Ifcsname
+                | Primitive::Iffontchar
                 | Primitive::Ifincsname
                 | Primitive::Ifeof
                 | Primitive::Ifnum
@@ -815,7 +960,15 @@ impl Expander {
                 | Primitive::Else
                 | Primitive::Fi),
             ) => self.conditional(p, Token::Cs(cs), self.lexer.span()),
-            _ => return false,
+            _ => {
+                // Not an expandable token: `main_control` will fetch it
+                // again and trace it there, so the tentative line goes away.
+                if let Some((len, shown)) = rollback {
+                    self.trace_log.truncate(len);
+                    self.shown_mode = shown;
+                }
+                return false;
+            }
         }
         true
     }
@@ -912,10 +1065,10 @@ impl Expander {
                     if text.get(at) == Some(&b'\n') {
                         at += 1;
                     }
-                    Token::Char(b' ', Catcode::Space)
+                    Token::Char(' ', Catcode::Space)
                 }
-                b'\n' | b' ' => Token::Char(b' ', Catcode::Space),
-                _ => Token::Char(byte, Catcode::Other),
+                b'\n' | b' ' => Token::Char(' ', Catcode::Space),
+                _ => Token::Char(char::from(byte), Catcode::Other),
             };
             tokens.push((token, SourceSpan::SYNTHETIC));
         }
@@ -986,7 +1139,12 @@ impl Expander {
         let mut text = Vec::new();
         for (token, _) in &tokens {
             match token {
-                Token::Char(byte, _) => escape_lua(&mut text, *byte),
+                Token::Char(c, _) => {
+                    let mut buf = [0u8; 4];
+                    for &byte in c.encode_utf8(&mut buf).as_bytes() {
+                        escape_lua(&mut text, byte);
+                    }
+                }
                 // A control sequence is its backslash and its name, and the
                 // backslash is escaped like any other.
                 Token::Cs(cs) => {
@@ -1007,7 +1165,7 @@ impl Expander {
                 } else {
                     Catcode::Other
                 };
-                (Token::Char(byte, catcode), SourceSpan::SYNTHETIC)
+                (Token::Char(char::from(byte), catcode), SourceSpan::SYNTHETIC)
             })
             .collect();
         self.push_back_all(decoded);
@@ -1080,13 +1238,23 @@ impl Expander {
                 | Primitive::EtexVersion
                 | Primitive::EtexRevision
                 | Primitive::Pdftexrevision
+                | Primitive::XeTeXrevision
+                | Primitive::XeTeXvariationName
+                | Primitive::XeTeXfeatureName
+                | Primitive::XeTeXselectorName
+                | Primitive::XeTeXglyphName
+                | Primitive::Uchar
+                | Primitive::Ucharcat
                 | Primitive::Pdfstrcmp
                 | Primitive::Pdffilesize
+                | Primitive::Strcmp
+                | Primitive::Filesize
                 | Primitive::If
                 | Primitive::Ifcat
                 | Primitive::Ifx
                 | Primitive::Ifdefined
                 | Primitive::Ifcsname
+                | Primitive::Iffontchar
                 | Primitive::Ifincsname
                 | Primitive::Ifeof
                 | Primitive::Ifnum
@@ -1171,8 +1339,8 @@ impl Expander {
     pub fn push_back(&mut self, token: Spanned) {
         let state = self.lexer.align_state();
         match token.0 {
-            Token::Char(b'{', Catcode::BeginGroup) => self.lexer.set_align_state(state - 1),
-            Token::Char(b'}', Catcode::EndGroup) => self.lexer.set_align_state(state + 1),
+            Token::Char('{', Catcode::BeginGroup) => self.lexer.set_align_state(state - 1),
+            Token::Char('}', Catcode::EndGroup) => self.lexer.set_align_state(state + 1),
             _ => {}
         }
         self.lexer.push_tokens(vec![token]);
@@ -1188,14 +1356,23 @@ impl Expander {
         }
     }
 
-    /// The next token, which must be a control sequence (`get_r_token`).
+    /// A control sequence, or `\inaccessible` in its place (`get_r_token`,
+    /// tex.web:22789).
+    ///
+    /// A token that is not a control sequence does not stop the definition:
+    /// TeX puts a character token back, substitutes the frozen
+    /// `\inaccessible`, and reads on, so `\def A{...}` defines the frozen
+    /// name and then the caller sees `A` again.  The inserted name is not
+    /// frozen here -- the port has no frozen table -- which only shows if a
+    /// document defines `\inaccessible` itself.
     pub fn scan_cs(&mut self) -> Option<Cs> {
         let (token, span) = self.next_r_token()?;
         match token {
             Token::Cs(cs) => Some(cs),
             _ => {
                 self.diag_at(DiagnosticKind::NotACommand, span);
-                None
+                self.push_back((token, span));
+                Some(self.lexer.interner_mut().intern_multi(b"inaccessible"))
             }
         }
     }
@@ -1228,12 +1405,19 @@ impl Expander {
     /// input here, in the order they were saved (`end_group`,
     /// tex.web:2789), so the main loop reads them next.
     pub fn end_group(&mut self) -> Option<Vec<Undo>> {
-        let undos = self.eqtb.end_group()?;
+        self.end_group_with_restores().map(|(undos, _)| undos)
+    }
+
+    /// `end_group` with the restorations `\tracingrestores` asks about.
+    pub fn end_group_with_restores(
+        &mut self,
+    ) -> Option<(Vec<Undo>, Vec<crate::eqtb::RestoreEvent>)> {
+        let (undos, events) = self.eqtb.end_group_with_restores()?;
         if let Some(mark) = self.after_marks.pop() {
             let tokens = self.after_tokens.split_off(mark);
             self.push_back_all(tokens);
         }
-        Some(undos)
+        Some((undos, events))
     }
 
     /// `\aftergroup` (`tex.web:23491`): save one token, read unexpanded, to be
@@ -1279,6 +1463,79 @@ impl Expander {
     /// What `\tracingmacros` wrote since the last call.
     pub fn take_trace(&mut self) -> String {
         std::mem::take(&mut self.trace_log)
+    }
+
+    /// Tell the trace printer whether the innermost formula is a display.
+    /// TeX's `mode` is positive in displayed math and negative in inline
+    /// math, and `print_mode` names the two differently.
+    pub fn set_display_math(&mut self, display: bool) {
+        self.display_math = display;
+    }
+
+    /// The `MODE: ` prefix `show_cur_cmd_chr` prints, empty when the mode
+    /// has not changed since the last trace line (tex.web:6423).
+    pub fn trace_prefix(&mut self) -> String {
+        if self.no_mode {
+            // `print_mode(0)` is `no mode` (tex.web:4258).
+            let key = (Mode::Vertical, false, true);
+            if self.shown_mode == Some(key) {
+                return String::new();
+            }
+            self.shown_mode = Some(key);
+            return String::from("no mode: ");
+        }
+        let display = self.mode == Mode::Math && self.display_math;
+        let key = (self.mode, display, false);
+        if self.shown_mode == Some(key) {
+            return String::new();
+        }
+        self.shown_mode = Some(key);
+        let name = if display {
+            "display math mode"
+        } else {
+            crate::show::mode_name(self.mode)
+        };
+        format!("{name}: ")
+    }
+
+    /// Enter or leave the `no mode` state of a `\write` text
+    /// (`mode:=0` before `scan_toks`, tex.web:24881).
+    pub fn set_no_mode(&mut self, on: bool) {
+        self.no_mode = on;
+    }
+
+    /// Whether a prefix command is waiting for the assignment it modifies.
+    /// TeX's `prefixed_command` reads that assignment itself and does not
+    /// let `main_control` see it, so `\tracingcommands` prints the prefix
+    /// and not the command (`prefixed_command`, tex.web:22725).
+    pub fn prefix_pending(&self) -> bool {
+        self.global || self.long || self.outer || self.protected
+    }
+
+    /// `if tracing_commands>1 then show_cur_cmd_chr` (tex.web:7682): the
+    /// line `expand` prints before it expands a non-macro.
+    fn show_command(&mut self, cs: Cs) {
+        let text = crate::print::trace_cs(&self.lexer, &self.eqtb, cs);
+        let prefix = self.trace_prefix();
+        self.trace_line(&format!("{{{prefix}{text}}}"));
+    }
+
+    /// A `{...}` line with no mode prefix, like the ones `conditional`
+    /// prints for a condition's value (tex.web:9773).
+    fn trace_bare(&mut self, text: &str) {
+        if self.eqtb.int_par(IntPar::TracingCommands) > 1 {
+            self.trace_line(text);
+        }
+    }
+
+    /// Append one trace line, starting a fresh line if the log is in the
+    /// middle of one (`print_nl`).
+    fn trace_line(&mut self, text: &str) {
+        if !self.trace_log.is_empty() && !self.trace_log.ends_with('\n') {
+            self.trace_log.push('\n');
+        }
+        self.trace_log.push_str(text);
+        self.trace_log.push('\n');
     }
 
     /// The trace `\tracingmacros` asks for: the macro, its parameter text,
@@ -1426,7 +1683,7 @@ impl Expander {
                     });
                     break;
                 }
-                Token::Char(c, _) => name.push(c),
+                Token::Char(c, _) => push_char_code(&mut name, u32::from(c)),
                 other => self.diags.push(Diagnostic {
                     kind: DiagnosticKind::NotACharacter(other),
                     span,
@@ -1545,9 +1802,9 @@ impl Expander {
             .chain(end)
             .map(|b| {
                 let token = if b == b' ' {
-                    Token::Char(b' ', Catcode::Space)
+                    Token::Char(' ', Catcode::Space)
                 } else {
-                    Token::Char(b, Catcode::Other)
+                    Token::Char(char::from(b), Catcode::Other)
                 };
                 (token, span)
             })
@@ -1648,11 +1905,11 @@ impl Expander {
     /// `cur_cmd=spacer` without expanding anything (tex.web:7395).
     fn is_blank(&self, token: &Token) -> bool {
         match token {
-            Token::Char(b' ', Catcode::Space) => true,
+            Token::Char(' ', Catcode::Space) => true,
             Token::Cs(cs) => matches!(
                 self.eqtb.get(*cs),
                 Meaning::CharToken {
-                    ch: b' ',
+                    ch: ' ',
                     cat: Catcode::Space
                 }
             ),
@@ -1705,7 +1962,7 @@ impl Expander {
     pub fn next_r_token(&mut self) -> Option<Spanned> {
         loop {
             let (token, span) = self.next_spanned()?;
-            if matches!(token, Token::Char(b' ', Catcode::Space)) {
+            if matches!(token, Token::Char(' ', Catcode::Space)) {
                 continue;
             }
             return Some((token, span));
@@ -1743,7 +2000,7 @@ impl Expander {
     fn scan_undelimited(&mut self, long: bool) -> Vec<Spanned> {
         let token = loop {
             match self.next_spanned() {
-                Some((Token::Char(b' ', Catcode::Space), _)) => continue,
+                Some((Token::Char(' ', Catcode::Space), _)) => continue,
                 other => break other,
             }
         };
@@ -1844,7 +2101,7 @@ impl Expander {
                     let group = self.scan_group(long);
                     arg.push((token, span));
                     arg.extend(group);
-                    arg.push((Token::Char(b'}', Catcode::EndGroup), SourceSpan::SYNTHETIC));
+                    arg.push((Token::Char('}', Catcode::EndGroup), SourceSpan::SYNTHETIC));
                 }
                 Token::Char(_, Catcode::EndGroup) => {
                     // `@<Report an extra right brace and |goto continue|@>`
@@ -1962,7 +2219,9 @@ impl Expander {
                 break;
             }
             match token {
-                Token::Char(c, Catcode::Letter | Catcode::Other) => name.push(c),
+                Token::Char(c, Catcode::Letter | Catcode::Other) => {
+                    push_char_code(&mut name, u32::from(c));
+                }
                 other => {
                     self.push_back((other, span));
                     break;
@@ -1999,8 +2258,8 @@ impl Expander {
         self.radix = 10;
         let (mut token, mut span) = self.next_expanded_nonspace()?;
         let mut negative = false;
-        while let Token::Char(b'-' | b'+', Catcode::Other) = token {
-            if token == Token::Char(b'-', Catcode::Other) {
+        while let Token::Char('-' | '+', Catcode::Other) = token {
+            if token == Token::Char('-', Catcode::Other) {
                 negative = !negative;
             }
             let next = self.next_expanded_nonspace()?;
@@ -2010,10 +2269,10 @@ impl Expander {
         let value = match token {
             // A character constant: `\a` and `\^^@` are the characters they
             // name (`@<Scan an alphabetic character code@>`, `tex.web:8732`).
-            Token::Char(b'`', _) => self.scan_char_constant()?,
+            Token::Char('`', _) => self.scan_char_constant()?,
             // A radix prefix (`@<Scan a numeric constant@>`, `tex.web:8760`).
-            Token::Char(b'"', Catcode::Other) => self.scan_radix(16, None)?,
-            Token::Char(b'\'', Catcode::Other) => self.scan_radix(8, None)?,
+            Token::Char('"', Catcode::Other) => self.scan_radix(16, None)?,
+            Token::Char('\'', Catcode::Other) => self.scan_radix(8, None)?,
             Token::Char(c, _) if c.is_ascii_digit() => self.scan_radix(10, Some((token, span)))?,
             _ => match self.internal_of(token, span, Level::Int) {
                 Some(
@@ -2096,21 +2355,21 @@ impl Expander {
         // `{\ifnum0=`}\fi` idiom balance across an alignment's cells.
         let state = self.lexer.align_state();
         match token {
-            Token::Char(b'{', Catcode::BeginGroup) => self.lexer.set_align_state(state - 1),
-            Token::Char(b'}', Catcode::EndGroup) => self.lexer.set_align_state(state + 1),
+            Token::Char('{', Catcode::BeginGroup) => self.lexer.set_align_state(state - 1),
+            Token::Char('}', Catcode::EndGroup) => self.lexer.set_align_state(state + 1),
             _ => {}
         }
         let code = match token {
-            Token::Char(c, _) => c,
+            Token::Char(c, _) => c as i32,
             Token::Cs(cs) => match self.single_char(cs) {
-                Some(c) => c,
+                Some(c) => c as i32,
                 // A control sequence of more than one character cannot be a
                 // character code: TeX uses `0` and puts the token back
                 // (`back_error`, tex.web:8746).
                 None => {
                     self.diag_at(DiagnosticKind::ImproperAlphabeticConstant, span);
                     self.push_back((token, span));
-                    b'0'
+                    i32::from(b'0')
                 }
             },
             _ => {
@@ -2121,7 +2380,7 @@ impl Expander {
         // A space after a character constant is ignored, so that \`B behaves
         // like a numeric constant (\`@<Scan an optional space@>\`, tex.web:8746).
         self.skip_optional_space();
-        Some(i32::from(code))
+        Some(code)
     }
 
     /// `@<Scan a numeric constant@>` (`tex.web:8760`): digits in `radix`, which
@@ -2144,11 +2403,11 @@ impl Expander {
                 },
             };
             let digit = match token {
-                Token::Char(c, _) if c.is_ascii_digit() => u32::from(c - b'0'),
+                Token::Char(c, _) if c.is_ascii_digit() => c as u32 - u32::from(b'0'),
                 Token::Char(c, Catcode::Letter | Catcode::Other)
                     if radix == 16 && c.is_ascii_hexdigit() =>
                 {
-                    u32::from(c.to_ascii_uppercase() - b'A') + 10
+                    c.to_ascii_uppercase() as u32 - u32::from(b'A') + 10
                 }
                 _ => {
                     // The terminator is read once and then either backed up or,
@@ -2212,8 +2471,8 @@ impl Expander {
             return (0, 0);
         };
         let mut negative = false;
-        while let Token::Char(b'-' | b'+', Catcode::Other) = token {
-            if token == Token::Char(b'-', Catcode::Other) {
+        while let Token::Char('-' | '+', Catcode::Other) = token {
+            if token == Token::Char('-', Catcode::Other) {
                 negative = !negative;
             }
             let Some(next) = self.next_expanded_nonspace() else {
@@ -2337,7 +2596,7 @@ impl Expander {
             match t {
                 Token::Char(d, _) if d.is_ascii_digit() => {
                     if digits.len() < 17 {
-                        digits.push(d - b'0');
+                        digits.push(d as u8 - b'0');
                     }
                 }
                 _ => {
@@ -2453,7 +2712,7 @@ impl Expander {
             self.diag(DiagnosticKind::MissingNumber);
             return zero_value(level);
         };
-        if token == Token::Char(b'(', Catcode::Other) {
+        if token == Token::Char('(', Catcode::Other) {
             if self.expr_depth >= EXPR_DEPTH {
                 self.diag_at(DiagnosticKind::ExpansionLimit, span);
                 return zero_value(level);
@@ -2463,7 +2722,7 @@ impl Expander {
             self.expr_depth -= 1;
             // The `)` is still in the input: the operator scan put it back.
             match self.next_expr_token() {
-                Some((Token::Char(b')', Catcode::Other), _)) => {}
+                Some((Token::Char(')', Catcode::Other), _)) => {}
                 Some((token, span)) => {
                     self.push_back((token, span));
                     self.diag_at(DiagnosticKind::MissingRightParen, span);
@@ -2507,10 +2766,10 @@ impl Expander {
             return ExprOp::End;
         };
         match token {
-            Token::Char(b'+', Catcode::Other) => ExprOp::Add,
-            Token::Char(b'-', Catcode::Other) => ExprOp::Sub,
-            Token::Char(b'*', Catcode::Other) => ExprOp::Mul,
-            Token::Char(b'/', Catcode::Other) => ExprOp::Div,
+            Token::Char('+', Catcode::Other) => ExprOp::Add,
+            Token::Char('-', Catcode::Other) => ExprOp::Sub,
+            Token::Char('*', Catcode::Other) => ExprOp::Mul,
+            Token::Char('/', Catcode::Other) => ExprOp::Div,
             Token::Cs(cs) if self.eqtb.get(cs) == Meaning::Relax => ExprOp::End,
             _ => {
                 self.push_back((token, span));
@@ -2734,11 +2993,11 @@ impl Expander {
                 return Glue::default();
             };
             match t {
-                Token::Char(b'-', Catcode::Other) => {
+                Token::Char('-', Catcode::Other) => {
                     negative = !negative;
                     signs.push((t, sp));
                 }
-                Token::Char(b'+', Catcode::Other) => signs.push((t, sp)),
+                Token::Char('+', Catcode::Other) => signs.push((t, sp)),
                 _ => break (t, sp),
             }
         };
@@ -2887,7 +3146,13 @@ impl Expander {
         if self.scan_keyword(b"sp") {
             return Unit::Sp;
         }
-        self.diag(DiagnosticKind::IllegalUnit);
+        // The scan knows which kind of measure it is after, and names it
+        // (tex.web:8973).
+        self.diag(if mu {
+            DiagnosticKind::IllegalMuUnit
+        } else {
+            DiagnosticKind::IllegalUnit
+        });
         Unit::Ratio(1, 1)
     }
 
@@ -2926,7 +3191,7 @@ impl Expander {
             // (tex.web:8252).
             while read.is_empty() {
                 match next {
-                    Some((Token::Char(b' ', _), _)) => next = self.next_expanded_spanned(),
+                    Some((Token::Char(' ', _), _)) => next = self.next_expanded_spanned(),
                     _ => break,
                 }
             }
@@ -2934,7 +3199,7 @@ impl Expander {
                 break;
             };
             match t {
-                Token::Char(c, _) if c.to_ascii_lowercase() == *k => read.push((t, sp)),
+                Token::Char(c, _) if c.to_ascii_lowercase() == char::from(*k) => { read.push((t, sp)) }
                 _ => {
                     self.push_back((t, sp));
                     break;
@@ -3058,17 +3323,68 @@ impl Expander {
     fn code_value(&mut self, kind: Code) -> Value {
         let n = self.scan_int();
         let ch = self.char_code(n);
-        Value::Int(self.eqtb.code(kind, ch))
+        if self.lexer.personality() == Personality::XeTeX {
+            // The math and delimiter tables are keyed by the scalar there
+            // (xetex.web:5654), and the old primitives read them through the
+            // fifteen-bit and 27-bit views the reference reports.
+            match kind {
+                Code::Math => {
+                    return Value::Int(self.narrow_math_value(
+                        self.eqtb.wide_math_code(u32::from(ch)),
+                    ));
+                }
+                Code::Delimiter => {
+                    let wide = self.eqtb.wide_del_code(u32::from(ch));
+                    if wide >= 0x4000_0000 {
+                        self.diag(DiagnosticKind::ExtendedDelimiter);
+                        return Value::Int(0);
+                    }
+                    return Value::Int(wide as i32);
+                }
+                _ => {}
+            }
+        }
+        // Below 256 this reads the dense table; under xetex a scalar above it
+        // reads the sparse part that `\lccode` fills (xetex.web:5654).
+        Value::Int(self.eqtb.code_at(kind, u32::from(ch)))
+    }
+
+    /// The fifteen-bit view of a wide math code, or ACTIVE for an active one.
+    /// XeTeX reports a code that does not fit and reads zero
+    /// (xetex.web:9838-9849).
+    fn narrow_math_value(&mut self, wide: u32) -> i32 {
+        if wide == ACTIVE_MATH_CHAR {
+            return 0x8000;
+        }
+        let family = (wide >> 24) & 0xFF;
+        let scalar = wide & CHAR_FIELD;
+        if family > 15 || scalar > 255 {
+            self.diag(DiagnosticKind::ExtendedMathchar);
+            return 0;
+        }
+        let class = (wide >> 21) & 0x07;
+        (class * 0x1000 + family * 0x100 + scalar) as i32
     }
 
     /// A character code: `scan_char_num` (`tex.web:8629`).  Out of range is
     /// reported and becomes zero, as in TeX.
-    pub fn char_code(&mut self, n: i32) -> u8 {
-        if !(0..=255).contains(&n) {
-            self.diag(DiagnosticKind::BadCharacterCode(n));
-            return 0;
+    /// `<Scan a character code>` (tex.web:8670): 0..=255 under `pdftex`,
+    /// and every Unicode scalar under `xetex` (xetex.web uses
+    /// `biggest_usv`).  An illegal value is reported and becomes the null
+    /// character, which is what TeX stores.
+    pub fn char_code(&mut self, n: i32) -> char {
+        let max = if self.lexer.personality().is_unicode() {
+            0x10FFFF
+        } else {
+            255
+        };
+        match u32::try_from(n).ok().filter(|&v| v <= max).and_then(char::from_u32) {
+            Some(ch) => ch,
+            None => {
+                self.diag(DiagnosticKind::BadCharacterCode(n));
+                '\0'
+            }
         }
-        n as u8
     }
 
     /// The character code of a single-character control sequence: what
@@ -3120,6 +3436,7 @@ impl Expander {
                         | Primitive::Ifx
                         | Primitive::Ifdefined
                         | Primitive::Ifcsname
+                        | Primitive::Iffontchar
                         | Primitive::Ifincsname
                         | Primitive::Ifeof
                         | Primitive::Ifnum
@@ -3207,6 +3524,23 @@ impl Expander {
                 let cs = self.lexer.interner_mut().intern(&name);
                 let defined = !matches!(self.eqtb.get(cs), Meaning::Undefined);
                 self.condition(at, defined);
+            }
+            // `\iffontchar` (etex.ch:3444): a font identifier and a
+            // character code; true when the font has that character, which
+            // is the test `\fontcharwd` makes by reading zero.
+            Primitive::Iffontchar => {
+                let at = self.push_cond();
+                let f = self.scan_font_ident();
+                let n = self.scan_int();
+                let ch = self.char_code(n);
+                let present = self.eqtb.font(f).metrics.as_ref().is_some_and(|metrics| {
+                    let code = match metrics {
+                        FontMetrics::Tfm(_) => u16::try_from(u32::from(ch)).ok(),
+                        FontMetrics::OpenType(otf) => otf.glyph(ch),
+                    };
+                    code.is_some_and(|code| metrics.metrics().char_info(code).is_some())
+                });
+                self.condition(at, present);
             }
             Primitive::Ifnum => {
                 let at = self.push_cond();
@@ -3308,9 +3642,9 @@ impl Expander {
     /// `active_char` (tex.web:4148).
     fn classify(&self, token: Option<Token>) -> (Option<Catcode>, i32) {
         match token {
-            Some(Token::Char(c, cat)) => (Some(cat), i32::from(c)),
+            Some(Token::Char(c, cat)) => (Some(cat), c as i32),
             Some(Token::Cs(cs)) => match self.eqtb.get(cs) {
-                Meaning::CharToken { ch, cat } => (Some(cat), i32::from(ch)),
+                Meaning::CharToken { ch, cat } => (Some(cat), ch as i32),
                 _ => (None, 256),
             },
             _ => (None, 256),
@@ -3349,7 +3683,7 @@ impl Expander {
         match token {
             Token::Cs(cs) => self.would_expand(cs),
             Token::Char(c, Catcode::Active) => {
-                let cs = self.lexer.interner_mut().intern_active(c);
+                let cs = self.lexer.interner_mut().intern_active(u32::from(c));
                 self.would_expand(cs)
             }
             _ => false,
@@ -3372,9 +3706,9 @@ impl Expander {
         let b = self.scan_int();
         let equal = match rel {
             Some(Token::Char(op, _)) => match op {
-                b'<' => a < b,
-                b'>' => a > b,
-                b'=' => a == b,
+                '<' => a < b,
+                '>' => a > b,
+                '=' => a == b,
                 _ => false,
             },
             _ => false,
@@ -3388,9 +3722,9 @@ impl Expander {
         let b = self.scan_dimen();
         let equal = match rel {
             Some(Token::Char(op, _)) => match op {
-                b'<' => a < b,
-                b'>' => a > b,
-                b'=' => a == b,
+                '<' => a < b,
+                '>' => a > b,
+                '=' => a == b,
                 _ => false,
             },
             _ => false,
@@ -3404,6 +3738,11 @@ impl Expander {
     fn do_ifcase(&mut self) {
         let at = self.push_cond();
         let mut remaining = self.scan_int();
+        // `if tracing_commands>1` prints the number before the cases are
+        // skipped (tex.web:9876).
+        if self.eqtb.int_par(IntPar::TracingCommands) > 1 {
+            self.trace_bare(&format!("{{case {remaining}}}"));
+        }
         // The number scan expands macros, so it may have left a conditional
         // of its own open above this one; see `push_cond`.  The guard in
         // `insert_relax` can also have dropped this one altogether.
@@ -3524,6 +3863,9 @@ impl Expander {
             self.unless_at = None;
         }
         let taken = taken != unless;
+        // `if tracing_commands>1 then @<Display the value of |b|@>`
+        // (tex.web:9727): `{true}` or `{false}`, with no mode prefix.
+        self.trace_bare(if taken { "{true}" } else { "{false}" });
         // The entry can be gone: the guard in `insert_relax` drops a
         // conditional it cannot match up, and the scanner that pushed it
         // still reports here.
@@ -3780,6 +4122,10 @@ impl Expander {
                     | Primitive::Skip
                     | Primitive::Muskip
                     | Primitive::Fontdimen
+                    | Primitive::Fontcharwd
+                    | Primitive::Fontcharht
+                    | Primitive::Fontchardp
+                    | Primitive::Fontcharic
                     | Primitive::Wd
                     | Primitive::Ht
                     | Primitive::Dp
@@ -3802,11 +4148,13 @@ impl Expander {
                     | Primitive::Lccode
                     | Primitive::Uccode
                     | Primitive::Sfcode
+                    | Primitive::XeTeXcharClass
                     | Primitive::Mathcode
                     | Primitive::Delcode
                     | Primitive::Catcode
                     | Primitive::Endlinechar
                     | Primitive::Pdfshellescape
+                    | Primitive::Shellescape
                     | Primitive::Interactionmode
                     | Primitive::Lastnodetype
                     | Primitive::Gluestretch
@@ -3815,6 +4163,35 @@ impl Expander {
                     | Primitive::Glueshrinkorder
                     | Primitive::Pdflastxpos
                     | Primitive::Pdflastypos
+                    | Primitive::XeTeXcountGlyphs
+                    | Primitive::XeTeXcountVariations
+                    | Primitive::XeTeXvariation
+                    | Primitive::XeTeXvariationMin
+                    | Primitive::XeTeXvariationMax
+                    | Primitive::XeTeXvariationDefault
+                    | Primitive::XeTeXcountFeatures
+                    | Primitive::XeTeXfeatureCode
+                    | Primitive::XeTeXisExclusiveFeature
+                    | Primitive::XeTeXcountSelectors
+                    | Primitive::XeTeXselectorCode
+                    | Primitive::XeTeXisDefaultSelector
+                    | Primitive::XeTeXOTcountScripts
+                    | Primitive::XeTeXOTcountLanguages
+                    | Primitive::XeTeXOTcountFeatures
+                    | Primitive::XeTeXOTscriptTag
+                    | Primitive::XeTeXOTlanguageTag
+                    | Primitive::XeTeXOTfeatureTag
+                    | Primitive::XeTeXcharGlyph
+                    | Primitive::XeTeXglyphIndex
+                    | Primitive::XeTeXglyphBounds
+                    | Primitive::XeTeXfontType
+                    | Primitive::XeTeXfirstFontChar
+                    | Primitive::XeTeXlastFontChar
+                    | Primitive::XeTeXpdfPageCount
+                    | Primitive::XeTeXmathCode
+                    | Primitive::XeTeXmathCodeNum
+                    | Primitive::XeTeXdelCode
+                    | Primitive::XeTeXdelCodeNum
                     // The e-TeX expressions are internals too, so a number
                     // may use one as its unit: `2\dimexpr4pt\relax` is
                     // 8pt (etex.ch:4969 in the `min_internal..max_internal`
@@ -3859,8 +4236,8 @@ impl Expander {
             // `char_given` and `math_char_given` are integers wherever they
             // are used (`tex.web:8374`): `\count0=\a` after `\chardef\a=65`
             // stores 65, and `\the\a` prints it.
-            Meaning::Char(c) => Value::Int(i32::from(c)),
-            Meaning::MathChar(m) => Value::Int(i32::from(m)),
+            Meaning::Char(c) => Value::Int(c as i32),
+            Meaning::MathChar(m) | Meaning::UMathChar(m) => Value::Int(m as i32),
             // A glue register is a glue value at the glue level, and its
             // width at every lower level (`@<Convert cur_val to a lower
             // level@>`, tex.web:8586).
@@ -3879,7 +4256,15 @@ impl Expander {
             // becomes scaled points.
             Meaning::IntPar(p) => Value::Int(self.eqtb.int_par(p)),
             Meaning::DimenPar(p) => {
-                let v = self.eqtb.dimen_par(p);
+                // `\prevdepth` is `set_aux` with vmode (tex.web:8465):
+                // `abs(mode)<>vmode` reports and reads zero, which is what a
+                // formula, an `\hbox` and a `\write` all get.
+                let v = if p == DimenPar::Prevdepth && !self.mode.is_vertical() {
+                    self.diag(DiagnosticKind::ImproperPrevdepth);
+                    0
+                } else {
+                    self.eqtb.dimen_par(p)
+                };
                 if level == Level::Int {
                     Value::Int(v)
                 } else {
@@ -3942,6 +4327,11 @@ impl Expander {
                 let f = self.eqtb.math_font(size, family);
                 Value::Ident(self.font_identifier(f))
             }
+            Meaning::Primitive(Primitive::XeTeXinterCharToks) if level != Level::Tok => {
+                self.push_back((token, span));
+                self.diag_at(DiagnosticKind::MissingNumber, span);
+                return Some(Value::Int(0));
+            }
             Meaning::Primitive(Primitive::Toks) if level != Level::Tok => {
                 self.push_back((token, span));
                 self.diag_at(DiagnosticKind::MissingNumber, span);
@@ -3978,9 +4368,11 @@ impl Expander {
             }
             // `\spacefactor` is a `set_aux` value: only horizontal mode has
             // one, and anywhere else TeX reports and reads zero
-            // (tex.web:8465).
+            // (tex.web:8465).  The test is `abs(mode)<>m`, and a `\write`'s
+            // text is scanned with `mode:=0` (tex.web:24881), so a write
+            // complains even when the list around it is horizontal.
             Primitive::Spacefactor => {
-                if self.mode.is_horizontal() {
+                if self.mode.is_horizontal() && !self.no_mode {
                     Value::Int(self.space_factor)
                 } else {
                     self.diag(DiagnosticKind::ImproperSpacefactor);
@@ -3990,7 +4382,7 @@ impl Expander {
             Primitive::Catcode => {
                 let n = self.scan_int();
                 let ch = self.char_code(n);
-                Value::Int(i32::from(self.lexer.catcodes().get(ch).as_u8()))
+                Value::Int(i32::from(self.lexer.catcodes().get(u32::from(ch)).as_u8()))
             }
             // `\endlinechar` lives in the tokenizer, which is where it is
             // observed; -1 is TeX's "no endline character".
@@ -4030,6 +4422,8 @@ impl Expander {
             // `\numexpr` read it and `\message` does not expand it
             // (pdftex.web:9867).
             Primitive::Pdftexversion => Value::Int(PDFTEX_VERSION),
+            // XeTeX's identity, a `last_item` too (xetex.web:30919).
+            Primitive::XeTeXversion => Value::Int(XETEX_VERSION),
             Primitive::Luatexversion => Value::Int(LUATEX_VERSION),
             // LuaTeX writes a DVI here, as it does wherever dvips is the
             // driver; `\outputmode` is 1 only for a PDF run.
@@ -4055,6 +4449,143 @@ impl Expander {
             Primitive::Sfcode => self.code_value(Code::SpaceFactor),
             Primitive::Mathcode => self.code_value(Code::Math),
             Primitive::Delcode => self.code_value(Code::Delimiter),
+            Primitive::XeTeXcharClass => self.code_value(Code::SpaceFactor),
+            // The wide codes as numbers: only the ...num spelling is a
+            // number, and the ...code spelling is the assignment form
+            // (xetex.web:9783-9805).
+            Primitive::XeTeXmathCodeNum => {
+                let n = self.scan_int();
+                let ch = self.char_code(n);
+                Value::Int(self.eqtb.wide_math_code(u32::from(ch)) as i32)
+            }
+            Primitive::XeTeXdelCodeNum => {
+                let n = self.scan_int();
+                let ch = self.char_code(n);
+                Value::Int(self.eqtb.wide_del_code(u32::from(ch)) as i32)
+            }
+            Primitive::XeTeXmathCode => {
+                let _ = self.scan_int();
+                self.diag(DiagnosticKind::UmathcodeNotANumber);
+                Value::Int(0)
+            }
+            Primitive::XeTeXdelCode => {
+                let _ = self.scan_int();
+                self.diag(DiagnosticKind::UdelcodeNotANumber);
+                Value::Int(0)
+            }
+            // The two classes select the list; the pair is the key.
+            Primitive::XeTeXinterCharToks => {
+                let before = self.scan_int();
+                let after = self.scan_int();
+                let key = ((before as u32) & 0xFF) << 8 | ((after as u32) & 0xFF);
+                Value::Tokens(self.eqtb.inter_char_toks(key).to_vec())
+            }
+            // XeTeX's font inquiries (xetex.web:30921-30955).  Each scans
+            // the arguments the reference scans, so the document is read
+            // correctly, and answers the constant the reader can support:
+            // zero for a table the OpenType reader does not expose.  The
+            // two that read the font's cmap and kind answer truly.
+            Primitive::XeTeXcountGlyphs
+            | Primitive::XeTeXcountVariations
+            | Primitive::XeTeXvariation
+            | Primitive::XeTeXvariationMin
+            | Primitive::XeTeXvariationMax
+            | Primitive::XeTeXvariationDefault
+            | Primitive::XeTeXcountFeatures
+            | Primitive::XeTeXOTcountScripts => {
+                let _ = self.scan_font_ident();
+                Value::Int(0)
+            }
+            Primitive::XeTeXfeatureCode
+            | Primitive::XeTeXisExclusiveFeature
+            | Primitive::XeTeXcountSelectors
+            | Primitive::XeTeXOTcountLanguages
+            | Primitive::XeTeXOTscriptTag => {
+                let _ = self.scan_font_ident();
+                let _ = self.scan_int();
+                Value::Int(0)
+            }
+            Primitive::XeTeXselectorCode
+            | Primitive::XeTeXisDefaultSelector
+            | Primitive::XeTeXOTcountFeatures
+            | Primitive::XeTeXOTlanguageTag => {
+                let _ = self.scan_font_ident();
+                let _ = self.scan_int();
+                let _ = self.scan_int();
+                Value::Int(0)
+            }
+            Primitive::XeTeXOTfeatureTag => {
+                let _ = self.scan_font_ident();
+                let _ = self.scan_int();
+                let _ = self.scan_int();
+                let _ = self.scan_int();
+                Value::Int(0)
+            }
+            Primitive::XeTeXfindVariationByName | Primitive::XeTeXfindFeatureByName => {
+                let _ = self.scan_font_ident();
+                let _ = self.scan_file_name();
+                Value::Int(0)
+            }
+            Primitive::XeTeXfindSelectorByName => {
+                let _ = self.scan_font_ident();
+                let _ = self.scan_int();
+                let _ = self.scan_file_name();
+                Value::Int(0)
+            }
+            Primitive::XeTeXglyphIndex | Primitive::XeTeXpdfPageCount => {
+                let _ = self.scan_file_name();
+                Value::Int(0)
+            }
+            // The cmap of the current font, in both directions.  The reverse
+            // direction needs the post table and is phase 3's zero.
+            Primitive::XeTeXcharGlyph => {
+                let scalar = self.scan_int();
+                let v = u32::try_from(scalar)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .and_then(|c| {
+                        self.eqtb
+                            .font(self.eqtb.cur_font())
+                            .metrics
+                            .as_ref()
+                            .and_then(|m| m.open_type())
+                            .and_then(|f| f.glyph(c))
+                    })
+                    .map_or(0, i32::from);
+                Value::Int(v)
+            }
+            Primitive::XeTeXfontType => {
+                let id = self.scan_font_ident();
+                let v = if self
+                    .eqtb
+                    .font(id)
+                    .metrics
+                    .as_ref()
+                    .and_then(|m| m.open_type())
+                    .is_some()
+                {
+                    2
+                } else {
+                    0
+                };
+                Value::Int(v)
+            }
+            Primitive::XeTeXfirstFontChar | Primitive::XeTeXlastFontChar => {
+                let _ = self.scan_font_ident();
+                Value::Int(0)
+            }
+            // \XeTeXglyphbounds is a dimension value: an edge and a glyph id,
+            // and zero because the reader exposes no glyph boxes through this
+            // path yet.
+            Primitive::XeTeXglyphBounds => {
+                let _ = self.scan_int();
+                let _ = self.scan_int();
+                if level == Level::Int {
+                    Value::Int(0)
+                } else {
+                    Value::Dimen(0)
+                }
+            }
             // `@<Fetch a box dimension@>` (tex.web:8553): a void box is
             // zero, and the number is a dimension at every level below.
             Primitive::Wd | Primitive::Ht | Primitive::Dp => {
@@ -4101,6 +4632,42 @@ impl Expander {
             // `\lastpenalty` is the third: the tail's penalty, or zero when
             // the tail is something else (tex.web:8543).
             Primitive::Lastpenalty => Value::Int(self.eqtb.last_penalty()),
+            // `\fontcharwd`, `\fontcharht`, `\fontchardp` and
+            // `\fontcharic` (etex.ch:3444): a font identifier and a
+            // character code, and the metric of that character in that font.
+            // A character the font does not have reads zero, which is TeX's
+            // `font_bc`/`font_ec` test in disguise.
+            Primitive::Fontcharwd
+            | Primitive::Fontcharht
+            | Primitive::Fontchardp
+            | Primitive::Fontcharic => {
+                let f = self.scan_font_ident();
+                let n = self.scan_int();
+                let ch = self.char_code(n);
+                // A TFM code is the character; a native font's codes are
+                // glyph ids, and the primitive takes a character code either
+                // way, so the cmap runs first, as it does for a character
+                // that is set (char_metrics).  A character the font does not
+                // have reads zero.
+                let info = self.eqtb.font(f).metrics.as_ref().and_then(|metrics| {
+                    let code = match metrics {
+                        FontMetrics::Tfm(_) => u16::try_from(u32::from(ch)).ok()?,
+                        FontMetrics::OpenType(otf) => otf.glyph(ch)?,
+                    };
+                    metrics.metrics().char_info(code)
+                });
+                let v = info.map_or(0, |info| match p {
+                    Primitive::Fontcharwd => info.width,
+                    Primitive::Fontcharht => info.height,
+                    Primitive::Fontchardp => info.depth,
+                    _ => info.italic,
+                });
+                if level == Level::Int {
+                    Value::Int(v)
+                } else {
+                    Value::Dimen(v)
+                }
+            }
             // `\pdflastxpos` and `\pdflastypos` (pdftex.web:9879) are
             // `last_item`s of pdfTeX's own: where the last shipped
             // `\pdfsavepos` sat, in scaled points from the page's corner.
@@ -4128,7 +4695,7 @@ impl Expander {
             // be run, 2 when only restricted commands may, and 0 when none
             // may.  Prelum never runs a shell, so the answer is 0 -- which is
             // what makes expl3's `\sys_if_shell:F` true.
-            Primitive::Pdfshellescape => Value::Int(0),
+            Primitive::Pdfshellescape | Primitive::Shellescape => Value::Int(0),
             // `\interactionmode` (pdftex.web:37743): the mode as 0 to 3.
             Primitive::Interactionmode => Value::Int(self.eqtb.interaction().index() as i32),
             // `\lastnodetype` (pdftex.web:10057): the tail node's type, in
@@ -4289,7 +4856,7 @@ impl Expander {
                 self.push_bytes(&bytes, span);
             }
             Token::Char(c, _) => {
-                let cat = if c == b' ' {
+                let cat = if c == ' ' {
                     Catcode::Space
                 } else {
                     Catcode::Other
@@ -4299,7 +4866,9 @@ impl Expander {
             // A parameter token only appears inside a body, where the call
             // has already substituted it; `print_char(cur_chr)` would print
             // the parameter number.
-            Token::Param(n) => self.push_back((Token::Char(n, Catcode::Other), span)),
+            Token::Param(n) => {
+                self.push_back((Token::Char(char::from(n), Catcode::Other), span));
+            }
             // The marker is consumed by the read that produced this token, so
             // `\string` never sees one; print TeX's name for it anyway.
             Token::DontExpand => {
@@ -4354,7 +4923,7 @@ impl Expander {
             let design = def
                 .metrics
                 .as_ref()
-                .map_or(def.size, prelum_font_tfm::Tfm::design_size);
+                .map_or(def.size, |metrics| metrics.design_size());
             (def.name.to_vec(), def.size, design)
         };
         let mut bytes = name;
@@ -4396,11 +4965,14 @@ impl Expander {
         for (token, span) in tokens {
             let token = match token {
                 Token::Char(c, cat) => {
-                    let mapped = self.eqtb.code(kind, c);
-                    if mapped == 0 {
-                        token
-                    } else {
-                        Token::Char(u8::try_from(mapped).unwrap_or(c), cat)
+                    // The case tables are 256 entries (TeX's are); a scalar
+                    // above them has no mapping yet, so it is left alone.
+                    let mapped = u8::try_from(c).map_or(0, |code| self.eqtb.code(kind, code));
+                    match u8::try_from(mapped) {
+                        // A zero mapping leaves the character alone
+                        // (tex.web:23621).
+                        Ok(byte) if byte != 0 => Token::Char(char::from(byte), cat),
+                        _ => token,
                     }
                 }
                 // A control sequence, and a parameter token inside a body,
@@ -4595,15 +5167,15 @@ impl Expander {
             match token {
                 Token::Char(_, Catcode::BeginGroup) => break,
                 Token::Char(_, Catcode::Parameter) => match self.next_spanned() {
-                    Some((Token::Char(d, _), _)) if (b'1'..=b'9').contains(&d) => {
-                        if d - b'0' != next_parameter {
+                    Some((Token::Char(d, _), _)) if ('1'..='9').contains(&d) => {
+                        if d as u8 - b'0' != next_parameter {
                             self.diag_at(DiagnosticKind::IllegalParameter, span);
                         }
-                        next_parameter = d - b'0' + 1;
-                        param_text.push(Token::Param(d - b'0'));
+                        next_parameter = d as u8 - b'0' + 1;
+                        param_text.push(Token::Param(d as u8 - b'0'));
                     }
                     Some((Token::Char(_, Catcode::BeginGroup), _)) => {
-                        param_text.push(Token::Char(b'{', Catcode::BeginGroup));
+                        param_text.push(Token::Char('{', Catcode::BeginGroup));
                         hash_brace = true;
                         break;
                     }
@@ -4616,7 +5188,7 @@ impl Expander {
         let mut body = self.scan_body(expand);
         if hash_brace {
             body.push((
-                Token::Char(b'{', Catcode::BeginGroup),
+                Token::Char('{', Catcode::BeginGroup),
                 SourceSpan::SYNTHETIC,
             ));
         }
@@ -4716,7 +5288,7 @@ impl Expander {
         self.push_back_all(rest);
         match token.0 {
             Token::Char(c, Catcode::Parameter) => Some(Token::Char(c, Catcode::Parameter)),
-            Token::Char(d, _) if (b'1'..=b'9').contains(&d) => Some(Token::Param(d - b'0')),
+            Token::Char(d, _) if ('1'..='9').contains(&d) => Some(Token::Param(d as u8 - b'0')),
             _ => {
                 self.diag_at(DiagnosticKind::IllegalParameter, at);
                 None
@@ -4736,7 +5308,7 @@ impl Expander {
             return;
         };
         let mut source = self.next_nonspace();
-        if matches!(source, Some((Token::Char(b'=', Catcode::Other), _))) {
+        if matches!(source, Some((Token::Char('=', Catcode::Other), _))) {
             // Only one space token is skipped after the `=` (tex.web:22844),
             // not a run of them: a macro body can end in a space and the next
             // input token be a space as well, and the operand is then the
@@ -4803,7 +5375,7 @@ impl Expander {
             // character with no meaning leaves the target undefined
             // (tex.web:22839).
             Token::Char(ch, Catcode::Active) => {
-                let cs = self.lexer.interner_mut().intern_active(ch);
+                let cs = self.lexer.interner_mut().intern_active(u32::from(ch));
                 self.eqtb.get(cs)
             }
             // `\let\x=a` copies the token, not a meaning: `\x` becomes a
@@ -4823,9 +5395,11 @@ impl Expander {
     fn control_sequence_of(&mut self, token: Token) -> Option<Cs> {
         match token {
             Token::Cs(cs) => Some(cs),
-            Token::Char(c, Catcode::Active) => Some(self.lexer.interner_mut().intern_active(c)),
+            Token::Char(c, Catcode::Active) => {
+                Some(self.lexer.interner_mut().intern_active(u32::from(c)))
+            }
             Token::Char(c, Catcode::Letter | Catcode::Other) => {
-                Some(self.lexer.interner_mut().intern_single(c))
+                Some(self.lexer.interner_mut().intern_single(u32::from(c)))
             }
             _ => None,
         }
@@ -4879,7 +5453,7 @@ fn string_token(b: u8, span: SourceSpan) -> Spanned {
     } else {
         Catcode::Other
     };
-    (Token::Char(b, cat), span)
+    (Token::Char(char::from(b), cat), span)
 }
 
 /// A string as tokens, the printed form that `\the` inserts.
@@ -4898,15 +5472,15 @@ fn tidy_group(arg: Vec<Spanned>) -> Vec<Spanned> {
     // in front of it and the parameter is not a single item.
     if !matches!(
         arg.first(),
-        Some((Token::Char(b'{', Catcode::BeginGroup), _))
+        Some((Token::Char('{', Catcode::BeginGroup), _))
     ) {
         return arg;
     }
     let mut depth = 0i32;
     for (at, (token, _)) in arg.iter().enumerate() {
         match token {
-            Token::Char(b'{', Catcode::BeginGroup) => depth += 1,
-            Token::Char(b'}', Catcode::EndGroup) => {
+            Token::Char('{', Catcode::BeginGroup) => depth += 1,
+            Token::Char('}', Catcode::EndGroup) => {
                 depth -= 1;
                 if depth == 0 {
                     // A group that closes before the end leaves the rest of
@@ -4966,7 +5540,7 @@ fn normalize_glue(g: &mut Glue) {
 /// Whether a token is a decimal point.  TeX accepts `,` as well as `.`
 /// (`continental_point_token`, `tex.web:8689`).
 fn is_point(token: Token) -> bool {
-    token == Token::Char(b'.', Catcode::Other) || token == Token::Char(b',', Catcode::Other)
+    token == Token::Char('.', Catcode::Other) || token == Token::Char(',', Catcode::Other)
 }
 
 /// `round_decimals` (`tex.web:2189`): k decimal digits as a fraction in

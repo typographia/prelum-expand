@@ -146,7 +146,9 @@ fn rule_failure_a_character_becomes_a_glyph_in_horizontal_mode_1() {
     let it = run("\\tracinglostchars=1 \\setbox0=\\hbox{A}");
     assert_eq!(
         diagnostics(&it),
-        ["Missing character: there is no character 65 in the current font"]
+        // `char_warning` prints the character as `print` does and names the
+        // font it looked in (tex.web:11303).
+        ["Missing character: There is no A in font nullfont!"]
     );
 }
 
@@ -437,7 +439,7 @@ fn rule_success_a_horizontal_rule_is_refused_in_an_hbox() {
     let it = run("\\setbox0=\\hbox{\\hrule}");
     assert_eq!(
         diagnostics(&it),
-        [format!("You can't use {ESC}\\hrule' in horizontal mode")]
+        [format!("You can't use {ESC}\\hrule' in restricted horizontal mode")]
     );
     assert!(list_of(&it, 0).is_empty());
 }
@@ -479,7 +481,7 @@ fn rule_failure_a_skip_becomes_glue_in_its_mode_1() {
     assert!(list_of(&it, 0).is_empty());
     assert_eq!(
         diagnostics(&it),
-        [format!("You can't use {ESC}\\vskip' in horizontal mode")]
+        [format!("You can't use {ESC}\\vskip' in restricted horizontal mode")]
     );
 }
 
@@ -564,26 +566,35 @@ fn rule_success_a_control_space_is_an_interword_space() {
 
 #[test]
 fn rule_failure_a_control_space_is_an_interword_space_1() {
-    // In vertical mode a space is ignored, so it does not start a paragraph.
+    // In vertical mode the space is not a node of the vertical list: it
+    // starts a paragraph instead, so what joins the \vbox is a line.
     let it = run("\\setbox0=\\vbox{\\ }");
-    assert_eq!(list_of(&it, 0), []);
+    let list = list_of(&it, 0);
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert!(matches!(list[0], Node::HList(_)), "{list:?}");
 }
 
 // ----------------------------------------------------------------
-// rule-success.AControlSpaceInVerticalModeIsIgnored
-// rule-failure.AControlSpaceInVerticalModeIsIgnored.1
+// rule-success.AControlSpaceInVerticalModeStartsAParagraph
+// rule-failure.AControlSpaceInVerticalModeStartsAParagraph.1
 // ----------------------------------------------------------------
 
 #[test]
-fn rule_success_a_control_space_in_vertical_mode_is_ignored() {
-    // Nothing joins the list, so the box is empty and there is no paragraph.
+fn rule_success_a_control_space_in_vertical_mode_starts_a_paragraph() {
+    // `vmode+ex_space` is one of the commands that back the token up and
+    // start a paragraph (tex.web:21105), so the box is not empty: it holds
+    // the paragraph line.  tex prints a \vbox(0.0+0.0)x469.75499 with one
+    // hbox in it for `\setbox0=\vbox{\ }`.
     let it = run("\\setbox0=\\vbox{\\ }");
-    assert_eq!(list_of(&it, 0), []);
+    let list = list_of(&it, 0);
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert!(matches!(list[0], Node::HList(_)), "{list:?}");
 }
 
 #[test]
-fn rule_failure_a_control_space_in_vertical_mode_is_ignored_1() {
-    // In horizontal mode the same command appends a space.
+fn rule_failure_a_control_space_in_vertical_mode_starts_a_paragraph_1() {
+    // In horizontal mode the same command appends a space to the list that
+    // is already open instead of starting anything.
     let Some(it) = run_with_cmr10("\\font\\a=cmr10 \\a \\setbox0=\\hbox{\\ }") else {
         return;
     };
@@ -699,7 +710,7 @@ fn rule_failure_an_infinite_shorthand_is_a_fil_glue_1() {
     assert!(list_of(&it, 0).is_empty());
     assert_eq!(
         diagnostics(&it),
-        [format!("You can't use {ESC}\\vfil' in horizontal mode")]
+        [format!("You can't use {ESC}\\vfil' in restricted horizontal mode")]
     );
 }
 
@@ -723,15 +734,22 @@ fn rule_success_a_group_does_not_save_prevdepth() {
 
 #[test]
 fn rule_success_a_box_level_saves_prevdepth() {
-    // The other half: a new level starts at ignore_depth, and the outer
-    // value comes back when it closes.
+    // The other half: the outer value comes back when the box closes.  A
+    // read *inside* the `\hbox` is `Improper \prevdepth` and gives zero,
+    // because `abs(mode)<>vmode` there (tex.web:8465) -- which is what tex
+    // prints for this document: `! Improper \prevdepth.` then `[0] [5.0pt]`.
     let it = run(
         "\\prevdepth=5pt \\setbox0=\\hbox{\\message{[\\the\\prevdepth]}}\
          \\message{[\\the\\prevdepth]}",
     );
     let text = it.transcript();
-    assert!(text.contains("[-1000.0pt]"), "{text}");
+    assert!(text.contains("[0.0pt]"), "{text}");
     assert!(text.trim_end().ends_with("[5.0pt]"), "{text}");
+    assert!(
+        diagnostics(&it).contains(&"Improper \\prevdepth".to_string()),
+        "{:?}",
+        diagnostics(&it)
+    );
 }
 
 // ----------------------------------------------------------------

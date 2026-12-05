@@ -178,7 +178,7 @@ fn write_output_is_other_characters() {
     );
     assert!(it
         .tokens()
-        .contains(&prelum_input::Token::Char(b'\\', prelum_input::Catcode::Other)));
+        .contains(&prelum_input::Token::Char('\\', prelum_input::Catcode::Other)));
 }
 
 #[test]

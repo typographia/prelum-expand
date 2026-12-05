@@ -17,7 +17,7 @@
 use std::collections::VecDeque;
 
 use prelum_box::{is_running, print_scaled, Glue, Node, Target, VList, MAX_DIMEN};
-use prelum_input::{SourceSpan, Spanned};
+use prelum_input::{Catcode, SourceSpan, Spanned};
 
 use crate::diag::DiagnosticKind;
 use crate::eqtb::{DimenPar, GluePar, IntPar, PageContents, ToksPar};
@@ -791,6 +791,15 @@ impl Interpreter {
         self.groups.push(Group::Output);
         let mut tokens = routine;
         tokens.push((Token::Cs(self.end_output), SourceSpan::SYNTHETIC));
+        // `fire_up` reads the list's opening brace itself, with
+        // `scan_left_brace` (tex.web:19926); the token is pushed here so
+        // that its group still matches, but `\tracingcommands` must not
+        // print it.
+        self.output_brace_pending = self.ex.eqtb().int_par(IntPar::TracingCommands) > 0
+            && matches!(
+                tokens.first(),
+                Some((Token::Char(_, Catcode::BeginGroup), _))
+            );
         self.ex.push_tokens(tokens);
         true
     }

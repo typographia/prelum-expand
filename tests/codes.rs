@@ -10,10 +10,17 @@
 //! some of them.
 
 use prelum_expand::{Code, DiagnosticKind, Interpreter};
-use prelum_input::{BytesSource, CatcodeTable, Token};
+use prelum_input::{BytesSource, CatcodeTable, Personality, Token};
 
 fn run(src: &str) -> Interpreter {
     let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    it.run();
+    it
+}
+
+fn run_xe(src: &str) -> Interpreter {
+    let mut it = Interpreter::plain_with_personality(Personality::XeTeX, CatcodeTable::plain());
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     it.run();
     it
@@ -152,6 +159,58 @@ fn rule_failure_mathcode_allows_the_active_flag_1() {
         Some(DiagnosticKind::InvalidCode {
             value: 32769,
             max: 32768,
+            ..
+        })
+    ));
+}
+
+// ----------------------------------------------------------------
+// The scalar-keyed tables under xetex
+// ----------------------------------------------------------------
+
+#[test]
+fn xetex_lccode_above_255_is_stored_printed_and_restored() {
+    // xetex keeps the case tables by scalar (xetex.web:5654), so the value
+    // of `\lccode` on a scalar above 255 is an ordinary assignment; the
+    // pdftex bound that `rule_success_invalid_code_becomes_zero` tests does
+    // not apply there (`xetex.web:27996`).
+    let it = run_xe("\\lccode\"10FFFF=\"10FFFE \\the\\lccode\"10FFFF");
+    assert_eq!(inserted(&it), "1114110");
+    assert_eq!(it.diagnostics().len(), 0);
+    assert_eq!(
+        it.expander().eqtb().code_at(Code::Lower, 0x10_FFFF),
+        0x10_FFFE
+    );
+    // A group puts the scalar back to its initial value, and `\global`
+    // writes through it, exactly as for the dense entries.
+    let it = run_xe("{\\lccode\"10FFFF=1}\\the\\lccode\"10FFFF");
+    assert_eq!(inserted(&it), "0");
+    let it = run_xe("{\\global\\lccode\"10FFFF=1}\\the\\lccode\"10FFFF");
+    assert_eq!(inserted(&it), "1");
+}
+
+#[test]
+fn xetex_uccode_and_sfcode_are_scalar_keyed_too() {
+    // INITEX sets the space factor of every scalar to 1000
+    // (xetex.web:5746), and a wide assignment is read back.
+    assert_eq!(inserted(&run_xe("\\the\\sfcode\"10FFFF")), "1000");
+    let it = run_xe("\\sfcode\"10FFFF=999 \\the\\sfcode\"10FFFF");
+    assert_eq!(inserted(&it), "999");
+    let it = run_xe("\\uccode\"10FFFF=\"10FFFD \\the\\uccode\"10FFFF");
+    assert_eq!(inserted(&it), "1114109");
+}
+
+#[test]
+fn xetex_widens_the_case_mapping_bound_to_a_scalar() {
+    // 1114112 is one past the largest scalar: reported against the new
+    // bound, and zero is stored.
+    let it = run_xe("\\lccode\u{60}A=\"110000 \\the\\lccode\u{60}A");
+    assert_eq!(inserted(&it), "0");
+    assert!(matches!(
+        it.diagnostics().first().map(|d| &d.kind),
+        Some(DiagnosticKind::InvalidCode {
+            value: 1_114_112,
+            max: 1_114_111,
             ..
         })
     ));

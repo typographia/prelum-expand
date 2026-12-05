@@ -669,6 +669,72 @@ fn a_display_that_ends_with_one_dollar_is_an_error() {
 }
 
 #[test]
+fn rule_success_the_closing_dollar_is_read_after_expansion() {
+    // trip.tex line 285 ends a display with `$\expandafter$\csname!\endcsname`:
+    // the check for the pair reads with `get_x_token` (tex.web:22477), so
+    // `\expandafter` resolves `\csname` and the `$` it was holding becomes
+    // the second `$`.  Reading the token unexpanded sees `\expandafter`
+    // itself and complains instead.
+    let Some(it) = run_in(r"ab$$x$\expandafter$\csname qq\endcsname", "vbox") else {
+        return;
+    };
+    assert!(!it
+        .diagnostics()
+        .iter()
+        .any(|d| d.kind == DiagnosticKind::DisplayMathNotClosed));
+}
+
+#[test]
+fn rule_success_the_equation_number_is_set_before_the_formula() {
+    // `after_math` converts the list read after `\eqno`, packs it and
+    // unsaves that group before it returns to the formula (tex.web:22418),
+    // so the number's complaints come before the body's.  Families 13 and 14
+    // have no font, and each list names a character of its own.
+    let Some(it) = run_in(r"ab$${\fam14 B}\eqno {\fam13 C}$$", "vbox") else {
+        return;
+    };
+    let lost: Vec<(u8, u8)> = it
+        .diagnostics()
+        .iter()
+        .filter_map(|d| match d.kind {
+            DiagnosticKind::UndefinedFamily { family, ch, .. } => Some((family, ch)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lost, vec![(13, b'C'), (14, b'B')]);
+}
+
+#[test]
+fn rule_success_a_display_counts_as_three_lines_of_its_paragraph() {
+    // `resume_after_display` does `prev_graf:=prev_graf+3` (tex.web:22529),
+    // so text after a display reads the raised count; one line of text
+    // before the display makes that line 4.
+    let Some(it) = run_in(r"ab$$x$$c\message{P=[\the\prevgraf]}d", "vbox") else {
+        return;
+    };
+    assert!(
+        it.transcript().contains("P=[4]"),
+        "transcript: {}",
+        it.transcript()
+    );
+}
+
+#[test]
+fn rule_success_a_formula_keeps_the_paragraphs_line_count() {
+    // The reference reports the enclosing line count inside `$$...$$` and
+    // inside `$...$` alike (a `\vcenter` is the one level that resets it),
+    // although `push_nest` starts a level at zero (tex.web:4379).
+    let Some(it) = run_in(r"ab$$c\message{Q=[\the\prevgraf]}d$$", "vbox") else {
+        return;
+    };
+    assert!(
+        it.transcript().contains("Q=[1]"),
+        "transcript: {}",
+        it.transcript()
+    );
+}
+
+#[test]
 fn rule_success_a_display_breaks_the_paragraph() {
     // Text, then the display on its own line, then the text again: the first
     // paragraph is cut before `$$` and a fresh one holds what follows.
@@ -722,9 +788,10 @@ fn display_skips(nodes: &[Node]) -> (i32, i32) {
 
 #[test]
 fn the_short_display_skips_follow_the_line_above() {
-    // `ab` ends 30.5pt into the line, so the display starts past it and the
-    // short skips are used.
-    let Some(nodes) = vbox(r"ab$$\A$$") else {
+    // `ab` ends 10.5pt into the line, so the display starts past it and the
+    // short skips are used.  `\parindent` is zeroed because plain's 20pt
+    // would put the line past `\displaywidth` and this is about the skips.
+    let Some(nodes) = vbox(r"\parindent=0pt ab$$\A$$") else {
         return;
     };
     assert_eq!(display_skips(&nodes), (7 * 65_536, 7 * 65_536));

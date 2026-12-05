@@ -31,7 +31,7 @@ fn last_non_space(it: &Interpreter) -> Option<&Token> {
     it.tokens()
         .iter()
         .rev()
-        .find(|t| **t != Token::Char(b' ', Catcode::Space))
+        .find(|t| **t != Token::Char(' ', Catcode::Space))
 }
 
 // ----------------------------------------------------------------
@@ -84,7 +84,7 @@ fn rule_success_the_catcode_is_preserved() {
     let it = run("\\catcode\u{60}z=12 \\uppercase{z}");
     assert_eq!(
         last_non_space(&it),
-        Some(&Token::Char(b'Z', Catcode::Other))
+        Some(&Token::Char('Z', Catcode::Other))
     );
 }
 
@@ -94,7 +94,7 @@ fn rule_failure_the_catcode_is_preserved_1() {
     let it = run("\\uppercase{a}");
     assert_eq!(
         last_non_space(&it),
-        Some(&Token::Char(b'A', Catcode::Letter))
+        Some(&Token::Char('A', Catcode::Letter))
     );
 }
 
