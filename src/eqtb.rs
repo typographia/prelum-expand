@@ -1168,6 +1168,11 @@ prelum_macros::named_enum! {
         /// values are the document's.
         XeTeXlinebreakPenalty => b"XeTeXlinebreakpenalty" [xetex],
         XeTeXprotrudeChars => b"XeTeXprotrudechars" [xetex],
+        /// e-TeX's `\lastlinefit` (`primitive("lastlinefit",assign_int,
+        /// int_base+last_line_fit_code)`, etex.ch:3275): how much of the
+        /// previous line's glue adjustment the last line inherits, in
+        /// thousandths.  The paragraph breaker reads it (etex.ch:6141).
+        LastLineFit => b"lastlinefit",
     }
 }
 

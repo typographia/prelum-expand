@@ -4285,6 +4285,7 @@ impl Interpreter {
             double_hyphen_demerits: e.int_par(IntPar::DoubleHyphenDemerits),
             final_hyphen_demerits: e.int_par(IntPar::FinalHyphenDemerits),
             emergency_stretch: e.dimen_par(DimenPar::EmergencyStretch),
+            last_line_fit: e.int_par(IntPar::LastLineFit),
         }
     }
 
