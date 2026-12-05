@@ -1806,6 +1806,10 @@ impl Interpreter {
             Primitive::Showthe => self.do_showthe(),
             Primitive::Showtokens => self.do_show_tokens(),
             Primitive::Pdfresettimer | Primitive::Resettimer => self.ex.reset_timer(),
+            Primitive::Pdfsetrandomseed | Primitive::Setrandomseed => {
+                let seed = self.ex.scan_int();
+                self.ex.set_random_seed(seed);
+            }
             Primitive::Showifs => {
                 for line in self.ex.if_stack_lines() {
                     self.write_line(&line);
@@ -2123,6 +2127,10 @@ impl Interpreter {
             | Primitive::Filesize
             | Primitive::Pdffiledump
             | Primitive::Filedump
+            | Primitive::Pdfuniformdeviate
+            | Primitive::Uniformdeviate
+            | Primitive::Pdfnormaldeviate
+            | Primitive::Normaldeviate
             | Primitive::Pdfmdfivesum
             | Primitive::Mdfivesum
             | Primitive::Pdffilemoddate
@@ -2152,6 +2160,8 @@ impl Interpreter {
             | Primitive::Currentiflevel
             | Primitive::Pdfelapsedtime
             | Primitive::Elapsedtime
+            | Primitive::Pdfrandomseed
+            | Primitive::Randomseed
             | Primitive::Currentiftype
             | Primitive::Currentifbranch
             | Primitive::If

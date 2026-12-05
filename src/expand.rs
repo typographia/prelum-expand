@@ -161,6 +161,203 @@ enum Delim {
     Fi,
 }
 
+/// pdfTeX's lagged-Fibonacci random numbers (pdftex web, line 2545).
+struct Randoms {
+    values: [i32; 55],
+    /// How many of the 55 have not been consumed.
+    j: usize,
+    seed: i32,
+}
+
+const FRACTION_ONE: i64 = 1 << 28;
+const FRACTION_HALF: i64 = 1 << 27;
+
+/// `take_frac` (tex.web:2652): `round(q*f/2^28)`, with pdfTeX's clamping.
+fn take_frac(q: i32, f: i32) -> i32 {
+    let product = i64::from(q) * i64::from(f);
+    let rounded = if product >= 0 {
+        (product + FRACTION_HALF) >> 28
+    } else {
+        -((-product + FRACTION_HALF) >> 28)
+    };
+    rounded.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+const FRACTION_FOUR: i64 = 1 << 30;
+const LOG_UNITY: i64 = 1 << 16;
+
+/// `spec_log` (tex.web:2706), 1-based in the reference.
+const SPEC_LOG: [i64; 28] = [
+    93032640, 38612034, 17922280, 8662214, 4261238, 2113709, 1052693, 525315, 262400, 131136,
+    65552, 32772, 16385, 8192, 4096, 2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1, 1,
+];
+
+/// `make_frac` (tex.web:2603): `round(2^28*p/q)`, with the reference's
+/// saturation at `el_gordo`.
+fn make_frac(p: i32, q: i32) -> i32 {
+    let mut negative = p < 0;
+    let mut p = i64::from(p).abs();
+    let mut q = i64::from(q);
+    if q <= 0 {
+        q = -q;
+        negative = !negative;
+    }
+    let mut n = p / q;
+    p %= q;
+    if n >= 8 {
+        return if negative { -i32::MAX } else { i32::MAX };
+    }
+    n = (n - 1) * FRACTION_ONE;
+    // @<Compute f=floor(2^28(1+p/q)+1/2)@>
+    let mut f: i64 = 1;
+    loop {
+        let careful = p - q;
+        p = careful + p;
+        if p >= 0 {
+            f = f * 2 + 1;
+        } else {
+            f *= 2;
+            p += q;
+        }
+        if f >= FRACTION_ONE {
+            break;
+        }
+    }
+    if p - q + p >= 0 {
+        f += 1;
+    }
+    let result = f + n;
+    let result = result.clamp(i64::from(-i32::MAX), i64::from(i32::MAX)) as i32;
+    if negative {
+        -result
+    } else {
+        result
+    }
+}
+
+/// `m_log` (tex.web:2730): `round(2^24*ln(x/2^24))`, by the reference's
+/// table-driven iteration.
+fn m_log(x: i32) -> i32 {
+    let mut x = i64::from(x);
+    if x <= 0 {
+        return 0;
+    }
+    let mut y: i64 = 1_302_456_956 + 4 - 100;
+    let mut z: i64 = 27_595 + 6_553_600;
+    while x < FRACTION_FOUR {
+        x *= 2;
+        y -= 93_032_639;
+        z -= 48_782;
+    }
+    y += z / LOG_UNITY;
+    let mut k = 2usize;
+    while x > FRACTION_FOUR + 4 {
+        let mut zz = (x - 1) / (1 << k) + 1;
+        while x < FRACTION_FOUR + zz {
+            zz = (zz + 1) / 2;
+            k += 1;
+        }
+        y += SPEC_LOG[k - 1];
+        x -= zz;
+    }
+    (y / 8).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+impl Randoms {
+    fn new(seed: i32) -> Self {
+        let mut randoms = Self {
+            values: [0; 55],
+            j: 0,
+            seed,
+        };
+        randoms.init();
+        randoms
+    }
+
+    /// `init_randoms` (pdftex web, line 2832).
+    fn init(&mut self) {
+        let mut j = i64::from(self.seed).abs();
+        while j >= FRACTION_ONE {
+            j /= 2;
+        }
+        let mut k: i64 = 1;
+        for i in 0..55 {
+            let jj = k;
+            k = j - k;
+            j = jj;
+            if k < 0 {
+                k += FRACTION_ONE;
+            }
+            self.values[(i * 21) % 55] = j as i32;
+        }
+        self.new_batch();
+        self.new_batch();
+        self.new_batch();
+    }
+
+    /// `new_randoms` (pdftex web, line 2814): x_n = (x_{n-55}-x_{n-31}) mod 2^28.
+    fn new_batch(&mut self) {
+        for k in 0..24 {
+            let mut x = self.values[k] - self.values[k + 31];
+            if x < 0 {
+                x += FRACTION_ONE as i32;
+            }
+            self.values[k] = x;
+        }
+        for k in 24..55 {
+            let mut x = self.values[k] - self.values[k - 24];
+            if x < 0 {
+                x += FRACTION_ONE as i32;
+            }
+            self.values[k] = x;
+        }
+        self.j = 54;
+    }
+
+    fn next(&mut self) -> i32 {
+        if self.j == 0 {
+            self.new_batch();
+        } else {
+            self.j -= 1;
+        }
+        self.values[self.j]
+    }
+
+    /// `norm_rand` (pdftex web, line 2866): a normal deviate of mean zero and
+    /// unit standard deviation, by Algorithm 3.4.1R.
+    fn normal(&mut self) -> i32 {
+        loop {
+            let mut x;
+            let mut u;
+            loop {
+                x = take_frac(112_429, self.next() - FRACTION_HALF as i32);
+                u = self.next();
+                if i64::from(x).abs() < i64::from(u) {
+                    break;
+                }
+            }
+            x = make_frac(x, u);
+            let l = 139_548_960 - m_log(u);
+            if 1024_i128 * i128::from(l) >= i128::from(x) * i128::from(x) {
+                return x;
+            }
+        }
+    }
+
+    /// `unif_rand` (pdftex web, line 2855): a uniform value in the range of
+    /// `x`, with the sign of `x`.
+    fn uniform(&mut self, x: i32) -> i32 {
+        let y = take_frac(x.abs(), self.next());
+        if y == x.abs() {
+            0
+        } else if x > 0 {
+            y
+        } else {
+            -y
+        }
+    }
+}
+
 /// Tokens in, expanded tokens out.
 pub struct Expander {
     lexer: Lexer,
@@ -247,6 +444,9 @@ pub struct Expander {
     /// The base of `\pdfelapsedtime`: the engine reads the clock only for
     /// this timer, and a document that never asks never looks at it.
     timer_start: std::time::Instant,
+    /// The random state, made on first use from the clock the way pdfTeX's
+    /// default seed is.
+    randoms: Option<Randoms>,
     /// The conditional whose entry `push_cond` is about to make.
     pending_if: Option<Primitive>,
     /// The tokens saved by `\aftergroup`, and where each open group's run
@@ -499,6 +699,7 @@ impl Expander {
             cond_else: Vec::new(),
             cond_line: Vec::new(),
             timer_start: std::time::Instant::now(),
+            randoms: None,
             pending_if: None,
             after_tokens: Vec::new(),
             after_marks: Vec::new(),
@@ -980,6 +1181,14 @@ impl Expander {
             }
             Meaning::Primitive(Primitive::Pdffilemoddate | Primitive::Filemoddate) => {
                 self.file_moddate()
+            }
+            Meaning::Primitive(Primitive::Pdfuniformdeviate | Primitive::Uniformdeviate) => {
+                self.uniform_deviate()
+            }
+            Meaning::Primitive(Primitive::Pdfnormaldeviate | Primitive::Normaldeviate) => {
+                let value = self.randoms_mut().normal();
+                let span = self.lexer.span();
+                self.push_back_all(string_tokens(&print_int(value), span));
             }
             Meaning::Primitive(Primitive::Number) => self.number(),
             Meaning::Primitive(Primitive::String) => self.string(),
@@ -4006,6 +4215,36 @@ impl Expander {
         at
     }
 
+    /// The random state, seeded from the clock on first use (pdfTeX's
+    /// default seed is time-based).
+    fn randoms_mut(&mut self) -> &mut Randoms {
+        if self.randoms.is_none() {
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| {
+                    let micros = d.as_micros() as i64;
+                    let seconds = (d.as_secs() % 1_000_000) as i64;
+                    micros.wrapping_mul(1000).wrapping_add(seconds) as i32
+                })
+                .unwrap_or(0);
+            self.randoms = Some(Randoms::new(seed));
+        }
+        self.randoms.as_mut().expect("just made")
+    }
+
+    /// `\pdfsetrandomseed`: a new seed and a fresh table.
+    pub fn set_random_seed(&mut self, seed: i32) {
+        self.randoms = Some(Randoms::new(seed));
+    }
+
+    /// `\pdfuniformdeviate`: one random value in the range of the operand.
+    fn uniform_deviate(&mut self) {
+        let x = self.scan_int();
+        let value = self.randoms_mut().uniform(x);
+        let span = self.lexer.span();
+        self.push_back_all(string_tokens(&print_int(value), span));
+    }
+
     /// `\pdfresettimer`: the base `\pdfelapsedtime` measures from.
     pub fn reset_timer(&mut self) {
         self.timer_start = std::time::Instant::now();
@@ -4320,6 +4559,8 @@ impl Expander {
                     | Primitive::Inputlineno
                     | Primitive::Pdfelapsedtime
                     | Primitive::Elapsedtime
+                    | Primitive::Pdfrandomseed
+                    | Primitive::Randomseed
                     | Primitive::Lastkern
                     | Primitive::Lastskip
                     | Primitive::Lastpenalty
@@ -4823,6 +5064,9 @@ impl Expander {
                 let nanos = self.timer_start.elapsed().as_nanos();
                 let scaled = (nanos * 65_536 / 1_000_000_000).min(i32::MAX as u128) as i32;
                 Value::Int(scaled)
+            }
+            Primitive::Pdfrandomseed | Primitive::Randomseed => {
+                Value::Int(self.randoms_mut().seed)
             }
             // `\currentgrouplevel` (etex.ch): the number of groups open.
             // `\socket_new:nn` refuses to declare a socket anywhere else

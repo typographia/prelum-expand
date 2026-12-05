@@ -709,6 +709,16 @@ prelum_macros::named_enum! {
         Elapsedtime => b"elapsedtime" [xetex],
         Pdfresettimer => b"pdfresettimer" [pdftex],
         Resettimer => b"resettimer" [xetex],
+        /// pdfTeX's and XeTeX's random numbers: the seed, the uniform
+        /// deviate and the seed setter (pdftex web, line 33895).
+        Pdfrandomseed => b"pdfrandomseed" [pdftex],
+        Randomseed => b"randomseed" [xetex],
+        Pdfuniformdeviate => b"pdfuniformdeviate" [pdftex],
+        Uniformdeviate => b"uniformdeviate" [xetex],
+        Pdfnormaldeviate => b"pdfnormaldeviate" [pdftex],
+        Normaldeviate => b"normaldeviate" [xetex],
+        Pdfsetrandomseed => b"pdfsetrandomseed" [pdftex],
+        Setrandomseed => b"setrandomseed" [xetex],
         /// `\pdfmdfivesum`/`\mdfivesum`: the uppercase MD5 of a file's
         /// contents (with the `file` keyword) or of the text itself.
         Pdfmdfivesum => b"pdfmdfivesum" [pdftex],

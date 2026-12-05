@@ -113,3 +113,66 @@ fn the_timer_reports_scaled_seconds_after_a_reset() {
         .unwrap_or_else(|_| panic!("not a number: {text:?}"));
     assert!((0..65_536).contains(&value), "{value}");
 }
+
+#[test]
+fn uniform_deviates_match_pdftex_for_a_seed() {
+    let it = run(concat!(
+        "\\pdfsetrandomseed 42 ",
+        "\\message{\\the\\pdfrandomseed,\\pdfuniformdeviate 100,",
+        "\\pdfuniformdeviate 100,\\pdfuniformdeviate 100,",
+        "\\pdfuniformdeviate 100,\\pdfuniformdeviate 100}",
+    ));
+    assert_eq!(it.transcript(), "42,79,36,36,5,15");
+}
+
+#[test]
+fn a_negative_range_keeps_the_sign() {
+    let it = run(concat!(
+        "\\pdfsetrandomseed 7 ",
+        "\\message{\\pdfuniformdeviate -100,\\pdfuniformdeviate -100,",
+        "\\pdfuniformdeviate 7}",
+    ));
+    assert_eq!(it.transcript(), "-50,-33,5");
+}
+
+#[test]
+fn xetex_has_the_same_generator() {
+    let it = run_for(
+        Personality::XeTeX,
+        concat!(
+            "\\setrandomseed 42 ",
+            "\\message{\\the\\randomseed,\\uniformdeviate 100,",
+            "\\uniformdeviate 100,\\uniformdeviate 100,",
+            "\\uniformdeviate 100,\\uniformdeviate 100}",
+        ),
+    );
+    assert_eq!(it.transcript(), "42,79,36,36,5,15");
+}
+
+#[test]
+fn normal_deviates_match_pdftex_for_a_seed() {
+    let it = run(concat!(
+        "\\pdfsetrandomseed 42 ",
+        "\\message{\\pdfnormaldeviate,\\pdfnormaldeviate,\\pdfnormaldeviate,",
+        "\\pdfnormaldeviate,\\pdfnormaldeviate}",
+        "\\pdfsetrandomseed 7 ",
+        "\\message{\\pdfnormaldeviate,\\pdfnormaldeviate,\\pdfnormaldeviate}",
+    ));
+    assert_eq!(
+        it.transcript(),
+        "90948,-63802,31008,44963,-31499 -477,26353,-2376"
+    );
+}
+
+#[test]
+fn xetex_normal_deviates_match_too() {
+    let it = run_for(
+        Personality::XeTeX,
+        concat!(
+            "\\setrandomseed 42 ",
+            "\\message{\\normaldeviate,\\normaldeviate,\\normaldeviate,",
+            "\\normaldeviate,\\normaldeviate}",
+        ),
+    );
+    assert_eq!(it.transcript(), "90948,-63802,31008,44963,-31499");
+}
