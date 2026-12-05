@@ -11,6 +11,7 @@
 
 use crate::diag::{Diagnostic, DiagnosticKind};
 use crate::eqtb::{
+    CharCodeKind,
     Code, DimenPar, Eqtb, FontMetrics, Glue, GluePar, IntPar, Macro, MacroId, Meaning, Primitive,
     ToksPar, Undo, ACTIVE_MATH_CHAR, CHAR_FIELD, MATH_FAMILIES, REGISTERS,
 };
@@ -4151,6 +4152,15 @@ impl Expander {
                     | Primitive::Pagedepth
                     | Primitive::Hyphenchar
                     | Primitive::Skewchar
+                    | Primitive::Efcode
+                    | Primitive::Lpcode
+                    | Primitive::Rpcode
+                    | Primitive::Knaccode
+                    | Primitive::Knbccode
+                    | Primitive::Knbscode
+                    | Primitive::Shbscode
+                    | Primitive::Stbscode
+                    | Primitive::Tagcode
                     | Primitive::Lccode
                     | Primitive::Uccode
                     | Primitive::Sfcode
@@ -4746,6 +4756,26 @@ impl Expander {
             Primitive::Hyphenchar => {
                 let f = self.scan_font_ident();
                 Value::Int(self.eqtb.font(f).hyphen_char)
+            }
+            Primitive::Efcode
+            | Primitive::Lpcode
+            | Primitive::Rpcode
+            | Primitive::Knaccode
+            | Primitive::Knbccode
+            | Primitive::Knbscode
+            | Primitive::Shbscode
+            | Primitive::Stbscode
+            | Primitive::Tagcode => {
+                let f = self.scan_font_ident();
+                let ch = self.scan_int();
+                let kind = CharCodeKind::of(p).expect("the arm lists the font integers");
+                let v = if ch < 0 {
+                    self.diag(DiagnosticKind::BadCharacterCode(ch));
+                    0
+                } else {
+                    self.eqtb.font(f).char_code(kind, ch as u32)
+                };
+                Value::Int(v)
             }
             Primitive::Skewchar => {
                 let f = self.scan_font_ident();

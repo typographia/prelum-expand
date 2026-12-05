@@ -4,7 +4,7 @@
 //! including the odd/even clamping rule of `\parshapedimen` past the last
 //! line (etex.ch:3455).
 
-use prelum_expand::{DiagnosticKind, Interpreter};
+use prelum_expand::{DiagnosticKind, FontSource, Interpreter};
 use prelum_input::{BytesSource, CatcodeTable};
 
 fn run(src: &str) -> Interpreter {
@@ -16,6 +16,33 @@ fn run(src: &str) -> Interpreter {
 
 fn has(it: &Interpreter, kind: &DiagnosticKind) -> bool {
     it.diagnostics().iter().any(|d| &d.kind == kind)
+}
+
+/// cmr10, read from the reference tree.
+struct Cmr10;
+
+impl FontSource for Cmr10 {
+    fn read(&mut self, name: &[u8]) -> Option<Vec<u8>> {
+        if name != b"cmr10" {
+            return None;
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../refs/engines/texlive-source/texk/dvipdfm-x/tests/cmr10.tfm");
+        std::fs::read(path).ok()
+    }
+}
+
+fn run_with_cmr10(src: &str) -> Option<Interpreter> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../refs/engines/texlive-source/texk/dvipdfm-x/tests/cmr10.tfm");
+    if !path.exists() {
+        return None;
+    }
+    let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.set_font_source(Box::new(Cmr10));
+    it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    it.run();
+    Some(it)
 }
 
 #[test]
@@ -86,4 +113,34 @@ fn currentiflevel_counts_open_conditionals() {
         "\\showthe\\currentiflevel",
     ));
     assert_eq!(it.transcript(), "> 0.\n> 1.\n> 2.\n> 1.\n> 0.\n");
+}
+
+#[test]
+fn font_char_codes_have_the_reference_defaults() {
+    let Some(it) = run_with_cmr10(
+        "\\font\\f=cmr10 \\showthe\\efcode\\f`a \\showthe\\lpcode\\f`a \\showthe\\tagcode\\f`a",
+    ) else {
+        return;
+    };
+    assert_eq!(it.transcript(), "> 1000.\n> 0.\n> 1.\n");
+}
+
+#[test]
+fn font_char_codes_are_per_character_and_shared_by_the_font() {
+    let Some(it) = run_with_cmr10(
+        "\\font\\f=cmr10 \\lpcode\\f`a=100 \\efcode\\f`b=900 \\showthe\\lpcode\\f`a \\showthe\\efcode\\f`b \\font\\g=cmr10 \\showthe\\lpcode\\g`a",
+    ) else {
+        return;
+    };
+    assert_eq!(it.transcript(), "> 100.\n> 900.\n> 100.\n");
+}
+
+#[test]
+fn a_group_does_not_restore_a_font_char_code() {
+    let Some(it) = run_with_cmr10(
+        "\\font\\f=cmr10 \\begingroup\\lpcode\\f`a=5\\endgroup \\showthe\\lpcode\\f`a",
+    ) else {
+        return;
+    };
+    assert_eq!(it.transcript(), "> 5.\n");
 }

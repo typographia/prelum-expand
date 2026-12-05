@@ -18,8 +18,8 @@ use std::collections::VecDeque;
 
 use crate::diag::{Diagnostic, DiagnosticKind};
 use crate::eqtb::{
-    AssignVerb, Code, DimenPar, Eqtb, Font, FontMetrics, Glue, GluePar, IntPar, Interaction,
-    MathSize, Meaning, Primitive, ToksPar, Undo, ACTIVE_MATH_CHAR, CHAR_FIELD,
+    AssignVerb, CharCodeKind, Code, DimenPar, Eqtb, Font, FontMetrics, Glue, GluePar, IntPar,
+    Interaction, MathSize, Meaning, Primitive, ToksPar, Undo, ACTIVE_MATH_CHAR, CHAR_FIELD,
 };
 use crate::expand::{
     add_glue, div_glue, mul_glue, mult_and_add, trap_zero_glue, x_over_n, DefKind, Expander, Value,
@@ -1758,6 +1758,15 @@ impl Interpreter {
             Primitive::Delcode => self.do_code(Code::Delimiter),
             Primitive::Hyphenchar => self.do_font_int(FontInt::Hyphen),
             Primitive::Skewchar => self.do_font_int(FontInt::Skew),
+            Primitive::Efcode => self.do_char_code(CharCodeKind::Ef),
+            Primitive::Lpcode => self.do_char_code(CharCodeKind::Lp),
+            Primitive::Rpcode => self.do_char_code(CharCodeKind::Rp),
+            Primitive::Knaccode => self.do_char_code(CharCodeKind::Knac),
+            Primitive::Knbccode => self.do_char_code(CharCodeKind::Knbc),
+            Primitive::Knbscode => self.do_char_code(CharCodeKind::Knbs),
+            Primitive::Shbscode => self.do_char_code(CharCodeKind::Shbs),
+            Primitive::Stbscode => self.do_char_code(CharCodeKind::Stbs),
+            Primitive::Tagcode => self.do_char_code(CharCodeKind::Tag),
             Primitive::Catcode => self.do_catcode(),
             Primitive::Endlinechar => self.do_endlinechar(),
             Primitive::Def => self.ex.define(DefKind::Def),
@@ -5334,6 +5343,7 @@ impl Interpreter {
                 params: metrics.params(),
                 hyphen_char: self.ex.eqtb().int_par(IntPar::DefaultHyphenchar),
                 skew_char: self.ex.eqtb().int_par(IntPar::DefaultSkewchar),
+                char_codes: std::collections::BTreeMap::new(),
                 size: at,
                 metrics: Some(metrics),
             };
@@ -5385,6 +5395,7 @@ impl Interpreter {
             params: metrics.params(),
             hyphen_char: self.ex.eqtb().int_par(IntPar::DefaultHyphenchar),
             skew_char: self.ex.eqtb().int_par(IntPar::DefaultSkewchar),
+            char_codes: std::collections::BTreeMap::new(),
             size: at,
             metrics: Some(metrics),
         };
@@ -5430,6 +5441,22 @@ impl Interpreter {
             FontInt::Hyphen => font.hyphen_char = v,
             FontInt::Skew => font.skew_char = v,
         }
+    }
+
+    /// \lpcode and its relatives (`\assign_font_int`, pdftex.web:23350): a
+    /// font, a character code and the value.  The codes live on the font, so
+    /// every \font naming the same file at the same size shares them, and a
+    /// group does not restore them.
+    fn do_char_code(&mut self, kind: CharCodeKind) {
+        let f = self.ex.scan_font_ident();
+        let ch = self.ex.scan_int();
+        if ch < 0 {
+            self.diag(DiagnosticKind::BadCharacterCode(ch));
+            return;
+        }
+        self.maybe_equals();
+        let v = self.ex.scan_int();
+        self.ex.eqtb_mut().font_mut(f).set_char_code(kind, ch as u32, v);
     }
 
     /// \errorstopmode, \scrollmode, \nonstopmode and \batchmode

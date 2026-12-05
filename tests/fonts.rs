@@ -25,6 +25,7 @@ fn second_font() -> Font {
         params: vec![0; 7],
         hyphen_char: 0,
         skew_char: -1,
+        char_codes: Default::default(),
         size: 0,
         metrics: None,
     }

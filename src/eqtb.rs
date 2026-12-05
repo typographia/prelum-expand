@@ -311,6 +311,19 @@ prelum_macros::named_enum! {
         Delcode => b"delcode",
         Hyphenchar => b"hyphenchar",
         Skewchar => b"skewchar",
+        /// The per-character font integers pdfTeX's microtype hooks read
+        /// (pdftex.web:23350): the expansion factor and the protrusion and
+        /// kerning codes.  The primitive is the storage and its reading;
+        /// acting on the values is the PDF writer's job.
+        Efcode => b"efcode" [pdftex],
+        Lpcode => b"lpcode",
+        Rpcode => b"rpcode",
+        Knaccode => b"knaccode" [pdftex],
+        Knbccode => b"knbccode" [pdftex],
+        Knbscode => b"knbscode" [pdftex],
+        Shbscode => b"shbscode" [pdftex],
+        Stbscode => b"stbscode" [pdftex],
+        Tagcode => b"tagcode",
         /// Lists and boxes.
         Hbox => b"hbox",
         Vbox => b"vbox",
@@ -1673,10 +1686,81 @@ pub struct Font {
     pub hyphen_char: i32,
     /// `\skewchar`: the character that carries an accent, or -1.
     pub skew_char: i32,
+    /// The per-character integers `\efcode` and its relatives.  A font is
+    /// shared by every `\font` that names the same file at the same size,
+    /// so these live on the font, not in the eqtb, and a group does not
+    /// restore them (pdftex.web:23350).
+    pub char_codes: BTreeMap<(u8, u32), i32>,
     /// The size the font is used at, in scaled points.
     pub size: i32,
     /// The metric file or native font, already scaled to `size`.
     pub metrics: Option<FontMetrics>,
+}
+
+/// Which per-character font integer a primitive reads or writes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CharCodeKind {
+    /// `\efcode`: the expansion factor, 1000 by default.
+    Ef,
+    /// `\lpcode` / `\rpcode`: left and right protrusion.
+    Lp,
+    Rp,
+    /// The four kerning codes: accent, before/after a character, before a
+    /// space.
+    Knac,
+    Knbc,
+    Knbs,
+    /// The three spacing codes: before/after a space, and the tag code.
+    Shbs,
+    Stbs,
+    Tag,
+}
+
+impl CharCodeKind {
+    /// What the reference returns for a character the document never set.
+    #[must_use]
+    pub const fn default_value(self) -> i32 {
+        match self {
+            Self::Ef => 1000,
+            Self::Tag => 1,
+            _ => 0,
+        }
+    }
+
+    /// The kind a primitive reads, or `None` for the other primitives.
+    #[must_use]
+    pub const fn of(p: Primitive) -> Option<Self> {
+        match p {
+            Primitive::Efcode => Some(Self::Ef),
+            Primitive::Lpcode => Some(Self::Lp),
+            Primitive::Rpcode => Some(Self::Rp),
+            Primitive::Knaccode => Some(Self::Knac),
+            Primitive::Knbccode => Some(Self::Knbc),
+            Primitive::Knbscode => Some(Self::Knbs),
+            Primitive::Shbscode => Some(Self::Shbs),
+            Primitive::Stbscode => Some(Self::Stbs),
+            Primitive::Tagcode => Some(Self::Tag),
+            _ => None,
+        }
+    }
+}
+
+impl Font {
+    /// The value of a per-character integer, or its default.
+    #[must_use]
+    pub fn char_code(&self, kind: CharCodeKind, ch: u32) -> i32 {
+        self.char_codes
+            .get(&(kind as u8, ch))
+            .copied()
+            .unwrap_or_else(|| kind.default_value())
+    }
+
+    /// Set a per-character integer.  The reference deletes the record when
+    /// the value is the default, but the value is what is read, so keeping
+    /// the entry is enough.
+    pub fn set_char_code(&mut self, kind: CharCodeKind, ch: u32, value: i32) {
+        self.char_codes.insert((kind as u8, ch), value);
+    }
 }
 
 impl Font {
@@ -1690,6 +1774,7 @@ impl Font {
             params: vec![0; 7],
             hyphen_char: i32::from(b'-'),
             skew_char: -1,
+            char_codes: BTreeMap::new(),
             size: 0,
             metrics: None,
         }
