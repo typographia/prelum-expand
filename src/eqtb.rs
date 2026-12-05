@@ -702,6 +702,13 @@ prelum_macros::named_enum! {
         /// as a PDF date string, `D:YYYYMMDDhhmmss+hh'mm'`.
         Pdffilemoddate => b"pdffilemoddate" [pdftex],
         Filemoddate => b"filemoddate" [xetex],
+        /// The wall-clock timer: `\pdfelapsedtime`/`\elapsedtime` read the
+        /// scaled seconds since the last reset, and the reset primitive sets
+        /// the base (pdftex web, line 33893).
+        Pdfelapsedtime => b"pdfelapsedtime" [pdftex],
+        Elapsedtime => b"elapsedtime" [xetex],
+        Pdfresettimer => b"pdfresettimer" [pdftex],
+        Resettimer => b"resettimer" [xetex],
         /// `\pdfmdfivesum`/`\mdfivesum`: the uppercase MD5 of a file's
         /// contents (with the `file` keyword) or of the text itself.
         Pdfmdfivesum => b"pdfmdfivesum" [pdftex],

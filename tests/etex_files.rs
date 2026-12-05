@@ -89,3 +89,27 @@ fn filemoddate_is_a_pdf_date_string() {
     let xe = run_for(Personality::XeTeX, "\\message{\\filemoddate{f.bin}}");
     assert!(xe.transcript().starts_with("D:"));
 }
+
+#[test]
+fn the_timer_reports_scaled_seconds_after_a_reset() {
+    let it = run("\\pdfresettimer \\showthe\\pdfelapsedtime");
+    let text = it.transcript();
+    let value: i64 = text
+        .trim()
+        .trim_start_matches("> ")
+        .trim_end_matches('.')
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("not a number: {text:?}"));
+    assert!((0..65_536).contains(&value), "{value}");
+    let it = run_for(Personality::XeTeX, "\\resettimer \\showthe\\elapsedtime");
+    let text = it.transcript();
+    let value: i64 = text
+        .trim()
+        .trim_start_matches("> ")
+        .trim_end_matches('.')
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("not a number: {text:?}"));
+    assert!((0..65_536).contains(&value), "{value}");
+}

@@ -1805,6 +1805,7 @@ impl Interpreter {
             Primitive::Showlists => self.do_showlists(),
             Primitive::Showthe => self.do_showthe(),
             Primitive::Showtokens => self.do_show_tokens(),
+            Primitive::Pdfresettimer | Primitive::Resettimer => self.ex.reset_timer(),
             Primitive::Showifs => {
                 for line in self.ex.if_stack_lines() {
                     self.write_line(&line);
@@ -2149,6 +2150,8 @@ impl Interpreter {
             | Primitive::Mutoglue
             | Primitive::Gluetomu
             | Primitive::Currentiflevel
+            | Primitive::Pdfelapsedtime
+            | Primitive::Elapsedtime
             | Primitive::Currentiftype
             | Primitive::Currentifbranch
             | Primitive::If

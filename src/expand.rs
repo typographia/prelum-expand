@@ -244,6 +244,9 @@ pub struct Expander {
     cond_else: Vec<bool>,
     /// The line each conditional was entered on, for `\showifs`.
     cond_line: Vec<u32>,
+    /// The base of `\pdfelapsedtime`: the engine reads the clock only for
+    /// this timer, and a document that never asks never looks at it.
+    timer_start: std::time::Instant,
     /// The conditional whose entry `push_cond` is about to make.
     pending_if: Option<Primitive>,
     /// The tokens saved by `\aftergroup`, and where each open group's run
@@ -495,6 +498,7 @@ impl Expander {
             cond_kind: Vec::new(),
             cond_else: Vec::new(),
             cond_line: Vec::new(),
+            timer_start: std::time::Instant::now(),
             pending_if: None,
             after_tokens: Vec::new(),
             after_marks: Vec::new(),
@@ -4002,6 +4006,11 @@ impl Expander {
         at
     }
 
+    /// `\pdfresettimer`: the base `\pdfelapsedtime` measures from.
+    pub fn reset_timer(&mut self) {
+        self.timer_start = std::time::Instant::now();
+    }
+
     /// Cut the conditional stack to `n`, with the data that belongs to it.
     fn truncate_cond(&mut self, n: usize) {
         self.cond.truncate(n);
@@ -4309,6 +4318,8 @@ impl Expander {
                     | Primitive::Ht
                     | Primitive::Dp
                     | Primitive::Inputlineno
+                    | Primitive::Pdfelapsedtime
+                    | Primitive::Elapsedtime
                     | Primitive::Lastkern
                     | Primitive::Lastskip
                     | Primitive::Lastpenalty
@@ -4807,6 +4818,12 @@ impl Expander {
             // `last_item` (`tex.web:8431`): `\inputlineno` is the line the
             // innermost file has read, so it is 1 on the first line.
             Primitive::Inputlineno => Value::Int(self.lexer.line() as i32),
+            // The timer in scaled seconds (65536 per second).
+            Primitive::Pdfelapsedtime | Primitive::Elapsedtime => {
+                let nanos = self.timer_start.elapsed().as_nanos();
+                let scaled = (nanos * 65_536 / 1_000_000_000).min(i32::MAX as u128) as i32;
+                Value::Int(scaled)
+            }
             // `\currentgrouplevel` (etex.ch): the number of groups open.
             // `\socket_new:nn` refuses to declare a socket anywhere else
             // than at the top level, so a stray open group here would stop
