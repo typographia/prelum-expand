@@ -5,7 +5,7 @@
 //! line (etex.ch:3455).
 
 use prelum_expand::{DiagnosticKind, FontSource, Interpreter};
-use prelum_input::{BytesSource, CatcodeTable};
+use prelum_input::{BytesSource, CatcodeTable, Personality};
 
 fn run(src: &str) -> Interpreter {
     let mut it = Interpreter::plain(CatcodeTable::plain());
@@ -264,4 +264,34 @@ fn ifpdfprimitive_tests_the_meaning_under_its_own_name() {
         it.transcript(),
         "> 1.\n> 1.\n> 1.\n> 0.\n> 0.\n> 0.\n> 0.\n"
     );
+}
+
+fn run_for(personality: Personality, src: &str) -> Interpreter {
+    let mut it = Interpreter::plain_with_personality(personality, CatcodeTable::plain());
+    it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    it.run();
+    it
+}
+
+#[test]
+fn ignoreprimitiveerror_is_an_integer_parameter() {
+    let it = run("\\ignoreprimitiveerror=3 \\showthe\\ignoreprimitiveerror");
+    assert_eq!(it.transcript(), "> 3.\n");
+}
+
+fn has_font_error(it: &Interpreter) -> bool {
+    it.diagnostics()
+        .iter()
+        .any(|d| matches!(d.kind, DiagnosticKind::FontNotLoadable { .. }))
+}
+
+#[test]
+fn suppressfontnotfounderror_hides_a_missing_font() {
+    let quiet = run_for(
+        Personality::XeTeX,
+        "\\suppressfontnotfounderror=1 \\font\\x=nosuchfont \\message{after}",
+    );
+    assert!(!has_font_error(&quiet));
+    let loud = run_for(Personality::XeTeX, "\\font\\x=nosuchfont");
+    assert!(has_font_error(&loud));
 }

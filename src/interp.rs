@@ -5338,7 +5338,7 @@ impl Interpreter {
             &name[..]
         };
         let Some(bytes) = self.read_font_file(file, native) else {
-            self.diag(DiagnosticKind::FontNotLoadable {
+            self.font_not_loadable(DiagnosticKind::FontNotLoadable {
                 target: target_name,
                 name: shown,
                 found: false,
@@ -5377,7 +5377,7 @@ impl Interpreter {
                     FontMetrics::OpenType(std::sync::Arc::new(font))
                 }
                 Err(_) => {
-                    self.diag(DiagnosticKind::FontNotLoadable {
+                    self.font_not_loadable(DiagnosticKind::FontNotLoadable {
                         target: target_name,
                         name: shown,
                         found: true,
@@ -5403,7 +5403,7 @@ impl Interpreter {
             return;
         }
         let Ok(tfm) = prelum_font_tfm::Tfm::parse(&bytes) else {
-            self.diag(DiagnosticKind::FontNotLoadable {
+            self.font_not_loadable(DiagnosticKind::FontNotLoadable {
                 target: target_name,
                 name: shown,
                 found: true,
@@ -5452,6 +5452,14 @@ impl Interpreter {
         };
         let id = self.ex.eqtb_mut().add_font(font);
         self.ex.eqtb_mut().set(target, Meaning::Font(id), global);
+    }
+
+    /// Report a font that cannot be loaded, unless XeTeX's
+    /// `\suppressfontnotfounderror` asks for silence.
+    fn font_not_loadable(&mut self, kind: DiagnosticKind) {
+        if self.ex.eqtb().int_par(IntPar::SuppressFontNotFoundError) <= 0 {
+            self.diag(kind);
+        }
     }
 
     /// \fontdimen<n><font>=<dimen> (tex.web:11249).

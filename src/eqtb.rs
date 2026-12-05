@@ -1106,7 +1106,12 @@ prelum_macros::named_enum! {
         TracingGroups => b"tracinggroups",
         TracingIfs => b"tracingifs",
         TracingNesting => b"tracingnesting",
-        TracingScanTokens => b"tracingscantokens",        /// LuaTeX's `\catcodetable`: an integer parameter that names the
+        TracingScanTokens => b"tracingscantokens",
+        /// XeTeX's switch that turns a missing font into a silent null font
+        /// (xetex.web:30400) and pdfTeX's switch for `\primitive`
+        /// (pdftex web, line 27698).
+        SuppressFontNotFoundError => b"suppressfontnotfounderror" [xetex],
+        IgnorePrimitiveError => b"ignoreprimitiveerror" [pdftex],        /// LuaTeX's `\catcodetable`: an integer parameter that names the
         /// table in force (`assign_int_cmd`, `int_base+cat_code_table_code`).
         /// Assigning it switches; a group that restores it switches back,
         /// because the value is what the scanner reads.
