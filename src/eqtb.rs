@@ -489,6 +489,12 @@ prelum_macros::named_enum! {
         Parshapelength => b"parshapelength",
         Parshapeindent => b"parshapeindent",
         Parshapedimen => b"parshapedimen",
+        /// e-TeX's penalty arrays (etex.ch:6336): arrays used instead of
+        /// `\interlinepenalty`, `\clubpenalty` and the widow penalties.
+        Interlinepenalties => b"interlinepenalties",
+        Clubpenalties => b"clubpenalties",
+        Widowpenalties => b"widowpenalties",
+        Displaywidowpenalties => b"displaywidowpenalties",
         /// e-TeX's glue conversions (etex.ch:5404): `\mutoglue` reads a mu
         /// glue where a glue is wanted, `\gluetomu` the other way round.
         Mutoglue => b"mutoglue",
@@ -1404,6 +1410,37 @@ impl MathSize {
     }
 }
 
+/// Which e-TeX penalty array a primitive reads or writes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PenaltyArray {
+    Interline,
+    Club,
+    Widow,
+    DisplayWidow,
+}
+
+impl PenaltyArray {
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Interline => 0,
+            Self::Club => 1,
+            Self::Widow => 2,
+            Self::DisplayWidow => 3,
+        }
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static [u8] {
+        match self {
+            Self::Interline => b"interlinepenalties",
+            Self::Club => b"clubpenalties",
+            Self::Widow => b"widowpenalties",
+            Self::DisplayWidow => b"displaywidowpenalties",
+        }
+    }
+}
+
 /// One entry on the save stack.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Save {
@@ -1440,6 +1477,8 @@ enum Save {
     /// `\parshape` (tex.web:23285): the shape is a pointer in TeX, so the
     /// assignment saves the old one and a group restores it.
     ParShape(Vec<(Scaled, Scaled)>),
+    /// One of e-TeX's penalty arrays, and the old one.
+    PenaltyArray(PenaltyArray, Vec<i32>),
     MathFont(MathSize, u8, i32),
     CurFont(u16),
     Box(u16, Option<Node>),
@@ -1469,6 +1508,7 @@ pub enum SaveKey {
     GluePar(GluePar),
     ToksPar(ToksPar),
     ParShape,
+    PenaltyArray(PenaltyArray),
     MathFont(MathSize, u8),
     CurFont,
     Box(u16),
@@ -1509,6 +1549,8 @@ pub enum AssignValue {
     ToksPar(Vec<Spanned>),
     /// `show_eqtb` prints only how many lines the shape has.
     ParShape(usize),
+    /// A penalty array and how many entries it has.
+    PenaltyArray(PenaltyArray, usize),
     MathFont(u16),
     CurFont(u16),
     Box(Option<Node>),
@@ -1557,6 +1599,7 @@ impl Save {
             Save::GluePar(p, _) => SaveKey::GluePar(*p),
             Save::ToksPar(p, _) => SaveKey::ToksPar(*p),
             Save::ParShape(_) => SaveKey::ParShape,
+            Save::PenaltyArray(w, _) => SaveKey::PenaltyArray(*w),
             Save::MathFont(size, family, _) => SaveKey::MathFont(*size, *family),
             Save::CurFont(_) => SaveKey::CurFont,
             Save::Box(i, _) => SaveKey::Box(*i),
@@ -2003,6 +2046,8 @@ pub struct Eqtb {
     /// paragraph, in order.  An empty shape is the normal one, where every
     /// line is `\hsize` wide.
     par_shape: Vec<(Scaled, Scaled)>,
+    /// e-TeX's four penalty arrays (etex.ch:6336), in `PenaltyArray` order.
+    penalty_arrays: [Vec<i32>; 4],
     /// `last_node_type` (pdftex.web:10057): the type of the tail node, in
     /// e-TeX's numbering, and -1 when the list is empty.  It is kept up to
     /// date with `last_kern` and `last_skip`, because all three describe the
@@ -2089,6 +2134,7 @@ impl Eqtb {
             last_kern: 0,
             last_penalty: 0,
             par_shape: Vec::new(),
+            penalty_arrays: Default::default(),
             last_skip: Glue::default(),
             last_node_type: -1,
             codes: initial_codes(),
@@ -2819,6 +2865,42 @@ impl Eqtb {
         }
     }
 
+    /// One of e-TeX's penalty arrays (`\clubpenalties` and friends).
+    #[must_use]
+    pub fn penalty_array(&self, which: PenaltyArray) -> &[i32] {
+        &self.penalty_arrays[which.index()]
+    }
+
+    /// Assign a penalty array.  Like `\parshape`, the array is a pointer in
+    /// TeX, so only the null array reassigns without touching the stack.
+    pub fn set_penalty_array(&mut self, which: PenaltyArray, value: Vec<i32>, global: bool) {
+        let slot = which.index();
+        let same = self.penalty_arrays[slot].is_empty() && value.is_empty();
+        let old_len = self.penalty_arrays[slot].len();
+        let new_len = value.len();
+        let skip_into = self.assign_before(
+            SaveKey::PenaltyArray(which),
+            global,
+            same,
+            AssignValue::PenaltyArray(which, old_len),
+        );
+        if global {
+            self.supersede(|entry| matches!(entry, Save::PenaltyArray(w, _) if *w == which));
+        } else if self.saves_locally(global) {
+            self.save.push(Save::PenaltyArray(
+                which,
+                std::mem::take(&mut self.penalty_arrays[slot]),
+            ));
+        }
+        self.penalty_arrays[slot] = value;
+        if !skip_into {
+            self.assign_after(
+                SaveKey::PenaltyArray(which),
+                AssignValue::PenaltyArray(which, new_len),
+            );
+        }
+    }
+
     /// The value of the penalty node appended last (`\lastpenalty`).
     pub fn last_penalty(&self) -> i32 {
         self.last_penalty
@@ -3382,6 +3464,15 @@ impl Eqtb {
                     if report {
                         events.push(RestoreEvent {
                             key: SaveKey::ParShape,
+                            retained: false,
+                        });
+                    }
+                }
+                Save::PenaltyArray(which, old) => {
+                    self.penalty_arrays[which.index()] = old;
+                    if report {
+                        events.push(RestoreEvent {
+                            key: SaveKey::PenaltyArray(which),
                             retained: false,
                         });
                     }

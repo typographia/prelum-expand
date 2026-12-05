@@ -11,7 +11,7 @@
 
 use crate::diag::{Diagnostic, DiagnosticKind};
 use crate::eqtb::{
-    CharCodeKind,
+    CharCodeKind, PenaltyArray,
     Code, DimenPar, Eqtb, FontMetrics, Glue, GluePar, IntPar, Macro, MacroId, Meaning, Primitive,
     ToksPar, Undo, ACTIVE_MATH_CHAR, CHAR_FIELD, MATH_FAMILIES, REGISTERS,
 };
@@ -4138,6 +4138,10 @@ impl Expander {
                     | Primitive::Parshapelength
                     | Primitive::Parshapeindent
                     | Primitive::Parshapedimen
+                    | Primitive::Interlinepenalties
+                    | Primitive::Clubpenalties
+                    | Primitive::Widowpenalties
+                    | Primitive::Displaywidowpenalties
                     | Primitive::Mutoglue
                     | Primitive::Gluetomu
                     | Primitive::Currentgrouptype
@@ -4734,6 +4738,34 @@ impl Expander {
                 } else {
                     Value::Dimen(v)
                 }
+            }
+            // e-TeX's penalty arrays (etex.ch:6336): an index, one-based;
+            // zero reads the count, a number past the end the last entry,
+            // and a negative number zero.
+            Primitive::Interlinepenalties
+            | Primitive::Clubpenalties
+            | Primitive::Widowpenalties
+            | Primitive::Displaywidowpenalties => {
+                let which = match p {
+                    Primitive::Interlinepenalties => PenaltyArray::Interline,
+                    Primitive::Clubpenalties => PenaltyArray::Club,
+                    Primitive::Widowpenalties => PenaltyArray::Widow,
+                    _ => PenaltyArray::DisplayWidow,
+                };
+                let i = self.scan_int();
+                let arr = self.eqtb.penalty_array(which);
+                let v = if i < 0 || arr.is_empty() {
+                    0
+                } else {
+                    let n = arr.len() as i32;
+                    let k = i.min(n);
+                    if k == 0 {
+                        n
+                    } else {
+                        arr[(k - 1) as usize]
+                    }
+                };
+                Value::Int(v)
             }
             // e-TeX's glue conversions (etex.ch:5404): a mu glue read where
             // a glue is wanted, and the other way round.  The numbers are the

@@ -19,7 +19,8 @@ use std::collections::VecDeque;
 use crate::diag::{Diagnostic, DiagnosticKind};
 use crate::eqtb::{
     AssignVerb, CharCodeKind, Code, DimenPar, Eqtb, Font, FontMetrics, Glue, GluePar, IntPar,
-    Interaction, MathSize, Meaning, Primitive, ToksPar, Undo, ACTIVE_MATH_CHAR, CHAR_FIELD,
+    Interaction, MathSize, Meaning, PenaltyArray, Primitive, ToksPar, Undo, ACTIVE_MATH_CHAR,
+    CHAR_FIELD,
 };
 use crate::expand::{
     add_glue, div_glue, mul_glue, mult_and_add, trap_zero_glue, x_over_n, DefKind, Expander, Value,
@@ -1767,6 +1768,12 @@ impl Interpreter {
             Primitive::Shbscode => self.do_char_code(CharCodeKind::Shbs),
             Primitive::Stbscode => self.do_char_code(CharCodeKind::Stbs),
             Primitive::Tagcode => self.do_char_code(CharCodeKind::Tag),
+            Primitive::Interlinepenalties => self.do_penalty_array(PenaltyArray::Interline),
+            Primitive::Clubpenalties => self.do_penalty_array(PenaltyArray::Club),
+            Primitive::Widowpenalties => self.do_penalty_array(PenaltyArray::Widow),
+            Primitive::Displaywidowpenalties => {
+                self.do_penalty_array(PenaltyArray::DisplayWidow);
+            }
             Primitive::Catcode => self.do_catcode(),
             Primitive::Endlinechar => self.do_endlinechar(),
             Primitive::Def => self.ex.define(DefKind::Def),
@@ -4168,13 +4175,43 @@ impl Interpreter {
             // \clubpenalty on the first line, \widowpenalty before the last
             // and \brokenpenalty after a hyphen (tex.web:17449).
             if i + 1 < count {
+                // e-TeX's penalty arrays replace the scalars entry by entry
+                // (etex.ch:1985): the interline array by the line number,
+                // the club array by the line number in the paragraph, and
+                // the widow array by the lines still to come.
+                let line_no = (i + 1) as i32;
+                let total = count as i32;
                 let e = self.ex.eqtb();
-                let mut pen = e.int_par(IntPar::InterLinePenalty);
-                if i == 0 {
-                    pen += e.int_par(IntPar::ClubPenalty);
+                let pick = |arr: &[i32], r: i32| -> Option<i32> {
+                    if arr.is_empty() {
+                        None
+                    } else {
+                        Some(arr[(r.min(arr.len() as i32) - 1) as usize])
+                    }
+                };
+                let mut pen = match pick(e.penalty_array(PenaltyArray::Interline), line_no) {
+                    Some(v) => v,
+                    None => e.int_par(IntPar::InterLinePenalty),
+                };
+                match pick(e.penalty_array(PenaltyArray::Club), line_no) {
+                    Some(v) => pen += v,
+                    None => {
+                        if i == 0 {
+                            pen += e.int_par(IntPar::ClubPenalty);
+                        }
+                    }
                 }
-                if i + 2 == count {
-                    pen += e.int_par(IntPar::WidowPenalty);
+                let widow_r = total - line_no;
+                // A line that ends with a display uses the display widow
+                // array; the line record does not say so yet, so every line
+                // takes the text one here.
+                match pick(e.penalty_array(PenaltyArray::Widow), widow_r) {
+                    Some(v) => pen += v,
+                    None => {
+                        if i + 2 == count {
+                            pen += e.int_par(IntPar::WidowPenalty);
+                        }
+                    }
                 }
                 if line.hyphenated {
                     pen += e.int_par(IntPar::BrokenPenalty);
@@ -5441,6 +5478,21 @@ impl Interpreter {
             FontInt::Hyphen => font.hyphen_char = v,
             FontInt::Skew => font.skew_char = v,
         }
+    }
+
+    /// e-TeX's penalty arrays (`\clubpenalties` and friends, etex.ch:6336):
+    /// an optional `=`, the count, and that many integers.  A count of zero
+    /// or less makes the null array.
+    fn do_penalty_array(&mut self, which: PenaltyArray) {
+        self.maybe_equals();
+        let n = self.ex.scan_int();
+        let mut values = Vec::new();
+        if n > 0 {
+            for _ in 0..n {
+                values.push(self.ex.scan_int());
+            }
+        }
+        self.ex.eqtb_mut().set_penalty_array(which, values, false);
     }
 
     /// \lpcode and its relatives (`\assign_font_int`, pdftex.web:23350): a

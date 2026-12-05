@@ -144,3 +144,37 @@ fn a_group_does_not_restore_a_font_char_code() {
     };
     assert_eq!(it.transcript(), "> 5.\n");
 }
+
+#[test]
+fn penalty_arrays_read_like_the_reference() {
+    let it = run(concat!(
+        "\\clubpenalties=3 11 22 33 ",
+        "\\showthe\\clubpenalties0 \\showthe\\clubpenalties1 ",
+        "\\showthe\\clubpenalties3 \\showthe\\clubpenalties4 ",
+        "\\showthe\\clubpenalties-1 ",
+        "\\clubpenalties=0 \\showthe\\clubpenalties0 \\showthe\\clubpenalties1 ",
+        "\\interlinepenalties=1 77 \\widowpenalties=2 88 99 ",
+        "\\displaywidowpenalties=1 55 ",
+        "\\showthe\\interlinepenalties1 \\showthe\\widowpenalties2 ",
+        "\\showthe\\displaywidowpenalties1",
+    ));
+    assert_eq!(
+        it.transcript(),
+        concat!(
+            "> 3.\n", "> 11.\n", "> 33.\n", "> 33.\n", "> 0.\n",
+            "> 0.\n", "> 0.\n",
+            "> 77.\n", "> 99.\n", "> 55.\n",
+        )
+    );
+}
+
+#[test]
+fn a_group_restores_a_penalty_array() {
+    let it = run(concat!(
+        "\\clubpenalties=1 5 ",
+        "\\begingroup\\clubpenalties=1 9\\endgroup ",
+        "\\showthe\\clubpenalties1 ",
+        "\\global\\clubpenalties=1 7 \\showthe\\clubpenalties1",
+    ));
+    assert_eq!(it.transcript(), "> 5.\n> 7.\n");
+}

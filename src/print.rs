@@ -611,6 +611,7 @@ fn current_value(lexer: &Lexer, eqtb: &Eqtb, key: &SaveKey) -> AssignValue {
         SaveKey::GluePar(p) => AssignValue::GluePar(eqtb.glue_par(p)),
         SaveKey::ToksPar(p) => AssignValue::ToksPar(eqtb.toks_par(p).to_vec()),
         SaveKey::ParShape => AssignValue::ParShape(eqtb.par_shape().len()),
+        SaveKey::PenaltyArray(w) => AssignValue::PenaltyArray(w, eqtb.penalty_array(w).len()),
         SaveKey::MathFont(size, family) => AssignValue::MathFont(eqtb.math_font(size, family)),
         SaveKey::CurFont => AssignValue::CurFont(eqtb.cur_font()),
         SaveKey::Box(i) => AssignValue::Box(eqtb.box_register(i).cloned()),
@@ -681,6 +682,9 @@ pub fn show_value(lexer: &Lexer, eqtb: &Eqtb, key: &SaveKey, value: &AssignValue
             show_tokens_limited(lexer, eqtb, list)
         ),
         (SaveKey::ParShape, AssignValue::ParShape(n)) => format!("{esc}parshape={n}"),
+        (SaveKey::PenaltyArray(w), AssignValue::PenaltyArray(_, n)) => {
+            format!("{esc}{}={n}", String::from_utf8_lossy(w.name()))
+        }
         (SaveKey::MathFont(size, family), AssignValue::MathFont(f)) => {
             let table = match size {
                 MathSize::Text => "textfont",
