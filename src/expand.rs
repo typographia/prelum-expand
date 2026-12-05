@@ -1072,11 +1072,6 @@ impl Expander {
             Meaning::Primitive(Primitive::Primitive | Primitive::Pdfprimitive) => {
                 self.install_primitive_meaning();
             }
-            // `\primitive`/`\pdfprimitive`: install the primitive meaning of
-            // the next control sequence on it, ignoring its definition.
-            Meaning::Primitive(Primitive::Primitive | Primitive::Pdfprimitive) => {
-                self.install_primitive_meaning();
-            }
             // `\unless` (e-TeX) inverts the conditional that follows it.
             Meaning::Primitive(Primitive::Unless) => self.unless(),
             Meaning::Primitive(Primitive::Csname) => self.csname(),

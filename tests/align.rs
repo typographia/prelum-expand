@@ -815,3 +815,17 @@ fn rule_success_a_font_change_in_a_cell_ends_with_the_cell() {
         "the cell's \\font must not survive the column"
     );
 }
+
+#[test]
+fn rule_success_prevdepth_is_the_last_rows_depth() {
+    // `aux:=aux_save` after `fin_align` (tex.web:15992): the next box
+    // measures its baseline glue from the depth of the last row.
+    if !tfm_path().exists() {
+        return;
+    }
+    let it = run_with_cmr10(
+        "\\halign{&#\\hfil\\cr a&\\vrule height 2pt depth 3pt\\cr}\\showthe\\prevdepth",
+    )
+    .expect("cmr10");
+    assert_eq!(it.transcript(), "> 3.0pt.\n");
+}

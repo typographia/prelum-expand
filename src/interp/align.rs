@@ -57,6 +57,9 @@ struct Row {
     /// `\prevdepth` says to ignore it, or for a `\valign`, whose columns
     /// are already stacked.
     interline: Option<BoxGlue>,
+    /// The row's depth, which `fin_align` hands to the enclosing list as
+    /// TeX's `aux_save` (tex.web:22620).
+    depth: i32,
 }
 
 /// One item of the alignment: a row, or material `\noalign` contributed.
@@ -160,6 +163,7 @@ impl Interpreter {
                 tab_skips: Vec::new(),
                 entries: Vec::new(),
                 interline: None,
+                depth: 0,
             },
             end: ColumnEnd::Cr,
             omit: false,
@@ -402,6 +406,7 @@ impl Interpreter {
             tab_skips: vec![align.preamble.first().map_or(BoxGlue::ZERO, |r| r.tab_skip)],
             entries: Vec::new(),
             interline: None,
+            depth: 0,
         };
         align.cur_align = 0;
         align.cur_span = 0;
@@ -586,6 +591,7 @@ impl Interpreter {
                 tab_skips: Vec::new(),
                 entries: Vec::new(),
                 interline: None,
+                depth: 0,
             },
         );
         // TeX appends the row to the enclosing vertical list right here,
@@ -622,6 +628,7 @@ impl Interpreter {
             self.ex
                 .eqtb_mut()
                 .set_dimen_par(DimenPar::Prevdepth, depth, true);
+            row.depth = depth;
         }
         align.items.push(AlignItem::Row(row));
         self.push_every_cr();
@@ -642,6 +649,18 @@ impl Interpreter {
         let prototype = self.prototype(&align, &widths);
         let vertical = align.vertical();
         let items = std::mem::take(&mut align.items);
+        // `aux_save` in TeX's fin_align is the `\prevdepth` after the last
+        // row, i.e. the depth of the last row; a display resumes with that
+        // value (tex.web:22633).  Appending the rows resets the live
+        // `\prevdepth`, so the depth travels on the row itself.
+        let row_depth = items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                AlignItem::Row(row) => Some(row.depth),
+                AlignItem::Node(_) => None,
+            })
+            .unwrap_or_else(|| self.ex.eqtb().dimen_par(DimenPar::Prevdepth));
         // The rows go back onto the alignment's own level.  A `\halign`'s
         // rows are hboxes on a vertical list, so they carry the interline
         // glue that `fin_row` measured for them (tex.web:15723); a
@@ -670,10 +689,6 @@ impl Interpreter {
                 }
             }
         }
-        // `aux_save` in TeX's fin_align is the `\prevdepth` after the rows
-        // were appended, i.e. the depth of the last row; a display resumes
-        // with that value (tex.web:22633).
-        let row_depth = self.ex.eqtb().dimen_par(DimenPar::Prevdepth);
         let mut level = self.pop_level().expect("the alignment level is open");
         // A rule with a running dimension extends to the boundaries of the
         // alignment (tex.web:15845).
@@ -762,6 +777,15 @@ impl Interpreter {
             }
             for node in rows {
                 self.push_node(node);
+            }
+            // `aux:=aux_save` (tex.web:15992): the enclosing list's next box
+            // measures its baseline glue from the last row's depth.
+            if vertical {
+                self.ex.eqtb_mut().set_dimen_par(
+                    DimenPar::Prevdepth,
+                    row_depth,
+                    true,
+                );
             }
             if hold {
                 self.hold_page = false;
