@@ -58,6 +58,17 @@ fn a_let_copy_install_the_meaning_too() {
 }
 
 #[test]
+fn a_mark_reads_spacefactor_in_vertical_mode() {
+    // trip.tex l.293: the mark's text is expanded while it is scanned, and
+    // \spacefactor is illegal in vertical mode (tex.web:8465).
+    let it = run_for(Personality::PdfTeX, "\\mark{\\the\\spacefactor}");
+    assert!(it
+        .diagnostics()
+        .iter()
+        .any(|d| matches!(d.kind, prelum_expand::DiagnosticKind::ImproperSpacefactor)));
+}
+
+#[test]
 fn each_personality_binds_its_own_name() {
     let pdf = run_for(
         Personality::PdfTeX,
