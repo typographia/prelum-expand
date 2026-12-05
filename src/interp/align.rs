@@ -797,6 +797,13 @@ impl Interpreter {
     /// separated by the tabskip glue (tex.web:15814).
     fn prototype(&self, align: &Alignment, widths: &[i32]) -> Dimensions {
         let mut list = Vec::new();
+        // The tabskip before the first column is part of the preamble list
+        // too (it is what `init_row` puts before the first entry), so the
+        // prototype includes it: a `\valign`'s column height is measured
+        // with all three skips.
+        list.push(Node::glue(
+            align.preamble.first().map_or(BoxGlue::ZERO, |r| r.tab_skip),
+        ));
         for (i, w) in widths.iter().enumerate() {
             let mut b = HList::default();
             if align.vertical() {
