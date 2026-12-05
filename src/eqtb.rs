@@ -312,7 +312,7 @@ prelum_macros::named_enum! {
         Hyphenchar => b"hyphenchar",
         Skewchar => b"skewchar",
         /// The per-character font integers pdfTeX's microtype hooks read
-        /// (pdftex.web:23350): the expansion factor and the protrusion and
+        /// (pdftex web, assign_font_int): the expansion factor and the protrusion and
         /// kerning codes.  The primitive is the storage and its reading;
         /// acting on the values is the PDF writer's job.
         Efcode => b"efcode" [pdftex],
@@ -1732,7 +1732,7 @@ pub struct Font {
     /// The per-character integers `\efcode` and its relatives.  A font is
     /// shared by every `\font` that names the same file at the same size,
     /// so these live on the font, not in the eqtb, and a group does not
-    /// restore them (pdftex.web:23350).
+    /// restore them (pdftex web, assign_font_int).
     pub char_codes: BTreeMap<(u8, u32), i32>,
     /// The size the font is used at, in scaled points.
     pub size: i32,

@@ -5495,7 +5495,7 @@ impl Interpreter {
         self.ex.eqtb_mut().set_penalty_array(which, values, false);
     }
 
-    /// \lpcode and its relatives (`\assign_font_int`, pdftex.web:23350): a
+    /// \lpcode and its relatives (`\assign_font_int`, pdftex web): a
     /// font, a character code and the value.  The codes live on the font, so
     /// every \font naming the same file at the same size shares them, and a
     /// group does not restore them.
