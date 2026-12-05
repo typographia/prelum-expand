@@ -210,7 +210,7 @@ fn node_type(node: &Node) -> i32 {
         Node::Adjust(_) => 6,
         Node::Ligature(_) => 7,
         Node::Discretionary(_) => 8,
-        Node::Special(_) | Node::Write(_) | Node::SavePos => 9,
+        Node::Special(_) | Node::Write(_) | Node::SavePos | Node::Tag(_) => 9,
         Node::Math(_) => 10,
         // A leaders node is a glue node with the leaders subtype in TeX, so
         // both report 11.
@@ -326,6 +326,7 @@ fn collect_writes(node: &Node, out: &mut Vec<(i32, Vec<Token>)>) {
         | Node::Mark(_)
         | Node::Special(_)
         | Node::SavePos
+        | Node::Tag(_)
         | Node::Math(_) => {}
     }
 }

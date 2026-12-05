@@ -302,6 +302,13 @@ impl<'a> Printer<'a> {
                 self.out.push_str(&print::escape(self.eqtb));
                 self.out.push_str("pdfsavepos");
             }
+            // A host's tag is not a TeX node; the printer names it so a
+            // host debugging its own list can see it.
+            Node::Tag(id) => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("tag");
+                self.out.push_str(&id.to_string());
+            }
             // `\mathon` and `\mathoff` print as their names, and say what
             // `\mathsurround` put between them (tex.web:3831).
             Node::Math(m) => {

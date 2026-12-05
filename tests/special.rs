@@ -65,12 +65,30 @@ fn rule_success_a_special_joins_its_line() {
     assert!(line[special..].starts_with("\\special{hi}\n"), "{line}");
 }
 
+/// Whether the reference fonts this test needs are on disk.
+///
+/// They live under the (gitignored) `refs/` tree; a fresh worktree or a
+/// checkout without it would otherwise report the formula's deletion for
+/// missing fonts as a wrong formula, so the test is skipped instead.
+fn reference_fonts_available() -> bool {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    [
+        "refs/engines/texlive-source/texk/dvipsk/testdata/cmsy10.tfm",
+        "refs/engines/texlive-source/texk/dvipsk/testdata/cmex10.tfm",
+    ]
+    .iter()
+    .all(|path| root.join(path).is_file())
+}
+
 #[test]
 fn rule_success_a_special_in_a_formula_joins_the_mlist() {
     // A formula is an mlist, not a node list: the whatsit has to become an
     // item of it, as a \vrule does, or it is lost when the mlist is
     // converted back to a box.  `$a \color{black}= b$` is the case that
     // found it.
+    if !reference_fonts_available() {
+        return;
+    }
     let line = shown(r"\setbox0=\hbox{$\vrule height2pt width3pt \special{c}$}\showbox0");
     let rule = line.find("\\rule").unwrap_or_else(|| panic!("no rule in {line}"));
     let special = line
