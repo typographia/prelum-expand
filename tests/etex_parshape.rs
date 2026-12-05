@@ -295,3 +295,30 @@ fn suppressfontnotfounderror_hides_a_missing_font() {
     let loud = run_for(Personality::XeTeX, "\\font\\x=nosuchfont");
     assert!(has_font_error(&loud));
 }
+
+#[test]
+fn showifs_lists_the_open_conditionals() {
+    let it = run(concat!(
+        "\\showifs\n",
+        "\\iftrue \\showifs \\ifnum1=1 \\showifs \\fi \\showifs \\fi",
+    ));
+    assert_eq!(
+        it.transcript(),
+        concat!(
+            "### no active conditionals\n",
+            "### level 1: \\iftrue entered on line 2\n",
+            "### level 2: \\ifnum entered on line 2\n",
+            "### level 1: \\iftrue entered on line 2\n",
+            "### level 1: \\iftrue entered on line 2\n",
+        )
+    );
+}
+
+#[test]
+fn showifs_names_unless_and_the_else_branch() {
+    let it = run("\\unless\\iftrue\\else\\showifs\\fi");
+    assert_eq!(
+        it.transcript(),
+        "### level 1: \\unless\\iftrue\\else entered on line 1\n"
+    );
+}

@@ -1799,6 +1799,11 @@ impl Interpreter {
             Primitive::Showlists => self.do_showlists(),
             Primitive::Showthe => self.do_showthe(),
             Primitive::Showtokens => self.do_show_tokens(),
+            Primitive::Showifs => {
+                for line in self.ex.if_stack_lines() {
+                    self.write_line(&line);
+                }
+            }
             Primitive::Uppercase => self.ex.shift_case(true),
             Primitive::Lowercase => self.ex.shift_case(false),
             // The eight page quantities are read-only in \the but writable as

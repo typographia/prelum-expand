@@ -225,6 +225,8 @@ pub struct Expander {
     /// Whether each open conditional is executing its `\else` branch, for
     /// `\currentifbranch`.
     cond_else: Vec<bool>,
+    /// The line each conditional was entered on, for `\showifs`.
+    cond_line: Vec<u32>,
     /// The conditional whose entry `push_cond` is about to make.
     pending_if: Option<Primitive>,
     /// The tokens saved by `\aftergroup`, and where each open group's run
@@ -475,6 +477,7 @@ impl Expander {
             cond: Vec::new(),
             cond_kind: Vec::new(),
             cond_else: Vec::new(),
+            cond_line: Vec::new(),
             pending_if: None,
             after_tokens: Vec::new(),
             after_marks: Vec::new(),
@@ -3462,6 +3465,32 @@ impl Expander {
         self.cond.len()
     }
 
+    /// The lines `\showifs` prints: each open conditional, innermost first.
+    #[must_use]
+    pub fn if_stack_lines(&self) -> Vec<String> {
+        if self.cond.is_empty() {
+            return vec!["### no active conditionals".to_string()];
+        }
+        let esc = crate::print::escape_char(&self.eqtb).unwrap_or('\\');
+        let mut out = Vec::new();
+        for i in (0..self.cond.len()).rev() {
+            let (p, unless) = self.cond_kind[i];
+            let mut line = format!("### level {}: ", i + 1);
+            if unless {
+                line.push(esc);
+                line.push_str("unless");
+            }
+            line.push(esc);
+            line.push_str(&String::from_utf8_lossy(p.name()));
+            if self.cond_else[i] {
+                line.push_str("\\else");
+            }
+            line.push_str(&format!(" entered on line {}", self.cond_line[i]));
+            out.push(line);
+        }
+        out
+    }
+
     /// `\unless` (etex.ch:4743): read the next token with `get_token` and,
     /// if it is a conditional that can be negated, perform it with its
     /// result reversed.
@@ -3938,6 +3967,7 @@ impl Expander {
         self.cond.push(Cond::Pending);
         self.cond_kind.push((kind, false));
         self.cond_else.push(false);
+        self.cond_line.push(self.lexer.line() as u32);
         let at = self.cond.len() - 1;
         if std::mem::take(&mut self.unless_next) {
             self.cond_kind[at].1 = true;
@@ -3951,6 +3981,7 @@ impl Expander {
         self.cond.truncate(n);
         self.cond_kind.truncate(n);
         self.cond_else.truncate(n);
+        self.cond_line.truncate(n);
     }
 
     /// Pop the innermost conditional and its data.
@@ -3958,6 +3989,7 @@ impl Expander {
         self.cond.pop();
         self.cond_kind.pop();
         self.cond_else.pop();
+        self.cond_line.pop();
     }
 
     /// Record the value of the condition at `at`.

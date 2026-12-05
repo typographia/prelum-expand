@@ -707,6 +707,9 @@ prelum_macros::named_enum! {
         /// e-TeX's `\showtokens` (etex.ch:3662): display a general text
         /// unexpanded.
         Showtokens => b"showtokens",
+        /// e-TeX's `\showifs` (etex.ch:3662): the open conditionals, one
+        /// line each, innermost first.
+        Showifs => b"showifs",
         /// `\showbox`: the box in a register, printed (tex.web:23714).
         Showbox => b"showbox",
         /// `\showlists`: the whole nest, printed (show_activities, tex.web:4394).
