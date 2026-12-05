@@ -2104,6 +2104,12 @@ impl Interpreter {
             | Primitive::XeTeXglyphName
             | Primitive::Uchar
             | Primitive::Ucharcat
+            | Primitive::Parshapelength
+            | Primitive::Parshapeindent
+            | Primitive::Parshapedimen
+            | Primitive::Mutoglue
+            | Primitive::Gluetomu
+            | Primitive::Currentiflevel
             | Primitive::If
             | Primitive::Ifcat
             | Primitive::Ifx

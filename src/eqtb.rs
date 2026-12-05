@@ -465,6 +465,21 @@ prelum_macros::named_enum! {
         Inputlineno => b"inputlineno",
         /// `\currentgrouplevel` (etex.ch): how many groups are open.
         Currentgrouplevel => b"currentgrouplevel",
+        /// e-TeX's `\currentiflevel` (etex.ch:3378): how many conditionals
+        /// are open.  `\currentiftype` and `\currentifbranch` read the same
+        /// stack; they are not bound yet because the stack keeps the branch,
+        /// not the conditional's command code.
+        Currentiflevel => b"currentiflevel",
+        /// e-TeX's parshape readers (etex.ch:3455): one line of the
+        /// `\parshape` list, by its one-based number.  `\parshapedimen` is
+        /// the flat list (indent, length, indent, length, ...).
+        Parshapelength => b"parshapelength",
+        Parshapeindent => b"parshapeindent",
+        Parshapedimen => b"parshapedimen",
+        /// e-TeX's glue conversions (etex.ch:5404): `\mutoglue` reads a mu
+        /// glue where a glue is wanted, `\gluetomu` the other way round.
+        Mutoglue => b"mutoglue",
+        Gluetomu => b"gluetomu",
         /// The eight page quantities (set_page_dimen, tex.web:19240).  There is no
         /// page builder, so the page is empty and they have its initial values.
         Pagegoal => b"pagegoal",

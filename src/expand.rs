@@ -4134,7 +4134,13 @@ impl Expander {
                     | Primitive::Lastskip
                     | Primitive::Lastpenalty
                     | Primitive::Parshape
+                    | Primitive::Parshapelength
+                    | Primitive::Parshapeindent
+                    | Primitive::Parshapedimen
+                    | Primitive::Mutoglue
+                    | Primitive::Gluetomu
                     | Primitive::Currentgrouptype
+                    | Primitive::Currentiflevel
                     | Primitive::Pagegoal
                     | Primitive::Pagetotal
                     | Primitive::Pagestretch
@@ -4677,6 +4683,60 @@ impl Expander {
             // or 0 at the top level.  The interpreter keeps the number, since
             // the group stack lives there.
             Primitive::Currentgrouptype => Value::Int(self.group_type),
+            // `\currentiflevel` (etex.ch:3378): how many conditionals are
+            // open.  `\currentiftype` and `\currentifbranch` would need the
+            // conditional's command code, which the stack does not keep.
+            Primitive::Currentiflevel => Value::Int(self.cond.len() as i32),
+            // e-TeX's parshape readers (etex.ch:3455): one one-based line of
+            // the `\parshape` list.  `\parshapedimen` numbers the flat list
+            // (indent, length, indent, length, ...), and the reference clamps
+            // a number past the end to the last line, keeping the parity of
+            // the requested element.
+            Primitive::Parshapelength | Primitive::Parshapeindent | Primitive::Parshapedimen => {
+                let i = i64::from(self.scan_int());
+                let shape = self.eqtb.par_shape();
+                let n = shape.len() as i64;
+                let v = if i <= 0 || n == 0 {
+                    0
+                } else {
+                    match p {
+                        Primitive::Parshapelength => {
+                            shape[(i.min(n) - 1) as usize].1
+                        }
+                        Primitive::Parshapeindent => {
+                            shape[(i.min(n) - 1) as usize].0
+                        }
+                        _ => {
+                            let odd = i % 2;
+                            let line = ((i + odd) / 2).min(n) as usize;
+                            let index = 2 * line - odd as usize;
+                            let (indent, length) = shape[(index - 1) / 2];
+                            if (index - 1) % 2 == 0 {
+                                indent
+                            } else {
+                                length
+                            }
+                        }
+                    }
+                };
+                if level == Level::Int {
+                    Value::Int(v)
+                } else {
+                    Value::Dimen(v)
+                }
+            }
+            // e-TeX's glue conversions (etex.ch:5404): a mu glue read where
+            // a glue is wanted, and the other way round.  The numbers are the
+            // same (1mu is stored like 1pt); the level is what changes, and
+            // `glue_value` reports the unit mix-up the reference reports.
+            Primitive::Mutoglue => {
+                let g = self.scan_glue_mu();
+                self.glue_value(g, false, level)
+            }
+            Primitive::Gluetomu => {
+                let g = self.scan_glue();
+                self.glue_value(g, true, level)
+            }
             // `\parshape` read as a value is the number of lines it has, or
             // zero when the paragraph is the normal shape (tex.web:8511).
             Primitive::Parshape => {
