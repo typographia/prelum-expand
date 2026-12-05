@@ -90,6 +90,12 @@ impl PrimitiveMask {
     /// Bound under every personality.
     pub const ALL: Self = Self(7);
 
+    /// The union of two masks.
+    #[must_use]
+    pub const fn or(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
     /// Whether a run of this personality binds the name.
     #[must_use]
     pub const fn allows(self, personality: Personality) -> bool {
@@ -114,6 +120,12 @@ prelum_macros::named_enum! {
         /// Expansion: acted on by `Expander::next_expanded`.
         Expandafter => b"expandafter",
         Noexpand => b"noexpand",
+        /// pdfTeX's `\pdfprimitive` (pdftex web, line 6872) and the
+        /// `\primitive` of XeTeX and LuaTeX (xetex web, line 6803): run
+        /// the primitive meaning of the next control sequence, whatever
+        /// the name is currently defined to be.
+        Pdfprimitive => b"pdfprimitive" [pdftex],
+        Primitive => b"primitive" [xetex, luatex],
         Csname => b"csname",
         /// `\endcsname` (tex.web:7871): ends the name a `\csname` builds.
         /// It is a primitive, so `\let\cs_end:\endcsname` ends a name too.

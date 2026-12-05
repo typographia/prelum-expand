@@ -362,6 +362,10 @@ impl Randoms {
 pub struct Expander {
     lexer: Lexer,
     eqtb: Eqtb,
+    /// The primitive meaning `\primitive`/`\pdfprimitive` installed on the
+    /// next token, whatever name it carries: TeX's `frozen_primitive`
+    /// (pdftex web, line 6872).
+    primitive_override: Option<Meaning>,
     diags: Vec<Diagnostic>,
     /// A pending `\global`.
     global: bool,
@@ -664,6 +668,7 @@ impl Expander {
         Self {
             lexer,
             eqtb,
+            primitive_override: None,
             diags: Vec::new(),
             global: false,
             long: false,
@@ -947,6 +952,10 @@ impl Expander {
     /// a definition does the same thing and stops at a protected macro, which
     /// is why the step is a function of its own: `expand` refuses to expand
     /// one (`etex.ch:2758`), while the `macro_call` of `get_x_token` does not.
+    pub(crate) fn take_primitive_override(&mut self) -> Option<Meaning> {
+        self.primitive_override.take()
+    }
+
     fn expand_one(&mut self, cs: Cs) -> bool {
         if let Some((recent, next)) = &mut self.trace {
             if recent.len() < 32 {
@@ -962,7 +971,8 @@ impl Expander {
         // `\tracingmacros` is what prints it -- and neither is a token
         // that `main_control` executes, so the trace is rolled back if the
         // match below turns out to be the `othercases` branch.
-        let meaning = self.eqtb.get(cs);
+        let overridden = self.primitive_override.take();
+        let meaning = overridden.unwrap_or_else(|| self.eqtb.get(cs));
         let tracing = self.eqtb.int_par(IntPar::TracingCommands) > 1;
         let traced = tracing
             && !matches!(
@@ -1056,6 +1066,16 @@ impl Expander {
                         self.push_back((Token::DontExpand, span));
                     }
                 }
+            }
+            // `\primitive`/`\pdfprimitive`: install the primitive meaning of
+            // the next control sequence on it, ignoring its definition.
+            Meaning::Primitive(Primitive::Primitive | Primitive::Pdfprimitive) => {
+                self.install_primitive_meaning();
+            }
+            // `\primitive`/`\pdfprimitive`: install the primitive meaning of
+            // the next control sequence on it, ignoring its definition.
+            Meaning::Primitive(Primitive::Primitive | Primitive::Pdfprimitive) => {
+                self.install_primitive_meaning();
             }
             // `\unless` (e-TeX) inverts the conditional that follows it.
             Meaning::Primitive(Primitive::Unless) => self.unless(),
@@ -1265,6 +1285,11 @@ impl Expander {
                 if let Some((len, shown)) = rollback {
                     self.trace_log.truncate(len);
                     self.shown_mode = shown;
+                }
+                // A `\primitive` meaning waits for the token to be executed
+                // or read by a scanner.
+                if overridden.is_some() {
+                    self.primitive_override = overridden;
                 }
                 return false;
             }
@@ -4667,11 +4692,67 @@ impl Expander {
 
     /// The highest kind of quantity `scan_something_internal` may return
     /// (`tex.web:8305`).
+    /// Scan the control sequence after `\primitive` and make it mean its
+    /// primitive, whether the next step expands it, executes it, or reads
+    /// it as an internal value (pdftex web, line 6872).
+    pub(crate) fn install_primitive_meaning(&mut self) {
+        if let Some((token, span)) = self.next_spanned() {
+            if let Token::Cs(target) = token {
+                if let Some(meaning) = self.primitive_meaning(target) {
+                    self.push_back((token, span));
+                    self.primitive_override = Some(meaning);
+                }
+            }
+        }
+    }
+
+    /// The primitive meaning a name has when it is not shadowed: what
+    /// `\primitive\cs` installs (TeX's `prim_lookup`, pdftex web, line 6872).
+    fn primitive_meaning(&self, cs: Cs) -> Option<Meaning> {
+        let name = self.lexer.interner().name(cs);
+        if name == b"relax" {
+            return Some(Meaning::Relax);
+        }
+        for &p in Primitive::ALL {
+            if p.name() == name && p.mask().allows(self.lexer.personality()) {
+                return Some(Meaning::Primitive(p));
+            }
+        }
+        for &p in IntPar::ALL {
+            if p.name() == name && p.mask().allows(self.lexer.personality()) {
+                return Some(Meaning::IntPar(p));
+            }
+        }
+        for &p in DimenPar::ALL {
+            if p.name() == name {
+                return Some(Meaning::DimenPar(p));
+            }
+        }
+        for &p in GluePar::ALL {
+            if p.name() == name && p.mask().allows(self.lexer.personality()) {
+                return Some(Meaning::GluePar(p));
+            }
+        }
+        for &p in ToksPar::ALL {
+            if p.name() == name && p.mask().allows(self.lexer.personality()) {
+                return Some(Meaning::ToksPar(p));
+            }
+        }
+        None
+    }
+
     fn internal_of(&mut self, token: Token, span: SourceSpan, level: Level) -> Option<Value> {
         let Token::Cs(cs) = token else {
             return None;
         };
-        let value = match self.eqtb.get(cs) {
+        // A `\primitive` meaning travels with the token it was installed
+        // on; a scanner that reads it uses the primitive, not the definition
+        // (pdftex web, line 9050).
+        let meaning = self
+            .primitive_override
+            .take()
+            .unwrap_or_else(|| self.eqtb.get(cs));
+        let value = match meaning {
             Meaning::Count(i) => Value::Int(self.eqtb.count(i)),
             Meaning::Dimen(i) => {
                 let v = self.eqtb.dimen(i);

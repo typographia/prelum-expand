@@ -1379,8 +1379,12 @@ impl Interpreter {
     /// of `main_control` (tex.web:23474), so it is taken here, after the
     /// assignment has been performed and not before.
     fn execute(&mut self, cs: Cs) -> bool {
-        let assignment = self.is_assignment(cs);
-        let ok = self.dispatch(cs);
+        let meaning = self
+            .ex
+            .take_primitive_override()
+            .unwrap_or_else(|| self.ex.eqtb().get(cs));
+        let assignment = Self::is_assignment_meaning(meaning);
+        let ok = self.dispatch(cs, meaning);
         if assignment && ok {
             self.run_after_assignment();
         }
@@ -1390,7 +1394,11 @@ impl Interpreter {
     /// Whether this control sequence performs an assignment when executed.
     /// Prefix commands are not assignments: `\global` only sets a flag.
     fn is_assignment(&self, cs: Cs) -> bool {
-        match self.ex.eqtb().get(cs) {
+        Self::is_assignment_meaning(self.ex.eqtb().get(cs))
+    }
+
+    fn is_assignment_meaning(meaning: Meaning) -> bool {
+        match meaning {
             Meaning::Font(_)
             | Meaning::Count(_)
             | Meaning::Dimen(_)
@@ -1466,7 +1474,7 @@ impl Interpreter {
         }
     }
 
-    fn dispatch(&mut self, cs: Cs) -> bool {
+    fn dispatch(&mut self, cs: Cs, meaning: Meaning) -> bool {
         // Inside a formula a control sequence is a math character or a
         // style command; anything else is a command as usual.
         if self.math().is_some() {
@@ -1493,7 +1501,7 @@ impl Interpreter {
         let immediate = std::mem::take(&mut self.immediate);
         // A meaning set by \let, \countdef or \font takes precedence over a
         // primitive of the same name: \let\count=\relax has to silence it.
-        match self.ex.eqtb().get(cs) {
+        match meaning {
             Meaning::Count(i) => {
                 self.do_count_assign(i);
                 true
@@ -1657,6 +1665,9 @@ impl Interpreter {
             self.pending_leader = None;
         }
         match p {
+            Primitive::Primitive | Primitive::Pdfprimitive => {
+                self.ex.install_primitive_meaning();
+            }
             Primitive::Leftmarginkern | Primitive::Rightmarginkern => {
                 self.ex.margin_kern();
             }
