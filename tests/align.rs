@@ -180,6 +180,9 @@ fn show(nodes: &[Node], depth: usize, out: &mut String) {
             Node::Write(_) => {
                 let _ = writeln!(out, "{pad}write");
             }
+            Node::Tag(id) => {
+                let _ = writeln!(out, "{pad}tag{id}");
+            }
         }
     }
 }
