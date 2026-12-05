@@ -4255,11 +4255,18 @@ impl Interpreter {
         for k in 0..=255u8 {
             lccode[usize::from(k)] = self.ex.eqtb().code(Code::Lower, k) as u8;
         }
+        // e-TeX's `\savinghyphcodes`: `\patterns` may have kept the codes
+        // that were in force when it ran, and they replace the current ones
+        // (etex.ch:6289).
+        let language = self.cur_lang();
+        if let Some(saved) = self.hyphen.hyph_codes(language) {
+            lccode = *saved;
+        }
         let metrics = ParagraphMetrics(self.ex.eqtb());
         let hyphenator = self.hyphen_glyph().map(|hyphen| prelum_par::Hyphenator {
             table: &self.hyphen,
             lccode: &lccode,
-            language: self.cur_lang(),
+            language,
             left: norm_min(self.ex.eqtb().int_par(IntPar::LeftHyphenMin)),
             right: norm_min(self.ex.eqtb().int_par(IntPar::RightHyphenMin)),
             hyphen,
@@ -4539,11 +4546,26 @@ impl Interpreter {
                 }
                 Token::Char(_, Catcode::EndGroup) => {
                     self.enter_pattern(language, &letters[..k], &values[..=k]);
+                    self.save_hyph_codes(language);
                     return;
                 }
                 _ => self.diag_at(DiagnosticKind::BadPatterns, span),
             }
         }
+    }
+
+    /// e-TeX's `\savinghyphcodes` (etex.ch:6246): after `\patterns`, a
+    /// positive value keeps the `\lccode` codes in force now, and the
+    /// paragraph builder uses them instead of the document's (etex.ch:6289).
+    fn save_hyph_codes(&mut self, language: u8) {
+        if self.ex.eqtb().int_par(IntPar::SavingHyphcodes) <= 0 {
+            return;
+        }
+        let mut codes = [0u8; 256];
+        for k in 0..=255u8 {
+            codes[usize::from(k)] = self.ex.eqtb().code(Code::Lower, k) as u8;
+        }
+        self.hyphen.set_hyph_codes(language, codes);
     }
 
     fn enter_pattern(&mut self, language: u8, letters: &[u8], values: &[u8]) {

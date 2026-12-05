@@ -1211,6 +1211,11 @@ prelum_macros::named_enum! {
         /// remove from the top of a vertical list collect into the lists
         /// `\pagediscards` and `\splitdiscards` read (etex.ch:6301).
         SavingVdiscards => b"savingvdiscards",
+        /// e-TeX's `\savinghyphcodes` (etex.ch:3279): positive makes
+        /// `\patterns` store the `\lccode` values in force with the
+        /// patterns, and hyphenation then uses those instead of the ones in
+        /// force at paragraph time (etex.ch:6230).
+        SavingHyphcodes => b"savinghyphcodes",
     }
 }
 
