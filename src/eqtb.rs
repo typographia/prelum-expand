@@ -694,6 +694,14 @@ prelum_macros::named_enum! {
         /// no LaTeX document loads under the `xetex` personality at all.
         Strcmp => b"strcmp" [xetex],
         Filesize => b"filesize" [xetex],
+        /// `\pdffiledump`/`\filedump`: lowercase hex of a file's bytes, with
+        /// optional `offset` and `length` (pdftex web, convert codes).
+        Pdffiledump => b"pdffiledump" [pdftex],
+        Filedump => b"filedump" [xetex],
+        /// `\pdfmdfivesum`/`\mdfivesum`: the uppercase MD5 of a file's
+        /// contents (with the `file` keyword) or of the text itself.
+        Pdfmdfivesum => b"pdfmdfivesum" [pdftex],
+        Mdfivesum => b"mdfivesum" [xetex],
         /// Diagnostics.
         Message => b"message",
         /// e-TeX's `\scantokens`: a balanced text, rendered to characters

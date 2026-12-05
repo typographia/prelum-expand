@@ -17,6 +17,7 @@ use crate::eqtb::{
 };
 use crate::interp::{FileSource, LuaSource, Mode};
 use crate::print::{print_glue, print_int, print_mu_glue, print_roman_int};
+use md5::{Digest, Md5};
 use prelum_input::MEM_MAX;
 use prelum_box::{print_scaled, Node};
 use prelum_input::{
@@ -950,6 +951,12 @@ impl Expander {
             Meaning::Primitive(Primitive::Pdfstrcmp | Primitive::Strcmp) => self.pdf_strcmp(),
             Meaning::Primitive(Primitive::Pdffilesize | Primitive::Filesize) => {
                 self.pdf_file_size()
+            }
+            Meaning::Primitive(Primitive::Pdffiledump | Primitive::Filedump) => {
+                self.file_dump()
+            }
+            Meaning::Primitive(Primitive::Pdfmdfivesum | Primitive::Mdfivesum) => {
+                self.file_md5()
             }
             Meaning::Primitive(Primitive::Number) => self.number(),
             Meaning::Primitive(Primitive::String) => self.string(),
@@ -5098,6 +5105,60 @@ impl Expander {
         let span = self.lexer.span();
         self.push_back_all(string_tokens(&text, span));
     }
+    /// `\pdffiledump`/`\filedump`: optional `offset` and `length` keywords,
+    /// then a file name; the bytes as lowercase hexadecimal.  A missing file
+    /// or a zero length dumps nothing.
+    fn file_dump(&mut self) {
+        let mut offset = 0usize;
+        let mut length = 0usize;
+        loop {
+            if self.scan_keyword(b"offset") {
+                offset = usize::try_from(self.scan_int().max(0)).unwrap_or(0);
+            } else if self.scan_keyword(b"length") {
+                length = usize::try_from(self.scan_int().max(0)).unwrap_or(0);
+            } else {
+                break;
+            }
+        }
+        let name = self.general_text_string();
+        let bytes = self
+            .file_source
+            .as_mut()
+            .and_then(|source| source.read(&name))
+            .unwrap_or_default();
+        let mut text = String::new();
+        let end = offset.saturating_add(length).min(bytes.len());
+        if offset < bytes.len() {
+            for byte in &bytes[offset..end] {
+                text.push_str(&format!("{byte:02x}"));
+            }
+        }
+        let span = self.lexer.span();
+        self.push_back_all(string_tokens(&text, span));
+    }
+
+    /// `\pdfmdfivesum`/`\mdfivesum`: the uppercase MD5 of the file the text
+    /// names when the `file` keyword is present, of the text itself otherwise.
+    fn file_md5(&mut self) {
+        let from_file = self.scan_keyword(b"file");
+        let text = self.general_text_string();
+        let bytes = if from_file {
+            self.file_source
+                .as_mut()
+                .and_then(|source| source.read(&text))
+                .unwrap_or_default()
+        } else {
+            text.into_bytes()
+        };
+        let digest = Md5::digest(&bytes);
+        let mut hex = String::with_capacity(32);
+        for byte in digest {
+            hex.push_str(&format!("{byte:02X}"));
+        }
+        let span = self.lexer.span();
+        self.push_back_all(string_tokens(&hex, span));
+    }
+
     /// `ins_the_toks` (`tex.web:9213`): `\the` inserts the printed form of
     /// an internal quantity into the input.
     fn ins_the_toks(&mut self) {

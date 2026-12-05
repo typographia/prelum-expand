@@ -2114,6 +2114,10 @@ impl Interpreter {
             | Primitive::Pdffilesize
             | Primitive::Strcmp
             | Primitive::Filesize
+            | Primitive::Pdffiledump
+            | Primitive::Filedump
+            | Primitive::Pdfmdfivesum
+            | Primitive::Mdfivesum
             | Primitive::Number
             | Primitive::String
             | Primitive::Luaescapestring
