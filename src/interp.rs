@@ -806,6 +806,11 @@ impl prelum_par::FontMetrics for ParagraphMetrics<'_> {
     fn tfm(&self, font: u16) -> Option<&prelum_font_tfm::Tfm> {
         self.0.font(font).metrics.as_ref()?.tfm()
     }
+
+    fn hyphen_char(&self, font: u16) -> Option<u32> {
+        let ch = self.0.font(font).hyphen_char;
+        (0..=255).contains(&ch).then_some(ch as u32)
+    }
 }
 
 impl prelum_par::Reshape for ParagraphMetrics<'_> {
@@ -1510,6 +1515,16 @@ impl Interpreter {
             Meaning::Char(n) => {
                 if self.mode().is_horizontal() {
                     self.append_char(n);
+                } else {
+                    // In vertical mode the character starts a paragraph.
+                    // TeX backs the character token up first, so \everypar
+                    // is expanded before the character joins the line
+                    // (tex.web:21104); a \chardef character has catcode 12.
+                    self.ex.push_back((
+                        Token::Char(n, Catcode::Other),
+                        SourceSpan::SYNTHETIC,
+                    ));
+                    self.new_graf(true);
                 }
                 true
             }
