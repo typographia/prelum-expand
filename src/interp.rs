@@ -2052,6 +2052,11 @@ impl Interpreter {
                     name: "inputlineno",
                 });
             }
+            Primitive::Predisplaydirection => {
+                self.diag(DiagnosticKind::CantUseInVerticalMode {
+                    name: "predisplaydirection",
+                });
+            }
             Primitive::Currentgrouplevel => {
                 self.diag(DiagnosticKind::CantUseInVerticalMode {
                     name: "currentgrouplevel",
@@ -2150,6 +2155,7 @@ impl Interpreter {
             | Primitive::Pdftexrevision
             | Primitive::XeTeXrevision
             | Primitive::Pdfcreationdate
+            | Primitive::Creationdate
             | Primitive::Pdfstrcmp
             | Primitive::Pdffilesize
             | Primitive::Strcmp

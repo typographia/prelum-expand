@@ -136,6 +136,13 @@ prelum_macros::named_enum! {
         /// stands, so the body keeps the tokens; in the document the tokens
         /// go back into the input and expand as usual.
         Unexpanded => b"unexpanded",
+        /// XeTeX's `\creationdate`: the run's creation time in pdfTeX's
+        /// `D:YYYYMMDDHHmmSS` form (xetex web, `getcreationdate`).
+        Creationdate => b"creationdate" [xetex],
+        /// e-TeX's `\predisplaydirection` (etex.ch:3847): the direction of
+        /// the last display.  Zero is left-to-right, which is what a run
+        /// without TeX-XeT has.
+        Predisplaydirection => b"predisplaydirection",
         /// `\leftmarginkern`/`\rightmarginkern`: the protrusion kern at a
         /// box's margin (pdftex web, `left_margin_kern_code`; XeTeX and
         /// LuaTeX define the same pair).
@@ -1165,6 +1172,10 @@ prelum_macros::named_enum! {
         /// Assigning it switches; a group that restores it switches back,
         /// because the value is what the scanner reads.
         Catcodetable => b"catcodetable" [luatex],
+        /// e-TeX's TeX-XeT switch (etex.ch:3847): positive enables the
+        /// direction directives.  The value is stored; the direction
+        /// directives themselves are not implemented yet.
+        TeXXeTstate => b"TeXXeTstate",
         /// XeTeX's integer state variables (xetex.web:31930-31951).  They are
         /// assign_int primitives: a package that writes one and reads it back
         /// sees the value it wrote, a group restores it, and \ifdefined finds

@@ -1191,7 +1191,7 @@ impl Expander {
                 let span = self.lexer.span();
                 self.push_back((Token::Char(ch, cat), span));
             }
-            Meaning::Primitive(Primitive::Pdfcreationdate) => {
+            Meaning::Primitive(Primitive::Pdfcreationdate | Primitive::Creationdate) => {
                 let span = self.lexer.span();
                 let tokens = string_tokens(PDFTEX_CREATION_DATE, span);
                 self.push_back_all(tokens);
@@ -5147,6 +5147,9 @@ impl Expander {
             // `last_item` (`tex.web:8431`): `\inputlineno` is the line the
             // innermost file has read, so it is 1 on the first line.
             Primitive::Inputlineno => Value::Int(self.lexer.line() as i32),
+            // The direction of the last display; 0 is left-to-right, the
+            // only direction until the TeX-XeT nodes are implemented.
+            Primitive::Predisplaydirection => Value::Int(0),
             // The timer in scaled seconds (65536 per second).
             Primitive::Pdfelapsedtime | Primitive::Elapsedtime => {
                 let nanos = self.timer_start.elapsed().as_nanos();
