@@ -1657,6 +1657,9 @@ impl Interpreter {
             self.pending_leader = None;
         }
         match p {
+            Primitive::Leftmarginkern | Primitive::Rightmarginkern => {
+                self.ex.margin_kern();
+            }
             Primitive::Count => self.do_count(),
             Primitive::Dimen => self.do_dimen(),
             Primitive::Countdef => self.do_countdef(),

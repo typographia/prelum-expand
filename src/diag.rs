@@ -295,6 +295,10 @@ pub enum DiagnosticKind {
     /// `\interactionmode` with a value outside 0 to 3 (pdftex.web:37753).
     /// The mode keeps the value it had.
     BadInteractionMode(i32),
+    /// `\leftmarginkern`/`\rightmarginkern` on a void register or a
+    /// non-hbox (pdftex web, `left_margin_kern_code`).  pdfTeX continues
+    /// without inserting the value.
+    PdfMarginKern,
     /// The host could not write a file a stream closed.
     WriteFailed { name: String },
     /// `fetch`'s complaint about an atom whose family has no font at the
@@ -548,6 +552,9 @@ impl std::fmt::Display for DiagnosticKind {
             Self::ImproperSpacefactor => write!(f, "Improper \\spacefactor"),
             Self::ImproperPrevdepth => write!(f, "Improper \\prevdepth"),
             Self::BadSpaceFactor(n) => write!(f, "Bad space factor ({n})"),
+            Self::PdfMarginKern => {
+                write!(f, "pdfTeX error (marginkern): a non-empty hbox expected")
+            }
             Self::BoxExpected => write!(f, "A <box> was supposed to be here"),
             Self::ImproperDiscretionaryList => write!(f, "Improper discretionary list"),
             Self::IllegalMathDiscretionary => {

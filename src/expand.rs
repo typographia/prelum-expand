@@ -1061,6 +1061,13 @@ impl Expander {
             Meaning::Primitive(Primitive::Unless) => self.unless(),
             Meaning::Primitive(Primitive::Csname) => self.csname(),
             Meaning::Primitive(Primitive::The) => self.ins_the_toks(),
+            // `\leftmarginkern`/`\rightmarginkern` (pdfTeX): the protrusion
+            // kern at a box's margin.  Until protrusion exists a valid hbox
+            // has none, which is the 0pt pdfTeX prints (pdftex web,
+            // `left_margin_kern_code`).
+            Meaning::Primitive(Primitive::Leftmarginkern | Primitive::Rightmarginkern) => {
+                self.margin_kern();
+            }
             // e-TeX's `\unexpanded`: the tokens go back into the input
             // as they are.  In the document the loop that reads them next
             // expands them, which is what TeX does; inside a definition
@@ -5486,6 +5493,19 @@ impl Expander {
             Some(Value::MuGlue(g)) => string_tokens(&print_mu_glue(&g), span),
             None => Vec::new(),
         }
+    }
+
+    /// Scan the box register after `\leftmarginkern` and answer with the
+    /// margin's protrusion kern: 0pt while protrusion is unimplemented, and
+    /// pdfTeX's complaint for a void register or a non-hbox.
+    pub(crate) fn margin_kern(&mut self) {
+        let i = self.scan_register();
+        let Some(Node::HList(_)) = self.eqtb.box_register(i) else {
+            self.diag(DiagnosticKind::PdfMarginKern);
+            return;
+        };
+        let span = self.lexer.span();
+        self.push_string("0pt", span);
     }
 
     /// `\number` (`tex.web:9225`): the decimal form of an integer.

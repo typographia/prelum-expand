@@ -124,6 +124,11 @@ prelum_macros::named_enum! {
         /// stands, so the body keeps the tokens; in the document the tokens
         /// go back into the input and expand as usual.
         Unexpanded => b"unexpanded",
+        /// `\leftmarginkern`/`\rightmarginkern`: the protrusion kern at a
+        /// box's margin (pdftex web, `left_margin_kern_code`; XeTeX and
+        /// LuaTeX define the same pair).
+        Leftmarginkern => b"leftmarginkern",
+        Rightmarginkern => b"rightmarginkern",
         /// pdfTeX's `\expanded`: the text expanded as far as it goes, inserted
         /// as tokens (pdftex.web:10875).  Unlike `\unexpanded` it is not a
         /// splice inside a definition: the tokens it inserts are read again.
