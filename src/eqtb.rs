@@ -442,6 +442,11 @@ prelum_macros::named_enum! {
         Unhcopy => b"unhcopy",
         Unvbox => b"unvbox",
         Unvcopy => b"unvcopy",
+        /// e-TeX's `\pagediscards` and `\splitdiscards` (etex.ch:6322):
+        /// the lists saved by `\savingvdiscards`, unboxed like a `\vbox`
+        /// and handed over so a second use finds them empty (etex.ch:6320).
+        Pagediscards => b"pagediscards",
+        Splitdiscards => b"splitdiscards",
         Wd => b"wd",
         Ht => b"ht",
         Dp => b"dp",
@@ -1201,6 +1206,11 @@ prelum_macros::named_enum! {
         /// previous line's glue adjustment the last line inherits, in
         /// thousandths.  The paragraph breaker reads it (etex.ch:6141).
         LastLineFit => b"lastlinefit",
+        /// e-TeX's `\savingvdiscards` (etex.ch:3277): positive makes the
+        /// glue, kerns and penalties that the page builder or `\vsplit`
+        /// remove from the top of a vertical list collect into the lists
+        /// `\pagediscards` and `\splitdiscards` read (etex.ch:6301).
+        SavingVdiscards => b"savingvdiscards",
     }
 }
 

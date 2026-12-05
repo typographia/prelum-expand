@@ -78,9 +78,16 @@ impl Interpreter {
     pub(super) fn contribute(&mut self, node: Node) {
         match node {
             // Glue and kerns at the top of a page are discarded: there is
-            // nothing for them to separate (tex.web:19495).
+            // nothing for them to separate (tex.web:19495).  A positive
+            // \savingvdiscards keeps them for \pagediscards instead
+            // (etex.ch:6301, 19479).
             Node::Glue(_) | Node::Leaders(_) | Node::Kern(_) | Node::Penalty(_)
-                if !self.ex.eqtb().page().contents.is_box_there() => {}
+                if !self.ex.eqtb().page().contents.is_box_there() =>
+            {
+                if self.ex.eqtb().int_par(IntPar::SavingVdiscards) > 0 {
+                    self.page_discards.push(node);
+                }
+            }
             // A glue after a box is a legal breakpoint with no penalty, and
             // it is not measured until the next `build_page` shows where the
             // page would break (tex.web:19496, 20592).  Leaders are glue as
@@ -751,6 +758,8 @@ impl Interpreter {
         let routine = self.ex.eqtb().toks_par(ToksPar::Output).to_vec();
         if routine.is_empty() {
             // The default output routine: ship it and carry on (tex.web:19906).
+            // The discards of this page are done with (etex.ch:2287).
+            self.page_discards.clear();
             self.ship(Node::VList(packed));
             self.resume_page_builder();
             return true;
@@ -763,6 +772,7 @@ impl Interpreter {
             self.diag(DiagnosticKind::OutputLoop {
                 cycles: u32::try_from(cycles).unwrap_or(0),
             });
+            self.page_discards.clear();
             self.ship(Node::VList(packed));
             self.ex.eqtb_mut().set_int_par(IntPar::DeadCycles, 0, true);
             self.resume_page_builder();

@@ -386,6 +386,15 @@ enum BoxKind {
     Vtop,
 }
 
+/// Which e-TeX saved-discard list an unbox takes (etex.ch:6315).
+#[derive(Clone, Copy)]
+enum SavedDiscards {
+    /// The page builder's, taken by `\pagediscards`.
+    Page,
+    /// The last `\vsplit`'s, taken by `\splitdiscards`.
+    Split,
+}
+
 /// Where a finished box goes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BoxTarget {
@@ -743,6 +752,12 @@ pub struct Interpreter {
     /// again before the remainder once the output routine ends
     /// (tex.web:19766).
     held: Vec<Node>,
+    /// `page_disc` (etex.ch:6305): the glue, kerns and penalties the page
+    /// builder removed from the top of the page while `\savingvdiscards`
+    /// was positive, until `\pagediscards` takes them.
+    page_discards: Vec<Node>,
+    /// `split_disc` (etex.ch:6307): the same for the last `\vsplit`.
+    split_discards: Vec<Node>,
     /// A contribution is being appended without driving the page builder,
     /// the way `tail_append` does (tex.web:21120).  The breakpoint it leaves
     /// behind waits in `deferred_break` until the caller builds the page.
@@ -857,6 +872,8 @@ impl Interpreter {
             set_box_allowed: true,
             resume: VecDeque::new(),
             held: Vec::new(),
+            page_discards: Vec::new(),
+            split_discards: Vec::new(),
             defer_page: false,
             deferred_break: None,
             hold_page: false,
@@ -1904,6 +1921,8 @@ impl Interpreter {
             Primitive::Unhcopy => self.unbox(BoxKind::Hbox, true),
             Primitive::Unvbox => self.unbox(BoxKind::Vbox, false),
             Primitive::Unvcopy => self.unbox(BoxKind::Vbox, true),
+            Primitive::Pagediscards => self.unbox_discards(SavedDiscards::Page),
+            Primitive::Splitdiscards => self.unbox_discards(SavedDiscards::Split),
             Primitive::Copy => {
                 self.insert_box(BoxTarget::append(), true);
             }
@@ -3305,7 +3324,16 @@ impl Interpreter {
         // The marks of the head become \splitfirstmark and \splitbotmark
         // (tex.web:19090).
         self.remember_split_marks(&list[..at]);
-        let rest = prelum_box::prune_page_top(list.split_off(at), split_top);
+        let (rest, removed) =
+            prelum_box::prune_page_top_saving(list.split_off(at), split_top);
+        // The discards of the previous \vsplit are gone before this one
+        // prunes its remainder, and this one's are saved when
+        // \savingvdiscards is positive (etex.ch:2180, 2192).
+        self.split_discards = if self.ex.eqtb().int_par(IntPar::SavingVdiscards) > 0 {
+            removed
+        } else {
+            Vec::new()
+        };
         // The remainder replaces the register; a box that was entirely
         // extracted leaves it void.
         let remainder = if rest.is_empty() {
@@ -3378,12 +3406,17 @@ impl Interpreter {
     /// `\lastbox` (tex.web:20954): take the last box off the current list
     /// and use it as the box this command found.
     ///
-    /// TeX refuses it on an empty page -- "I usually can't take things from
-    /// the current page" -- and otherwise takes the tail only when it is an
-    /// hlist or a vlist.  Anything else leaves the box void, which matters
-    /// for `\setbox0=\lastbox`: the register becomes empty.
+    /// On the page (outer vertical mode) there is nothing to take: the page
+    /// builder moves every contribution out of the current list as it is
+    /// made, so `head=tail` holds and TeX answers "I usually can't take
+    /// things from the current page" (tex.web:20970).  The boxes our
+    /// `levels[0].list` holds are the page's, which `\lastbox` must not see.
+    /// Inside a `\vbox` the current list is the box's own, and it takes the
+    /// tail only when it is an hlist or a vlist.  Anything else leaves the
+    /// box void, which matters for `\setbox0=\lastbox`: the register becomes
+    /// empty.
     fn last_box(&mut self, target: BoxTarget) {
-        if self.mode() == Mode::Vertical && self.list().is_empty() {
+        if self.mode() == Mode::Vertical {
             self.diag(DiagnosticKind::LastboxFromPage);
             self.box_end_void(target);
             return;
@@ -3486,6 +3519,34 @@ impl Interpreter {
         };
         // Splicing is not appending: no interline glue is added and
         // `\prevdepth` keeps the value the previous box set.
+        for node in list {
+            self.push_node(node);
+        }
+    }
+
+    /// `\pagediscards` and `\splitdiscards` (etex.ch:6320): an `\unvbox` of
+    /// the list `\savingvdiscards` filled.  The list is handed over, so a
+    /// second use finds nothing; an empty list is a no-op.
+    fn unbox_discards(&mut self, which: SavedDiscards) {
+        let name = match which {
+            SavedDiscards::Page => "pagediscards",
+            SavedDiscards::Split => "splitdiscards",
+        };
+        // The command is an `\unvbox`, so it ends a paragraph in horizontal
+        // mode and is refused inside an \hbox (tex.web:21160).
+        match self.mode() {
+            Mode::Horizontal => self.end_graf(),
+            Mode::RestrictedHorizontal => {
+                self.cant_use_here(name);
+                return;
+            }
+            _ => {}
+        }
+        let list = match which {
+            SavedDiscards::Page => std::mem::take(&mut self.page_discards),
+            SavedDiscards::Split => std::mem::take(&mut self.split_discards),
+        };
+        // Splicing, not appending: no interline glue.
         for node in list {
             self.push_node(node);
         }
@@ -4139,6 +4200,10 @@ impl Interpreter {
         self.ex
             .eqtb_mut()
             .set_int_par(crate::eqtb::IntPar::InsertPenalties, 0, true);
+        // The page's discards are done with once the routine has seen them
+        // (etex.ch:2287); what resuming the page builder discards is the
+        // next page's.
+        self.page_discards.clear();
         self.resume_page_builder();
     }
 
