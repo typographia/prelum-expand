@@ -1798,6 +1798,7 @@ impl Interpreter {
             Primitive::Showbox => self.do_showbox(),
             Primitive::Showlists => self.do_showlists(),
             Primitive::Showthe => self.do_showthe(),
+            Primitive::Showtokens => self.do_show_tokens(),
             Primitive::Uppercase => self.ex.shift_case(true),
             Primitive::Lowercase => self.ex.shift_case(false),
             // The eight page quantities are read-only in \the but writable as
@@ -1995,6 +1996,11 @@ impl Interpreter {
             // mean nothing in a paragraph (tex.web:21100).
             Primitive::Indent => self.start_par(true),
             Primitive::Noindent => self.start_par(false),
+            Primitive::Quitvmode => {
+                if self.mode().is_vertical() {
+                    self.new_graf(true);
+                }
+            }
             // A `last_item` used as a command is not an assignment.
             Primitive::Inputlineno => {
                 self.diag(DiagnosticKind::CantUseInVerticalMode {
@@ -2126,6 +2132,8 @@ impl Interpreter {
             | Primitive::Mutoglue
             | Primitive::Gluetomu
             | Primitive::Currentiflevel
+            | Primitive::Currentiftype
+            | Primitive::Currentifbranch
             | Primitive::If
             | Primitive::Ifcat
             | Primitive::Ifx
@@ -2133,6 +2141,12 @@ impl Interpreter {
             | Primitive::Ifcsname
             | Primitive::Iffontchar
             | Primitive::Ifincsname
+            | Primitive::Ifpdfabsnum
+            | Primitive::Ifpdfabsdim
+            | Primitive::Ifpdfprimitive
+            | Primitive::Ifprimitive
+            | Primitive::Ifabsnum
+            | Primitive::Ifabsdim
             | Primitive::Ifeof
             | Primitive::Ifnum
             | Primitive::Ifdim
@@ -6279,6 +6293,14 @@ impl Interpreter {
         }
         let prefix = self.ex.trace_prefix();
         self.write_line(&format!("{{{prefix}end of alignment template}}"));
+    }
+
+    /// `\showtokens` (etex.ch:3662): a general text, displayed unexpanded
+    /// the way `\show` displays a token list.
+    fn do_show_tokens(&mut self) {
+        let tokens = self.ex.scan_tokens(false);
+        let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens);
+        self.write_line(&format!("> {text}."));
     }
 
     /// `print_nl` plus `print_ln` (tex.web:1464): a diagnostic starts on a

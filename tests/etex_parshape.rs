@@ -178,3 +178,90 @@ fn a_group_restores_a_penalty_array() {
     ));
     assert_eq!(it.transcript(), "> 5.\n> 7.\n");
 }
+
+#[test]
+fn showtokens_displays_a_general_text() {
+    let it = run(concat!(
+        "\\showtokens{a\\b c} ",
+        "\\showtokens{\\def\\x{y}#1} ",
+        "\\showtokens{ab}",
+    ));
+    assert_eq!(
+        it.transcript(),
+        "> a\\b c.\n> \\def \\x {y}##1.\n> ab.\n"
+    );
+}
+
+#[test]
+fn currentiftype_names_the_conditional_like_the_reference() {
+    let it = run(concat!(
+        "\\iftrue\\showthe\\currentiftype\\fi ",
+        "\\iffalse\\else\\showthe\\currentiftype\\fi ",
+        "\\ifnum1=1 \\showthe\\currentiftype\\fi ",
+        "\\ifdim1pt>0pt \\showthe\\currentiftype\\fi ",
+        "\\ifodd1 \\showthe\\currentiftype\\fi ",
+        "\\ifx\\relax\\relax \\showthe\\currentiftype\\fi ",
+        "\\ifdefined\\relax \\showthe\\currentiftype\\fi ",
+        "\\ifcsname relax\\endcsname \\showthe\\currentiftype\\fi ",
+        "\\ifcase0 \\showthe\\currentiftype\\fi ",
+        "\\unless\\iftrue\\else\\showthe\\currentiftype\\fi",
+    ));
+    assert_eq!(
+        it.transcript(),
+        concat!(
+            "> 15.\n", "> 16.\n", "> 3.\n", "> 4.\n", "> 5.\n",
+            "> 13.\n", "> 18.\n", "> 19.\n", "> 17.\n", "> -15.\n",
+        )
+    );
+}
+
+#[test]
+fn currentifbranch_names_the_executing_branch() {
+    let it = run(concat!(
+        "\\iftrue\\showthe\\currentifbranch\\fi ",
+        "\\iffalse\\else\\showthe\\currentifbranch\\fi ",
+        "\\ifcase0 \\showthe\\currentifbranch\\fi ",
+        "\\ifcase1 \\or\\showthe\\currentifbranch\\else\\fi ",
+        "\\ifcase5 \\or\\else\\showthe\\currentifbranch\\fi ",
+        "\\unless\\iftrue\\else\\showthe\\currentifbranch\\fi ",
+        "\\unless\\iffalse \\showthe\\currentifbranch\\fi",
+    ));
+    assert_eq!(
+        it.transcript(),
+        "> 1.\n> -1.\n> 1.\n> 1.\n> -1.\n> -1.\n> 1.\n"
+    );
+}
+
+#[test]
+fn absolute_comparisons_ignore_the_signs() {
+    let it = run(concat!(
+        "\\count0=0 \\ifpdfabsnum -3 < 4 \\count0=1\\fi \\showthe\\count0 ",
+        "\\count0=0 \\ifpdfabsnum -3 > 4 \\count0=1\\fi \\showthe\\count0 ",
+        "\\count0=0 \\ifpdfabsnum -3 = 3 \\count0=1\\fi \\showthe\\count0 ",
+        "\\count0=0 \\ifpdfabsdim -1pt < 2pt \\count0=1\\fi \\showthe\\count0 ",
+        "\\count0=0 \\ifpdfabsdim -1pt > 2pt \\count0=1\\fi \\showthe\\count0 ",
+        "\\ifpdfabsnum 1=1 \\showthe\\currentiftype\\fi ",
+        "\\ifpdfabsdim 1pt=1pt \\showthe\\currentiftype\\fi",
+    ));
+    assert_eq!(
+        it.transcript(),
+        "> 1.\n> 0.\n> 1.\n> 1.\n> 0.\n> 23.\n> 24.\n"
+    );
+}
+
+#[test]
+fn ifpdfprimitive_tests_the_meaning_under_its_own_name() {
+    let it = run(concat!(
+        "\\count0=0 \\ifpdfprimitive\\relax \\count0=1\\fi \\showthe\\count0 ",
+        "\\count0=0 \\ifpdfprimitive\\count \\count0=1\\fi \\showthe\\count0 ",
+        "\\count0=0 \\ifpdfprimitive\\tolerance \\count0=1\\fi \\showthe\\count0 ",
+        "\\let\\x=\\count \\count0=0 \\ifpdfprimitive\\x \\count0=1\\fi \\showthe\\count0 ",
+        "\\def\\y{} \\count0=0 \\ifpdfprimitive\\y \\count0=1\\fi \\showthe\\count0 ",
+        "\\count0=0 \\ifpdfprimitive a \\count0=1\\fi \\showthe\\count0 ",
+        "\\count0=0 \\ifpdfprimitive\\undefinedthing \\count0=1\\fi \\showthe\\count0",
+    ));
+    assert_eq!(
+        it.transcript(),
+        "> 1.\n> 1.\n> 1.\n> 0.\n> 0.\n> 0.\n> 0.\n"
+    );
+}

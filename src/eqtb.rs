@@ -483,6 +483,11 @@ prelum_macros::named_enum! {
         /// stack; they are not bound yet because the stack keeps the branch,
         /// not the conditional's command code.
         Currentiflevel => b"currentiflevel",
+        /// e-TeX's other two conditional inquiries (etex.ch:3378): the
+        /// conditional's command code (negative under `\unless`) and the
+        /// branch (1 true, -1 else, 0 neither).
+        Currentiftype => b"currentiftype",
+        Currentifbranch => b"currentifbranch",
         /// e-TeX's parshape readers (etex.ch:3455): one line of the
         /// `\parshape` list, by its one-based number.  `\parshapedimen` is
         /// the flat list (indent, length, indent, length, ...).
@@ -514,6 +519,9 @@ prelum_macros::named_enum! {
         Par => b"par",
         /// \indent and \noindent (start_par, tex.web:21096).
         Indent => b"indent",
+        /// pdfTeX's `\quitvmode` (pdftex web, line 29909): a paragraph start
+        /// that does nothing outside vertical mode.
+        Quitvmode => b"quitvmode" [pdftex],
         Noindent => b"noindent",
         /// Conditionals.
         If => b"if",
@@ -542,6 +550,15 @@ prelum_macros::named_enum! {
         Ifinner => b"ifinner",
         /// `\ifincsname` (pdftex.web:38626): is a `\csname` being read?
         Ifincsname => b"ifincsname",
+        /// pdfTeX's absolute integer and dimension comparisons
+        /// (pdftex web, line 38627), and XeTeX's primitive test.
+        Ifpdfabsnum => b"ifpdfabsnum" [pdftex],
+        Ifpdfabsdim => b"ifpdfabsdim" [pdftex],
+        Ifpdfprimitive => b"ifpdfprimitive" [pdftex],
+        Ifprimitive => b"ifprimitive" [xetex],
+        /// LuaTeX's names for the absolute comparisons.
+        Ifabsnum => b"ifabsnum" [luatex],
+        Ifabsdim => b"ifabsdim" [luatex],
         Ifcase => b"ifcase",
         Iftrue => b"iftrue",
         Iffalse => b"iffalse",
@@ -687,6 +704,9 @@ prelum_macros::named_enum! {
         Errmessage => b"errmessage",
         Show => b"show",
         Showthe => b"showthe",
+        /// e-TeX's `\showtokens` (etex.ch:3662): display a general text
+        /// unexpanded.
+        Showtokens => b"showtokens",
         /// `\showbox`: the box in a register, printed (tex.web:23714).
         Showbox => b"showbox",
         /// `\showlists`: the whole nest, printed (show_activities, tex.web:4394).

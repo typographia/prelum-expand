@@ -104,6 +104,38 @@ enum Cond {
     Case,
 }
 
+/// The number `\currentiftype` reports for a conditional: the command code
+/// in tex.web/etex.ch plus one (etex.ch:3378).
+fn if_type_code(p: Primitive) -> i32 {
+    match p {
+        Primitive::If => 1,
+        Primitive::Ifcat => 2,
+        Primitive::Ifnum => 3,
+        Primitive::Ifdim => 4,
+        Primitive::Ifodd => 5,
+        Primitive::Ifvmode => 6,
+        Primitive::Ifhmode => 7,
+        Primitive::Ifmmode => 8,
+        Primitive::Ifinner => 9,
+        Primitive::Ifvoid => 10,
+        Primitive::Ifhbox => 11,
+        Primitive::Ifvbox => 12,
+        Primitive::Ifx => 13,
+        Primitive::Ifeof => 14,
+        Primitive::Iftrue => 15,
+        Primitive::Iffalse => 16,
+        Primitive::Ifcase => 17,
+        Primitive::Ifdefined => 18,
+        Primitive::Ifcsname => 19,
+        Primitive::Iffontchar => 20,
+        Primitive::Ifincsname => 21,
+        Primitive::Ifpdfprimitive | Primitive::Ifprimitive => 22,
+        Primitive::Ifpdfabsnum => 23,
+        Primitive::Ifpdfabsdim => 24,
+        _ => 0,
+    }
+}
+
 /// Which delimiter `pass_text` stopped at.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Delim {
@@ -187,6 +219,14 @@ pub struct Expander {
     args_aborted: bool,
     /// The conditionals that are open, innermost last.
     cond: Vec<Cond>,
+    /// The conditional command and whether it was `\unless`, one per entry
+    /// of `cond`: what `\currentiftype` reports.
+    cond_kind: Vec<(Primitive, bool)>,
+    /// Whether each open conditional is executing its `\else` branch, for
+    /// `\currentifbranch`.
+    cond_else: Vec<bool>,
+    /// The conditional whose entry `push_cond` is about to make.
+    pending_if: Option<Primitive>,
     /// The tokens saved by `\aftergroup`, and where each open group's run
     /// begins.  TeX keeps one `after_token` list and saves it per level.
     after_tokens: Vec<Spanned>,
@@ -433,6 +473,9 @@ impl Expander {
             limit_hit: false,
             args_aborted: false,
             cond: Vec::new(),
+            cond_kind: Vec::new(),
+            cond_else: Vec::new(),
+            pending_if: None,
             after_tokens: Vec::new(),
             after_marks: Vec::new(),
             unless_next: false,
@@ -943,6 +986,12 @@ impl Expander {
                 | Primitive::Ifcsname
                 | Primitive::Iffontchar
                 | Primitive::Ifincsname
+                | Primitive::Ifpdfabsnum
+                | Primitive::Ifpdfabsdim
+                | Primitive::Ifpdfprimitive
+                | Primitive::Ifprimitive
+                | Primitive::Ifabsnum
+                | Primitive::Ifabsdim
                 | Primitive::Ifeof
                 | Primitive::Ifnum
                 | Primitive::Ifdim
@@ -1257,6 +1306,12 @@ impl Expander {
                 | Primitive::Ifcsname
                 | Primitive::Iffontchar
                 | Primitive::Ifincsname
+                | Primitive::Ifpdfabsnum
+                | Primitive::Ifpdfabsdim
+                | Primitive::Ifpdfprimitive
+                | Primitive::Ifprimitive
+                | Primitive::Ifabsnum
+                | Primitive::Ifabsdim
                 | Primitive::Ifeof
                 | Primitive::Ifnum
                 | Primitive::Ifdim
@@ -3476,6 +3531,7 @@ impl Expander {
     }
 
     fn conditional(&mut self, p: Primitive, token: Token, span: SourceSpan) {
+        self.pending_if = Some(p);
         match p {
             // The condition is pushed *before* its operands are scanned, as
             // TeX does (@<Push the condition stack@>, tex.web:9725), so a
@@ -3545,11 +3601,11 @@ impl Expander {
             }
             Primitive::Ifnum => {
                 let at = self.push_cond();
-                self.do_ifnum(at);
+                self.do_ifnum(at, false);
             }
             Primitive::Ifdim => {
                 let at = self.push_cond();
-                self.do_ifdim(at);
+                self.do_ifdim(at, false);
             }
             // \ifvoid, \ifhbox and \ifvbox read a box number and test what
             // is in the register (tex.web:10036).
@@ -3575,6 +3631,27 @@ impl Expander {
             Primitive::Ifincsname => {
                 let at = self.push_cond();
                 self.condition(at, self.in_csname);
+            }
+            // The absolute comparisons (pdftex web, line 38724): both operands are
+            // magnitudes, then the relation.
+            Primitive::Ifpdfabsnum | Primitive::Ifabsnum => {
+                let at = self.push_cond();
+                self.do_ifnum(at, true);
+            }
+            Primitive::Ifpdfabsdim | Primitive::Ifabsdim => {
+                let at = self.push_cond();
+                self.do_ifdim(at, true);
+            }
+            // `\ifpdfprimitive` and XeTeX's `\ifprimitive`: the next
+            // control sequence, read unexpanded, is a primitive under its
+            // own name (pdftex web, line 38626).
+            Primitive::Ifpdfprimitive | Primitive::Ifprimitive => {
+                let at = self.push_cond();
+                let primitive = match self.next_token() {
+                    Some(Token::Cs(cs)) => self.is_primitive_name(cs),
+                    _ => false,
+                };
+                self.condition(at, primitive);
             }
             // The four mode tests (`tex.web:9885`): `\ifvmode` and `\ifhmode`
             // ask what kind of list is open, and `\ifinner` asks whether it
@@ -3701,10 +3778,14 @@ impl Expander {
         }
     }
 
-    fn do_ifnum(&mut self, at: usize) {
-        let a = self.scan_int();
+    fn do_ifnum(&mut self, at: usize, absolute: bool) {
+        let mut a = self.scan_int();
         let rel = self.next_nonblank_noncall();
-        let b = self.scan_int();
+        let mut b = self.scan_int();
+        if absolute {
+            a = a.saturating_abs();
+            b = b.saturating_abs();
+        }
         let equal = match rel {
             Some(Token::Char(op, _)) => match op {
                 '<' => a < b,
@@ -3717,10 +3798,14 @@ impl Expander {
         self.condition(at, equal);
     }
 
-    fn do_ifdim(&mut self, at: usize) {
-        let a = self.scan_dimen();
+    fn do_ifdim(&mut self, at: usize, absolute: bool) {
+        let mut a = self.scan_dimen();
         let rel = self.next_nonblank_noncall();
-        let b = self.scan_dimen();
+        let mut b = self.scan_dimen();
+        if absolute {
+            a = a.saturating_abs();
+            b = b.saturating_abs();
+        }
         let equal = match rel {
             Some(Token::Char(op, _)) => match op {
                 '<' => a < b,
@@ -3731,6 +3816,21 @@ impl Expander {
             _ => false,
         };
         self.condition(at, equal);
+    }
+
+    /// Whether the meaning under `cs` is the primitive bound under that same
+    /// name: an alias, a macro or an undefined name is not.
+    fn is_primitive_name(&self, cs: Cs) -> bool {
+        let name = self.lexer.interner().name(cs);
+        match self.eqtb.get(cs) {
+            Meaning::Primitive(p) => p.name() == name,
+            Meaning::IntPar(p) => p.name() == name,
+            Meaning::DimenPar(p) => p.name() == name,
+            Meaning::GluePar(p) => p.name() == name,
+            Meaning::ToksPar(p) => p.name() == name,
+            Meaning::Relax => name == b"relax",
+            _ => false,
+        }
     }
 
     /// `\ifcase` (`tex.web:9875`): skip whole cases until the selected one.
@@ -3750,21 +3850,22 @@ impl Expander {
         if at >= self.cond.len() {
             return;
         }
-        self.cond.truncate(at + 1);
+        self.truncate_cond(at + 1);
         while remaining != 0 {
             match self.pass_text() {
                 Some(Delim::Or) => remaining -= 1,
                 // The `\else` starts the default branch, which executes.
                 Some(Delim::Else) => {
                     self.cond[at] = Cond::Case;
+                    self.cond_else[at] = true;
                     return;
                 }
                 Some(Delim::Fi) => {
-                    self.cond.truncate(at);
+                    self.truncate_cond(at);
                     return;
                 }
                 None => {
-                    self.cond.truncate(at);
+                    self.truncate_cond(at);
                     self.diag(DiagnosticKind::UnbalancedConditional);
                     return;
                 }
@@ -3833,12 +3934,30 @@ impl Expander {
         if self.unless_at.is_some_and(|at| at >= self.cond.len()) {
             self.unless_at = None;
         }
+        let kind = self.pending_if.take().unwrap_or(Primitive::If);
         self.cond.push(Cond::Pending);
+        self.cond_kind.push((kind, false));
+        self.cond_else.push(false);
         let at = self.cond.len() - 1;
         if std::mem::take(&mut self.unless_next) {
+            self.cond_kind[at].1 = true;
             self.unless_at = Some(at);
         }
         at
+    }
+
+    /// Cut the conditional stack to `n`, with the data that belongs to it.
+    fn truncate_cond(&mut self, n: usize) {
+        self.cond.truncate(n);
+        self.cond_kind.truncate(n);
+        self.cond_else.truncate(n);
+    }
+
+    /// Pop the innermost conditional and its data.
+    fn pop_cond(&mut self) {
+        self.cond.pop();
+        self.cond_kind.pop();
+        self.cond_else.pop();
     }
 
     /// Record the value of the condition at `at`.
@@ -3895,7 +4014,7 @@ impl Expander {
     fn skip_branch(&mut self, at: usize) {
         loop {
             let Some(delim) = self.pass_text() else {
-                self.cond.truncate(at);
+                self.truncate_cond(at);
                 self.diag(DiagnosticKind::UnbalancedConditional);
                 return;
             };
@@ -3904,17 +4023,18 @@ impl Expander {
             // on (tex.web:9731).
             if self.cond.len() > at + 1 {
                 if delim == Delim::Fi {
-                    self.cond.pop();
+                    self.pop_cond();
                 }
                 continue;
             }
             match delim {
                 Delim::Else => {
                     self.cond[at] = Cond::True;
+                    self.cond_else[at] = true;
                     return;
                 }
                 Delim::Fi => {
-                    self.cond.pop();
+                    self.pop_cond();
                     return;
                 }
                 // TeX prints "Extra \or" and keeps looking (tex.web:9737).
@@ -3951,7 +4071,7 @@ impl Expander {
         match self.cond.last() {
             Some(Cond::Pending) => self.insert_relax(token, span),
             Some(_) => {
-                self.cond.pop();
+                self.pop_cond();
             }
             None => {
                 self.diag(DiagnosticKind::UnbalancedConditional);
@@ -3974,7 +4094,7 @@ impl Expander {
         // is what TeX's error limit would do to the run.
         if self.relax_guard == Some((token, self.cond.len())) {
             self.relax_guard = None;
-            self.cond.pop();
+            self.pop_cond();
             self.diag_at(DiagnosticKind::UnbalancedConditional, span);
             return;
         }
@@ -3995,7 +4115,7 @@ impl Expander {
         loop {
             match self.pass_text() {
                 Some(Delim::Fi) => {
-                    self.cond.pop();
+                    self.pop_cond();
                     return;
                 }
                 Some(_) => {}
@@ -4146,6 +4266,8 @@ impl Expander {
                     | Primitive::Gluetomu
                     | Primitive::Currentgrouptype
                     | Primitive::Currentiflevel
+                    | Primitive::Currentiftype
+                    | Primitive::Currentifbranch
                     | Primitive::Pagegoal
                     | Primitive::Pagetotal
                     | Primitive::Pagestretch
@@ -4701,6 +4823,37 @@ impl Expander {
             // open.  `\currentiftype` and `\currentifbranch` would need the
             // conditional's command code, which the stack does not keep.
             Primitive::Currentiflevel => Value::Int(self.cond.len() as i32),
+            // `\currentiftype` (etex.ch:3378): the innermost conditional's
+            // command code, negated for `\unless`.
+            Primitive::Currentiftype => {
+                let v = match self.cond_kind.last() {
+                    Some((p, unless)) => {
+                        let code = if_type_code(*p);
+                        if *unless {
+                            -code
+                        } else {
+                            code
+                        }
+                    }
+                    None => 0,
+                };
+                Value::Int(v)
+            }
+            // `\currentifbranch`: 1 in the true branch, -1 after `\else`,
+            // 0 while the condition is being scanned.
+            Primitive::Currentifbranch => {
+                let v = match self.cond.last() {
+                    Some(Cond::True | Cond::Case) => {
+                        if self.cond_else.last().copied().unwrap_or(false) {
+                            -1
+                        } else {
+                            1
+                        }
+                    }
+                    _ => 0,
+                };
+                Value::Int(v)
+            }
             // e-TeX's parshape readers (etex.ch:3455): one one-based line of
             // the `\parshape` list.  `\parshapedimen` numbers the flat list
             // (indent, length, indent, length, ...), and the reference clamps
