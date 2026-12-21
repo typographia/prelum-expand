@@ -15,7 +15,7 @@ use crate::eqtb::{
     Code, DimenPar, Eqtb, FontMetrics, Glue, GluePar, IntPar, Macro, MacroId, Meaning, Primitive,
     ToksPar, Undo, ACTIVE_MATH_CHAR, CHAR_FIELD, MATH_FAMILIES, REGISTERS,
 };
-use crate::interp::{FileSource, LuaSource, Mode};
+use crate::interp::{ChunkDestination, FileSource, LuaInput, LuaSource, Mode};
 use crate::print::{print_glue, print_int, print_mu_glue, print_roman_int};
 use md5::{Digest, Md5};
 use prelum_input::MEM_MAX;
@@ -499,6 +499,10 @@ pub struct Expander {
 struct ReadStream {
     lines: Vec<Vec<u8>>,
     at: usize,
+    /// TeX's `read_open[m]=closed`: set when a read reaches past the last
+    /// line.  Until then `\ifeof` stays false, so the read that reaches the
+    /// end still returns the empty line TeX appends to a read file.
+    closed: bool,
 }
 
 /// How many expansions one token may cost before we give up.
@@ -547,6 +551,11 @@ pub const XETEX_REVISION: &str = ".999998";
 /// `D:YYYYMMDDHHmmSS+HH'MM'` form.  The engine must not read the host clock
 /// (RULEBOOK §2), and iniTeX's date parameters say the same thing.
 pub const PDFTEX_CREATION_DATE: &str = "D:17760704120000+00'00'";
+
+/// `\eTeXversion` (etex.ch:3219, `eTeX_version_code`): an internal integer,
+/// not a convert, so `\number\eTeXversion` reads it and `\message` prints the
+/// control sequence itself.
+pub const ETEX_VERSION: i32 = 2;
 
 /// `eTeX_revision` (etex.ch:196): the other half of the e-TeX identity a
 /// format tests before it trusts the extensions.
@@ -834,7 +843,6 @@ impl Expander {
         self.define_primitive(b"luaescapestring", Primitive::Luaescapestring);
         self.define_primitive(b"luatexversion", Primitive::Luatexversion);
         self.define_primitive(b"luatexrevision", Primitive::Luatexrevision);
-        self.define_primitive(b"outputmode", Primitive::Outputmode);
         self.define_primitive(b"initcatcodetable", Primitive::Initcatcodetable);
         self.define_primitive(b"savecatcodetable", Primitive::Savecatcodetable);
         // `\Ustack` is LuaTeX's math primitive, and `amsmath` chooses its
@@ -1227,7 +1235,6 @@ impl Expander {
                     .collect();
                 self.push_back_all(tokens);
             }
-            Meaning::Primitive(Primitive::EtexVersion) => self.etex_version(),
             // `\fontname` is a `convert` (tex.web:9236): the name the font
             // was loaded under, then ` at <size>pt` when that is not its
             // design size.
@@ -1301,21 +1308,65 @@ impl Expander {
         if self.scan_trace.is_some() {
             eprintln!("LUA RUN {:?}", String::from_utf8_lossy(code.as_bytes()));
         }
+        // A read cannot be deferred, so the snapshot goes over before the
+        // chunk runs; what the chunk changed, and what it read, come back as
+        // a report.
+        let input = LuaInput {
+            toks: self.lua_toks_snapshot(),
+            reads: Vec::new(),
+        };
         let Some(lua) = self.lua.as_mut() else {
             self.diag(DiagnosticKind::LuaUnavailable);
             return;
         };
+        lua.prime(&input);
         match lua.run(code.as_bytes()) {
             Ok(output) => {
                 for (prefix, name) in &output.primitives {
                     self.enable_primitive(prefix, name);
                 }
                 self.move_lua_boxes(&output.boxes);
-                // Each chunk goes in front of the input, so the *last* one
-                // pushed is read first; pushing in order would read a
+                // A machine fact the chunk read is in the transcript: a run
+                // that depended on its clock says what it saw, which is what
+                // makes the run replayable (ARCH-TODO section 4).
+                for (name, value) in &output.reads {
+                    match value {
+                        Some(value) => self.trace_line(&format!("LUA READ {name}={value}")),
+                        None => self.trace_line(&format!("LUA READ {name}")),
+                    }
+                }
+                // `tex.toks[n] = text` is `\toks<n>={text}`: push it as input
+                // so the engine reads it with the catcodes in force.  The
+                // pushes are in reverse so the first request is read first,
+                // and they land in front of the chunk's own output.
+                for (register, text) in output.toks.iter().rev() {
+                    let line = format!("\\toks{register}={{{text}}}");
+                    self.push_source(Box::new(BytesSource::new("<lua toks>", line.into_bytes())));
+                }
+                // A transcript chunk is a report, not source: it goes to the
+                // log and the terminal in the order it was written, and is
+                // never read back as input.
+                for chunk in output.chunks.iter() {
+                    if chunk.destination != ChunkDestination::Transcript {
+                        continue;
+                    }
+                    if self.scan_trace.is_some() {
+                        eprintln!(
+                            "LUA SAID [log] {:?}",
+                            String::from_utf8_lossy(&chunk.text)
+                        );
+                    }
+                    self.trace_log
+                        .push_str(&String::from_utf8_lossy(&chunk.text));
+                }
+                // Each input chunk goes in front of the input, so the *last*
+                // one pushed is read first; pushing in order would read a
                 // chunk's output backwards.  TeX reads them in the order
                 // they were written.
                 for chunk in output.chunks.iter().rev() {
+                    if chunk.destination != ChunkDestination::Input {
+                        continue;
+                    }
                     if self.scan_trace.is_some() {
                         eprintln!(
                             "LUA SAID [{}] {:?}",
@@ -1839,6 +1890,25 @@ impl Expander {
 
     /// `if tracing_commands>1 then show_cur_cmd_chr` (tex.web:7682): the
     /// line `expand` prints before it expands a non-macro.
+    /// The token registers a chunk may read, as `\the\toks<n>` prints them.
+    ///
+    /// Only the non-empty ones: a register the engine never assigned prints
+    /// as nothing, and sending 256 empty strings per chunk would be work for
+    /// the interpreter to throw away.
+    fn lua_toks_snapshot(&self) -> Vec<(u16, String)> {
+        (0..REGISTERS as u16)
+            .filter_map(|register| {
+                let list = self.eqtb.toks(register);
+                (!list.is_empty()).then(|| {
+                    (
+                        register,
+                        crate::print::show_tokens(&self.lexer, &self.eqtb, list),
+                    )
+                })
+            })
+            .collect()
+    }
+
     fn show_command(&mut self, cs: Cs) {
         let text = crate::print::trace_cs(&self.lexer, &self.eqtb, cs);
         let prefix = self.trace_prefix();
@@ -2032,6 +2102,10 @@ impl Expander {
     /// `\read` that only broke at LF gave LaTeX one enormous line, so the
     /// `%%BoundingBox:` that `graphics` looks for at the start of a line
     /// was never found and the image had no size.
+    ///
+    /// Only CRLF is one line end.  An LF followed by a CR is two: `fileread`
+    /// writes `...\n\r\n\r...` and expects the empty line from the CRLF and
+    /// another from the lone CR before `no final newline`.
     pub fn open_read(&mut self, n: usize, bytes: &[u8]) {
         let mut lines: Vec<Vec<u8>> = Vec::new();
         let (mut start, mut at) = (0, 0);
@@ -2040,22 +2114,33 @@ impl Expander {
                 at += 1;
                 continue;
             }
-            lines.push(bytes[start..at].to_vec());
+            // `input_ln` keeps only up to the last nonblank (`last:=last_nonblank`,
+            // tex.web:965): a line's trailing spaces are not part of it.
+            let mut line = bytes[start..at].to_vec();
+            while line.last() == Some(&b' ') {
+                line.pop();
+            }
+            lines.push(line);
             let first = bytes[at];
             at += 1;
-            // CRLF and LFCR are one line end, not two.
-            if at < bytes.len()
-                && (bytes[at] == b'\r' || bytes[at] == b'\n')
-                && bytes[at] != first
-            {
+            // CRLF is one line end; an LF followed by a CR is two.
+            if first == b'\r' && at < bytes.len() && bytes[at] == b'\n' {
                 at += 1;
             }
             start = at;
         }
         if start < bytes.len() {
-            lines.push(bytes[start..].to_vec());
+            let mut line = bytes[start..].to_vec();
+            while line.last() == Some(&b' ') {
+                line.pop();
+            }
+            lines.push(line);
         }
-        self.reads[n] = Some(ReadStream { lines, at: 0 });
+        self.reads[n] = Some(ReadStream {
+            lines,
+            at: 0,
+            closed: false,
+        });
     }
 
     /// `\closein<n>`.
@@ -2063,11 +2148,17 @@ impl Expander {
         self.reads[n] = None;
     }
 
-    /// `\ifeof<n>`: no stream, or the last line has been read.
+    /// `\ifeof<n>`: no stream, or a read has gone past the last line.
+    ///
+    /// TeX's `\ifeof` tests `read_open[m]=closed` (tex.web:9765), not the
+    /// file's own end: the last line is read normally and only the *next*
+    /// read closes the stream, which is why that read still returns an empty
+    /// line (`An empty line is appended at the end of a read_file`,
+    /// tex.web:9508).
     #[must_use]
     pub fn is_eof(&self, n: usize) -> bool {
         match self.reads.get(n) {
-            Some(Some(stream)) => stream.at >= stream.lines.len(),
+            Some(Some(stream)) => stream.closed,
             _ => true,
         }
     }
@@ -2081,12 +2172,17 @@ impl Expander {
         let Some(Some(stream)) = self.reads.get_mut(n) else {
             return Vec::new();
         };
-        if stream.at >= stream.lines.len() {
-            self.reads[n] = None;
+        if stream.closed {
             return Vec::new();
         }
-        let line = stream.lines[stream.at].clone();
-        stream.at += 1;
+        let line = if stream.at < stream.lines.len() {
+            let line = stream.lines[stream.at].clone();
+            stream.at += 1;
+            line
+        } else {
+            stream.closed = true;
+            Vec::new()
+        };
         let span = SourceSpan::SYNTHETIC;
         self.lexer
             .tokens_of(Box::new(prelum_input::BytesSource::new("read", line)))
@@ -2111,12 +2207,15 @@ impl Expander {
         let Some(Some(stream)) = self.reads.get_mut(n) else {
             return Vec::new();
         };
+        if stream.closed {
+            return Vec::new();
+        }
         let line = if stream.at < stream.lines.len() {
             let line = stream.lines[stream.at].clone();
             stream.at += 1;
             line
         } else {
-            self.reads[n] = None;
+            stream.closed = true;
             Vec::new()
         };
         let span = SourceSpan::SYNTHETIC;
@@ -4953,6 +5052,11 @@ impl Expander {
             // e-TeX's expressions (etex.ch:4969).  Each is scanned at its own
             // level and converted down like any other internal value.
             Primitive::Numexpr => Value::Int(self.scan_numexpr()),
+            // `\eTeXversion` is an internal integer (`eTeX_version_code`,
+            // etex.ch:3219), so it is read where a number is scanned and it is
+            // not expandable: `\message{[\eTeXversion]}` prints the control
+            // sequence, and `\number\eTeXversion` prints 2.
+            Primitive::EtexVersion => Value::Int(ETEX_VERSION),
             // `\pdftexversion` is a `last_item` with int_val, so `\the` and
             // `\numexpr` read it and `\message` does not expand it
             // (pdftex.web:9867).
@@ -4962,7 +5066,6 @@ impl Expander {
             Primitive::Luatexversion => Value::Int(LUATEX_VERSION),
             // LuaTeX writes a DVI here, as it does wherever dvips is the
             // driver; `\outputmode` is 1 only for a PDF run.
-            Primitive::Outputmode => Value::Int(0),
             Primitive::Dimexpr => {
                 let v = self.scan_dimexpr();
                 if level == Level::Int {
@@ -5472,8 +5575,10 @@ impl Expander {
         self.push_back_all(string_tokens(&text, span));
     }
     /// `\pdffiledump`/`\filedump`: optional `offset` and `length` keywords,
-    /// then a file name; the bytes as lowercase hexadecimal.  A missing file
-    /// or a zero length dumps nothing.
+    /// then a file name; the bytes as uppercase hexadecimal
+    /// (`texk/web2c/lib/texmfmp.c:3718,3736`, `%.2X` for XeTeX and the
+    /// shared non-XeTeX path alike).  A missing file or a zero length dumps
+    /// nothing.
     fn file_dump(&mut self) {
         let mut offset = 0usize;
         let mut length = 0usize;
@@ -5496,7 +5601,7 @@ impl Expander {
         let end = offset.saturating_add(length).min(bytes.len());
         if offset < bytes.len() {
             for byte in &bytes[offset..end] {
-                text.push_str(&format!("{byte:02x}"));
+                text.push_str(&format!("{byte:02X}"));
             }
         }
         let span = self.lexer.span();
@@ -5666,14 +5771,6 @@ impl Expander {
         let v = self.scan_int();
         let span = self.lexer.span();
         self.push_string(&print_roman_int(v), span);
-    }
-
-    /// `\eTeXversion` (e-TeX's `convert`): the version of the extensions
-    /// this engine answers to, as digits.  It is 2, the last version e-TeX
-    /// reached, and what a format tests before it uses the extensions.
-    fn etex_version(&mut self) {
-        let span = self.lexer.span();
-        self.push_string("2", span);
     }
 
     /// `\fontname` (tex.web:9283): the name, and the size when the font is

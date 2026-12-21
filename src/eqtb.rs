@@ -102,6 +102,8 @@ impl PrimitiveMask {
         let bit = match personality {
             Personality::PdfTeX => Self::PDFTEX.0,
             Personality::XeTeX => Self::XETEX.0,
+            // LuaTeX keeps the pdfTeX surface and adds its own names.
+            Personality::LuaTeX => Self::LUATEX.0 | Self::PDFTEX.0,
         };
         self.0 & bit != 0
     }
@@ -318,6 +320,9 @@ prelum_macros::named_enum! {
         Fontchardp => b"fontchardp",
         Fontcharic => b"fontcharic",
         Font => b"font",
+        /// pdfTeX's `\letterspacefont` (pdftex.web:6842): a font whose
+        /// characters are widened by a fixed amount.
+        Letterspacefont => b"letterspacefont" [pdftex],
         Textfont => b"textfont",
         Scriptfont => b"scriptfont",
         Scriptscriptfont => b"scriptscriptfont",
@@ -723,7 +728,7 @@ prelum_macros::named_enum! {
         /// no LaTeX document loads under the `xetex` personality at all.
         Strcmp => b"strcmp" [xetex],
         Filesize => b"filesize" [xetex],
-        /// `\pdffiledump`/`\filedump`: lowercase hex of a file's bytes, with
+        /// `\pdffiledump`/`\filedump`: uppercase hex of a file's bytes, with
         /// optional `offset` and `length` (pdftex web, convert codes).
         Pdffiledump => b"pdffiledump" [pdftex],
         Filedump => b"filedump" [xetex],
@@ -768,6 +773,20 @@ prelum_macros::named_enum! {
         /// e-TeX's `\showifs` (etex.ch:3662): the open conditionals, one
         /// line each, innermost first.
         Showifs => b"showifs",
+        /// e-TeX's `\showgroups` (etex.ch:3490): every open grouping level,
+        /// innermost first, then the bottom level.
+        Showgroups => b"showgroups",
+        /// e-TeX's `\beginL` (etex.ch:3856): a left-to-right run starts
+        /// here, and the writers reverse every run that is not in the
+        /// direction in force.  With `\TeXXeTstate` not positive the
+        /// directive is "Improper \beginL" (etex.ch:3873).
+        Beginl => b"beginL",
+        /// `\endL` (etex.ch:3858): the left-to-right run ends here.
+        Endl => b"endL",
+        /// `\beginR` (etex.ch:3860): a right-to-left run starts here.
+        Beginr => b"beginR",
+        /// `\endR` (etex.ch:3862): the right-to-left run ends here.
+        Endr => b"endR",
         /// `\showbox`: the box in a register, printed (tex.web:23714).
         Showbox => b"showbox",
         /// `\showlists`: the whole nest, printed (show_activities, tex.web:4394).
@@ -791,9 +810,6 @@ prelum_macros::named_enum! {
         /// undefined, and packages probe for exactly that.
         Luatexversion => b"luatexversion" [luatex],
         Luatexrevision => b"luatexrevision" [luatex],
-        /// LuaTeX's `\outputmode`: 0 for DVI, 1 for PDF.  The format is
-        /// asked for it before any drawing, and pgf's drivers branch on it.
-        Outputmode => b"outputmode",
         /// LuaTeX's `\initcatcodetable` and `\savecatcodetable`
         /// (`maincontrol.c:636`): table `n` becomes the initial one, or a
         /// copy of the one in force.
@@ -1158,6 +1174,10 @@ prelum_macros::named_enum! {
         /// there, assignable and restored by a group, which is what this table
         /// gives it.  The value is `expand::PDFOUTPUT`.
         Pdfoutput => b"pdfoutput" [pdftex],
+        /// LuaTeX's `\outputmode` (luatex: `output_mode`): 0 for DVI,
+        /// 1 for PDF.  It is an assignable integer, not a read-only last
+        /// item.
+        Outputmode => b"outputmode" [luatex],
         /// e-TeX's tracing switches (`etex.ch:3140`).  The engine performs no
         /// tracing of its own for these, but they are `assign_int`
         /// primitives that LaTeX and expl3 probe for, so they must exist and
@@ -1178,8 +1198,8 @@ prelum_macros::named_enum! {
         /// because the value is what the scanner reads.
         Catcodetable => b"catcodetable" [luatex],
         /// e-TeX's TeX-XeT switch (etex.ch:3847): positive enables the
-        /// direction directives.  The value is stored; the direction
-        /// directives themselves are not implemented yet.
+        /// direction directives.  The value is stored and the directives are
+        /// gated on it (see `Beginl` and its relatives).
         TeXXeTstate => b"TeXXeTstate",
         /// XeTeX's integer state variables (xetex.web:31930-31951).  They are
         /// assign_int primitives: a package that writes one and reads it back
@@ -1826,7 +1846,12 @@ pub struct Font {
     /// inserts (`font_id_text`, `tex.web:5507`).  `None` is the null font,
     /// whose identifier is `\nullfont`.
     pub id: Option<Cs>,
+    /// The name `\fontname` and diagnostics print: a letterspaced font's
+    /// name carries its `+100ls` suffix.
     pub name: Box<[u8]>,
+    /// The metric file's own name, which is what the writers look a program
+    /// up by (the suffix is not part of a file name).
+    pub base_name: Box<[u8]>,
     /// The `\fontdimen` values, in scaled points.  A font starts with seven;
     /// `\fontdimen` may add more to the last font loaded (`tex.web:11286`).
     pub params: Vec<i32>,
@@ -1843,6 +1868,19 @@ pub struct Font {
     pub size: i32,
     /// The metric file or native font, already scaled to `size`.
     pub metrics: Option<FontMetrics>,
+    /// How far a letterspaced font widens its characters and shifts their
+    /// ink, or `None` for an ordinary font.
+    pub letterspace: Option<Letterspace>,
+}
+
+/// pdfTeX's letterspace amounts, in scaled points (`pdftex.web:17724-17780`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Letterspace {
+    /// How much wider every character is: `round_xn_over_d(quad, e, 1000)`.
+    pub delta: i32,
+    /// How far each glyph is shifted right inside its box:
+    /// `round_xn_over_d(quad, e, 2000)`.
+    pub shift: i32,
 }
 
 /// Which per-character font integer a primitive reads or writes.
@@ -1918,6 +1956,7 @@ impl Font {
     pub fn null() -> Self {
         Self {
             id: None,
+            base_name: Box::from(&b"nullfont"[..]),
             name: Box::from(&b"nullfont"[..]),
             params: vec![0; 7],
             hyphen_char: i32::from(b'-'),
@@ -1925,6 +1964,7 @@ impl Font {
             char_codes: BTreeMap::new(),
             size: 0,
             metrics: None,
+            letterspace: None,
         }
     }
 }

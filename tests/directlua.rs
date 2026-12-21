@@ -5,7 +5,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use prelum_expand::{DiagnosticKind, Interpreter, LuaChunk, LuaOutput, LuaSource, Stop};
+use prelum_expand::{
+    ChunkDestination, DiagnosticKind, Interpreter, LuaChunk, LuaOutput, LuaSource, Stop,
+};
 use prelum_input::{BytesSource, CatcodeTable};
 
 /// What the engine handed to the source, for the test to read.
@@ -57,9 +59,12 @@ fn what_the_chunk_wrote_is_read_as_input() {
             chunks: vec![LuaChunk {
                 text: b"\\message{lua}".to_vec(),
                 other: false,
+                destination: ChunkDestination::Input,
             }],
             primitives: Vec::new(),
             boxes: Vec::new(),
+            toks: Vec::new(),
+            reads: Vec::new(),
         }),
     );
     assert_eq!(it.transcript(), "lua after");
@@ -109,6 +114,8 @@ fn enableprimitives_defines_the_alias_the_chunk_asks_for() {
             chunks: Vec::new(),
             primitives: vec![("pgfutil@".to_string(), "luaescapestring".to_string())],
             boxes: Vec::new(),
+            toks: Vec::new(),
+            reads: Vec::new(),
         }),
     );
     assert_eq!(it.transcript(), "a\\\"b");
@@ -133,6 +140,8 @@ fn an_unknown_primitive_name_is_skipped() {
             chunks: Vec::new(),
             primitives: vec![(String::new(), "nosuchprimitive".to_string())],
             boxes: Vec::new(),
+            toks: Vec::new(),
+            reads: Vec::new(),
         }),
     );
     assert!(it.diagnostics().is_empty());
@@ -151,9 +160,12 @@ fn directlua_expands_inside_an_edef() {
             chunks: vec![LuaChunk {
                 text: b"v0.33".to_vec(),
                 other: true,
+                destination: ChunkDestination::Input,
             }],
             primitives: Vec::new(),
             boxes: Vec::new(),
+            toks: Vec::new(),
+            reads: Vec::new(),
         }),
     );
     assert_eq!(it.transcript().trim_end(), "v0.33");
@@ -171,9 +183,12 @@ fn write_output_is_other_characters() {
             chunks: vec![LuaChunk {
                 text: b"\\a".to_vec(),
                 other: true,
+                destination: ChunkDestination::Input,
             }],
             primitives: Vec::new(),
             boxes: Vec::new(),
+            toks: Vec::new(),
+            reads: Vec::new(),
         }),
     );
     assert!(it
@@ -190,9 +205,12 @@ fn print_output_is_read_as_tex() {
             chunks: vec![LuaChunk {
                 text: b"\\message{printed}".to_vec(),
                 other: false,
+                destination: ChunkDestination::Input,
             }],
             primitives: Vec::new(),
             boxes: Vec::new(),
+            toks: Vec::new(),
+            reads: Vec::new(),
         }),
     );
     assert_eq!(it.transcript(), "printed");

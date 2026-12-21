@@ -105,6 +105,16 @@ impl<'a> Printer<'a> {
         self.out
     }
 
+    /// `show_box` (tex.web:3894): the box as the overfull warning prints it,
+    /// at the current `\showboxdepth` and `\showboxbreadth`, with no
+    /// `> \boxN=` header.  The listing starts with a newline, as
+    /// `show_node_list` does.
+    #[must_use]
+    pub fn box_dump(mut self, node: &Node) -> String {
+        self.list(std::slice::from_ref(node), 0);
+        self.out
+    }
+
     /// The value `show_eqtb` prints after a box register's `=`
     /// (tex.web:4866): `void`, or the node at depth zero and breadth one.
     /// The node list starts with a newline, as `show_node_list` does.
@@ -345,6 +355,14 @@ impl<'a> Printer<'a> {
                     self.out.push_str(&print_scaled(m.width));
                 }
             }
+            // A direction directive prints as the primitive that made it
+            // (etex.ch:3865), which is what `\showbox` shows in e-TeX too:
+            // the list keeps the source order and the writers do the
+            // reversal.
+            Node::Dir(kind) => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str(kind.name());
+            }
             // A leader is a glue node that knows what to repeat
             // (tex.web:22070).
             Node::Leaders(l) => {
@@ -472,6 +490,87 @@ impl<'a> Printer<'a> {
         self.out.push(' ');
         self.out
             .push_str(&print::print_char_with(self.eqtb, ch));
+    }
+}
+
+/// `short_display` (tex.web:3541): the top-level outline of a list, used by
+/// the overfull/underfull warning.  A glyph prints its font when the font
+/// changes, boxes and whatnots are `[]`, a rule is `|`, glue is a space, math
+/// is `$`, and a direction node is `[]` (etex.ch:293).  A ligature and a
+/// discretionary print the characters they stand for.
+#[must_use]
+pub fn short_display(lexer: &Lexer, eqtb: &Eqtb, nodes: &[Node]) -> String {
+    let mut out = String::new();
+    let mut font = None;
+    short_display_into(lexer, eqtb, nodes, &mut font, &mut out);
+    out
+}
+
+fn short_display_into(
+    lexer: &Lexer,
+    eqtb: &Eqtb,
+    nodes: &[Node],
+    font: &mut Option<u16>,
+    out: &mut String,
+) {
+    for node in nodes {
+        match node {
+            Node::Glyph(glyph) => {
+                if *font != Some(glyph.font) {
+                    match eqtb.font(glyph.font).id {
+                        Some(cs) => out.push_str(&print::sprint_cs(lexer, eqtb, cs)),
+                        None => out.push('*'),
+                    }
+                    out.push(' ');
+                    *font = Some(glyph.font);
+                }
+                out.push_str(&print::print_char_with(eqtb, glyph.ch));
+            }
+            // TeX follows `lig_ptr` into the characters the ligature replaced
+            // (tex.web:3568).
+            Node::Ligature(l) => {
+                for &c in &l.components {
+                    if *font != Some(l.font) {
+                        if let Some(cs) = eqtb.font(l.font).id {
+                            out.push_str(&print::sprint_cs(lexer, eqtb, cs));
+                        } else {
+                            out.push('*');
+                        }
+                        out.push(' ');
+                        *font = Some(l.font);
+                    }
+                    out.push_str(&print::print_char_with(eqtb, u32::from(c)));
+                }
+            }
+            Node::Word(w) => {
+                for &c in &w.chars {
+                    out.push_str(&print::print_char_with(eqtb, c));
+                }
+            }
+            Node::HList(_)
+            | Node::VList(_)
+            | Node::Ins(_)
+            | Node::Write(_)
+            | Node::Special(_)
+            | Node::Mark(_)
+            | Node::Adjust(_)
+            | Node::SavePos
+            | Node::Dir(_)
+            | Node::Tag(_) => out.push_str("[]"),
+            Node::Rule(_) => out.push('|'),
+            Node::Glue(glue) => {
+                if glue.width != 0 || glue.stretch != 0 || glue.shrink != 0 {
+                    out.push(' ');
+                }
+            }
+            Node::Math(_) => out.push('$'),
+            Node::Discretionary(d) => {
+                short_display_into(lexer, eqtb, &d.pre, font, out);
+                short_display_into(lexer, eqtb, &d.post, font, out);
+            }
+            // Kerns, penalties, leaders and anything else print nothing.
+            _ => {}
+        }
     }
 }
 

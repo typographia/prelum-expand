@@ -189,6 +189,10 @@ pub enum DiagnosticKind {
     /// than the alignment (tex.web:15350).  The formula is deleted and the
     /// alignment takes the display.
     ImproperHalignInDisplay,
+    /// "Improper \\beginL" and its three relatives: a text direction
+    /// directive used while `\TeXXeTstate` is not positive
+    /// (etex.ch:3873-3882).  The payload is the directive's name.
+    ImproperDirection(&'static str),
     /// "Missing $$ inserted": an alignment in a display ends the display, and
     /// the token after it is not a `$` (tex.web:22637).
     MissingDoubleDollar,
@@ -505,6 +509,7 @@ impl std::fmt::Display for DiagnosticKind {
             Self::ImproperHalignInDisplay => {
                 write!(f, "Improper \\halign inside $$'s")
             }
+            Self::ImproperDirection(name) => write!(f, "Improper \\{name}"),
             Self::DisplayMathNotClosed => {
                 write!(f, "Display math should end with $$")
             }

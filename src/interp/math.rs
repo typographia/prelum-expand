@@ -129,6 +129,14 @@ impl MathFonts for EqtbFonts<'_> {
         self.eqtb.font(id).skew_char
     }
 
+    /// `\fontdimen` writes the font definition, so the axis height (fontdimen
+    /// 22 of the symbol font) is read from there, not from the metric file
+    /// (tex.web:13834, 13968).
+    fn param(&self, size: Size, family: u8, index: usize) -> Option<i32> {
+        let id = self.eqtb.math_font(math_size(size), family);
+        self.eqtb.font(id).params.get(index).copied()
+    }
+
     fn lost(&self, lost: Lost) {
         self.lost.borrow_mut().push(lost);
     }
@@ -1690,10 +1698,14 @@ impl Interpreter {
             if e != 0 && (body.dims.width - shrink + q <= width || has_infinite_shrink(&body.list))
             {
                 body = HList::packed(std::mem::take(&mut body.list), Target::To(width - q));
+                self.report_pack(width - q, &body, 0);
             } else {
                 e = 0;
                 if body.dims.width > width {
                     body = HList::packed(std::mem::take(&mut body.list), Target::To(width));
+                    // `b:=hpack(p,z,exactly)` with `pack_begin_line` at zero
+                    // prints "detected at line" (tex.web:13091-13099, 22551).
+                    self.report_pack(width, &body, 0);
                 }
             }
         }

@@ -13,6 +13,7 @@ impl FileSource for Files {
         match name {
             "f.bin" => Some(b"abc".to_vec()),
             "g.bin" => Some(b"abcdef".to_vec()),
+            "h.bin" => Some(vec![0x00, 0x9f, 0xab]),
             _ => None,
         }
     }
@@ -47,6 +48,9 @@ fn filedump_reads_before_and_after_the_offset() {
     assert_eq!(it.transcript(), "[6263646566]");
     let it = run("\\message{[\\pdffiledump {g.bin}]}");
     assert_eq!(it.transcript(), "[]");
+    // `getfiledump` prints `%.2X` (texk/web2c/lib/texmfmp.c:3736).
+    let it = run("\\message{[\\pdffiledump length 3 {h.bin}]}");
+    assert_eq!(it.transcript(), "[009FAB]");
 }
 
 #[test]
@@ -66,6 +70,12 @@ fn xetex_has_the_same_readers() {
         "\\message{[\\filedump offset 1 length 2 {g.bin}]}",
     );
     assert_eq!(it.transcript(), "[6263]");
+    // XeTeX takes the same `%.2X` branch (texmfmp.c:3718).
+    let it = run_for(
+        Personality::XeTeX,
+        "\\message{[\\filedump length 3 {h.bin}]}",
+    );
+    assert_eq!(it.transcript(), "[009FAB]");
     let it = run_for(
         Personality::XeTeX,
         "\\message{\\mdfivesum file {f.bin}}",

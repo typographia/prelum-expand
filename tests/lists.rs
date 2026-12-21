@@ -150,6 +150,12 @@ fn rule_failure_a_character_becomes_a_glyph_in_horizontal_mode_1() {
         // font it looked in (tex.web:11303).
         ["Missing character: There is no A in font nullfont!"]
     );
+    // It is a diagnostic, not an error: no `!` prefix and no context lines
+    // (`begin_diagnostic`/`end_diagnostic(false)`, tex.web:11300-11304).
+    assert_eq!(
+        it.transcript(),
+        "Missing character: There is no A in font nullfont!\n"
+    );
 }
 
 // ----------------------------------------------------------------

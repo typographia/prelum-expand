@@ -111,8 +111,27 @@ fn rule_failure_a_deferred_write_expands_when_the_page_ships_1() {
 #[test]
 fn rule_success_input_runs_a_file() {
     let it = run_with(r"\input a", &[("a", r"\message{in}")]);
-    assert_eq!(it.transcript(), "in");
+    assert_eq!(it.transcript(), "(a.tex in)");
     assert!(it.diagnostics().is_empty());
+}
+
+// ----------------------------------------------------------------
+// rule-success.AFileIsTracedInTheTranscript
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_file_is_traced_in_the_transcript() {
+    // start_input prints `(` and the name (tex.web:10392); a file still open
+    // when the run ends is closed by final_cleanup with ` )`
+    // (tex.web:24386).  A token list or \scantokens buffer is not a file and
+    // is not traced, which is why every other test's transcript is unchanged.
+    let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.push_source(Box::new(BytesSource::file(
+        "doc.tex",
+        br"\message{hi}\end".to_vec(),
+    )));
+    it.run();
+    assert_eq!(it.transcript(), "(doc.tex hi )");
 }
 
 // ----------------------------------------------------------------
@@ -124,7 +143,7 @@ fn rule_success_input_reads_the_name_up_to_a_space() {
     // The space ends the name and is not part of it, so the rest of the line
     // runs after the file.
     let it = run_with(r"\input a \message{after}", &[("a", r"\message{in}")]);
-    assert_eq!(it.transcript(), "in after");
+    assert_eq!(it.transcript(), "(a.tex in) after");
 }
 
 // ----------------------------------------------------------------
@@ -180,6 +199,42 @@ fn rule_success_a_line_ends_at_a_carriage_return_too() {
 }
 
 #[test]
+fn rule_success_the_line_is_trimmed_and_the_end_is_an_empty_line() {
+    // `input_ln` drops trailing blanks (tex.web:965), CR/LF/CRLF all end a
+    // line, and a read past the last line returns the empty line TeX appends
+    // to a read file before `\ifeof` turns true (tex.web:9508, 9765).
+    // The bytes and the expected lines are `pdftexdir/tests/fileread.tex`.
+    let it = run_with(
+        r"\def\readall{\ifeof0 \else \read0 to\x \message{[\x]}%
+           \expandafter\readall\fi}
+          \openin0=f \readall",
+        &[(
+            "f",
+            "lf line\ncrlf line\r\ncr line\rtrailing spaces   \n\r\n\rno final newline",
+        )],
+    );
+    // `\read` appends the endline character as a space token, so each
+    // nonempty line prints with a trailing space; `\readline` is what
+    // `fileread.tex` uses, and the lines themselves are the same.
+    assert_eq!(
+        it.transcript(),
+        "[lf line ] [crlf line ] [cr line ] [trailing spaces ] [] [] [no final newline ] []"
+    );
+}
+
+#[test]
+fn rule_success_ifeof_turns_true_only_after_the_empty_end_line() {
+    let it = run_with(
+        r"\openin0=one \read0 to\line \message{[\line]}
+          \ifeof0\message{eof}\else\message{more}\fi
+          \read0 to\line \message{[\line]}
+          \ifeof0\message{eof}\else\message{more}\fi",
+        &[("one", "a\n")],
+    );
+    assert_eq!(it.transcript(), "[a ] more [] eof");
+}
+
+#[test]
 fn rule_failure_a_line_ends_at_a_carriage_return_too_1() {
     // A file whose lines end at LF does not need the rule at all: the split
     // is the same either way, and this says so rather than leaving the
@@ -223,7 +278,7 @@ fn rule_success_endinput_ends_the_file() {
             "\\message{in}\\endinput\\message{line}\n\\message{next}",
         )],
     );
-    assert_eq!(it.transcript(), "in line outer");
+    assert_eq!(it.transcript(), "(a.tex in line) outer");
 }
 
 // ----------------------------------------------------------------
@@ -236,7 +291,7 @@ fn rule_success_an_error_message_is_printed() {
     // the help in \errhelp follows it (tex.web:1315).
     let it = run(r"\errhelp{Use the other one.}\errmessage{Bad value \the\count0}");
     // `\count0` is plain's `\pageno`, and the first page is number 1.
-    assert_eq!(it.transcript(), "! Bad value 1\nUse the other one.\n");
+    assert_eq!(it.transcript(), "! Bad value 1.\nUse the other one.\n");
     // The document's message is an error: the driver sees it, and the run
     // goes on, which is what \nonstopmode does.
     assert_eq!(
@@ -260,7 +315,7 @@ fn rule_failure_endinput_ends_the_file_1() {
         r"\input a ",
         &[("a", "\\message{in}\\message{line}\n\\message{next}")],
     );
-    assert_eq!(it.transcript(), "in line next");
+    assert_eq!(it.transcript(), "(a.tex in line next)");
 }
 
 // ----------------------------------------------------------------
@@ -272,7 +327,7 @@ fn rule_failure_an_error_message_is_printed_1() {
     // A message with no braces is empty, and the missing brace is reported
     // like any other: the line is still printed, so the log has the marker.
     let it = run(r"\errmessage");
-    assert_eq!(it.transcript(), "! \n");
+    assert_eq!(it.transcript(), "! .\n");
     // The text is scanned before the message is printed, so the brace the scan
     // had to insert is complained about first (tex.web:12576, 11088).
     let kinds: Vec<_> = it.diagnostics().iter().map(|d| d.kind.clone()).collect();
@@ -347,7 +402,7 @@ fn rule_failure_input_runs_a_file_1() {
     // An empty file is still a file: it runs, contributes nothing, and the
     // rest of the source follows.
     let it = run_with(r"\input a \message{after}", &[("a", "")]);
-    assert_eq!(it.transcript(), "after");
+    assert_eq!(it.transcript(), "(a.tex) after");
     assert!(it.diagnostics().is_empty());
 }
 
@@ -359,7 +414,7 @@ fn rule_failure_input_runs_a_file_1() {
 fn rule_failure_input_reads_the_name_up_to_a_space_1() {
     // Everything before the space is one name, so ab is not a followed by b.
     let it = run_with(r"\input ab \message{after}", &[("ab", r"\message{in}")]);
-    assert_eq!(it.transcript(), "in after");
+    assert_eq!(it.transcript(), "(ab.tex in) after");
     assert!(it.diagnostics().is_empty());
 }
 
@@ -569,6 +624,28 @@ fn rule_failure_a_write_stream_number_is_never_wrong_1() {
         "{:?}",
         it.diagnostics()
     );
+}
+
+// ----------------------------------------------------------------
+// rule-success.AnErrorNamesTheContext
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_an_error_names_the_context() {
+    // `error` prints a period and then show_context (tex.web:1884); a
+    // file-backed run therefore names the line the scanner is on.  An
+    // in-memory source has no file context and reports through
+    // `diagnostics()` instead, which is why the other error tests keep
+    // their old transcripts.
+    let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.push_source(Box::new(BytesSource::file(
+        "ctx.tex",
+        br"\undefined".to_vec(),
+    )));
+    it.run();
+    let text = it.transcript();
+    assert!(text.contains("! Undefined control sequence."), "{text}");
+    assert!(text.contains("l.1 \\undefined"), "{text}");
 }
 
 /// A \read of a number that is not a stream reads the terminal, and TeX

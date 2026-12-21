@@ -322,3 +322,19 @@ fn showifs_names_unless_and_the_else_branch() {
         "### level 1: \\unless\\iftrue\\else entered on line 1\n"
     );
 }
+
+/// `\showgroups` (etex.ch:3490): a blank line, one
+/// `### <kind> group (level N)` per open level, innermost first, then the
+/// bottom level (`print_group`, etex.ch:3304, for the wording).
+#[test]
+fn showgroups_lists_the_open_groups() {
+    let it = run("\\showgroups{\\showgroups}{\\showgroups}");
+    assert_eq!(
+        it.transcript(),
+        concat!(
+            "\n### bottom level\n",
+            "\n### simple group (level 1)\n### bottom level\n",
+            "\n### simple group (level 1)\n### bottom level\n",
+        )
+    );
+}

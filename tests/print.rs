@@ -149,13 +149,14 @@ fn rule_failure_roman_numeral_prints_lowercase_1() {
 
 #[test]
 fn rule_success_the_extensions_version_is_two() {
-    // A convert, so it can be used where a number is scanned, and it is not
-    // \undefined: a format's e-TeX test passes.
+    // An internal integer, not a convert (etex.ch:3219): it is read where a
+    // number is scanned, so a format's number test sees 2, and \message
+    // prints the control sequence itself because it does not expand.
     let it = run("\\message{[\\eTeXversion]}");
-    assert_eq!(it.transcript(), "[2]");
-    // A convert can be read as a number, like \number.
+    assert_eq!(it.transcript(), "[\\eTeXversion ]");
     let it = run("\\count0=\\eTeXversion \\message{\\the\\count0}");
     assert_eq!(it.transcript(), "2");
+    // It is not \undefined: a format's e-TeX test passes.
     let it = run("\\ifx\\eTeXversion\\undefined\\message{no}\\else\\message{yes}\\fi");
     assert_eq!(it.transcript(), "yes");
 }

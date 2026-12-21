@@ -19,8 +19,8 @@ use std::collections::VecDeque;
 use crate::diag::{Diagnostic, DiagnosticKind};
 use crate::eqtb::{
     AssignVerb, CharCodeKind, Code, DimenPar, Eqtb, Font, FontMetrics, Glue, GluePar, IntPar,
-    Interaction, MathSize, Meaning, PenaltyArray, Primitive, ToksPar, Undo, ACTIVE_MATH_CHAR,
-    CHAR_FIELD,
+    Interaction, Letterspace, MathSize, Meaning, PenaltyArray, Primitive, ToksPar, Undo,
+    ACTIVE_MATH_CHAR, CHAR_FIELD,
 };
 use crate::expand::{
     add_glue, div_glue, mul_glue, mult_and_add, trap_zero_glue, x_over_n, DefKind, Expander, Value,
@@ -28,13 +28,13 @@ use crate::expand::{
 use crate::print;
 use crate::show;
 use prelum_box::{
-    visit_positions, Dimensions, Glue as BoxGlue, HList, LeaderKind, Node, Order, Target, VList,
-    NULL_DIMEN,
+    badness, hlist_totals, print_scaled, visit_positions, Dimensions, DirKind, Glue as BoxGlue,
+    HList, LeaderKind, Node, Order, Target, VList, NULL_DIMEN,
 };
 use prelum_hyphen::{Hyphenation, MAX_PATTERN};
 use prelum_input::{
-    BytesSource, Catcode, CatcodeTable, Cs, NameKind, Personality, Source, SourceSpan, Spanned,
-    Token,
+    BytesSource, Catcode, CatcodeTable, ContextFrame, Cs, FileEvent, NameKind, Personality, Source,
+    SourceSpan, Spanned, Token,
 };
 use prelum_math::{Atom, Class, Item, Nucleus};
 
@@ -87,6 +87,14 @@ pub trait FileSink {
 /// primitive still exists -- it is LuaTeX's, and a document may test for
 /// it -- and reports that Lua is not available.
 pub trait LuaSource {
+    /// Hand the interpreter the state a chunk may read but not change: the
+    /// token registers, as `\the\toks<n>` prints them.
+    ///
+    /// A read cannot be deferred -- `tex.toks[0]` is a value inside the
+    /// chunk -- so the engine takes a snapshot before running, and the chunk
+    /// writes through the report like everything else.
+    fn prime(&mut self, _input: &LuaInput) {}
+
     /// Run `code` and return what it wrote and what it asked for.  The
     /// message is what the document is told when it raised.
     ///
@@ -94,6 +102,23 @@ pub trait LuaSource {
     ///
     /// When the chunk raised, or when the host has no interpreter.
     fn run(&mut self, code: &[u8]) -> Result<LuaOutput, String>;
+}
+
+/// What the engine hands the interpreter before a chunk runs: the state a
+/// chunk may read but not change.
+///
+/// This is the read side of the boundary `LuaOutput` is the write side of.  A
+/// read cannot be deferred -- the value is used inside the chunk -- so the
+/// engine takes a snapshot first.  The snapshot is also how a run is
+/// replayed: the same struct carries the values a previous run recorded, and
+/// a chunk that asks for the clock gets what the recording said.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct LuaInput {
+    /// Token registers, as `\the\toks<n>` prints them, by number.
+    pub toks: Vec<(u16, String)>,
+    /// Machine facts a previous run recorded, by name (`os.clock`,
+    /// `os.time`, `os.getenv:NAME`).  `None` is a recorded absence.
+    pub reads: Vec<(String, Option<String>)>,
 }
 
 /// What a chunk wrote, and what it asked the engine to do.
@@ -113,6 +138,15 @@ pub struct LuaOutput {
     /// typeset box out, keeps it in a Lua table, and puts it back when the
     /// node is shipped.
     pub boxes: Vec<BoxMove>,
+    /// The token registers the chunk set, as `(register, text)`.  The engine
+    /// reads each text the way `\toks<n>={text}` would, with the catcodes in
+    /// force when the chunk ran.
+    pub toks: Vec<(u16, String)>,
+    /// The machine facts the chunk read -- the clock, the time, the
+    /// environment -- as `(name, value)`, in the order it read them.  The
+    /// engine writes one line per read into the transcript, so a run that
+    /// depended on the machine says on what.
+    pub reads: Vec<(String, Option<String>)>,
 }
 
 /// One move of a box register a chunk asked for.
@@ -128,6 +162,20 @@ pub enum BoxMove {
     Clear { register: u16 },
 }
 
+/// Where the bytes a chunk wrote go.
+///
+/// `tex.print`, `tex.sprint` and `tex.write` write the input, which TeX reads
+/// back next.  `texio.write`, `texio.write_nl`, `io.write` and Lua's `print`
+/// write the transcript, the log and the terminal -- logging is a report, not
+/// source.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChunkDestination {
+    /// The bytes are read back by TeX.
+    Input,
+    /// The bytes go to the log and the terminal.
+    Transcript,
+}
+
 /// One thing a chunk wrote and how it is read back.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct LuaChunk {
@@ -136,6 +184,8 @@ pub struct LuaChunk {
     /// Whether they are other characters: `tex.write` writes them, and
     /// LuaTeX turns each into one, while `tex.print` writes a line of TeX.
     pub other: bool,
+    /// Where the bytes go: the input or the transcript.
+    pub destination: ChunkDestination,
 }
 
 /// One open write stream: the file it will become and the lines so far.
@@ -230,6 +280,9 @@ fn node_type(node: &Node) -> i32 {
         Node::Discretionary(_) => 8,
         Node::Special(_) | Node::Write(_) | Node::SavePos | Node::Tag(_) => 9,
         Node::Math(_) => 10,
+        // A direction directive is a math node with an LR subtype in e-TeX
+        // (etex.ch:3880), so it reports the math number as well.
+        Node::Dir(_) => 10,
         // A leaders node is a glue node with the leaders subtype in TeX, so
         // both report 11.
         Node::Glue(_) | Node::Leaders(_) => 11,
@@ -346,6 +399,7 @@ fn collect_writes(node: &Node, out: &mut Vec<(i32, Vec<Token>)>) {
         | Node::Special(_)
         | Node::SavePos
         | Node::Tag(_)
+        | Node::Dir(_)
         | Node::Math(_) => {}
     }
 }
@@ -727,7 +781,19 @@ pub struct Interpreter {
     /// terminal and a transcript file; one string is both, because the order is
     /// the only thing a test can check.
     transcript: String,
+    /// The number of characters on the transcript's last line, which
+    /// `\message` needs for `max_print_line` (tex.web:23556).  Kept as the
+    /// text is written, because counting it each time is quadratic.
+    column: usize,
     stop: Option<Stop>,
+    /// Whether `main_control` has been entered.  `\everyjob` is read there
+    /// (tex.web:20041), which a process reaches once; a test that feeds the
+    /// engine a second source does not start a second job.
+    started: bool,
+    /// e-TeX's LR stack: the direction runs still open, outermost first.  A
+    /// display interrupts a paragraph and resumes it (etex.ch:3916-3952), so
+    /// the stack crosses the display; `new_graf` clears it.
+    lr_stack: Vec<DirKind>,
     /// `\noboundary` saw a character: the next character appended ignores
     /// the font's left-boundary program (tex.web:20049).
     cancel_boundary: bool,
@@ -863,7 +929,10 @@ impl Interpreter {
             diags: Vec::new(),
             complaints: Vec::new(),
             transcript: String::new(),
+            column: 0,
             stop: None,
+            started: false,
+            lr_stack: Vec::new(),
             cancel_boundary: false,
             page_pending: Vec::new(),
             pages: Vec::new(),
@@ -1171,6 +1240,7 @@ impl Interpreter {
     }
 
     pub fn take_transcript(&mut self) -> String {
+        self.column = 0;
         std::mem::take(&mut self.transcript)
     }
 
@@ -1200,6 +1270,15 @@ impl Interpreter {
 
     /// Run until the input ends or an unimplemented control sequence appears.
     pub fn run(&mut self) -> Stop {
+        // `main_control` opens with `if every_job<>null then
+        // begin_token_list(every_job,every_job_text)` (tex.web:20041), so the
+        // list is read before the document is.  It is pushed on top of the
+        // input already waiting, which is exactly where TeX puts it.
+        if !self.started {
+            self.started = true;
+            let tokens = self.ex.eqtb().toks_par(ToksPar::EveryJob).to_vec();
+            self.ex.push_back_all(tokens);
+        }
         // `PRELUM_TIMING` splits a run's time between expanding, executing
         // and the rest -- the first thing a profile would say, and the only
         // one available when `perf` cannot open an event.
@@ -1215,6 +1294,7 @@ impl Interpreter {
                 steps += 1;
             }
             let Some(token) = token else {
+                self.trace_files();
                 self.absorb();
                 // A scan that ran out of expansion budget gave up half way
                 // through its input; TeX's overflow is fatal too
@@ -1231,6 +1311,9 @@ impl Interpreter {
                     Stop::EndOfInput
                 };
                 self.stop = Some(stop);
+                if stop == Stop::EndOfInput {
+                    self.trace_open_files_at_end();
+                }
                 self.close_streams();
                 if timing {
                     let (save, groups) = self.ex.depths();
@@ -1242,6 +1325,7 @@ impl Interpreter {
                 }
                 return stop;
             };
+            self.trace_files();
             self.absorb();
             if timing {
                 mark = std::time::Instant::now();
@@ -1269,6 +1353,7 @@ impl Interpreter {
                         self.stop = Some(Stop::Unsupported(cs));
                         return Stop::Unsupported(cs);
                     }
+                    self.trace_files();
                     self.absorb();
                     // `\dump` ends the run from inside a command, the way
                     // `stop` does in main_control (tex.web:20465).
@@ -1276,6 +1361,9 @@ impl Interpreter {
                         // `\end` and `\dump` close the write streams; an
                         // unimplemented command leaves them open.
                         if matches!(stop, Stop::EndOfInput | Stop::Dumped) {
+                            if stop == Stop::EndOfInput {
+                                self.trace_open_files_at_end();
+                            }
                             self.close_streams();
                         }
                         if timing {
@@ -1291,7 +1379,10 @@ impl Interpreter {
                 }
                 // A group is a *catcode*, not a character: \catcode`a=1
                 // makes a begin-group token out of a.
-                other => self.execute_token(other),
+                other => {
+                    self.execute_token(other);
+                    self.trace_files();
+                }
             }
         }
     }
@@ -1785,6 +1876,7 @@ impl Interpreter {
             Primitive::Divide => self.do_register_command(RegOp::Divide),
             Primitive::Fontdimen => self.do_fontdimen(),
             Primitive::Font => self.do_font(),
+            Primitive::Letterspacefont => self.do_letterspacefont(),
             Primitive::Textfont => self.do_math_font(MathSize::Text),
             Primitive::Scriptfont => self.do_math_font(MathSize::Script),
             Primitive::Scriptscriptfont => self.do_math_font(MathSize::ScriptScript),
@@ -1861,6 +1953,15 @@ impl Interpreter {
                     self.write_line(&line);
                 }
             }
+            Primitive::Showgroups => {
+                for line in self.group_stack_lines() {
+                    self.write_line(&line);
+                }
+            }
+            Primitive::Beginl => self.do_direction(DirKind::BeginL),
+            Primitive::Endl => self.do_direction(DirKind::EndL),
+            Primitive::Beginr => self.do_direction(DirKind::BeginR),
+            Primitive::Endr => self.do_direction(DirKind::EndR),
             Primitive::Uppercase => self.ex.shift_case(true),
             Primitive::Lowercase => self.ex.shift_case(false),
             // The eight page quantities are read-only in \the but writable as
@@ -2104,6 +2205,7 @@ impl Interpreter {
             Primitive::Dimexpr => self.cant_use_last_item("dimexpr"),
             Primitive::Glueexpr => self.cant_use_last_item("glueexpr"),
             Primitive::Muexpr => self.cant_use_last_item("muexpr"),
+            Primitive::EtexVersion => self.cant_use_last_item("eTeXversion"),
             Primitive::Pdftexversion => self.cant_use_last_item("pdftexversion"),
             Primitive::XeTeXversion => self.cant_use_last_item("XeTeXversion"),
             // XeTeX's last_items are values too (xetex.web:30921-30955):
@@ -2156,7 +2258,6 @@ impl Interpreter {
             | Primitive::XeTeXmathAccent
             | Primitive::XeTeXradical => return false,
             Primitive::Luatexversion => self.cant_use_last_item("luatexversion"),
-            Primitive::Outputmode => self.cant_use_last_item("outputmode"),
             Primitive::Initcatcodetable => self.do_catcode_table(true),
             Primitive::Savecatcodetable => self.do_catcode_table(false),
             // `\endcsname` outside a name (tex.web:7873).
@@ -2197,7 +2298,6 @@ impl Interpreter {
             | Primitive::Meaning
             | Primitive::Romannumeral
             | Primitive::Jobname
-            | Primitive::EtexVersion
             | Primitive::EtexRevision
             | Primitive::Fontname
             | Primitive::XeTeXvariationName
@@ -2940,7 +3040,33 @@ impl Interpreter {
         Some(level)
     }
 
-    /// `\currentgrouptype` (etex.ch:4745): the kind of the innermost open
+    /// The name `\showgroups` prints for a group, matching `print_group`
+/// (etex.ch:3304).  The mapping follows the codes `\currentgrouptype`
+/// reports, so the two views of a level cannot disagree.
+fn group_kind_name(group: &Group) -> &'static str {
+    match group {
+        Group::Plain => "simple",
+        Group::SemiSimple => "semi simple",
+        Group::Math { dest } => match dest {
+            math::MathDest::Formula => "math shift",
+            math::MathDest::Left { .. } => "math left",
+            math::MathDest::Choice { .. } => "math choice",
+            _ => "math",
+        },
+        Group::MathChoice { .. } => "math choice",
+        Group::Box { kind, .. } => match kind {
+            BoxKind::Hbox => "hbox",
+            BoxKind::Vbox => "vbox",
+            BoxKind::Vtop => "vtop",
+        },
+        Group::Align => "align",
+        Group::AlignNoAlign => "no align",
+        Group::Disc { .. } => "disc",
+        Group::Output => "output",
+    }
+}
+
+/// `\currentgrouptype` (etex.ch:4745): the kind of the innermost open
     /// group, in e-TeX's numbering.  LaTeX reads it to decide whether an
     /// `\aftergroup` can carry `\@endpe` out of an environment.
     fn group_type(&self) -> i32 {
@@ -4218,6 +4344,79 @@ impl Interpreter {
         }
     }
 
+    /// The overfull/underfull report `hpack` prints as it packs a paragraph
+    /// line (tex.web:13065-13150).  `pack_begin_line` is the line the
+    /// paragraph began on, and `line` the one it ended on; TeX prints both.
+    fn report_pack(&mut self, width: i32, line_box: &HList, pack_begin_line: i32) {
+        if line_box.list.is_empty() {
+            return;
+        }
+        let totals = hlist_totals(&line_box.list);
+        let x = i64::from(width) - totals.width;
+        let normal = Order::Normal.index();
+        // The order hpack chooses: filll, fill, fil, then normal.  An
+        // infinite order never gets a badness report, and a line that only
+        // stretched with fil (\parfillskip) is not underfull
+        // (tex.web:13045-13057, 13124-13128).
+        let order = |totals: &[i64; 4]| {
+            (1..4).rev().find(|&i| totals[i] != 0).unwrap_or(0)
+        };
+        let shrink = totals.shrink[normal];
+        let stretch = totals.stretch[normal];
+        let hbadness = self.ex.eqtb().int_par(IntPar::HBadness);
+        let hfuzz = i64::from(self.ex.eqtb().dimen_par(DimenPar::HFuzz));
+        let line = self.ex.lexer().line() as i32;
+        let context = if pack_begin_line > 0 {
+            format!("in paragraph at lines {pack_begin_line}--{line}")
+        } else {
+            format!("detected at line {line}")
+        };
+        if x < 0 {
+            if order(&totals.shrink) != normal {
+                return;
+            }
+            // The normal shrink is used up and there is still an excess
+            // (tex.web:13112-13141).
+            if -x > shrink {
+                let excess = -x - shrink;
+                if excess > hfuzz || hbadness < 100 {
+                    let amount = i32::try_from(excess).unwrap_or(i32::MAX);
+                    let message =
+                        format!("Overfull \\hbox ({}pt too wide) {context}", print_scaled(amount));
+                    self.report_box(message, line_box);
+                }
+            } else {
+                let b = badness(-x, shrink);
+                if b > hbadness {
+                    self.report_box(format!("Tight \\hbox (badness {b}) {context}"), line_box);
+                }
+            }
+            return;
+        }
+        if order(&totals.stretch) != normal {
+            return;
+        }
+        let b = badness(x, stretch);
+        if b > hbadness {
+            let word = if b > 100 { "Underfull" } else { "Loose" };
+            self.report_box(format!("{word} \\hbox (badness {b}) {context}"), line_box);
+        }
+    }
+
+    /// A packing warning: the message, `short_display` of the line, then the
+    /// box itself (tex.web:13101-13102).
+    fn report_box(&mut self, message: String, line_box: &HList) {
+        self.write_line(&message);
+        let short = show::short_display(self.ex.lexer(), self.ex.eqtb(), &line_box.list);
+        if !short.is_empty() {
+            self.write_line(&short);
+        }
+        let dump = show::Printer::new(self.ex.lexer(), self.ex.eqtb())
+            .box_dump(&Node::HList(line_box.clone()));
+        self.push_text(dump.trim_start_matches('\n'));
+        self.push_line_break();
+    }
+
     /// cut the paragraph into lines and stack them.
     ///
     /// Returns where the last line box landed in the enclosing list, which is
@@ -4233,6 +4432,9 @@ impl Interpreter {
         let level = self
             .pop_level()
             .expect("a paragraph level is always pushed");
+        // `pack_begin_line:=mode_line` (tex.web:16057): the warning names the
+        // line the paragraph began on.
+        let pack_begin_line = level.line;
         let mut list = level.list;
         // `check_shrinkage` (tex.web:16281): a paragraph's glue may not have
         // infinite shrink, because that would let a line of any length fit.
@@ -4282,7 +4484,14 @@ impl Interpreter {
             hang_after: self.ex.eqtb().int_par(IntPar::HangAfter),
             hang_indent: self.ex.eqtb().dimen_par(DimenPar::HangIndent),
         };
-        let lines = prelum_par::break_lines(&list, &params, shape, hyphenator.as_ref());
+        let (lines, lr_stack) = prelum_par::break_lines_with_lr(
+            &list,
+            &params,
+            shape,
+            hyphenator.as_ref(),
+            &self.lr_stack,
+        );
+        self.lr_stack = lr_stack;
 
         let count = lines.len();
         // \prevgraf is the number of lines the paragraph made, and it
@@ -4304,6 +4513,7 @@ impl Interpreter {
             let (indent, width) = shape.at(i as i32 + 1, params.width);
             let (mut line_box, hoisted) =
                 HList::packed_detaching(line.nodes, Target::To(width), self.overfull());
+            self.report_pack(width, &line_box, pack_begin_line);
             line_box.shift = indent;
             self.append_to_vlist(Node::HList(line_box));
             // `append_to_vlist` puts the box on the contribution list unless
@@ -4393,6 +4603,7 @@ impl Interpreter {
             final_hyphen_demerits: e.int_par(IntPar::FinalHyphenDemerits),
             emergency_stretch: e.dimen_par(DimenPar::EmergencyStretch),
             last_line_fit: e.int_par(IntPar::LastLineFit),
+            text_direction: e.int_par(IntPar::TeXXeTstate) > 0,
         }
     }
 
@@ -4662,10 +4873,10 @@ impl Interpreter {
         if !trace.is_empty() {
             // A trace line is a line of its own; whatever the transcript
             // last said does not have to have ended with one.
-            if !self.transcript.is_empty() && !self.transcript.ends_with('\n') {
-                self.transcript.push('\n');
+            if self.column > 0 {
+                self.push_line_break();
             }
-            self.transcript.push_str(&trace);
+            self.push_text(&trace);
         }
         // `\tracingassigns`: the eqtb reported each `{changing ...}` and
         // `{into ...}` line with its values, and the lexer renders them
@@ -5543,6 +5754,7 @@ impl Interpreter {
             };
             let font = Font {
                 id: Some(target),
+                base_name: name.clone(),
                 name,
                 params: metrics.params(),
                 hyphen_char: self.ex.eqtb().int_par(IntPar::DefaultHyphenchar),
@@ -5550,6 +5762,7 @@ impl Interpreter {
                 char_codes: std::collections::BTreeMap::new(),
                 size: at,
                 metrics: Some(metrics),
+                letterspace: None,
             };
             let id = self.ex.eqtb_mut().add_font(font);
             self.ex.eqtb_mut().set(target, Meaning::Font(id), global);
@@ -5593,15 +5806,69 @@ impl Interpreter {
         }
         let tfm = if at == design { tfm } else { tfm.at(at) };
         let metrics = FontMetrics::Tfm(tfm);
+        let base_name = name.into_boxed_slice();
         let font = Font {
             id: Some(target),
-            name: name.into_boxed_slice(),
+            name: base_name.clone(),
+            base_name,
             params: metrics.params(),
             hyphen_char: self.ex.eqtb().int_par(IntPar::DefaultHyphenchar),
             skew_char: self.ex.eqtb().int_par(IntPar::DefaultSkewchar),
             char_codes: std::collections::BTreeMap::new(),
             size: at,
             metrics: Some(metrics),
+            letterspace: None,
+        };
+        let id = self.ex.eqtb_mut().add_font(font);
+        self.ex.eqtb_mut().set(target, Meaning::Font(id), global);
+    }
+
+    /// `\letterspacefont` (pdftex.web:17819): a copy of a font whose
+    /// characters are widened by `e` thousandths of an em, with each glyph
+    /// shifted right by half that amount (pdftex.web:17724-17793).  The
+    /// optional keyword `nolig` clears the ligature tags.
+    fn do_letterspacefont(&mut self) {
+        let global = self.ex.take_global();
+        let Some(target) = self.ex.scan_definition_target() else {
+            return;
+        };
+        self.ex.eqtb_mut().set(target, Meaning::Font(0), global);
+        self.maybe_equals();
+        let source = self.ex.scan_font_ident();
+        // `fix_int(cur_val, -1000, 1000)` clamps the requested amount.
+        let amount = self.ex.scan_int().clamp(-1000, 1000);
+        let no_lig = self.ex.scan_keyword(b"nolig");
+        let (base_name, size, tfm) = {
+            let font = self.ex.eqtb().font(source);
+            let tfm = match font.metrics.as_ref() {
+                Some(FontMetrics::Tfm(tfm)) => tfm.clone(),
+                _ => return,
+            };
+            (font.base_name.clone(), font.size, tfm)
+        };
+        let quad = tfm.param(5).unwrap_or(0);
+        let delta = round_xn_over_d(quad, amount, 1000);
+        let shift = round_xn_over_d(quad, amount, 2000);
+        let mut name = base_name.to_vec();
+        if amount > 0 {
+            name.push(b'+');
+        }
+        name.extend_from_slice(format!("{amount}ls").as_bytes());
+        let metrics = FontMetrics::Tfm(tfm.letterspaced(delta, no_lig));
+        let params = metrics.params();
+        let hyphen_char = self.ex.eqtb().int_par(IntPar::DefaultHyphenchar);
+        let skew_char = self.ex.eqtb().int_par(IntPar::DefaultSkewchar);
+        let font = Font {
+            id: Some(target),
+            name: name.into_boxed_slice(),
+            base_name,
+            params,
+            hyphen_char,
+            skew_char,
+            char_codes: std::collections::BTreeMap::new(),
+            size,
+            metrics: Some(metrics),
+            letterspace: Some(Letterspace { delta, shift }),
         };
         let id = self.ex.eqtb_mut().add_font(font);
         self.ex.eqtb_mut().set(target, Meaning::Font(id), global);
@@ -5691,7 +5958,7 @@ impl Interpreter {
     /// mode.  The engine never stops at the terminal, so the mode is a value
     /// it records rather than one that changes the run.
     fn do_interaction(&mut self, mode: Interaction) {
-        self.transcript.push('\n');
+        self.push_line_break();
         self.ex.eqtb_mut().set_interaction(mode);
     }
 
@@ -5729,12 +5996,41 @@ impl Interpreter {
     fn do_message(&mut self) {
         let tokens = self.ex.scan_tokens(true);
         let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens);
-        // @<Print string |s| on the terminal@> (tex.web:23556): a space first,
-        // unless the terminal is at the start of a line.
-        if !self.transcript.is_empty() && !self.transcript.ends_with('\n') {
-            self.transcript.push(' ');
+        // @<Print string |s| on the terminal@> (tex.web:23556): a new line
+        // first when the message would run past `max_print_line` (79), else a
+        // space, unless the terminal is already at the start of a line.
+        const MAX_PRINT_LINE: usize = 79;
+        if self.column + text.chars().count() > MAX_PRINT_LINE - 2 {
+            if self.column > 0 {
+                self.push_line_break();
+            }
+        } else if self.column > 0 {
+            self.push_text(" ");
         }
-        self.transcript.push_str(&text);
+        self.push_text(&text);
+    }
+
+    /// Append to the transcript and keep `column` in step with its last line.
+    fn push_text(&mut self, text: &str) {
+        self.transcript.push_str(text);
+        match text.rsplit_once('\n') {
+            Some((_, tail)) => self.column = tail.chars().count(),
+            None => self.column += text.chars().count(),
+        }
+    }
+
+    fn push_char(&mut self, c: char) {
+        self.transcript.push(c);
+        if c == '\n' {
+            self.column = 0;
+        } else {
+            self.column += 1;
+        }
+    }
+
+    fn push_line_break(&mut self) {
+        self.transcript.push('\n');
+        self.column = 0;
     }
 
     /// \openin<n> [=] name (tex.web:10440): the file becomes stream n.
@@ -5838,7 +6134,11 @@ impl Interpreter {
         } else {
             Some(print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &help))
         };
-        self.write_line(&format!("! {text}"));
+        // `error` prints a period after the message before the context
+        // (tex.web:1884).
+        self.write_line(&format!("! {text}."));
+        // `show_context` comes before the help text (tex.web:1884-1892).
+        self.show_context();
         if let Some(help) = help {
             self.write_line(&help);
         }
@@ -6109,13 +6409,159 @@ impl Interpreter {
         }
     }
 
+    /// `start_input`/`end_file_reading` (tex.web:10392, 7572): the transcript
+    /// names a file as `(name` when it opens and closes it with `)`.
+    fn trace_files(&mut self) {
+        for event in self.ex.lexer_mut().take_file_events() {
+            match event {
+                FileEvent::Open(name) => {
+                    self.push_char('(');
+                    self.push_text(&name);
+                }
+                FileEvent::Close => self.push_char(')'),
+            }
+        }
+    }
+
+    /// `final_cleanup` (tex.web:24386): a file still open when the run ends
+    /// is closed with ` )` -- the space is TeX's.
+    fn trace_open_files_at_end(&mut self) {
+        let open = self.ex.lexer().open_file_count();
+        for _ in 0..open {
+            self.push_text(" )");
+        }
+    }
+
+    /// `show_context` (tex.web:6765): print where the scanner is.
+    ///
+    /// The current level is always shown; with `\errorcontextlines<0`
+    /// (LaTeX's `test2e.tex` sets -1) the bottom file line follows and the
+    /// intermediate levels are omitted, which is the common case.  The
+    /// pseudoprint widths are TeX's `error_line` and `half_error_line`
+    /// (72 and 42, tex.web:399-400).
+    fn show_context(&mut self) {
+        if !self.ex.lexer().has_file_source() {
+            return;
+        }
+        let frames = self.ex.lexer().context_frames();
+        let Some(top) = frames.first().cloned() else {
+            return;
+        };
+        let limit = self.ex.eqtb().int_par(IntPar::ErrorContextLines);
+        let top_omitted = matches!(&top, ContextFrame::Tokens { list, pos } if *pos >= list.len());
+        if !top_omitted {
+            self.show_context_frame(&top);
+        }
+        if matches!(top, ContextFrame::File { .. }) {
+            return;
+        }
+        let mut shown = 0;
+        let mut omitted = false;
+        for frame in frames.iter().skip(1) {
+            if matches!(frame, ContextFrame::File { .. }) {
+                self.show_context_frame(frame);
+                return;
+            }
+            if limit < 0 || shown > limit {
+                if !omitted {
+                    self.write_line(" ...");
+                    omitted = true;
+                }
+                continue;
+            }
+            self.show_context_frame(frame);
+            shown += 1;
+        }
+    }
+
+    fn show_context_frame(&mut self, frame: &ContextFrame) {
+        const ERROR_LINE: usize = 72;
+        const HALF_ERROR_LINE: usize = 50;
+        let (description, first_count, chars): (String, usize, Vec<char>) = match frame {
+            ContextFrame::File { line, text, loc } => {
+                let whole = String::from_utf8_lossy(text);
+                let byte = (*loc).min(whole.len());
+                let prefix = String::from_utf8_lossy(&text[..byte]).into_owned();
+                let suffix = String::from_utf8_lossy(&text[byte..]).into_owned();
+                let first = prefix.chars().count();
+                let chars = format!("{prefix}{suffix}").chars().collect();
+                (format!("l.{line} "), first, chars)
+            }
+            ContextFrame::Tokens { list, pos } => {
+                let first = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &list[..*pos]);
+                let rest = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &list[*pos..]);
+                let count = first.chars().count();
+                let chars = format!("{first}{rest}").chars().collect();
+                ("<inserted text> ".to_string(), count, chars)
+            }
+        };
+        let total = chars.len();
+        let first_count = first_count.min(total);
+        let l = description.chars().count();
+        let mut line = description;
+        let n;
+        if l + first_count <= HALF_ERROR_LINE {
+            line.extend(&chars[..first_count]);
+            n = l + first_count;
+        } else {
+            line.push_str("...");
+            let start = l + first_count - HALF_ERROR_LINE + 3;
+            line.extend(&chars[start..first_count]);
+            n = HALF_ERROR_LINE;
+        }
+        self.write_line(&line);
+        let trick_count = (first_count + 1 + ERROR_LINE - HALF_ERROR_LINE).max(ERROR_LINE);
+        let m = trick_count.min(total) - first_count;
+        let mut second = " ".repeat(n);
+        if n + m <= ERROR_LINE {
+            second.extend(&chars[first_count..first_count + m]);
+        } else {
+            second.extend(&chars[first_count..first_count + (ERROR_LINE - n - 3)]);
+            second.push_str("...");
+        }
+        self.write_line(&second);
+    }
+
+    /// Print one diagnostic in TeX's error shape, then the context.
+    ///
+    /// `\errmessage` has already printed its own text, so its
+    /// `ErrorMessage` diagnostic is not printed again.
+    fn report_error(&mut self, kind: &DiagnosticKind) {
+        if matches!(kind, DiagnosticKind::ErrorMessage(_)) {
+            return;
+        }
+        // `char_warning` is a diagnostic, not an error: it prints the message
+        // between `begin_diagnostic` and `end_diagnostic(false)` (tex.web:11299),
+        // which means no `!` prefix and no context lines.
+        if let DiagnosticKind::MissingCharacter { .. } = kind {
+            self.write_line(&kind.to_string());
+            return;
+        }
+        if !self.ex.lexer().has_file_source() {
+            return;
+        }
+        let mut message = kind.to_string();
+        if !matches!(message.chars().last(), Some('.' | '!' | '?')) {
+            message.push('.');
+        }
+        self.write_line(&format!("! {message}"));
+        self.show_context();
+        // `<Put help message on the transcript file>` (tex.web:2022-2032):
+        // the help lines follow the context, and in batch mode they go to the
+        // transcript without the terminal.  `eTeX_enabled` gives this one
+        // (etex.ch:3251).
+        if matches!(kind, DiagnosticKind::ImproperDirection(_)) {
+            self.write_line("Sorry, this optional e-TeX feature has been disabled.");
+        }
+    }
+
     /// Send one line to the transcript.
     fn write_out(&mut self, text: &str) {
-        if !self.transcript.is_empty() && !self.transcript.ends_with('\n') {
-            self.transcript.push('\n');
+        if self.column > 0 {
+            self.push_line_break();
         }
-        self.transcript.push_str(text);
-        self.transcript.push('\n');
+        self.push_text(text);
+        self.push_line_break();
     }
 
     /// `\input` (tex.web:10260): read a file name and push that file.
@@ -6128,7 +6574,14 @@ impl Interpreter {
             self.diag(DiagnosticKind::FileNotFound { name });
             return;
         };
-        self.push_source(Box::new(BytesSource::new(name, bytes)));
+        // TeX appends `.tex` to a name with no extension (tex.web:10260), and
+        // the transcript prints the name the file was found under.
+        let display = if std::path::Path::new(&name).extension().is_some() {
+            name
+        } else {
+            format!("{name}.tex")
+        };
+        self.push_source(Box::new(BytesSource::file(display, bytes)));
     }
 
     /// `scan_file_name` (tex.web:10260): the name is the characters up to a
@@ -6209,6 +6662,45 @@ impl Interpreter {
         }
         line.push('.');
         self.write_line(&line);
+        self.show_context();
+    }
+
+    /// `\beginL`, `\endL`, `\beginR`, `\endR` (etex.ch:3873-3882): a
+    /// directive appends a marker where it stands, and the writers order the
+    /// runs around it.  It is only legal while `\TeXXeTstate` is positive;
+    /// with the switch off e-TeX reports `Improper \beginL` and appends
+    /// nothing, which is what this does.
+    ///
+    /// e-TeX allows the directive in horizontal mode only (it is an
+    /// `hmode+valign` command).  The marker is inert in a vertical list here,
+    /// so a document that puts one there is not stopped; that difference is
+    /// recorded rather than hidden.
+    fn do_direction(&mut self, kind: DirKind) {
+        if self.ex.eqtb().int_par(IntPar::TeXXeTstate) <= 0 {
+            self.diag(DiagnosticKind::ImproperDirection(kind.name()));
+            return;
+        }
+        self.append_whatsit(Node::Dir(kind));
+    }
+
+    /// `\showgroups` (etex.ch:3490): a blank line, then one line per open
+    /// grouping level, innermost first, then the bottom level.  Each line is
+    /// `### <kind> group (level N)`, the form `print_group` writes
+    /// (etex.ch:3304).  The reference also
+    /// annotates a level with the enclosing box or alignment it sits in; that
+    /// part is not written yet.
+    fn group_stack_lines(&self) -> Vec<String> {
+        let mut lines = vec![String::new()];
+        let depth = self.groups.len();
+        for (index, group) in self.groups.iter().rev().enumerate() {
+            let level = depth - index;
+            lines.push(format!(
+                "### {} group (level {level})",
+                Self::group_kind_name(group)
+            ));
+        }
+        lines.push("### bottom level".to_string());
+        lines
     }
 
     /// \showthe<internal quantity>: the printed form of a value, shown rather
@@ -6462,16 +6954,17 @@ impl Interpreter {
         let tokens = self.ex.scan_tokens(false);
         let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens);
         self.write_line(&format!("> {text}."));
+        self.show_context();
     }
 
     /// `print_nl` plus `print_ln` (tex.web:1464): a diagnostic starts on a
     /// fresh line and ends with one.
     fn write_line(&mut self, line: &str) {
-        if !self.transcript.is_empty() && !self.transcript.ends_with('\n') {
-            self.transcript.push('\n');
+        if self.column > 0 {
+            self.push_line_break();
         }
-        self.transcript.push_str(line);
-        self.transcript.push('\n');
+        self.push_text(line);
+        self.push_line_break();
     }
 
     /// A control sequence's name, without the escape character.
@@ -6494,8 +6987,20 @@ impl Interpreter {
         self.complaints.extend(earlier.iter().map(|d| d.kind.to_string()));
         self.diags.extend(earlier);
         self.complaints.push(kind.to_string());
+        self.report_error(&kind);
         self.diags.push(Diagnostic { kind, span });
     }
 }
 
 // PORT STATUS: confidence=medium todos=0 spec=spec/interp.allium
+
+/// pdfTeX's `round_xn_over_d` (pdftex.web:15856): `x*n/d`, rounded half up
+/// away from zero, computed in 64 bits so no TeX magnitude overflows.
+fn round_xn_over_d(x: i32, n: i32, d: i32) -> i32 {
+    let value = ((i64::from(x).abs() * i64::from(n) + i64::from(d) / 2) / i64::from(d)) as i32;
+    if x >= 0 {
+        value
+    } else {
+        -value
+    }
+}

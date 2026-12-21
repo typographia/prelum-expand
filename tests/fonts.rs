@@ -22,12 +22,14 @@ fn second_font() -> Font {
     Font {
         id: None,
         name: Box::from(&b"other"[..]),
+        base_name: Box::from(&b"other"[..]),
         params: vec![0; 7],
         hyphen_char: 0,
         skew_char: -1,
         char_codes: Default::default(),
         size: 0,
         metrics: None,
+        letterspace: None,
     }
 }
 

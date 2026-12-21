@@ -1,3 +1,26 @@
+% The initial catcodes this file needs, stated numerically.
+%
+% INITEX sets every character to "other" except `\`, `%`, space, end-of-line,
+% A-Z and a-z (tex.web:4838), so `{` and `}` are *not* braces until a format
+% says so.  Real plain.tex opens with exactly these assignments; this file
+% must too, or it can only run from an interpreter that pre-sets the table
+% (the embedded path) and fails the moment a format build reads it from disk
+% ("File ended while scanning a definition").  Numeric codes, so the block
+% does not depend on the table it runs under.  It mirrors
+% `CatcodeTable::plain()` in prelum-input; the test
+% `plain_tex_installs_plain_catcodes` holds the two together.
+\catcode123=1  % { begin group
+\catcode125=2  % } end group
+\catcode36=3   % $ math shift
+\catcode38=4   % & alignment tab
+\catcode35=6   % # macro parameter
+\catcode94=7   % ^ superscript
+\catcode95=8   % _ subscript
+\catcode126=13 % ~ active
+\catcode11=7   % ^^K superscript
+\catcode12=13  % ^^L active (form feed)
+\catcode9=10   % tab is a space
+\endlinechar=13
 % The plain.tex definitions a formula needs.
 %
 % These are TeX, not Rust: `\matrix` and its relatives are macros in
@@ -69,6 +92,12 @@
 \countdef\count@=255
 \dimendef\dimen@=0
 \skipdef\skip@=0
+
+% plain's \empty (used by docstrip's list macros, \let\curinfiles\empty).
+\def\empty{}
+
+% plain's \space (docstrip prints values by writing \space separators).
+\def\space{ }
 
 % plain's \newif (plain.tex:264) and the \loop macro (plain.tex:527).
 \outer\def\newif#1{\count@\escapechar \escapechar\m@ne
