@@ -13,6 +13,7 @@ use prelum_input::{BytesSource, Catcode, CatcodeTable, Token};
 
 fn run(src: &str) -> Interpreter {
     let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.capture_tokens();
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     it.run();
     it
@@ -26,6 +27,20 @@ fn text(it: &Interpreter) -> String {
             _ => '?',
         })
         .collect()
+}
+
+#[test]
+fn token_capture_is_opt_in() {
+    let mut quiet = Interpreter::plain(CatcodeTable::plain());
+    quiet.push_source(Box::new(BytesSource::new("quiet", b"ab".to_vec())));
+    quiet.run();
+    assert!(quiet.tokens().is_empty(), "no capture unless requested");
+
+    let mut capturing = Interpreter::plain(CatcodeTable::plain());
+    capturing.capture_tokens();
+    capturing.push_source(Box::new(BytesSource::new("capture", b"ab".to_vec())));
+    capturing.run();
+    assert_eq!(text(&capturing), "ab ");
 }
 
 /// The last token that is not the endline space.
@@ -865,6 +880,7 @@ fn trip_dumps_at_line_92() {
         return;
     };
     let mut it = Interpreter::new(CatcodeTable::plain());
+    it.capture_tokens();
     // The trip font is the one TRIP.PL describes; tectonic keeps a TFM of it.
     let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../refs/engines/tectonic/tests/trip");
@@ -1057,6 +1073,7 @@ fn trip_dol_body_holds_an_active_dollar() {
         return;
     };
     let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.capture_tokens();
     it.push_source(Box::new(
         BytesSource::from_path(&path).expect("trip.tex is readable"),
     ));
@@ -1302,6 +1319,7 @@ fn rule_success_ignorespaces_skips_space_tokens() {
 #[test]
 fn rule_success_jobname_is_the_name_of_the_run() {
     let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.capture_tokens();
     it.set_jobname("trip");
     it.push_source(Box::new(BytesSource::new(
         "test",
@@ -1311,6 +1329,7 @@ fn rule_success_jobname_is_the_name_of_the_run() {
     assert_eq!(it.transcript(), "[trip]");
     // TeX's fallback when the host never named the run (tex.web:10319).
     let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.capture_tokens();
     it.push_source(Box::new(BytesSource::new(
         "test",
         b"\\message{[\\jobname]}".to_vec(),
@@ -1348,6 +1367,7 @@ fn a_group_restores_the_outer_definition() {
     // A plain interpreter starts with the definitions of plain.tex that the
     // engine runs, so the count is measured against that.
     let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.capture_tokens();
     let before = it.expander().eqtb().live_macro_count();
     let src = r"\def\a{one}{\def\a{two}\message{\a}}\message{\a}";
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
@@ -1382,6 +1402,7 @@ fn run_with_trip_fonts(src: &str) -> Option<Interpreter> {
         return None;
     }
     let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.capture_tokens();
     it.set_font_source(Box::new(DirFonts(fonts.clone())));
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     it.run();

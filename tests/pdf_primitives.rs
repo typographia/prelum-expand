@@ -1,6 +1,6 @@
 //! PDF-output primitives: parsing, state, and expansion.
 
-use prelum_expand::eqtb::DimenPar;
+use prelum_expand::eqtb::{DimenPar, IntPar};
 use prelum_expand::{DiagnosticKind, Interpreter};
 use prelum_input::{BytesSource, CatcodeTable, Personality};
 
@@ -161,4 +161,154 @@ fn pdf_save_restore_matrix_literal_and_colorstack_build_whatsits() {
         "{}",
         it.transcript()
     );
+}
+
+use std::collections::HashMap;
+
+use prelum_box::Node;
+use prelum_expand::FileSource;
+
+struct Files(HashMap<String, Vec<u8>>);
+
+impl FileSource for Files {
+    fn read(&mut self, name: &str) -> Option<Vec<u8>> {
+        self.0.get(name).cloned()
+    }
+}
+
+fn run_with_files(src: &str, files: &[(&str, Vec<u8>)]) -> Interpreter {
+    let mut it = Interpreter::plain_with_personality(Personality::PdfTeX, CatcodeTable::plain());
+    it.set_file_source(Box::new(Files(
+        files
+            .iter()
+            .map(|(name, bytes)| ((*name).to_string(), bytes.clone()))
+            .collect(),
+    )));
+    it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    it.run();
+    it
+}
+
+fn find_specials(nodes: &[Node], out: &mut Vec<Vec<u8>>) {
+    for node in nodes {
+        match node {
+            Node::Special(special) => out.push(special.text.clone()),
+            Node::HList(block) => find_specials(&block.list, out),
+            Node::VList(block) => find_specials(&block.list, out),
+            Node::Ins(ins) => find_specials(&ins.list, out),
+            Node::Adjust(list) => find_specials(list, out),
+            Node::Discretionary(disc) => {
+                find_specials(&disc.pre, out);
+                find_specials(&disc.post, out);
+                find_specials(&disc.replace, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn png_2x3() -> Vec<u8> {
+    let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+    data.extend_from_slice(&[0, 0, 0, 13]);
+    data.extend_from_slice(b"IHDR");
+    data.extend_from_slice(&[0, 0, 0, 2, 0, 0, 0, 3, 8, 2, 0, 0, 0]);
+    data.extend_from_slice(&[0, 0, 0, 0]);
+    data
+}
+
+#[test]
+fn pdfobj_file_and_stream_keep_newline_rules_and_binary_data() {
+    let binary: Vec<u8> = (0..=255u8).cycle().take(512).collect();
+    let it = run_with_files(
+        "\\pdfobj file{empty.bin}\
+         \\pdfobj file{noeol.bin}\
+         \\pdfobj file{eol.bin}\
+         \\pdfobj stream file{data.bin}\
+         \\message{[\\the\\pdflastobj]}",
+        &[
+            ("empty.bin", Vec::new()),
+            ("noeol.bin", b"NOEOL-MARKER".to_vec()),
+            ("eol.bin", b"WITHEOL-MARKER\n".to_vec()),
+            ("data.bin", binary.clone()),
+        ],
+    );
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    assert!(it.transcript().contains("[4]"), "{}", it.transcript());
+    let pdf = it.expander().eqtb().pdf();
+    assert_eq!(pdf.objects.get(&1).map(Vec::as_slice), Some(&b""[..]));
+    assert_eq!(
+        pdf.objects.get(&2).map(Vec::as_slice),
+        Some(&b"NOEOL-MARKER\n"[..])
+    );
+    assert_eq!(
+        pdf.objects.get(&3).map(Vec::as_slice),
+        Some(&b"WITHEOL-MARKER\n"[..])
+    );
+    assert_eq!(pdf.objects.get(&4).map(Vec::as_slice), Some(binary.as_slice()));
+    assert!(pdf.stream_objects.contains_key(&4));
+}
+
+#[test]
+fn pdfximage_reads_the_file_scales_and_emits_a_placed_special_box() {
+    let png = png_2x3();
+    let it = run_with_files(
+        "\\pdfximage width 10pt height 20pt depth 5pt {tiny.png}\
+         \\shipout\\hbox{\\pdfrefximage\\pdflastximage}",
+        &[("tiny.png", png.clone())],
+    );
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    let pdf = it.expander().eqtb().pdf();
+    let ximage = pdf.ximages.get(&1).expect("the image was recorded");
+    assert_eq!(ximage.data, png);
+    assert_eq!(ximage.mime, "image/png");
+    assert_eq!(ximage.width, 10 * 65_536);
+    assert_eq!(ximage.height, 20 * 65_536);
+    assert_eq!(ximage.depth, 5 * 65_536);
+    assert_eq!(ximage.page, 1);
+    assert_eq!(ximage.colordepth, 8);
+    let mut specials = Vec::new();
+    for page in it.pages() {
+        find_specials(std::slice::from_ref(page), &mut specials);
+    }
+    assert_eq!(specials.len(), 1);
+    assert!(specials[0].starts_with(b"\0prelum-image\0"));
+    assert!(specials[0].windows(png.len()).any(|window| window == png));
+}
+
+#[test]
+fn pdfximage_reads_the_pdf_page_number_and_media_box() {
+    let pdf_bytes = b"%PDF-1.4\n2 0 obj\n<< /Type /Pages /Count 3 >>\nendobj\n\
+                      3 0 obj\n<< /Type /Page /MediaBox [0 0 100 50] >>\nendobj\n"
+        .to_vec();
+    let it = run_with_files(
+        "\\pdfximage page 2 {doc.pdf}\
+         \\message{[\\the\\pdflastximagepages][\\the\\pdflastximagecolordepth]}",
+        &[("doc.pdf", pdf_bytes)],
+    );
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    assert!(it.transcript().contains("[3][0]"), "{}", it.transcript());
+    let pdf = it.expander().eqtb().pdf();
+    let ximage = pdf.ximages.get(&1).expect("the image was recorded");
+    assert_eq!(ximage.page, 2);
+    assert_eq!(ximage.pages, 3);
+    assert_eq!(ximage.mime, "application/pdf");
+    let expected = (100.0_f64 * 65_536.0 * 7227.0 / 7200.0).round() as i32;
+    assert_eq!(ximage.width, expected);
+}
+
+#[test]
+fn pdf_backend_date_and_trailer_values_are_stored() {
+    let it = run(
+        "\\pdfinfoomitdate=1 \\pdfsuppressptexinfo=-1 \\pdftrailerid{tag}\
+         \\message{[\\the\\pdfinfoomitdate]}",
+    );
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    assert!(it.transcript().contains("[1]"), "{}", it.transcript());
+    let eqtb = it.expander().eqtb();
+    assert_eq!(
+        eqtb.int_par(IntPar::PdfInfoOmitDate),
+        1
+    );
+    assert_eq!(eqtb.int_par(IntPar::PdfSuppressPtexInfo), -1);
+    assert_eq!(eqtb.pdf().trailer_id, b"tag");
 }

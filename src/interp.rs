@@ -22,6 +22,7 @@ use crate::eqtb::{
     Interaction, Letterspace, MathSize, Meaning, PenaltyArray, Primitive, ToksPar, Undo,
     ACTIVE_MATH_CHAR, CHAR_FIELD,
 };
+use crate::image::{self, Kind};
 use crate::expand::{
     add_glue, div_glue, mul_glue, mult_and_add, trap_zero_glue, x_over_n, DefKind, Expander, Value,
 };
@@ -948,6 +949,7 @@ enum FontInt {
 pub struct Interpreter {
     ex: Expander,
     tokens: Vec<Token>,
+    capture_tokens: bool,
     diags: Vec<Diagnostic>,
     /// The `!` lines of the run, in order, with TeX's trailing period left
     /// off.  Besides the diagnostics this includes the "OK" that `\showbox`
@@ -1168,6 +1170,7 @@ impl Interpreter {
         Self {
             ex,
             tokens: Vec::new(),
+            capture_tokens: false,
             diags: Vec::new(),
             complaints: Vec::new(),
             transcript: String::new(),
@@ -1444,6 +1447,13 @@ impl Interpreter {
         &mut self.ex
     }
 
+    /// Keep every non-primitive token the loop reads, for tests and tools.
+    /// Off by default: a normal document reads millions of tokens and only
+    /// a few callers ever ask for the list.
+    pub fn capture_tokens(&mut self) {
+        self.capture_tokens = true;
+    }
+
     /// The non-primitive tokens the loop has read, in order.
     #[must_use]
     pub fn tokens(&self) -> &[Token] {
@@ -1544,19 +1554,18 @@ impl Interpreter {
         // `PRELUM_TIMING` splits a run's time between expanding, executing
         // and the rest -- the first thing a profile would say, and the only
         // one available when `perf` cannot open an event.
-        let timing = std::env::var_os("PRELUM_TIMING").is_some();
+        let timing = crate::expand::timing_enabled();
         let mut spent = std::time::Duration::ZERO;
         let mut steps = 0u64;
-        let mut mark = std::time::Instant::now();
+        let mut mark = timing.then(std::time::Instant::now);
         loop {
             let token = self.ex.next_expanded();
-            if timing {
-                spent += mark.elapsed();
-                mark = std::time::Instant::now();
+            if let Some(since) = &mut mark {
+                spent += since.elapsed();
+                *since = std::time::Instant::now();
                 steps += 1;
             }
             let Some(token) = token else {
-                self.trace_files();
                 self.absorb();
                 // A scan that ran out of expansion budget gave up half way
                 // through its input; TeX's overflow is fatal too
@@ -1587,10 +1596,9 @@ impl Interpreter {
                 }
                 return stop;
             };
-            self.trace_files();
             self.absorb();
-            if timing {
-                mark = std::time::Instant::now();
+            if let Some(since) = &mut mark {
+                *since = std::time::Instant::now();
             }
             // `if tracing_commands>0 then show_cur_cmd_chr` at `big_switch`
             // (tex.web:20074): the line names the command that is about to
@@ -1615,7 +1623,6 @@ impl Interpreter {
                         self.stop = Some(Stop::Unsupported(cs));
                         return Stop::Unsupported(cs);
                     }
-                    self.trace_files();
                     self.absorb();
                     // `\dump` ends the run from inside a command, the way
                     // `stop` does in main_control (tex.web:20465).
@@ -2212,6 +2219,7 @@ impl Interpreter {
             Primitive::Pdfcatalog => self.do_pdf_catalog(),
             Primitive::Pdfinfo => self.do_pdf_info(),
             Primitive::Pdfobj => self.do_pdf_obj(),
+            Primitive::Pdftrailerid => self.do_pdf_trailer_id(),
             Primitive::Pdfximage | Primitive::Saveimageresource => self.do_pdf_ximage(),
             Primitive::Pdfrefximage | Primitive::Useimageresource => self.do_pdf_refximage(),
             Primitive::Pdffontexpand => self.do_pdf_font_expand(),
@@ -2630,12 +2638,11 @@ impl Interpreter {
             // XeTeXcharclass is a code assignment on the space-factor table,
             // as it is in xetex.web (sf_code_base, 27887).
             Primitive::XeTeXcharClass => self.do_code(Code::SpaceFactor),
-            // The extension commands and the extended math primitives that
-            // this phase does not implement stop the run with Unsupported.
+            Primitive::XeTeXpicFile => self.do_xetex_picture(false),
+            Primitive::XeTeXpdfFile => self.do_xetex_picture(true),
+            // The remaining extension commands stop the run with Unsupported.
             // Reading their arguments first would only move the failure.
-            Primitive::XeTeXpicFile
-            | Primitive::XeTeXpdfFile
-            | Primitive::XeTeXglyph
+            Primitive::XeTeXglyph
             | Primitive::XeTeXlinebreakLocale
             | Primitive::XeTeXinputEncoding
             | Primitive::XeTeXdefaultEncoding => return false,
@@ -2757,8 +2764,15 @@ impl Interpreter {
     /// that closes a level too early shows as a depth that does not match
     /// the ledger, and nothing else does.
     fn trace_groups(&self, what: &str) {
-        if std::env::var_os("PRELUM_TRACE_GROUPS").is_some() {
+        if crate::expand::trace_groups_enabled() {
             eprintln!("GROUP {what} nesting={}", self.groups.len());
+        }
+    }
+
+    /// Trace a group push without formatting its debug name unless tracing is on.
+    fn trace_group(&self, group: &Group) {
+        if crate::expand::trace_groups_enabled() {
+            eprintln!("GROUP {group:?} nesting={}", self.groups.len());
         }
     }
 
@@ -3173,7 +3187,9 @@ impl Interpreter {
             }
             _ => {}
         }
-        self.tokens.push(token);
+        if self.capture_tokens {
+            self.tokens.push(token);
+        }
     }
 
     /// \indent and \noindent: start a paragraph, unless there is one.
@@ -3562,10 +3578,6 @@ impl Interpreter {
         Some(level)
     }
 
-    fn group_label(group: &Group) -> String {
-        format!("{group:?}")
-    }
-
     /// `\currentgrouptype` (etex.ch:4745): the kind of the innermost open
     /// group, in e-TeX's numbering.  LaTeX reads it to decide whether an
     /// `\aftergroup` can carry `\@endpe` out of an environment.
@@ -3642,7 +3654,7 @@ impl Interpreter {
     /// insert/vcenter forms, the formula kinds, and the alignment's outer
     /// group all need more than their `Group` carries.
     fn push_group_with(&mut self, group: Group, info: GroupInfo) {
-        self.trace_groups(&Self::group_label(&group));
+        self.trace_group(&group);
         self.groups.push(group);
         self.group_infos.push(info);
         self.ex.set_group_type(i32::from(info.code));
@@ -5004,6 +5016,11 @@ impl Interpreter {
         self.ex.eqtb_mut().pdf_mut().info.extend_from_slice(&data);
     }
 
+    fn do_pdf_trailer_id(&mut self) {
+        let data = self.scan_pdf_tokens(true);
+        self.ex.eqtb_mut().pdf_mut().trailer_id = data;
+    }
+
     fn do_pdf_obj(&mut self) {
         if self.ex.scan_keyword(b"reserveobjnum") {
             let pdf = self.ex.eqtb_mut().pdf_mut();
@@ -5028,13 +5045,47 @@ impl Interpreter {
             let pdf = self.ex.eqtb_mut().pdf_mut();
             pdf.new_obj()
         };
-        if self.ex.scan_keyword(b"stream") && self.ex.scan_keyword(b"attr") {
-            let _ = self.scan_pdf_tokens(true);
+        let is_stream = self.ex.scan_keyword(b"stream");
+        let attr = if is_stream && self.ex.scan_keyword(b"attr") {
+            Some(self.scan_pdf_tokens(true))
+        } else {
+            None
+        };
+        let is_file = self.ex.scan_keyword(b"file");
+        let mut data = self.scan_pdf_tokens(true);
+        if is_file {
+            let Some(name) = std::str::from_utf8(&data).ok().map(str::to_string) else {
+                self.pdf_error("pdfobj", "invalid file name");
+                return;
+            };
+            if let Some(source) = self.ex.file_source_mut() {
+                if let Some(bytes) = source.read(&name) {
+                    data = bytes;
+                } else {
+                    self.pdf_error("pdfobj", format!("cannot open file {name}"));
+                    return;
+                }
+            } else {
+                data.clear();
+            }
         }
-        let _ = self.ex.scan_keyword(b"file");
-        let data = self.scan_pdf_tokens(true);
+        if is_stream {
+            let stream_attr = attr.unwrap_or_default();
+            let pdf = self.ex.eqtb_mut().pdf_mut();
+            pdf.stream_objects.insert(k, stream_attr);
+            pdf.objects.insert(k, data);
+        } else {
+            if is_file {
+                if !data.is_empty() && !data.ends_with(b"\n") {
+                    data.push(b'\n');
+                }
+            } else {
+                data.push(b'\n');
+            }
+            let pdf = self.ex.eqtb_mut().pdf_mut();
+            pdf.objects.insert(k, data);
+        }
         let pdf = self.ex.eqtb_mut().pdf_mut();
-        pdf.objects.insert(k, data);
         pdf.last_obj = k;
     }
 
@@ -5057,18 +5108,42 @@ impl Interpreter {
         if self.ex.scan_keyword(b"named") {
             let _ = self.scan_pdf_tokens(true);
         } else if self.ex.scan_keyword(b"page") {
-            page = self.ex.scan_int();
+            page = self.ex.scan_int().max(1);
         }
         if self.ex.scan_keyword(b"colorspace") {
             let _ = self.ex.scan_int();
         }
         self.scan_pdf_box_spec();
         let name = self.scan_pdf_tokens(true);
+        let name_text = String::from_utf8_lossy(&name).into_owned();
+        let data = match self.ex.file_source_mut() {
+            Some(source) => match source.read(&name_text) {
+                Some(bytes) => bytes,
+                None => {
+                    self.pdf_error("pdfximage", format!("cannot open image {name_text}"));
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        let kind = image::detect(&name_text, &data).unwrap_or(Kind::PNG);
+        let info = image::info(kind, &data);
+        let natural_w = info.map_or(0, |info| info.width);
+        let natural_h = info.map_or(0, |info| info.height);
+        let pages = info.map_or(1, |info| info.pages);
+        let colordepth = info.map_or(8, |info| info.colordepth);
+        let (width, height, depth) = scale_ximage(
+            width,
+            height,
+            depth,
+            natural_w.max(1),
+            natural_h.max(1),
+        );
         let pdf = self.ex.eqtb_mut().pdf_mut();
         let k = pdf.new_obj();
         pdf.last_ximage = k;
-        pdf.last_ximage_pages = 1;
-        pdf.last_ximage_colordepth = 8;
+        pdf.last_ximage_pages = pages;
+        pdf.last_ximage_colordepth = colordepth;
         pdf.ximages.insert(
             k,
             crate::eqtb::PdfXImage {
@@ -5077,16 +5152,119 @@ impl Interpreter {
                 height,
                 depth,
                 page,
+                data,
+                mime: kind.mime(),
+                pages,
+                colordepth,
             },
         );
-        pdf.objects.insert(k, Vec::new());
     }
 
     fn do_pdf_refximage(&mut self) {
         let k = self.ex.scan_int();
-        if k <= 0 || !self.ex.eqtb().pdf().ximages.contains_key(&k) {
+        let Some(ximage) = self.ex.eqtb().pdf().ximages.get(&k).cloned() else {
             self.pdf_error("pdfrefximage", "cannot find referenced object");
+            return;
+        };
+        let kind = match ximage.mime {
+            "image/png" => Kind::PNG,
+            "image/jpeg" => Kind::JPEG,
+            _ => Kind::PDF,
+        };
+        let special = image::encode(
+            kind,
+            ximage.width,
+            ximage.height,
+            ximage.depth,
+            ximage.page,
+            &ximage.name,
+            &ximage.data,
+        );
+        let node = image_node(ximage.width, ximage.height, ximage.depth, special);
+        self.append_whatsit(node);
+    }
+
+    fn do_xetex_picture(&mut self, is_pdf: bool) {
+        let Some(name) = self.scan_file_name() else {
+            self.diag(DiagnosticKind::MissingFileName);
+            return;
+        };
+        let mut page = 1;
+        if is_pdf {
+            if self.ex.scan_keyword(b"page") {
+                page = self.ex.scan_int().max(1);
+            }
+            if self.ex.scan_keyword(b"crop")
+                || self.ex.scan_keyword(b"media")
+                || self.ex.scan_keyword(b"bleed")
+                || self.ex.scan_keyword(b"trim")
+                || self.ex.scan_keyword(b"art")
+            {
+            }
         }
+        let mut width_req = 0i32;
+        let mut height_req = 0i32;
+        let mut xscale = 1000i32;
+        let mut yscale = 1000i32;
+        loop {
+            if self.ex.scan_keyword(b"scaled") {
+                let value = self.ex.scan_int();
+                xscale = value;
+                yscale = value;
+            } else if self.ex.scan_keyword(b"xscaled") {
+                xscale = self.ex.scan_int();
+            } else if self.ex.scan_keyword(b"yscaled") {
+                yscale = self.ex.scan_int();
+            } else if self.ex.scan_keyword(b"width") {
+                width_req = self.ex.scan_dimen();
+            } else if self.ex.scan_keyword(b"height") {
+                height_req = self.ex.scan_dimen();
+            } else if self.ex.scan_keyword(b"rotated") {
+                let _ = self.ex.scan_int();
+            } else {
+                break;
+            }
+        }
+        let data = match self.ex.file_source_mut() {
+            Some(source) => match source.read(&name) {
+                Some(bytes) => bytes,
+                None => {
+                    self.pdf_error(
+                        if is_pdf { "XeTeXpdffile" } else { "XeTeXpicfile" },
+                        format!("cannot open image {name}"),
+                    );
+                    return;
+                }
+            },
+            None => Vec::new(),
+        };
+        let kind = if is_pdf {
+            Kind::PDF
+        } else {
+            image::detect(&name, &data).unwrap_or(Kind::PNG)
+        };
+        let info = image::info(kind, &data);
+        let natural_w = info.map_or(0, |info| info.width).max(1);
+        let natural_h = info.map_or(0, |info| info.height).max(1);
+        let mut width = f64::from(natural_w) * f64::from(xscale) / 1000.0;
+        let mut height = f64::from(natural_h) * f64::from(yscale) / 1000.0;
+        if width_req > 0 && height_req > 0 {
+            width = f64::from(width_req);
+            height = f64::from(height_req);
+        } else if width_req > 0 {
+            let factor = f64::from(width_req) / f64::from(natural_w);
+            width = f64::from(width_req);
+            height = f64::from(natural_h) * factor;
+        } else if height_req > 0 {
+            let factor = f64::from(height_req) / f64::from(natural_h);
+            height = f64::from(height_req);
+            width = f64::from(natural_w) * factor;
+        }
+        let width = width.round().clamp(0.0, f64::from(i32::MAX)) as i32;
+        let height = height.round().clamp(0.0, f64::from(i32::MAX)) as i32;
+        let special = image::encode(kind, width, height, 0, page, name.as_bytes(), &data);
+        let node = image_node(width, height, 0, special);
+        self.append_whatsit(node);
     }
 
     fn do_pdf_font_expand(&mut self) {
@@ -9033,5 +9211,51 @@ fn stretches(glue: &BoxGlue, setting: GlueSetting) -> bool {
         Sign::Stretching => glue.stretch_order == setting.order && glue.stretch != 0,
         Sign::Shrinking => glue.shrink_order == setting.order && glue.shrink != 0,
         Sign::Normal => false,
+    }
+}
+
+fn image_node(width: i32, height: i32, depth: i32, special: Vec<u8>) -> Node {
+    let width = width.max(0);
+    let height = height.max(0);
+    let depth = depth.max(0);
+    Node::HList(HList {
+        list: vec![Node::special(special)],
+        dims: Dimensions::new(width, height, depth),
+        shift: 0,
+        setting: GlueSetting::NORMAL,
+    })
+}
+
+fn scale_ximage(
+    width: i32,
+    height: i32,
+    depth: i32,
+    natural_w: i32,
+    natural_h: i32,
+) -> (i32, i32, i32) {
+    let width = width.max(0);
+    let height = height.max(0);
+    let depth = depth.max(0);
+    if width == 0 && height == 0 && depth == 0 {
+        return (natural_w.max(1), natural_h.max(1), 0);
+    }
+    let scale = |value: i32, from: i32, to: i32| -> i32 {
+        let result =
+            (f64::from(value) * f64::from(to) / f64::from(from.max(1))).round();
+        if result.is_finite() {
+            result.clamp(0.0, f64::from(i32::MAX)) as i32
+        } else {
+            0
+        }
+    };
+    if width > 0 && height > 0 {
+        (width, height, depth)
+    } else if width > 0 {
+        let height = scale(width, natural_w, natural_h);
+        (width, height.saturating_sub(depth).max(0), depth)
+    } else if height > 0 {
+        (scale(height, natural_h, natural_w), height, depth)
+    } else {
+        (natural_w.max(1), natural_h.max(1).saturating_sub(depth).max(0), depth)
     }
 }

@@ -733,6 +733,7 @@ prelum_macros::named_enum! {
         Pdfobj => b"pdfobj" [pdftex],
         Pdfximage => b"pdfximage" [pdftex],
         Pdfrefximage => b"pdfrefximage" [pdftex],
+        Pdftrailerid => b"pdftrailerid" [pdftex],
         /// LuaTeX's image primitives (luatex: `saveimageresource`,
         /// `useimageresource`, `lastsavedimageresourceindex`,
         /// `lastsavedimageresourcepages`): the same operations under the
@@ -1267,6 +1268,8 @@ prelum_macros::named_enum! {
         /// a PDF-producing format.
         PdfCompressLevel => b"pdfcompresslevel" [pdftex],
         PdfObjCompressLevel => b"pdfobjcompresslevel" [pdftex],
+        PdfInfoOmitDate => b"pdfinfoomitdate" [pdftex],
+        PdfSuppressPtexInfo => b"pdfsuppressptexinfo" [pdftex],
         PdfDecimalDigits => b"pdfdecimaldigits" [pdftex],
         PdfImageResolution => b"pdfimageresolution" [pdftex],
         PdfPkResolution => b"pdfpkresolution" [pdftex],
@@ -2386,8 +2389,12 @@ pub struct PdfState {
     pub next_obj: i32,
     pub last_page: i32,
     pub objects: BTreeMap<i32, Vec<u8>>,
+    /// Object numbers whose body came from `\pdfobj stream`; the value is
+    /// the optional raw `attr` token text.
+    pub stream_objects: BTreeMap<i32, Vec<u8>>,
     pub catalog: Vec<u8>,
     pub info: Vec<u8>,
+    pub trailer_id: Vec<u8>,
     pub font_expansion: BTreeMap<u16, FontExpansion>,
     pub no_ligatures: BTreeMap<u16, bool>,
     pub ximages: BTreeMap<i32, PdfXImage>,
@@ -2401,6 +2408,15 @@ pub struct PdfXImage {
     pub height: i32,
     pub depth: i32,
     pub page: i32,
+    /// The image file's bytes as `\pdfximage` read them.
+    pub data: Vec<u8>,
+    /// The image kind as a media type (`image/png`, `image/jpeg`,
+    /// `application/pdf`).
+    pub mime: &'static str,
+    /// The source's page count, or 1 for a bitmap.
+    pub pages: i32,
+    /// Bits per colour component reported by `\pdflastximagecolordepth`.
+    pub colordepth: i32,
 }
 
 impl Default for PdfState {
@@ -2422,8 +2438,10 @@ impl Default for PdfState {
             next_obj: 0,
             last_page: 0,
             objects: BTreeMap::new(),
+            stream_objects: BTreeMap::new(),
             catalog: Vec::new(),
             info: Vec::new(),
+            trailer_id: Vec::new(),
             font_expansion: BTreeMap::new(),
             no_ligatures: BTreeMap::new(),
             ximages: BTreeMap::new(),

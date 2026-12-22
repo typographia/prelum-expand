@@ -10,6 +10,7 @@ use prelum_input::{BytesSource, Catcode, CatcodeTable, Personality, Token};
 
 fn run_for(personality: Personality, src: &str) -> Interpreter {
     let mut it = Interpreter::plain_with_personality(personality, CatcodeTable::plain());
+    it.capture_tokens();
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     let _ = it.run();
     it

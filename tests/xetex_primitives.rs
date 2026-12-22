@@ -182,6 +182,122 @@ fn the_font_inquiries_answer_without_a_native_font() {
 
 #[test]
 fn an_unimplemented_extension_stops_the_run() {
-    let it = run_for(Personality::XeTeX, r"\XeTeXpicfile");
+    let it = run_for(Personality::XeTeX, r"\XeTeXglyph");
     assert!(matches!(it.stop(), Some(Stop::Unsupported(_))));
+}
+
+struct PicFile(Vec<u8>);
+
+impl prelum_expand::FileSource for PicFile {
+    fn read(&mut self, name: &str) -> Option<Vec<u8>> {
+        (name == "tiny.png").then(|| self.0.clone())
+    }
+}
+
+#[test]
+fn xetex_picfile_places_a_scaled_image_box() {
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(&[0, 0, 0, 13]);
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&[0, 0, 0, 2, 0, 0, 0, 3, 8, 2, 0, 0, 0]);
+    png.extend_from_slice(&[0, 0, 0, 0]);
+    let mut it = Interpreter::plain_with_personality(Personality::XeTeX, CatcodeTable::plain());
+    it.set_file_source(Box::new(PicFile(png)));
+    it.push_source(Box::new(BytesSource::new(
+        "test",
+        b"\\shipout\\hbox{\\XeTeXpicfile \"tiny.png\" width 40pt height 20pt}"
+            .to_vec(),
+    )));
+    let stop = it.run();
+    assert!(!matches!(stop, Stop::Unsupported(_)), "the primitive runs");
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    assert_eq!(it.pages().len(), 1);
+    fn find_special(nodes: &[prelum_box::Node]) -> Option<Vec<u8>> {
+        for node in nodes {
+            match node {
+                prelum_box::Node::Special(special) => return Some(special.text.clone()),
+                prelum_box::Node::HList(block) => {
+                    if let Some(found) = find_special(&block.list) {
+                        return Some(found);
+                    }
+                }
+                prelum_box::Node::VList(block) => {
+                    if let Some(found) = find_special(&block.list) {
+                        return Some(found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    let special = find_special(std::slice::from_ref(&it.pages()[0]))
+        .expect("an image special was placed");
+    assert!(special.starts_with(b"\0prelum-image\0"));
+    let body = special
+        .strip_prefix(b"\0prelum-image\0")
+        .expect("the prefix")
+        .get(1..)
+        .expect("the kind byte");
+    let width = i32::from_le_bytes(body[0..4].try_into().expect("width"));
+    let height = i32::from_le_bytes(body[4..8].try_into().expect("height"));
+    assert_eq!(width, 40 * 65_536);
+    assert_eq!(height, 20 * 65_536);
+}
+
+struct PdfFile(Vec<u8>);
+
+impl prelum_expand::FileSource for PdfFile {
+    fn read(&mut self, name: &str) -> Option<Vec<u8>> {
+        (name == "doc.pdf").then(|| self.0.clone())
+    }
+}
+
+#[test]
+fn xetex_pdffile_records_the_selected_page_and_places_the_image() {
+    let pdf = b"%PDF-1.4\n2 0 obj\n<< /Type /Pages /Count 3 >>\nendobj\n\
+                3 0 obj\n<< /Type /Page /MediaBox [0 0 100 50] >>\nendobj\n"
+        .to_vec();
+    let mut it = Interpreter::plain_with_personality(Personality::XeTeX, CatcodeTable::plain());
+    it.set_file_source(Box::new(PdfFile(pdf)));
+    it.push_source(Box::new(BytesSource::new(
+        "test",
+        b"\\shipout\\hbox{\\XeTeXpdffile \"doc.pdf\" page 2 width 30pt height 15pt}"
+            .to_vec(),
+    )));
+    let stop = it.run();
+    assert!(!matches!(stop, Stop::Unsupported(_)), "the primitive runs");
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    assert_eq!(it.pages().len(), 1);
+    fn find_special(nodes: &[prelum_box::Node]) -> Option<Vec<u8>> {
+        for node in nodes {
+            match node {
+                prelum_box::Node::Special(special) => return Some(special.text.clone()),
+                prelum_box::Node::HList(block) => {
+                    if let Some(found) = find_special(&block.list) {
+                        return Some(found);
+                    }
+                }
+                prelum_box::Node::VList(block) => {
+                    if let Some(found) = find_special(&block.list) {
+                        return Some(found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    let special = find_special(std::slice::from_ref(&it.pages()[0]))
+        .expect("an image special was placed");
+    let body = special
+        .strip_prefix(b"\0prelum-image\0")
+        .expect("the prefix");
+    assert_eq!(body[0], 2, "the payload is a PDF image");
+    let width = i32::from_le_bytes(body[1..5].try_into().expect("width"));
+    let height = i32::from_le_bytes(body[5..9].try_into().expect("height"));
+    let page = i32::from_le_bytes(body[13..17].try_into().expect("page"));
+    assert_eq!(width, 30 * 65_536);
+    assert_eq!(height, 15 * 65_536);
+    assert_eq!(page, 2);
 }

@@ -27,6 +27,31 @@ use prelum_input::{
     push_char_code, BytesSource, Catcode, CatcodeTable, ContextFrame, Cs, Lexer, Personality,
     Source, SourceSpan, Spanned, Token,
 };
+use std::sync::OnceLock;
+
+fn flag_enabled(name: &str, cell: &OnceLock<bool>) -> bool {
+    *cell.get_or_init(|| std::env::var_os(name).is_some())
+}
+
+pub(crate) fn trace_scan_enabled() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    flag_enabled("PRELUM_TRACE_SCAN", &FLAG)
+}
+
+pub(crate) fn trace_expansion_enabled() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    flag_enabled("PRELUM_TRACE_EXPANSION", &FLAG)
+}
+
+pub(crate) fn trace_groups_enabled() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    flag_enabled("PRELUM_TRACE_GROUPS", &FLAG)
+}
+
+pub(crate) fn timing_enabled() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    flag_enabled("PRELUM_TIMING", &FLAG)
+}
 
 /// Which of the four definition commands was read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -145,20 +170,12 @@ fn if_type_code(p: Primitive) -> i32 {
     }
 }
 
-/// A file time as a PDF date string: local time and its offset, the way
-/// pdfTeX's `\pdffilemoddate` prints it.
+/// A file time as a PDF date string in UTC, with the explicit `+00'00'`
+/// offset.  The engine does not read the host timezone; a host that needs a
+/// local offset supplies a file time already shifted, as with any machine fact.
 fn pdf_date(time: std::time::SystemTime) -> String {
-    let dt = chrono::DateTime::<chrono::Local>::from(time);
-    let offset = dt.offset().local_minus_utc();
-    let sign = if offset < 0 { '-' } else { '+' };
-    let abs = offset.abs();
-    format!(
-        "D:{}{}{:02}'{:02}'",
-        dt.format("%Y%m%d%H%M%S"),
-        sign,
-        abs / 3600,
-        (abs % 3600) / 60
-    )
+    let dt = chrono::DateTime::<chrono::Utc>::from(time);
+    format!("D:{}+00'00'", dt.format("%Y%m%d%H%M%S"))
 }
 
 /// Which delimiter `pass_text` stopped at.
@@ -759,9 +776,9 @@ pub struct Expander {
     cond_else: Vec<bool>,
     /// The line each conditional was entered on, for `\showifs`.
     cond_line: Vec<u32>,
-    /// The base of `\pdfelapsedtime`: the engine reads the clock only for
-    /// this timer, and a document that never asks never looks at it.
-    timer_start: std::time::Instant,
+    /// The base of `\pdfelapsedtime`, made lazily on first timer use so a
+    /// document that never asks never reads the host clock.
+    timer_start: Option<std::time::Instant>,
     /// The random state, made on first use from the clock the way pdfTeX's
     /// default seed is.
     randoms: Option<Randoms>,
@@ -1074,11 +1091,8 @@ impl Expander {
             expr_paren_depth: 0,
             glue_id: 0,
             relax,
-            scan_trace: std::env::var_os("PRELUM_TRACE_SCAN")
-                .map(|_| std::collections::VecDeque::new()),
-            trace: if std::env::var_os("PRELUM_TRACE_EXPANSION").is_some()
-                || std::env::var_os("PRELUM_TRACE_SCAN").is_some()
-            {
+            scan_trace: trace_scan_enabled().then(std::collections::VecDeque::new),
+            trace: if trace_expansion_enabled() || trace_scan_enabled() {
                 Some((Vec::with_capacity(32), 0))
             } else {
                 None
@@ -1097,7 +1111,7 @@ impl Expander {
             cond_kind: Vec::new(),
             cond_else: Vec::new(),
             cond_line: Vec::new(),
-            timer_start: std::time::Instant::now(),
+            timer_start: None,
             randoms: None,
             pending_if: None,
             after_tokens: Vec::new(),
@@ -1678,6 +1692,11 @@ impl Expander {
     #[must_use]
     pub fn partoken(&self) -> Cs {
         self.partoken
+    }
+
+    /// Restore the automatic paragraph token from a format image.
+    pub fn set_partoken(&mut self, cs: Cs) {
+        self.partoken = cs;
     }
 
     /// `\partokenname` (partoken.ch): read the next token unexpanded; a
@@ -6245,7 +6264,16 @@ impl Expander {
 
     /// `\pdfresettimer`: the base `\pdfelapsedtime` measures from.
     pub fn reset_timer(&mut self) {
-        self.timer_start = std::time::Instant::now();
+        self.timer_start = Some(std::time::Instant::now());
+    }
+
+    /// The scaled seconds `\pdfelapsedtime` reports, starting the timer on
+    /// first read.  A fresh engine therefore reads zero until a reset or the
+    /// first read establishes the base.
+    fn elapsed_time(&mut self) -> i32 {
+        let start = *self.timer_start.get_or_insert_with(std::time::Instant::now);
+        let nanos = start.elapsed().as_nanos();
+        (nanos * 65_536 / 1_000_000_000).min(i32::MAX as u128) as i32
     }
 
     /// Cut the conditional stack to `n`, with the data that belongs to it.
@@ -7177,9 +7205,7 @@ impl Expander {
             Primitive::Predisplaydirection => Value::Int(self.predisplay_direction),
             // The timer in scaled seconds (65536 per second).
             Primitive::Pdfelapsedtime | Primitive::Elapsedtime => {
-                let nanos = self.timer_start.elapsed().as_nanos();
-                let scaled = (nanos * 65_536 / 1_000_000_000).min(i32::MAX as u128) as i32;
-                Value::Int(scaled)
+                Value::Int(self.elapsed_time())
             }
             Primitive::Pdfrandomseed | Primitive::Randomseed => {
                 Value::Int(self.randoms_mut().seed)
@@ -8420,9 +8446,7 @@ impl Expander {
 
     #[track_caller]
     fn diag_at(&mut self, kind: DiagnosticKind, span: SourceSpan) {
-        if matches!(kind, DiagnosticKind::MissingNumber)
-            && std::env::var_os("PRELUM_TRACE_SCAN").is_some()
-        {
+        if matches!(kind, DiagnosticKind::MissingNumber) && self.scan_trace.is_some() {
             eprintln!("MISSING from {}", std::panic::Location::caller());
         }
         let context =

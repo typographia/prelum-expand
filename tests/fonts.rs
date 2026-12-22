@@ -7,6 +7,7 @@ use prelum_input::{BytesSource, CatcodeTable};
 
 fn run(src: &str) -> Interpreter {
     let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.capture_tokens();
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     it.run();
     it
@@ -54,6 +55,7 @@ fn run_with_cmr10(src: &str) -> Option<Interpreter> {
         return None;
     }
     let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.capture_tokens();
     it.set_font_source(Box::new(Cmr10));
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     it.run();
@@ -180,6 +182,7 @@ fn rule_failure_a_failed_load_leaves_the_null_font_1() {
         }
     }
     let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.capture_tokens();
     it.set_font_source(Box::new(Bad));
     it.push_source(Box::new(BytesSource::new("test", b"\\font\\a=x".to_vec())));
     it.run();
@@ -322,6 +325,7 @@ fn rule_failure_font_dimen_grows_the_last_font_1() {
 fn rule_success_font_dimen_reports_a_font_that_is_full() {
     // Once another font exists, the null font may not grow.
     let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.capture_tokens();
     it.expander_mut().eqtb_mut().add_font(second_font());
     it.push_source(Box::new(BytesSource::new(
         "test",
@@ -337,6 +341,7 @@ fn rule_success_font_dimen_reports_a_font_that_is_full() {
 fn rule_failure_font_dimen_reports_a_font_that_is_full_1() {
     // The last font may still grow.
     let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.capture_tokens();
     let id = it.expander_mut().eqtb_mut().add_font(second_font());
     let other = it
         .expander_mut()
@@ -597,6 +602,7 @@ fn run_with_lm_roman(src: &str) -> Option<Interpreter> {
         prelum_input::Personality::XeTeX,
         CatcodeTable::plain(),
     );
+    it.capture_tokens();
     it.set_font_source(Box::new(LmRoman));
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     it.run();

@@ -29,6 +29,7 @@ impl LuaSource for Stub {
 fn run(src: &str, answer: Result<LuaOutput, String>) -> (Interpreter, Seen) {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.capture_tokens();
     it.set_lua_source(Box::new(Stub {
         answer,
         seen: Rc::clone(&seen),
@@ -95,6 +96,7 @@ fn without_a_source_directlua_is_undefined() {
     // The name is LuaTeX's alone: a pdfTeX run must leave it undefined, and
     // `latex.ltx` decides which engine it is by exactly that test.
     let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.capture_tokens();
     it.push_source(Box::new(BytesSource::new(
         "test",
         b"\\ifx\\directlua\\undefined\\message{undefined}\\fi".to_vec(),

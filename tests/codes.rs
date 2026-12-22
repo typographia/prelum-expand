@@ -14,6 +14,7 @@ use prelum_input::{BytesSource, CatcodeTable, Personality, Token};
 
 fn run(src: &str) -> Interpreter {
     let mut it = Interpreter::plain(CatcodeTable::plain());
+    it.capture_tokens();
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     it.run();
     it
@@ -21,6 +22,7 @@ fn run(src: &str) -> Interpreter {
 
 fn run_xe(src: &str) -> Interpreter {
     let mut it = Interpreter::plain_with_personality(Personality::XeTeX, CatcodeTable::plain());
+    it.capture_tokens();
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     it.run();
     it
