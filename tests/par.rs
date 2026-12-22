@@ -278,6 +278,32 @@ fn rule_failure_a_paragraph_starts_with_its_everypar_1() {
 }
 
 #[test]
+fn an_unhcopy_in_vertical_mode_reads_everypar_before_the_box() {
+    // `vmode+un_hbox` backs the token up and starts the paragraph
+    // (tex.web:21105), so \everypar runs before the box is unboxed.  The
+    // LaTeX paragraph hooks rely on that order: they take the indent box out
+    // of the empty list before the unboxed material lands in it.
+    let Some(it) = par(r"\everypar{A}\setbox0=\hbox{B}\setbox2=\vbox{\unhcopy0}") else {
+        return;
+    };
+    let boxes = boxes_of(list_of(&it, 2));
+    assert_eq!(boxes.len(), 1, "{}", dump(&it, 2));
+    assert_eq!(glyphs(boxes[0]), vec![b'A', b'B'], "{}", dump(&it, 2));
+}
+
+#[test]
+fn a_char_in_vertical_mode_reads_everypar_before_the_character() {
+    // `vmode+char_num` back_inputs the command and starts the paragraph
+    // (tex.web:21104); the number is scanned after \everypar has run.
+    let Some(it) = par(r"\everypar{A}\setbox0=\vbox{\char`B}") else {
+        return;
+    };
+    let boxes = boxes_of(list_of(&it, 0));
+    assert_eq!(boxes.len(), 1, "{}", dump(&it, 0));
+    assert_eq!(glyphs(boxes[0]), vec![b'A', b'B'], "{}", dump(&it, 0));
+}
+
+#[test]
 fn an_everypar_that_ends_the_paragraph_drops_its_character() {
     // The starting character follows the \everypar, so an \everypar that
     // ends the paragraph drops it: "BC" makes two paragraphs, and neither

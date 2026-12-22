@@ -1022,6 +1022,9 @@ impl Expander {
             eqtb.set(cs, Meaning::IntPar(p), true);
         }
         for &p in DimenPar::ALL {
+            if !p.mask().allows(personality) {
+                continue;
+            }
             let cs = lexer.interner_mut().intern_multi(p.name());
             eqtb.set(cs, Meaning::DimenPar(p), true);
         }
@@ -2076,6 +2079,8 @@ impl Expander {
                 let span = self.lexer.span();
                 self.push_back((Token::Char(ch, cat), span));
             }
+            Meaning::Primitive(Primitive::Pdfcolorstackinit) => self.pdf_colorstack_init(),
+            Meaning::Primitive(Primitive::Pdffontsize) => self.pdf_font_size(),
             Meaning::Primitive(Primitive::Pdfcreationdate | Primitive::Creationdate) => {
                 let span = self.lexer.span();
                 let tokens = string_tokens(PDFTEX_CREATION_DATE, span);
@@ -2533,6 +2538,8 @@ impl Expander {
                 | Primitive::EtexVersion
                 | Primitive::EtexRevision
                 | Primitive::Pdftexrevision
+                | Primitive::Pdfcolorstackinit
+                | Primitive::Pdffontsize
                 | Primitive::XeTeXrevision
                 | Primitive::XeTeXvariationName
                 | Primitive::XeTeXfeatureName
@@ -6692,7 +6699,7 @@ impl Expander {
             }
         }
         for &p in DimenPar::ALL {
-            if p.name() == name {
+            if p.name() == name && p.mask().allows(self.lexer.personality()) {
                 return Some(Meaning::DimenPar(p));
             }
         }
@@ -7365,6 +7372,15 @@ impl Expander {
                 let f = self.scan_font_ident();
                 Value::Int(self.eqtb.font(f).skew_char)
             }
+            Primitive::Pdflastobj => Value::Int(self.eqtb.pdf().last_obj),
+            Primitive::Pdflastximage => Value::Int(self.eqtb.pdf().last_ximage),
+            Primitive::Pdflastximagepages => Value::Int(self.eqtb.pdf().last_ximage_pages),
+            Primitive::Pdflastximagecolordepth => {
+                Value::Int(self.eqtb.pdf().last_ximage_colordepth)
+            }
+            Primitive::Pdflastannot => Value::Int(self.eqtb.pdf().last_annot),
+            Primitive::Pdflastlink => Value::Int(self.eqtb.pdf().last_link),
+            Primitive::Pdfretval => Value::Int(self.eqtb.pdf().retval),
             // `\pdfshellescape` (pdftex.web:10029) answers 1 when a shell may
             // be run, 2 when only restricted commands may, and 0 when none
             // may.  Prelum never runs a shell, so the answer is 0 -- which is
@@ -7434,6 +7450,42 @@ impl Expander {
     pub(crate) fn general_text_string(&mut self) -> String {
         let tokens = self.scan_tokens(true);
         crate::print::show_tokens(self.lexer(), self.eqtb(), &tokens)
+    }
+
+    /// `\pdfcolorstackinit` (pdftex.web:11295): optional `page`, the
+    /// literal mode, and the initial colour tokens; returns the new stack
+    /// number.
+    fn pdf_colorstack_init(&mut self) {
+        let page_start = self.scan_keyword(b"page");
+        let literal_mode = if self.scan_keyword(b"direct") {
+            2
+        } else if self.scan_keyword(b"page") {
+            1
+        } else {
+            0
+        };
+        let tokens = self.scan_tokens(true);
+        let init = crate::print::show_tokens(self.lexer(), self.eqtb(), &tokens).into_bytes();
+        let index = {
+            let stacks = &mut self.eqtb.pdf_mut().color_stacks;
+            stacks.push(crate::eqtb::PdfColorStackSpec {
+                init,
+                literal_mode,
+                page_start,
+            });
+            stacks.len() - 1
+        };
+        let span = self.lexer.span();
+        self.push_string(&index.to_string(), span);
+    }
+
+    /// `\pdffontsize` (pdftex.web:11366): the selected font's size in
+    /// scaled points, followed by `pt`.
+    fn pdf_font_size(&mut self) {
+        let f = self.scan_font_ident();
+        let size = self.eqtb.font(f).size;
+        let span = self.lexer.span();
+        self.push_string(&format!("{}pt", print_scaled(size)), span);
     }
 
     /// `\pdfstrcmp` (pdftex.web:34169): both arguments are expanded general

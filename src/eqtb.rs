@@ -713,6 +713,34 @@ prelum_macros::named_enum! {
         /// pdfTeX's `\pdfsavepos` (pdftex.web:35229): a whatsit that records
         /// where it sits when the page is shipped.
         Pdfsavepos => b"pdfsavepos",
+        /// pdfTeX's PDF graphics and hyperref extension primitives
+        /// (`pdftex.web:33829-33897`).
+        Pdfsave => b"pdfsave" [pdftex],
+        Pdfrestore => b"pdfrestore" [pdftex],
+        Pdfsetmatrix => b"pdfsetmatrix" [pdftex],
+        Pdfliteral => b"pdfliteral" [pdftex],
+        Pdfcolorstack => b"pdfcolorstack" [pdftex],
+        Pdfcolorstackinit => b"pdfcolorstackinit" [pdftex],
+        Pdfdest => b"pdfdest" [pdftex],
+        Pdfstartlink => b"pdfstartlink" [pdftex],
+        Pdfendlink => b"pdfendlink" [pdftex],
+        Pdfannot => b"pdfannot" [pdftex],
+        Pdfoutline => b"pdfoutline" [pdftex],
+        Pdfcatalog => b"pdfcatalog" [pdftex],
+        Pdfinfo => b"pdfinfo" [pdftex],
+        Pdfobj => b"pdfobj" [pdftex],
+        Pdfximage => b"pdfximage" [pdftex],
+        Pdfrefximage => b"pdfrefximage" [pdftex],
+        Pdflastobj => b"pdflastobj" [pdftex],
+        Pdflastximage => b"pdflastximage" [pdftex],
+        Pdflastximagepages => b"pdflastximagepages" [pdftex],
+        Pdflastximagecolordepth => b"pdflastximagecolordepth" [pdftex],
+        Pdflastannot => b"pdflastannot" [pdftex],
+        Pdfretval => b"pdfretval" [pdftex],
+        Pdflastlink => b"pdflastlink" [pdftex],
+        Pdffontexpand => b"pdffontexpand" [pdftex],
+        Pdfnoligatures => b"pdfnoligatures" [pdftex],
+        Pdffontsize => b"pdffontsize" [pdftex],
         /// `\pdflastxpos` and `\pdflastypos` (pdftex.web:9879): `last_item`s,
         /// so they are read as values and do not expand.  The number is in
         /// scaled points from the page's top-left corner.
@@ -1371,6 +1399,7 @@ prelum_macros::named_enum! {
     /// A dimension parameter: the `dimen_par` region (`tex.web:5323`), in the
     /// order of `dimen_base+code`.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    @mask
     pub enum DimenPar {
         ParIndent => b"parindent",
         MathSurround => b"mathsurround",
@@ -1409,6 +1438,8 @@ prelum_macros::named_enum! {
         /// upper-left corner of the paper, one inch by default.
         PdfHOrigin => b"pdfhorigin",
         PdfVOrigin => b"pdfvorigin",
+        PdfLinkMargin => b"pdflinkmargin" [pdftex],
+        PdfDestMargin => b"pdfdestmargin" [pdftex],
     }
 }
 
@@ -1441,7 +1472,7 @@ impl DimenPar {
 }
 
 /// How many dimension parameters exist (`dimen_pars`, `tex.web:5323`).
-pub const DIMEN_PARS: usize = 26;
+pub const DIMEN_PARS: usize = DimenPar::ALL.len();
 
 prelum_macros::named_enum! {
     /// A glue parameter: the `glue_par` region (`tex.web:4600`), in the order of
@@ -1546,6 +1577,10 @@ prelum_macros::named_enum! {
         SplitFirstMark => b"splitfirstmark",
         /// `\splitbotmark`: the last mark of the last `\vsplit`.
         SplitBotMark => b"splitbotmark",
+        /// pdfTeX's token-list page parameters (`pdftex.web:5479-5483`).
+        PdfPagesAttr => b"pdfpagesattr" [pdftex],
+        PdfPageAttr => b"pdfpageattr" [pdftex],
+        PdfPageResources => b"pdfpageresources" [pdftex],
     }
 }
 
@@ -2308,6 +2343,91 @@ impl PageSoFar {
     }
 }
 
+/// The configuration of one pdfTeX color stack (`newcolorstack`).
+#[derive(Clone, Debug)]
+pub struct PdfColorStackSpec {
+    pub init: Vec<u8>,
+    pub literal_mode: u8,
+    pub page_start: bool,
+}
+
+/// pdfTeX's `\pdffontexpand` parameters for one font.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct FontExpansion {
+    pub stretch: i32,
+    pub shrink: i32,
+    pub step: i32,
+    pub auto: bool,
+}
+
+/// pdfTeX's PDF-backend runtime state that the expander and interpreter
+/// share: color stacks and the `\pdflast*` counters.
+#[derive(Clone, Debug)]
+pub struct PdfState {
+    pub color_stacks: Vec<PdfColorStackSpec>,
+    pub last_obj: i32,
+    pub last_xform: i32,
+    pub last_ximage: i32,
+    pub last_ximage_pages: i32,
+    pub last_ximage_colordepth: i32,
+    pub last_annot: i32,
+    pub last_link: i32,
+    pub retval: i32,
+    pub next_obj: i32,
+    pub last_page: i32,
+    pub objects: BTreeMap<i32, Vec<u8>>,
+    pub catalog: Vec<u8>,
+    pub info: Vec<u8>,
+    pub font_expansion: BTreeMap<u16, FontExpansion>,
+    pub no_ligatures: BTreeMap<u16, bool>,
+    pub ximages: BTreeMap<i32, PdfXImage>,
+}
+
+/// Metadata recorded by `\pdfximage` for later reference.
+#[derive(Clone, Debug)]
+pub struct PdfXImage {
+    pub name: Vec<u8>,
+    pub width: i32,
+    pub height: i32,
+    pub depth: i32,
+    pub page: i32,
+}
+
+impl Default for PdfState {
+    fn default() -> Self {
+        Self {
+            color_stacks: vec![PdfColorStackSpec {
+                init: b"0 g 0 G".to_vec(),
+                literal_mode: 2,
+                page_start: true,
+            }],
+            last_obj: 0,
+            last_xform: 0,
+            last_ximage: 0,
+            last_ximage_pages: 0,
+            last_ximage_colordepth: 0,
+            last_annot: 0,
+            last_link: 0,
+            retval: 0,
+            next_obj: 0,
+            last_page: 0,
+            objects: BTreeMap::new(),
+            catalog: Vec::new(),
+            info: Vec::new(),
+            font_expansion: BTreeMap::new(),
+            no_ligatures: BTreeMap::new(),
+            ximages: BTreeMap::new(),
+        }
+    }
+}
+
+impl PdfState {
+    pub fn new_obj(&mut self) -> i32 {
+        self.next_obj += 1;
+        self.next_obj
+    }
+}
+
 pub struct Eqtb {
     meanings: Vec<Meaning>,
     save: Vec<Save>,
@@ -2427,6 +2547,7 @@ pub struct Eqtb {
     last_node_type: i32,
     /// The `\tracingassigns` lines whose values have not been rendered yet.
     assign_events: Vec<AssignEvent>,
+    pdf: PdfState,
 }
 
 /// The initial code tables (`tex.web:4838`): every character maps to itself,
@@ -2469,6 +2590,14 @@ impl Default for Eqtb {
 }
 
 impl Eqtb {
+    pub fn pdf(&self) -> &PdfState {
+        &self.pdf
+    }
+
+    pub fn pdf_mut(&mut self) -> &mut PdfState {
+        &mut self.pdf
+    }
+
     #[must_use]
     pub fn new() -> Self {
         let mut int_pars = [0i32; INT_PARS];
@@ -2525,6 +2654,7 @@ impl Eqtb {
             last_skip: Glue::default(),
             last_skip_id: 0,
             last_node_type: -1,
+            pdf: PdfState::default(),
             codes: initial_codes(),
             wide_math: BTreeMap::new(),
             wide_del: BTreeMap::new(),

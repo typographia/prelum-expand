@@ -326,6 +326,11 @@ pub enum DiagnosticKind {
     BadInteractionMode(i32),
     /// `\leftmarginkern`/`\rightmarginkern` on a void register or a
     /// non-hbox (pdftex web, `left_margin_kern_code`).  pdfTeX continues
+    /// A pdfTeX backend primitive rejected its arguments or state.
+    PdfBackend {
+        primitive: &'static str,
+        message: String,
+    },
     /// without inserting the value.
     PdfMarginKern,
     /// The host could not write a file a stream closed.
@@ -608,6 +613,9 @@ impl std::fmt::Display for DiagnosticKind {
             Self::ImproperSpacefactor => write!(f, "Improper \\spacefactor"),
             Self::ImproperPrevdepth => write!(f, "Improper \\prevdepth"),
             Self::BadSpaceFactor(n) => write!(f, "Bad space factor ({n})"),
+            Self::PdfBackend { primitive, message } => {
+                write!(f, "pdfTeX error ({primitive}): {message}")
+            }
             Self::PdfMarginKern => {
                 write!(f, "pdfTeX error (marginkern): a non-empty hbox expected")
             }

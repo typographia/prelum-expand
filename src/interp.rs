@@ -27,6 +27,7 @@ use crate::expand::{
 };
 use crate::print;
 use crate::show;
+use prelum_box::pdf_whatsit::{self, ColorStackCommand, LiteralMode};
 use prelum_box::{
     badness, hlist_totals, print_scaled, visit_positions, Dimensions, DirKind, Glue as BoxGlue,
     GlueSetting, HList, LeaderKind, Node, Order, Sign, Target, VList, MAX_DIMEN, NULL_DIMEN,
@@ -2197,6 +2198,34 @@ impl Interpreter {
             Primitive::Pdflastxpos => self.cant_use_last_item("pdflastxpos"),
             Primitive::Pdflastypos => self.cant_use_last_item("pdflastypos"),
             Primitive::Pdfsavepos => self.do_save_pos(),
+            Primitive::Pdfsave => self.do_pdf_save(),
+            Primitive::Pdfrestore => self.do_pdf_restore(),
+            Primitive::Pdfsetmatrix => self.do_pdf_setmatrix(),
+            Primitive::Pdfliteral => self.do_pdf_literal(),
+            Primitive::Pdfcolorstack => self.do_pdf_colorstack(),
+            Primitive::Pdfdest => self.do_pdf_dest(),
+            Primitive::Pdfstartlink => self.do_pdf_startlink(),
+            Primitive::Pdfendlink => self.do_pdf_endlink(),
+            Primitive::Pdfannot => self.do_pdf_annot(),
+            Primitive::Pdfoutline => self.do_pdf_outline(),
+            Primitive::Pdfcatalog => self.do_pdf_catalog(),
+            Primitive::Pdfinfo => self.do_pdf_info(),
+            Primitive::Pdfobj => self.do_pdf_obj(),
+            Primitive::Pdfximage => self.do_pdf_ximage(),
+            Primitive::Pdfrefximage => self.do_pdf_refximage(),
+            Primitive::Pdffontexpand => self.do_pdf_font_expand(),
+            Primitive::Pdfnoligatures => self.do_pdf_noligatures(),
+            Primitive::Pdflastobj => self.cant_use_last_item("pdflastobj"),
+            Primitive::Pdflastximage => self.cant_use_last_item("pdflastximage"),
+            Primitive::Pdflastximagepages => self.cant_use_last_item("pdflastximagepages"),
+            Primitive::Pdflastximagecolordepth => {
+                self.cant_use_last_item("pdflastximagecolordepth")
+            }
+            Primitive::Pdflastannot => self.cant_use_last_item("pdflastannot"),
+            Primitive::Pdflastlink => self.cant_use_last_item("pdflastlink"),
+            Primitive::Pdfretval => self.cant_use_last_item("pdfretval"),
+            Primitive::Pdfcolorstackinit => {}
+            Primitive::Pdffontsize => {}
             Primitive::Lccode => self.do_code(Code::Lower),
             Primitive::Uccode => self.do_code(Code::Upper),
             Primitive::Sfcode => self.do_code(Code::SpaceFactor),
@@ -2344,12 +2373,12 @@ impl Interpreter {
             Primitive::Box => {
                 self.insert_box(BoxTarget::append(), false);
             }
-            Primitive::Unhbox => self.unbox(BoxKind::Hbox, false),
-            Primitive::Unhcopy => self.unbox(BoxKind::Hbox, true),
-            Primitive::Unvbox => self.unbox(BoxKind::Vbox, false),
-            Primitive::Unvcopy => self.unbox(BoxKind::Vbox, true),
-            Primitive::Pagediscards => self.unbox_discards(SavedDiscards::Page),
-            Primitive::Splitdiscards => self.unbox_discards(SavedDiscards::Split),
+            Primitive::Unhbox => self.unbox(BoxKind::Hbox, false, cs),
+            Primitive::Unhcopy => self.unbox(BoxKind::Hbox, true, cs),
+            Primitive::Unvbox => self.unbox(BoxKind::Vbox, false, cs),
+            Primitive::Unvcopy => self.unbox(BoxKind::Vbox, true, cs),
+            Primitive::Pagediscards => self.unbox_discards(SavedDiscards::Page, cs),
+            Primitive::Splitdiscards => self.unbox_discards(SavedDiscards::Split, cs),
             Primitive::Copy => {
                 self.insert_box(BoxTarget::append(), true);
             }
@@ -2479,9 +2508,9 @@ impl Interpreter {
             Primitive::EndTemplate => {}
             Primitive::Patterns => self.do_patterns(),
             Primitive::Hyphenation => self.do_hyphenation(),
-            Primitive::Char => self.do_char(),
+            Primitive::Char => self.do_char(cs),
             Primitive::Accent => self.do_accent(cs),
-            Primitive::Noboundary => self.do_noboundary(),
+            Primitive::Noboundary => self.do_noboundary(cs),
             // A paragraph break: \par (tex.web:21150).  A \par that arrives
             // in vertical mode only resets the paragraph parameters
             // (tex.web:21152).
@@ -4194,20 +4223,33 @@ impl Interpreter {
 
     /// `\unhbox`, `\unhcopy`, `\unvbox` and `\unvcopy`: splice a box's
     /// list into the current one (unpackage, tex.web:21333).
-    fn unbox(&mut self, kind: BoxKind, copy: bool) {
-        let n = self.ex.scan_register();
-        // The mode decides which list the box lands in.  `\unhbox` in vertical
-        // mode starts a paragraph (tex.web:21105); `\unvbox` in horizontal mode
-        // ends one (tex.web:21160), and inside an `\hbox` there is no paragraph
-        // to end, so the command is refused there.
+    fn unbox(&mut self, kind: BoxKind, copy: bool, cs: Cs) {
+        // The mode decides which list the box lands in.  In vertical mode
+        // `\unhbox` is a horizontal command like a character: TeX puts the
+        // token back and starts the paragraph, so `\everypar` runs before the
+        // box is read (tex.web:21105).  In horizontal mode `\unvbox` ends
+        // the paragraph first; TeX inserts the paragraph token in front of
+        // the command, so the `\par` macro and its hooks run before the box
+        // is unboxed in vertical mode (tex.web:21160).
         match (kind, self.mode()) {
-            (BoxKind::Hbox, Mode::Vertical | Mode::InternalVertical) => self.new_graf(true),
-            (BoxKind::Vbox, Mode::Horizontal) => self.end_graf(),
-            (BoxKind::Vbox, Mode::RestrictedHorizontal) => {
-                self.cant_use_here("unvbox");
+            (BoxKind::Hbox, Mode::Vertical | Mode::InternalVertical) => {
+                let span = self.ex.lexer().span();
+                self.ex.push_back((Token::Cs(cs), span));
+                self.new_graf(true);
+                return;
+            }
+            (BoxKind::Vbox, Mode::Horizontal) => {
+                let span = self.ex.lexer().span();
+                let par = Token::Cs(self.ex.partoken());
+                self.ex.push_back_all(vec![(par, span), (Token::Cs(cs), span)]);
                 return;
             }
             _ => {}
+        }
+        let n = self.ex.scan_register();
+        if kind == BoxKind::Vbox && self.mode() == Mode::RestrictedHorizontal {
+            self.cant_use_here("unvbox");
+            return;
         }
         let Some(boxed) = self.ex.eqtb().box_register(n) else {
             // A void register: the number is scanned and nothing else happens
@@ -4264,15 +4306,21 @@ impl Interpreter {
     /// `\pagediscards` and `\splitdiscards` (etex.ch:6320): an `\unvbox` of
     /// the list `\savingvdiscards` filled.  The list is handed over, so a
     /// second use finds nothing; an empty list is a no-op.
-    fn unbox_discards(&mut self, which: SavedDiscards) {
+    fn unbox_discards(&mut self, which: SavedDiscards, cs: Cs) {
         let name = match which {
             SavedDiscards::Page => "pagediscards",
             SavedDiscards::Split => "splitdiscards",
         };
-        // The command is an `\unvbox`, so it ends a paragraph in horizontal
-        // mode and is refused inside an \hbox (tex.web:21160).
+        // The command is an `\unvbox`, so in horizontal mode it ends the
+        // paragraph and is read again in vertical mode (tex.web:21160);
+        // inside an \hbox it is refused.
         match self.mode() {
-            Mode::Horizontal => self.end_graf(),
+            Mode::Horizontal => {
+                let span = self.ex.lexer().span();
+                let par = Token::Cs(self.ex.partoken());
+                self.ex.push_back_all(vec![(par, span), (Token::Cs(cs), span)]);
+                return;
+            }
             Mode::RestrictedHorizontal => {
                 self.cant_use_here(name);
                 return;
@@ -4704,6 +4752,368 @@ impl Interpreter {
         self.append_whatsit(Node::SavePos);
     }
 
+    fn scan_pdf_tokens(&mut self, expand: bool) -> Vec<u8> {
+        let tokens = self.ex.scan_tokens(expand);
+        print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens).into_bytes()
+    }
+
+    fn pdf_error(&mut self, primitive: &'static str, message: impl Into<String>) {
+        self.diag(DiagnosticKind::PdfBackend {
+            primitive,
+            message: message.into(),
+        });
+    }
+
+    fn scan_pdf_any_keyword(&mut self, keywords: &[&[u8]]) -> bool {
+        let mut matched = false;
+        for &keyword in keywords {
+            if self.ex.scan_keyword(keyword) {
+                matched = true;
+                break;
+            }
+        }
+        matched
+    }
+
+    fn scan_pdf_alt_rule(&mut self) -> (i32, i32, i32) {
+        let (mut width, mut height, mut depth) = (0, 0, 0);
+        loop {
+            if self.ex.scan_keyword(b"width") {
+                width = self.ex.scan_dimen();
+            } else if self.ex.scan_keyword(b"height") {
+                height = self.ex.scan_dimen();
+            } else if self.ex.scan_keyword(b"depth") {
+                depth = self.ex.scan_dimen();
+            } else {
+                return (width, height, depth);
+            }
+        }
+    }
+
+    fn scan_pdf_action(&mut self) {
+        if self.ex.scan_keyword(b"user") {
+            let _ = self.scan_pdf_tokens(true);
+            return;
+        }
+        let is_goto = if self.ex.scan_keyword(b"goto") {
+            true
+        } else if self.ex.scan_keyword(b"thread") {
+            false
+        } else {
+            self.pdf_error("scan_action", "action type missing");
+            return;
+        };
+        let has_file = if self.ex.scan_keyword(b"file") {
+            let _ = self.scan_pdf_tokens(true);
+            true
+        } else {
+            false
+        };
+        if self.ex.scan_keyword(b"struct") {
+            if !is_goto {
+                self.pdf_error("scan_action", "only GoTo action can be used with struct");
+            }
+            if has_file || self.ex.scan_keyword(b"name") {
+                let _ = self.scan_pdf_tokens(true);
+            } else if self.ex.scan_keyword(b"num") {
+                let _ = self.ex.scan_int();
+            } else {
+                self.pdf_error("scan_action", "identifier type missing");
+            }
+        }
+        if self.ex.scan_keyword(b"page") {
+            if !is_goto {
+                self.pdf_error("scan_action", "only GoTo action can be used with page");
+            }
+            let _ = self.ex.scan_int();
+            let _ = self.scan_pdf_tokens(true);
+        } else if self.ex.scan_keyword(b"name") {
+            let _ = self.scan_pdf_tokens(true);
+        } else if self.ex.scan_keyword(b"num") {
+            let _ = self.ex.scan_int();
+        } else {
+            self.pdf_error("scan_action", "identifier type missing");
+        }
+        if !self.ex.scan_keyword(b"newwindow") {
+            let _ = self.ex.scan_keyword(b"nonewwindow");
+        }
+    }
+
+    fn do_pdf_save(&mut self) {
+        self.append_whatsit(Node::special(pdf_whatsit::save()));
+    }
+
+    fn do_pdf_restore(&mut self) {
+        self.append_whatsit(Node::special(pdf_whatsit::restore()));
+    }
+
+    fn do_pdf_setmatrix(&mut self) {
+        let data = self.scan_pdf_tokens(true);
+        self.append_whatsit(Node::special(pdf_whatsit::set_matrix(&data)));
+    }
+
+    fn do_pdf_literal(&mut self) {
+        let shipout = self.ex.scan_keyword(b"shipout");
+        let mode = if self.ex.scan_keyword(b"direct") {
+            LiteralMode::DirectAlways
+        } else if self.ex.scan_keyword(b"page") {
+            LiteralMode::DirectPage
+        } else {
+            LiteralMode::SetOrigin
+        };
+        let data = self.scan_pdf_tokens(!shipout);
+        self.append_whatsit(Node::special(pdf_whatsit::literal(mode, &data)));
+    }
+
+    fn do_pdf_colorstack(&mut self) {
+        let mut stack = self.ex.scan_int();
+        let used = self.ex.eqtb().pdf().color_stacks.len() as i32;
+        if stack < 0 || stack >= used {
+            self.pdf_error("pdfcolorstack", "Unknown color stack number");
+            stack = 0;
+        }
+        let command = if self.ex.scan_keyword(b"set") {
+            Some(ColorStackCommand::Set)
+        } else if self.ex.scan_keyword(b"push") {
+            Some(ColorStackCommand::Push)
+        } else if self.ex.scan_keyword(b"pop") {
+            Some(ColorStackCommand::Pop)
+        } else if self.ex.scan_keyword(b"current") {
+            Some(ColorStackCommand::Current)
+        } else {
+            None
+        };
+        let Some(command) = command else {
+            self.pdf_error("pdfcolorstack", "Color stack action is missing");
+            return;
+        };
+        let data = if matches!(command, ColorStackCommand::Set | ColorStackCommand::Push) {
+            self.scan_pdf_tokens(true)
+        } else {
+            Vec::new()
+        };
+        self.append_whatsit(Node::special(pdf_whatsit::colorstack(
+            stack, command, &data,
+        )));
+    }
+
+    fn do_pdf_dest(&mut self) {
+        if self.ex.scan_keyword(b"struct") {
+            let _ = self.ex.scan_int();
+        }
+        if self.ex.scan_keyword(b"num") {
+            let _ = self.ex.scan_int();
+        } else if self.ex.scan_keyword(b"name") {
+            let _ = self.scan_pdf_tokens(true);
+        } else {
+            self.pdf_error("pdfdest", "identifier type missing");
+        }
+        if self.ex.scan_keyword(b"xyz") {
+            if self.ex.scan_keyword(b"zoom") {
+                let _ = self.ex.scan_int();
+            }
+        } else if self.scan_pdf_any_keyword(&[
+            b"fitbh", b"fitbv", b"fitb", b"fith", b"fitv", b"fit",
+        ]) {
+        } else if self.ex.scan_keyword(b"fitr") {
+            let _ = self.scan_pdf_alt_rule();
+        } else if self.ex.scan_keyword(b"fit") {
+        } else {
+            self.pdf_error("pdfdest", "destination type missing");
+        }
+    }
+
+    fn do_pdf_startlink(&mut self) {
+        let _ = self.scan_pdf_alt_rule();
+        if self.ex.scan_keyword(b"attr") {
+            let _ = self.scan_pdf_tokens(true);
+        }
+        self.scan_pdf_action();
+        let n = {
+            let pdf = self.ex.eqtb_mut().pdf_mut();
+            let n = pdf.new_obj();
+            pdf.last_link = n;
+            n
+        };
+        let _ = n;
+    }
+
+    fn do_pdf_endlink(&mut self) {}
+
+    fn do_pdf_annot(&mut self) {
+        if self.ex.scan_keyword(b"reserveobjnum") {
+            let pdf = self.ex.eqtb_mut().pdf_mut();
+            let n = pdf.new_obj();
+            pdf.objects.insert(n, Vec::new());
+            pdf.last_annot = n;
+            return;
+        }
+        let mut k = -1;
+        if self.ex.scan_keyword(b"useobjnum") {
+            let requested = self.ex.scan_int();
+            if requested > 0 && self.ex.eqtb().pdf().objects.contains_key(&requested) {
+                k = requested;
+            } else {
+                self.pdf_error("pdfannot", "invalid object number");
+            }
+        }
+        let k = if k >= 0 {
+            k
+        } else {
+            let pdf = self.ex.eqtb_mut().pdf_mut();
+            pdf.new_obj()
+        };
+        let _ = self.scan_pdf_alt_rule();
+        let data = self.scan_pdf_tokens(true);
+        let pdf = self.ex.eqtb_mut().pdf_mut();
+        pdf.objects.insert(k, data);
+        pdf.last_annot = k;
+    }
+
+    fn do_pdf_outline(&mut self) {
+        if self.ex.scan_keyword(b"attr") {
+            let _ = self.scan_pdf_tokens(true);
+        }
+        self.scan_pdf_action();
+        if self.ex.scan_keyword(b"count") {
+            let _ = self.ex.scan_int();
+        }
+        let _ = self.scan_pdf_tokens(true);
+        let pdf = self.ex.eqtb_mut().pdf_mut();
+        let _ = pdf.new_obj();
+    }
+
+    fn do_pdf_catalog(&mut self) {
+        let data = self.scan_pdf_tokens(true);
+        self.ex.eqtb_mut().pdf_mut().catalog.extend_from_slice(&data);
+        if self.ex.scan_keyword(b"openaction") {
+            self.scan_pdf_action();
+        }
+    }
+
+    fn do_pdf_info(&mut self) {
+        let data = self.scan_pdf_tokens(true);
+        self.ex.eqtb_mut().pdf_mut().info.extend_from_slice(&data);
+    }
+
+    fn do_pdf_obj(&mut self) {
+        if self.ex.scan_keyword(b"reserveobjnum") {
+            let pdf = self.ex.eqtb_mut().pdf_mut();
+            let n = pdf.new_obj();
+            pdf.objects.insert(n, Vec::new());
+            pdf.last_obj = n;
+            return;
+        }
+        let mut k = -1;
+        if self.ex.scan_keyword(b"useobjnum") {
+            let requested = self.ex.scan_int();
+            if requested > 0 && self.ex.eqtb().pdf().objects.contains_key(&requested) {
+                k = requested;
+            } else {
+                self.pdf_error("pdfobj", "invalid object number");
+                self.ex.eqtb_mut().pdf_mut().retval = -1;
+            }
+        }
+        let k = if k >= 0 {
+            k
+        } else {
+            let pdf = self.ex.eqtb_mut().pdf_mut();
+            pdf.new_obj()
+        };
+        if self.ex.scan_keyword(b"stream") && self.ex.scan_keyword(b"attr") {
+            let _ = self.scan_pdf_tokens(true);
+        }
+        let _ = self.ex.scan_keyword(b"file");
+        let data = self.scan_pdf_tokens(true);
+        let pdf = self.ex.eqtb_mut().pdf_mut();
+        pdf.objects.insert(k, data);
+        pdf.last_obj = k;
+    }
+
+    fn scan_pdf_box_spec(&mut self) {
+        if self.ex.scan_keyword(b"mediabox")
+            || self.ex.scan_keyword(b"cropbox")
+            || self.ex.scan_keyword(b"bleedbox")
+            || self.ex.scan_keyword(b"trimbox")
+            || self.ex.scan_keyword(b"artbox")
+        {
+        }
+    }
+
+    fn do_pdf_ximage(&mut self) {
+        let (width, height, depth) = self.scan_pdf_alt_rule();
+        if self.ex.scan_keyword(b"attr") {
+            let _ = self.scan_pdf_tokens(true);
+        }
+        let mut page = 1;
+        if self.ex.scan_keyword(b"named") {
+            let _ = self.scan_pdf_tokens(true);
+        } else if self.ex.scan_keyword(b"page") {
+            page = self.ex.scan_int();
+        }
+        if self.ex.scan_keyword(b"colorspace") {
+            let _ = self.ex.scan_int();
+        }
+        self.scan_pdf_box_spec();
+        let name = self.scan_pdf_tokens(true);
+        let pdf = self.ex.eqtb_mut().pdf_mut();
+        let k = pdf.new_obj();
+        pdf.last_ximage = k;
+        pdf.last_ximage_pages = 1;
+        pdf.last_ximage_colordepth = 8;
+        pdf.ximages.insert(
+            k,
+            crate::eqtb::PdfXImage {
+                name,
+                width,
+                height,
+                depth,
+                page,
+            },
+        );
+        pdf.objects.insert(k, Vec::new());
+    }
+
+    fn do_pdf_refximage(&mut self) {
+        let k = self.ex.scan_int();
+        if k <= 0 || !self.ex.eqtb().pdf().ximages.contains_key(&k) {
+            self.pdf_error("pdfrefximage", "cannot find referenced object");
+        }
+    }
+
+    fn do_pdf_font_expand(&mut self) {
+        let f = self.ex.scan_font_ident();
+        self.maybe_equals();
+        let stretch = self.ex.scan_int().clamp(0, 1000);
+        let shrink = self.ex.scan_int().clamp(0, 500);
+        let step = self.ex.scan_int().clamp(0, 100);
+        if step == 0 {
+            self.pdf_error("pdffontexpand", "invalid step");
+            return;
+        }
+        let stretch = stretch - stretch % step;
+        let shrink = shrink - shrink % step;
+        if stretch == 0 && shrink == 0 {
+            self.pdf_error("pdffontexpand", "invalid limit(s)");
+            return;
+        }
+        let auto = self.ex.scan_keyword(b"autoexpand");
+        self.ex.eqtb_mut().pdf_mut().font_expansion.insert(
+            f,
+            crate::eqtb::FontExpansion {
+                stretch,
+                shrink,
+                step,
+                auto,
+            },
+        );
+    }
+
+    fn do_pdf_noligatures(&mut self) {
+        let f = self.ex.scan_font_ident();
+        self.ex.eqtb_mut().pdf_mut().no_ligatures.insert(f, true);
+    }
+
     /// `\mark{...}` (tex.web:21245): the text is scanned with expansion and
     /// travels with the page instead of being set.  In a paragraph it waits
     /// for `\par`, because a mark is not part of a line.
@@ -4797,7 +5207,15 @@ impl Interpreter {
     /// font's left boundary program.  The command reads the token after it,
     /// sets the flag when that token is a character, and puts it back so the
     /// main loop executes it, which is what TeX's `reswitch` does.
-    fn do_noboundary(&mut self) {
+    fn do_noboundary(&mut self, cs: Cs) {
+        // `vmode+no_boundary` (tex.web:21108): in vertical mode the command
+        // starts a paragraph and is read again after `\everypar` has run.
+        if matches!(self.mode(), Mode::Vertical | Mode::InternalVertical) {
+            let span = self.ex.lexer().span();
+            self.ex.push_back((Token::Cs(cs), span));
+            self.new_graf(true);
+            return;
+        }
         let Some(token) = self.ex.next_expanded() else {
             return;
         };
@@ -4820,18 +5238,25 @@ impl Interpreter {
 
     /// `\char`: a character given by number.  In vertical mode TeX starts a
     /// paragraph first (tex.web:21104).
-    fn do_char(&mut self) {
-        let n = self.ex.scan_int();
-        let c = self.ex.char_code(n);
+    fn do_char(&mut self, cs: Cs) {
         // `mmode+char_given`: a `\char` in a formula is a math character,
         // not a glyph of the text font (tex.web:21940).
         if self.math().is_some() {
+            let n = self.ex.scan_int();
+            let c = self.ex.char_code(n);
             self.set_math_char(c);
             return;
         }
-        if !self.mode().is_horizontal() {
+        // `vmode+char_num` (tex.web:21104): the number is not scanned until
+        // the paragraph has started and `\everypar` has run.
+        if matches!(self.mode(), Mode::Vertical | Mode::InternalVertical) {
+            let span = self.ex.lexer().span();
+            self.ex.push_back((Token::Cs(cs), span));
             self.new_graf(true);
+            return;
         }
+        let n = self.ex.scan_int();
+        let c = self.ex.char_code(n);
         self.append_char(c);
     }
 
