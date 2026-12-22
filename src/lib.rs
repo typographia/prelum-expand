@@ -24,6 +24,7 @@ pub mod diag;
 pub mod eqtb;
 pub mod expand;
 pub mod interp;
+mod regex;
 pub mod print;
 pub mod show;
 

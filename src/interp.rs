@@ -2580,6 +2580,8 @@ impl Interpreter {
             | Primitive::Pdfcreationdate
             | Primitive::Creationdate
             | Primitive::Pdfstrcmp
+            | Primitive::Pdfmatch
+            | Primitive::Pdflastmatch
             | Primitive::Pdffilesize
             | Primitive::Strcmp
             | Primitive::Filesize
@@ -3441,6 +3443,13 @@ impl Interpreter {
     /// `pop_nest` (tex.web:4340): the enclosing list's `\prevdepth` and
     /// `\prevgraf` return.
     fn pop_level(&mut self) -> Option<Level> {
+        // The outermost vertical list is the document itself; no recovery
+        // path may pop it.  Keeping at least one level makes an unbalanced
+        // group or output routine a diagnostic rather than a later panic in
+        // every `push_node`.
+        if self.levels.len() <= 1 {
+            return None;
+        }
         let level = self.levels.pop()?;
         self.ex.set_mode(
             self.levels
@@ -4926,10 +4935,26 @@ impl Interpreter {
         }
         self.output_active = false;
         self.end_graf();
-        // Whatever the routine left open inside its group is dropped.
+        // Whatever the routine left open inside its group is dropped.  Only
+        // groups that own a nest level pop one: `{`/`\begingroup` are group
+        // boundaries without a nest, and pairing every group with a level
+        // would unwind the base level when an error left extra groups open.
         while !self.groups.is_empty() && !matches!(self.groups.last(), Some(Group::Output)) {
+            let owns_level = matches!(
+                self.groups.last(),
+                Some(
+                    Group::Math { .. }
+                        | Group::MathChoice { .. }
+                        | Group::Box { .. }
+                        | Group::AlignNoAlign
+                        | Group::Disc { .. }
+                        | Group::Align
+                )
+            );
             self.pop_group();
-            self.pop_level();
+            if owns_level {
+                self.pop_level();
+            }
             self.close_group();
         }
         let mut contributed = Vec::new();

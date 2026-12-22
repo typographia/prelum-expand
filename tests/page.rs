@@ -881,3 +881,20 @@ fn rule_failure_an_output_routine_must_empty_box255_1() {
         it.diagnostics()
     );
 }
+
+#[test]
+fn rule_failure_unbalanced_output_routine_keeps_the_base_level() {
+    let it = run(&page(
+        r"\vsize=30pt \output={\begingroup\shipout\box255}
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0 \penalty-10000
+          \hbox{after}\message{AFTER}",
+    ));
+    assert!(it.transcript().contains("AFTER"), "{}", it.transcript());
+    assert_eq!(it.pages().len(), 1);
+    assert!(
+        it.diagnostics()
+            .iter()
+            .any(|d| matches!(d.kind, DiagnosticKind::ExtraBrace { .. })),
+        "unbalanced output routine must report an extra brace"
+    );
+}

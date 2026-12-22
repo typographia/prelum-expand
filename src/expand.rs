@@ -634,6 +634,12 @@ pub(crate) fn trim_trailing_blanks(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// Tokens in, expanded tokens out.
+struct PdfLastMatch {
+    subcount: usize,
+    text: Vec<u8>,
+    captures: Option<crate::regex::Captures>,
+}
+
 pub struct Expander {
     lexer: Lexer,
     eqtb: Eqtb,
@@ -693,6 +699,8 @@ pub struct Expander {
     /// What `\tracingmacros` and `\tracingcommands` have printed, waiting
     /// for the interpreter to move it into the transcript.
     trace_log: String,
+    /// The last successful `\pdfmatch` result for `\pdflastmatch`.
+    pdf_last_match: Option<PdfLastMatch>,
     /// The mode of the last `{...}` line `\tracingcommands` printed, TeX's
     /// `shown_mode` (tex.web:4346).  Zero in TeX means "no mode shown yet";
     /// `None` here.  The interpreter prints its own lines through this
@@ -1033,6 +1041,7 @@ impl Expander {
                 None
             },
             trace_log: String::new(),
+            pdf_last_match: None,
             shown_mode: None,
             display_math: false,
             no_mode: false,
@@ -2032,6 +2041,8 @@ impl Expander {
                 self.push_back_all(tokens);
             }
             Meaning::Primitive(Primitive::Pdfstrcmp | Primitive::Strcmp) => self.pdf_strcmp(),
+            Meaning::Primitive(Primitive::Pdfmatch) => self.pdf_match(),
+            Meaning::Primitive(Primitive::Pdflastmatch) => self.pdf_last_match(),
             Meaning::Primitive(Primitive::Pdffilesize | Primitive::Filesize) => {
                 self.pdf_file_size()
             }
@@ -2489,6 +2500,8 @@ impl Expander {
                 | Primitive::Uchar
                 | Primitive::Ucharcat
                 | Primitive::Pdfstrcmp
+                | Primitive::Pdfmatch
+                | Primitive::Pdflastmatch
                 | Primitive::Pdffilesize
                 | Primitive::Strcmp
                 | Primitive::Filesize
@@ -7395,6 +7408,55 @@ impl Expander {
         };
         let span = self.lexer.span();
         self.push_back_all(string_tokens(text, span));
+    }
+
+    /// `\pdfmatch` (pdftex.web:11234): optional `icase` and `subcount N`
+    /// keywords, then the pattern and the text as expanded general texts.
+    /// The answer is `1` for a match, `0` for no match and `-1` when the
+    /// pattern does not compile; the captures wait for `\pdflastmatch`.
+    fn pdf_match(&mut self) {
+        let icase = self.scan_keyword(b"icase");
+        let mut subcount = -1i32;
+        if self.scan_keyword(b"subcount") {
+            subcount = self.scan_int();
+        }
+        let pattern = self.general_text_string();
+        let text = self.general_text_string();
+        let span = self.lexer.span();
+        match crate::regex::Regex::compile(pattern.as_bytes(), icase) {
+            Err(()) => self.push_back_all(string_tokens("-1", span)),
+            Ok(regex) => {
+                let count = usize::try_from(if subcount < 0 { 10 } else { subcount }).unwrap_or(0);
+                let captures = regex.find(text.as_bytes(), count);
+                let result = if captures.is_some() { "1" } else { "0" };
+                self.pdf_last_match = Some(PdfLastMatch {
+                    subcount: count,
+                    text: text.into_bytes(),
+                    captures,
+                });
+                self.push_back_all(string_tokens(result, span));
+            }
+        }
+    }
+
+    /// `\pdflastmatch` (pdftex.web:11270): capture `i` of the last match,
+    /// as `start->text`, or `-1->` when there is none or `i` is out of range.
+    fn pdf_last_match(&mut self) {
+        let index = self.scan_int().max(0);
+        let span = self.lexer.span();
+        let index = usize::try_from(index).unwrap_or(usize::MAX);
+        let out = self.pdf_last_match.as_ref().and_then(|last| {
+            let captures = last.captures.as_ref()?;
+            if index >= last.subcount {
+                return None;
+            }
+            let (start, end) = captures.range(index)?;
+            last.text.get(start..end).map(|matched| {
+                format!("{start}->{}", String::from_utf8_lossy(matched))
+            })
+        });
+        let text = out.unwrap_or_else(|| "-1->".to_string());
+        self.push_back_all(string_tokens(&text, span));
     }
 
     /// `\pdffilesize` (pdftex.web:11144): the file name is an expanded

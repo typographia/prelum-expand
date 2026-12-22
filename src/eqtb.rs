@@ -721,6 +721,13 @@ prelum_macros::named_enum! {
         /// pdfTeX's `\pdfstrcmp` (pdftex.web:34169): two general texts,
         /// compared byte by byte, as `-1`, `0` or `1`.
         Pdfstrcmp => b"pdfstrcmp" [pdftex],
+        /// pdfTeX's `\pdfmatch` (pdftex.web:11234): match an extended
+        /// regular expression against a string, answering `1`, `0`, or `-1`
+        /// for an invalid pattern; optional `icase` and `subcount N`.
+        Pdfmatch => b"pdfmatch" [pdftex],
+        /// pdfTeX's `\pdflastmatch` (pdftex.web:11270): the capture selected
+        /// by the match index, as `start->text` or `-1->`.
+        Pdflastmatch => b"pdflastmatch" [pdftex],
         /// pdfTeX's `\pdffilesize` (pdftex.web:11144): the size of a file in
         /// bytes, or nothing when there is no such file.
         Pdffilesize => b"pdffilesize" [pdftex],
@@ -1227,6 +1234,16 @@ prelum_macros::named_enum! {
         PdfPkResolution => b"pdfpkresolution" [pdftex],
         PdfMajorVersion => b"pdfmajorversion" [pdftex],
         PdfMinorVersion => b"pdfminorversion" [pdftex],
+        /// pdfTeX's micro-typography switches (`pdftex.web:5932-5937`):
+        /// `\pdfadjustspacing`, `\pdfprotrudechars`,
+        /// `\pdfadjustinterwordglue`, `\pdfprependkern`,
+        /// `\pdfappendkern`.  They are assignable integers; the package
+        /// setup reads them back and the typesetter stores their values.
+        Pdfadjustspacing => b"pdfadjustspacing" [pdftex],
+        Pdfprotrudechars => b"pdfprotrudechars" [pdftex],
+        Pdfadjustinterwordglue => b"pdfadjustinterwordglue" [pdftex],
+        Pdfprependkern => b"pdfprependkern" [pdftex],
+        Pdfappendkern => b"pdfappendkern" [pdftex],
         /// e-TeX's TeX-XeT switch (etex.ch:3847): positive enables the
         /// direction directives.  The value is stored and the directives are
         /// gated on it (see `Beginl` and its relatives).
