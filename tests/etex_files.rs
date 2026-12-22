@@ -125,6 +125,15 @@ fn the_timer_reports_scaled_seconds_after_a_reset() {
 }
 
 #[test]
+fn unseeded_random_state_is_deterministic() {
+    let src = "\\message{\\the\\pdfrandomseed,\\pdfuniformdeviate 100,\\pdfuniformdeviate 100}";
+    let first = run(src);
+    let second = run(src);
+    assert_eq!(first.transcript(), second.transcript());
+    assert!(first.transcript().starts_with("0,"), "{}", first.transcript());
+}
+
+#[test]
 fn uniform_deviates_match_pdftex_for_a_seed() {
     let it = run(concat!(
         "\\pdfsetrandomseed 42 ",

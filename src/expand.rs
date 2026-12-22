@@ -6232,21 +6232,11 @@ impl Expander {
         at
     }
 
-    /// The random state, seeded from the clock on first use (pdfTeX's
-    /// default seed is time-based).
+    /// The random state, made on first use with pdfTeX's initial table for
+    /// seed zero.  The engine never reads the host clock; a host or document
+    /// that wants another stream asks for it with `\pdfsetrandomseed`.
     fn randoms_mut(&mut self) -> &mut Randoms {
-        if self.randoms.is_none() {
-            let seed = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| {
-                    let micros = d.as_micros() as i64;
-                    let seconds = (d.as_secs() % 1_000_000) as i64;
-                    micros.wrapping_mul(1000).wrapping_add(seconds) as i32
-                })
-                .unwrap_or(0);
-            self.randoms = Some(Randoms::new(seed));
-        }
-        self.randoms.as_mut().expect("just made")
+        self.randoms.get_or_insert_with(|| Randoms::new(0))
     }
 
     /// `\pdfsetrandomseed`: a new seed and a fresh table.
