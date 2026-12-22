@@ -22,6 +22,7 @@ use crate::print::{print_glue, print_int, print_mu_glue, print_roman_int};
 use md5::{Digest, Md5};
 use prelum_input::MEM_MAX;
 use prelum_box::{print_scaled, Node};
+use prelum_par::{margin_kern_at, margin_kern_ending_at, protrusion_skipable, MarginSide};
 use prelum_input::{
     push_char_code, BytesSource, Catcode, CatcodeTable, ContextFrame, Cs, Lexer, Personality,
     Source, SourceSpan, Spanned, Token,
@@ -911,6 +912,45 @@ fn escape_lua(out: &mut Vec<u8>, byte: u8) {
         b'\n' => out.extend_from_slice(b"\\n"),
         b'\r' => out.extend_from_slice(b"\\r"),
         _ => out.push(byte),
+    }
+}
+
+/// The margin protrusion kern pdfTeX's margin-kern readers find on `side`:
+/// skipable nodes and the corresponding `leftskip`/`rightskip` glue are
+/// skipped from that margin, and the first remaining node must be the
+/// matching `margin_kern_node` (pdftex.web:11371).
+fn hlist_margin_kern(nodes: &[Node], side: MarginSide) -> i32 {
+    match side {
+        MarginSide::Left => {
+            let mut i = 0;
+            while i < nodes.len() {
+                if let Some((found, width)) = margin_kern_at(nodes, i) {
+                    return if found == side { width } else { 0 };
+                }
+                let skip = protrusion_skipable(nodes, i)
+                    || matches!(nodes.get(i), Some(Node::Glue(g)) if g.name == Some(b"leftskip"));
+                if !skip {
+                    return 0;
+                }
+                i += 1;
+            }
+            0
+        }
+        MarginSide::Right => {
+            let mut i = nodes.len();
+            while i > 0 {
+                i -= 1;
+                if let Some((found, width)) = margin_kern_ending_at(nodes, i) {
+                    return if found == side { width } else { 0 };
+                }
+                let skip = protrusion_skipable(nodes, i)
+                    || matches!(nodes.get(i), Some(Node::Glue(g)) if g.name == Some(b"rightskip"));
+                if !skip {
+                    return 0;
+                }
+            }
+            0
+        }
     }
 }
 
@@ -1924,11 +1964,12 @@ impl Expander {
             Meaning::Primitive(Primitive::Csname) => self.csname(),
             Meaning::Primitive(Primitive::The) => self.ins_the_toks(),
             // `\leftmarginkern`/`\rightmarginkern` (pdfTeX): the protrusion
-            // kern at a box's margin.  Until protrusion exists a valid hbox
-            // has none, which is the 0pt pdfTeX prints (pdftex web,
-            // `left_margin_kern_code`).
-            Meaning::Primitive(Primitive::Leftmarginkern | Primitive::Rightmarginkern) => {
-                self.margin_kern();
+            // kern at a box's margin (pdftex web, `left_margin_kern_code`).
+            Meaning::Primitive(Primitive::Leftmarginkern) => {
+                self.margin_kern(MarginSide::Left);
+            }
+            Meaning::Primitive(Primitive::Rightmarginkern) => {
+                self.margin_kern(MarginSide::Right);
             }
             // e-TeX's `\unexpanded`: the tokens go back into the input
             // as they are.  In the document the loop that reads them next
@@ -7578,17 +7619,25 @@ impl Expander {
         }
     }
 
-    /// Scan the box register after `\leftmarginkern` and answer with the
-    /// margin's protrusion kern: 0pt while protrusion is unimplemented, and
-    /// pdfTeX's complaint for a void register or a non-hbox.
-    pub(crate) fn margin_kern(&mut self) {
+    /// Scan the box register after `\leftmarginkern` or
+    /// `\rightmarginkern` and answer with the protrusion kern at that margin
+    /// (`pdftex.web:11371`).  A void register or a non-hbox is pdfTeX's
+    /// margin-kern error; an hbox with no matching margin kern answers 0pt.
+    pub(crate) fn margin_kern(&mut self, side: MarginSide) {
         let i = self.scan_register();
-        let Some(Node::HList(_)) = self.eqtb.box_register(i) else {
-            self.diag(DiagnosticKind::PdfMarginKern);
-            return;
+        let width = match self.eqtb.box_register(i) {
+            Some(Node::HList(hlist)) => hlist_margin_kern(&hlist.list, side),
+            _ => {
+                self.diag(DiagnosticKind::PdfMarginKern);
+                return;
+            }
         };
         let span = self.lexer.span();
-        self.push_string("0pt", span);
+        if width == 0 {
+            self.push_string("0pt", span);
+        } else {
+            self.push_string(&format!("{}pt", print_scaled(width)), span);
+        }
     }
 
     /// `\number` (`tex.web:9225`): the decimal form of an integer.

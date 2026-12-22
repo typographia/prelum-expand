@@ -1,8 +1,9 @@
 //! `\leftmarginkern` and `\rightmarginkern` (pdfTeX).
 //!
-//! The protrusion kern at a box's margin is 0pt until protrusion exists; a
-//! void register or a vbox is pdfTeX's `marginkern` error and inserts
-//! nothing (pdftex web, `left_margin_kern_code`).
+//! A box with no protrusion kern (the default `\pdfprotrudechars=0`) has a
+//! 0pt margin; a void register or a vbox is pdfTeX's `marginkern` error and
+//! inserts nothing (`left_margin_kern_code`; insertion is covered in
+//! `tests/protrusion.rs`).
 
 use prelum_expand::{DiagnosticKind, Interpreter};
 use prelum_input::{BytesSource, CatcodeTable};

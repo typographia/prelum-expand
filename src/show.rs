@@ -23,9 +23,10 @@ use crate::interp::Mode;
 use crate::print;
 
 /// Internal tag values carried immediately before a kern node to keep the
-/// e-TeX kern subtype through layout.  They are never printed.
-pub(crate) const KERN_TAG_EXPLICIT: u32 = 0x4b45_0001;
-pub(crate) const KERN_TAG_ACCENT: u32 = 0x4b45_0002;
+/// e-TeX/pdfTeX kern subtype through layout.  They are never printed.
+pub(crate) use prelum_box::{
+    KERN_TAG_ACCENT, KERN_TAG_EXPLICIT, KERN_TAG_LEFT_MARGIN, KERN_TAG_RIGHT_MARGIN,
+};
 /// Marks an hlist as e-TeX's `dlist` (a display formula): show_box prints
 /// `, display` and the node itself is not mirrored in right-to-left text.
 pub(crate) const DISPLAY_TAG: u32 = 0x4b45_0003;
@@ -35,12 +36,16 @@ enum KernSpelling {
     Normal,
     Explicit,
     Accent,
+    LeftMargin,
+    RightMargin,
 }
 
 fn kern_tag_kind(id: u32) -> Option<KernSpelling> {
     match id {
         KERN_TAG_EXPLICIT => Some(KernSpelling::Explicit),
         KERN_TAG_ACCENT => Some(KernSpelling::Accent),
+        KERN_TAG_LEFT_MARGIN => Some(KernSpelling::LeftMargin),
+        KERN_TAG_RIGHT_MARGIN => Some(KernSpelling::RightMargin),
         _ => None,
     }
 }
@@ -764,16 +769,20 @@ impl<'a> Printer<'a> {
             }
             Node::Kern(w) => {
                 // A normal kern has no space; explicit and accent kerns do
-                // (tex.web:3813).  Accent kerns also say what they are.
+                // (tex.web:3813).  Accent kerns also say what they are, and
+                // margin kerns print pdfTeX's suffix without the space.
                 let kind = self.kern_kind.unwrap_or(KernSpelling::Normal);
                 self.out.push_str(&print::escape(self.eqtb));
                 self.out.push_str("kern");
-                if kind != KernSpelling::Normal {
+                if matches!(kind, KernSpelling::Explicit | KernSpelling::Accent) {
                     self.out.push(' ');
                 }
                 self.out.push_str(&print_scaled(*w));
-                if kind == KernSpelling::Accent {
-                    self.out.push_str(" (for accent)");
+                match kind {
+                    KernSpelling::Accent => self.out.push_str(" (for accent)"),
+                    KernSpelling::LeftMargin => self.out.push_str(" (left margin)"),
+                    KernSpelling::RightMargin => self.out.push_str(" (right margin)"),
+                    KernSpelling::Normal | KernSpelling::Explicit => {}
                 }
             }
             Node::Penalty(p) => {

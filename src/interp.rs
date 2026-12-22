@@ -1106,6 +1106,45 @@ impl prelum_par::Reshape for ParagraphMetrics<'_> {
     }
 }
 
+/// pdfTeX's per-character protrusion widths (`char_pw`, pdftex.web:20866):
+/// `round_xn_over_d(quad, lp_code/rp_code, 1000)`, with the codes stored on
+/// the character's font.
+struct FontProtrusion<'a> {
+    eqtb: &'a Eqtb,
+    line_breaking: bool,
+}
+
+impl FontProtrusion<'_> {
+    fn char_pw(&self, node: &Node, kind: CharCodeKind) -> i32 {
+        let (font, ch) = match node {
+            Node::Glyph(glyph) => (glyph.font, glyph.ch),
+            Node::Ligature(ligature) => (ligature.font, ligature.ch),
+            _ => return 0,
+        };
+        let font_data = self.eqtb.font(font);
+        let code = font_data.char_code(kind, ch);
+        if code == 0 {
+            return 0;
+        }
+        let quad = font_data.params.get(5).copied().unwrap_or(0);
+        round_xn_over_d(quad, code, 1000)
+    }
+}
+
+impl prelum_par::Protrusion for FontProtrusion<'_> {
+    fn left_width(&self, node: &Node) -> i32 {
+        self.char_pw(node, CharCodeKind::Lp)
+    }
+
+    fn right_width(&self, node: &Node) -> i32 {
+        self.char_pw(node, CharCodeKind::Rp)
+    }
+
+    fn affects_line_breaking(&self) -> bool {
+        self.line_breaking
+    }
+}
+
 impl Interpreter {
     /// An iniTeX engine under the pdfTeX personality.
     #[must_use]
@@ -2020,8 +2059,11 @@ impl Interpreter {
             Primitive::Primitive | Primitive::Pdfprimitive => {
                 self.ex.install_primitive_meaning();
             }
-            Primitive::Leftmarginkern | Primitive::Rightmarginkern => {
-                self.ex.margin_kern();
+            Primitive::Leftmarginkern => {
+                self.ex.margin_kern(prelum_par::MarginSide::Left);
+            }
+            Primitive::Rightmarginkern => {
+                self.ex.margin_kern(prelum_par::MarginSide::Right);
             }
             Primitive::Count => self.do_count(),
             Primitive::Attribute => self.do_attribute(),
@@ -4196,6 +4238,9 @@ impl Interpreter {
             Node::VList(b) => b.list,
             _ => return,
         };
+        // `unpackage` removes top-level margin kerns from the unboxed list
+        // (pdftex.web:30181); a nested line box keeps its own.
+        let list = prelum_par::strip_margin_kerns(list);
         // Splicing is not appending: no interline glue is added and
         // `\prevdepth` keeps the value the previous box set.  TeX links the
         // list with `tail_append` without calling `build_page`
@@ -5241,10 +5286,20 @@ impl Interpreter {
         let looseness = self.ex.eqtb().int_par(IntPar::Looseness);
         let tracing_paragraphs =
             self.ex.eqtb().int_par(IntPar::TracingParagraphs) > 0;
+        let protrude_level = self.ex.eqtb().int_par(IntPar::Pdfprotrudechars);
+        let protrusion = FontProtrusion {
+            eqtb: self.ex.eqtb(),
+            line_breaking: protrude_level > 1,
+        };
+        let protrusion_ref = if protrude_level > 0 {
+            Some(&protrusion as &dyn prelum_par::Protrusion)
+        } else {
+            None
+        };
         let start_line = prev_graf.saturating_add(1).max(1);
         let (lines, lr_stack, trace) = if tracing_paragraphs {
             let (lines, lr_stack, trace) =
-                prelum_par::break_lines_with_lr_looseness_from_traced(
+                prelum_par::break_lines_with_lr_looseness_from_traced_protrusion(
                     &list,
                     &params,
                     shape,
@@ -5252,18 +5307,21 @@ impl Interpreter {
                     &self.lr_stack,
                     looseness,
                     start_line,
+                    protrusion_ref,
                 );
             (lines, lr_stack, Some(trace))
         } else {
-            let (lines, lr_stack) = prelum_par::break_lines_with_lr_looseness_from(
-                &list,
-                &params,
-                shape,
-                hyphenator.as_ref(),
-                &self.lr_stack,
-                looseness,
-                start_line,
-            );
+            let (lines, lr_stack) =
+                prelum_par::break_lines_with_lr_looseness_from_protrusion(
+                    &list,
+                    &params,
+                    shape,
+                    hyphenator.as_ref(),
+                    &self.lr_stack,
+                    looseness,
+                    start_line,
+                    protrusion_ref,
+                );
             (lines, lr_stack, None)
         };
         self.lr_stack = lr_stack;
@@ -6840,7 +6898,12 @@ impl Interpreter {
             return;
         }
         self.maybe_equals();
-        let v = self.ex.scan_int();
+        let raw = self.ex.scan_int();
+        let v = match kind {
+            CharCodeKind::Ef => raw.clamp(0, 1000),
+            CharCodeKind::Tag => raw,
+            _ => raw.clamp(-1000, 1000),
+        };
         self.ex.eqtb_mut().font_mut(f).set_char_code(kind, ch as u32, v);
     }
 
