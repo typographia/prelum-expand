@@ -809,6 +809,24 @@ impl Interpreter {
                         self.place_math_item(dest, item);
                         return;
                     }
+                    // `\Umathchar` and `\Umathcharnum` are the extended
+                    // spellings of `math_char_num` in `scan_math`
+                    // (xetex.web:26538).
+                    Meaning::Primitive(Primitive::XeTeXmathChar) => {
+                        let class = self.scan_math_class();
+                        let family = self.scan_math_fam();
+                        let scalar = self.scan_usv();
+                        let item =
+                            self.math_item((class << 21) | (family << 24) | scalar);
+                        self.place_math_item(dest, item);
+                        return;
+                    }
+                    Meaning::Primitive(Primitive::XeTeXmathCharNum) => {
+                        let code = self.scan_math_code_number();
+                        let item = self.math_item(code);
+                        self.place_math_item(dest, item);
+                        return;
+                    }
                     Meaning::Primitive(Primitive::Delimiter) => {
                         // `delim_num` (tex.web:21901) keeps
                         // `cur_val div @'10000` -- octal 10000, three hex
@@ -1070,6 +1088,23 @@ impl Interpreter {
                 self.math_push(item);
                 true
             }
+            // `\Umathchar` (class, family, scalar) and `\Umathcharnum`
+            // (one packed 32-bit code) append a character noad in a formula
+            // (xetex.web:26606).
+            Meaning::Primitive(Primitive::XeTeXmathChar) => {
+                let class = self.scan_math_class();
+                let family = self.scan_math_fam();
+                let scalar = self.scan_usv();
+                let item = self.math_item((class << 21) | (family << 24) | scalar);
+                self.math_push(item);
+                true
+            }
+            Meaning::Primitive(Primitive::XeTeXmathCharNum) => {
+                let code = self.scan_math_code_number();
+                let item = self.math_item(code);
+                self.math_push(item);
+                true
+            }
             // `\mkern` and `\mskip` (tex.web:20565) read math units, which
             // only a formula converts to scaled points.
             Meaning::Primitive(Primitive::Mkern) => {
@@ -1233,6 +1268,31 @@ impl Interpreter {
                 let atom = self.push_placeholder(Nucleus::Accent {
                     accent,
                     body: Vec::new(),
+                    bottom: false,
+                    fixed: false,
+                });
+                self.scan_math_field(MathDest::Body { atom });
+                true
+            }
+            // `\Umathaccent` (and its `\XeTeXmathaccent` spelling): optional
+            // `fixed`/`bottom` keywords, then class, family and scalar
+            // (`math_ac`, xetex.web:26803).
+            Meaning::Primitive(Primitive::XeTeXmathAccent) => {
+                let mut fixed = self.ex.scan_keyword(b"fixed");
+                let mut bottom = false;
+                if !fixed && self.ex.scan_keyword(b"bottom") {
+                    bottom = true;
+                    fixed = self.ex.scan_keyword(b"fixed");
+                }
+                let _class = self.scan_math_class();
+                let family = self.scan_math_fam() as u8;
+                let scalar = self.scan_usv();
+                let accent = MathChar::new(family, scalar);
+                let atom = self.push_placeholder(Nucleus::Accent {
+                    accent,
+                    body: Vec::new(),
+                    bottom,
+                    fixed,
                 });
                 self.scan_math_field(MathDest::Body { atom });
                 true
@@ -1247,10 +1307,24 @@ impl Interpreter {
                 true
             }
             Meaning::Primitive(Primitive::Radical) => {
-                // The 27-bit delimiter names the sign; `prelum-math` uses the
-                // square root's, which is what `\sqrt` expands to.
-                let _ = self.ex.scan_int();
-                let atom = self.push_placeholder(Nucleus::Radical(Radical::new(Vec::new())));
+                // The 27-bit delimiter names the sign; `\sqrt` expands to the
+                // square root's code, which is also the default.
+                let code = self.ex.scan_int() as u32;
+                let sign = delimiter_of(code);
+                let atom =
+                    self.push_placeholder(Nucleus::Radical(Radical::with_sign(Vec::new(), sign)));
+                self.scan_math_field(MathDest::Body { atom });
+                true
+            }
+            // `\Uradical <family> <scalar>`: one extended delimiter code
+            // with the sign's family and Unicode scalar (`scan_delimiter`,
+            // xetex.web:26736).
+            Meaning::Primitive(Primitive::XeTeXradical) => {
+                let family = self.scan_math_fam() as u8;
+                let scalar = self.scan_usv();
+                let sign = Delimiter::new(MathChar::new(family, scalar), MathChar::new(0, 0));
+                let atom =
+                    self.push_placeholder(Nucleus::Radical(Radical::with_sign(Vec::new(), sign)));
                 self.scan_math_field(MathDest::Body { atom });
                 true
             }

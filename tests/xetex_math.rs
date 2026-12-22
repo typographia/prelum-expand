@@ -176,9 +176,29 @@ fn ucharcat_accepts_an_active_character() {
 }
 
 #[test]
-fn an_unimplemented_u_primitive_stops_the_run() {
-    let it = run_for(Personality::XeTeX, r"\Uradical");
+fn an_unimplemented_extension_primitive_stops_the_run() {
+    let it = run_for(Personality::XeTeX, r"\XeTeXlinebreaklocale");
     assert!(matches!(it.stop(), Some(Stop::Unsupported(_))));
+}
+
+#[test]
+fn extended_math_commands_outside_a_formula_insert_a_dollar() {
+    for command in [
+        r#"\Umathchar 0 0 "41"#,
+        r#"\Umathcharnum "41"#,
+        r#"\Umathaccent fixed 0 0 "0302 A"#,
+        r#"\Uradical 0 "221A A"#,
+    ] {
+        let it = run_for(Personality::XeTeX, command);
+        assert!(
+            it.diagnostics().iter().any(|d| matches!(
+                d.kind,
+                prelum_expand::DiagnosticKind::MissingMathShiftInserted
+            )),
+            "{command}: {:?}",
+            it.diagnostics()
+        );
+    }
 }
 // ----------------------------------------------------------------
 // What a wide math character means (xetex.web:27712)

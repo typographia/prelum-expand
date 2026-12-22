@@ -2045,6 +2045,16 @@ impl Interpreter {
                 let _ = self.scan_math_fam();
                 let _ = self.scan_usv();
             }
+            // XeTeX's extended math commands are `non_math` cases
+            // (xetex.web:24952-24957): outside a formula a `$` is inserted
+            // and the command is read again in math mode.
+            Primitive::XeTeXmathChar
+            | Primitive::XeTeXmathCharNum
+            | Primitive::XeTeXmathAccent
+            | Primitive::XeTeXradical => {
+                let span = self.ex.lexer().span();
+                self.insert_dollar_sign(Token::Cs(cs), span);
+            }
             // `\radical<24-bit code>` starts a radical atom in math mode
             // (tex.web:23036).  There is no math list to put it in yet, so
             // the code is scanned and dropped, the way a math character is
@@ -2549,11 +2559,7 @@ impl Interpreter {
             | Primitive::XeTeXglyph
             | Primitive::XeTeXlinebreakLocale
             | Primitive::XeTeXinputEncoding
-            | Primitive::XeTeXdefaultEncoding
-            | Primitive::XeTeXmathChar
-            | Primitive::XeTeXmathCharNum
-            | Primitive::XeTeXmathAccent
-            | Primitive::XeTeXradical => return false,
+            | Primitive::XeTeXdefaultEncoding => return false,
             Primitive::Luatexversion => self.cant_use_last_item("luatexversion"),
             Primitive::Initcatcodetable => self.do_catcode_table(true),
             Primitive::Savecatcodetable => self.do_catcode_table(false),

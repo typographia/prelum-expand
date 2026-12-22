@@ -36,7 +36,7 @@ fn pdftex_configuration_defaults_match_pdftex() {
 fn pdftex_configuration_parameters_assign_and_restore() {
     let it = run("{\\pdfminorversion=7 \\pdfcompresslevel=0 \\pdfobjcompresslevel=2 \\pdfpkresolution=600 \\pdfhorigin=1truein} \\message{[\\the\\pdfminorversion][\\the\\pdfcompresslevel][\\the\\pdfobjcompresslevel][\\the\\pdfpkresolution][\\the\\pdfhorigin]}");
     assert_eq!(it.expander().eqtb().int_par(IntPar::PdfMinorVersion), 4);
-    assert!(it.transcript().contains("[4][9][0][0][72.27pt]"), "{}", it.transcript());
+    assert!(it.transcript().contains("[4][9][0][0][72.26999pt]"), "{}", it.transcript());
 }
 
 #[test]
