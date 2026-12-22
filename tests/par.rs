@@ -110,6 +110,41 @@ fn find_rule(nodes: &[Node]) -> Option<&prelum_box::Rule> {
     })
 }
 
+/// The number of empty (null) discretionaries anywhere in a box tree.
+fn null_discretionaries(nodes: &[Node]) -> usize {
+    nodes
+        .iter()
+        .map(|node| match node {
+            Node::Discretionary(d)
+                if d.pre.is_empty() && d.post.is_empty() && d.replace.is_empty() =>
+            {
+                1
+            }
+            Node::HList(b) => null_discretionaries(&b.list),
+            Node::VList(b) => null_discretionaries(&b.list),
+            Node::Ins(ins) => null_discretionaries(&ins.list),
+            _ => 0,
+        })
+        .sum()
+}
+
+#[test]
+fn a_paragraph_ligature_ending_in_the_hyphen_char_gets_a_null_discretionary() {
+    // TeX wrapup inserts an empty discretionary after a hyphen character or
+    // a ligature whose last component is the hyphen char (tex.web:20182);
+    // `--` and `---` ligate to glyphs whose last component is `-`.  Inside
+    // an \hbox (restricted horizontal mode) no discretionary is inserted.
+    let Some(it) = par(
+        r"\hyphenchar\a=45 \setbox0=\vbox{\noindent ---\par} \setbox1=\vbox{\noindent --\par} \setbox2=\hbox{---} \setbox3=\hbox{--}",
+    ) else {
+        return;
+    };
+    assert_eq!(null_discretionaries(list_of(&it, 0)), 1);
+    assert_eq!(null_discretionaries(list_of(&it, 1)), 1);
+    assert_eq!(null_discretionaries(list_of(&it, 2)), 0);
+    assert_eq!(null_discretionaries(list_of(&it, 3)), 0);
+}
+
 /// The glyphs on a horizontal list, in order.
 fn glyphs(nodes: &[Node]) -> Vec<u8> {
     nodes

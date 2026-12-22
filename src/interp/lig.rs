@@ -96,7 +96,8 @@ impl Interpreter {
         // gets a language node before its glyphs (`fix_language`,
         // tex.web:24945); the hyphenator reads it per word.
         self.fix_language();
-        // `wrapup`'s `ins_disc` (tex.web:20182): a hyphen character is a
+        // `wrapup`'s `ins_disc` (tex.web:20182): a hyphen character -- or a
+        // ligature whose last component is the hyphen character -- is a
         // legal breakpoint in a paragraph, and only there -- `\-` inside an
         // `\hbox` stays a plain character (tex.web:20164).  The node is an
         // empty discretionary, so the breaker charges `\exhyphenpenalty`
@@ -121,7 +122,13 @@ impl Interpreter {
                     boundaries,
                 } => {
                     let dims = Dimensions::new(info.width, info.height, info.depth);
+                    let ends_hyphen = components
+                        .last()
+                        .is_some_and(|&c| Some(u32::from(c)) == hyphen);
                     self.push_node(Node::ligature(font, ch, dims, components, boundaries));
+                    if ends_hyphen && self.mode() == Mode::Horizontal {
+                        self.push_node(Node::disc(Vec::new(), Vec::new(), Vec::new()));
+                    }
                 }
                 Piece::Kern(width) => self.push_node(Node::kern(width)),
                 Piece::Missing(ch) => {
