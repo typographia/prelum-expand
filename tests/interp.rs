@@ -43,6 +43,21 @@ fn token_capture_is_opt_in() {
     assert_eq!(text(&capturing), "ab ");
 }
 
+#[test]
+fn macro_clones_share_body_and_parameter_storage() {
+    let it = run("\\def\\x{ab}");
+    let body = it
+        .expander()
+        .eqtb()
+        .macros()
+        .iter()
+        .find(|m| m.body.len() == 2)
+        .expect("the defined macro has its two-token body");
+    let copy = body.clone();
+    assert!(std::rc::Rc::ptr_eq(&body.body, &copy.body));
+    assert!(std::rc::Rc::ptr_eq(&body.param_text, &copy.param_text));
+}
+
 /// The last token that is not the endline space.
 fn last_non_space(it: &Interpreter) -> Option<&Token> {
     it.tokens()

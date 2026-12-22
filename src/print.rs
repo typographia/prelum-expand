@@ -314,7 +314,7 @@ pub fn meaning_value(
             }
             out.push_str("macro:");
             out.push('\n');
-            for token in &m.param_text {
+            for token in m.param_text.iter() {
                 out.push_str(&show_token(lexer, eqtb, *token));
             }
             out.push_str("->");

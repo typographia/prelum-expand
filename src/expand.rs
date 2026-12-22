@@ -27,6 +27,7 @@ use prelum_input::{
     push_char_code, BytesSource, Catcode, CatcodeTable, ContextFrame, Cs, Lexer, Personality,
     Source, SourceSpan, Spanned, Token,
 };
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 fn flag_enabled(name: &str, cell: &OnceLock<bool>) -> bool {
@@ -465,8 +466,8 @@ enum TokenContextKind {
     List(TokenListKind),
     Macro {
         name: Option<Cs>,
-        param_text: Vec<Token>,
-        body: Vec<Spanned>,
+        param_text: Rc<[Token]>,
+        body: Rc<[Spanned]>,
     },
 }
 
@@ -1765,12 +1766,12 @@ impl Expander {
         let ustack = self.lexer.interner_mut().intern_multi(b"Ustack");
         let span = SourceSpan::SYNTHETIC;
         let id = self.eqtb.add_macro(Macro {
-            param_text: vec![Token::Param(1)],
-            body: vec![
+            param_text: Rc::from([Token::Param(1)]),
+            body: Rc::from([
                 (Token::Char('{', Catcode::BeginGroup), span),
                 (Token::Param(1), span),
                 (Token::Char('}', Catcode::EndGroup), span),
-            ],
+            ]),
             long: false,
             outer: false,
             protected: true,
@@ -2548,7 +2549,7 @@ impl Expander {
             match self.eqtb.get(cs) {
                 Meaning::Macro(id) => {
                     let mut text = String::new();
-                    for (token, _) in &self.eqtb.macro_(id).body {
+                    for (token, _) in self.eqtb.macro_(id).body.iter() {
                         match token {
                             Token::Cs(c) => {
                                 text.push('\\');
@@ -3402,7 +3403,7 @@ impl Expander {
     }
 
     fn call(&mut self, id: MacroId, name: Option<Cs>) {
-        let param_text = self.eqtb.macro_(id).param_text.clone();
+        let param_text = Rc::clone(&self.eqtb.macro_(id).param_text);
         let long = self.eqtb.macro_(id).long;
         let saved_warning = std::mem::replace(&mut self.warning_cs, name);
         let args = self.scan_arguments(&param_text, long);
@@ -3410,7 +3411,7 @@ impl Expander {
         if std::mem::take(&mut self.args_aborted) {
             return;
         }
-        let body = self.eqtb.macro_(id).body.clone();
+        let body = Rc::clone(&self.eqtb.macro_(id).body);
         if self.eqtb.int_par(crate::eqtb::IntPar::TracingMacros) > 0 {
             self.trace_macro(name, &param_text, &body, &args);
         }
@@ -3733,8 +3734,8 @@ impl Expander {
     /// and no parameters (`tex.web:9448`).
     pub fn define_read(&mut self, cs: Cs, body: Vec<Spanned>) {
         let id = self.eqtb.add_macro(Macro {
-            param_text: Vec::new(),
-            body,
+            param_text: Rc::from([]),
+            body: Rc::from(body),
             long: false,
             outer: false,
             protected: false,
@@ -6554,7 +6555,7 @@ impl Expander {
                             && a.outer == b.outer
                             && a.protected == b.protected
                             && a.body.len() == b.body.len()
-                            && a.body.iter().zip(&b.body).all(|(x, y)| x.0 == y.0)
+                            && a.body.iter().zip(b.body.iter()).all(|(x, y)| x.0 == y.0)
                     }
                     // Everything else is its meaning, and the meaning is a
                     // plain value: two \chardef's of the same code are equal.
@@ -8197,8 +8198,8 @@ impl Expander {
             ));
         }
         let id = self.eqtb.add_macro(Macro {
-            param_text,
-            body,
+            param_text: Rc::from(param_text),
+            body: Rc::from(body),
             long,
             outer,
             protected,

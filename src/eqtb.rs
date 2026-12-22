@@ -9,6 +9,7 @@
 //! hot path must not hash.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use prelum_box::{Node, Scaled, MAX_DIMEN};
 use prelum_input::{Catcode, Cs, Personality, Spanned, Token};
@@ -962,8 +963,8 @@ impl MacroId {
 /// can print a definition back exactly as it was written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Macro {
-    pub param_text: Vec<Token>,
-    pub body: Vec<Spanned>,
+    pub param_text: Rc<[Token]>,
+    pub body: Rc<[Spanned]>,
     /// `\long`: the arguments may contain `\par`.
     pub long: bool,
     /// `\outer`: the macro may not appear in an argument (not enforced yet).
@@ -978,8 +979,8 @@ impl Macro {
     /// drops the vectors the definition owned.
     fn empty() -> Self {
         Self {
-            param_text: Vec::new(),
-            body: Vec::new(),
+            param_text: Rc::from([]),
+            body: Rc::from([]),
             long: false,
             outer: false,
             protected: false,
