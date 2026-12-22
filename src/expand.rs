@@ -3420,7 +3420,7 @@ impl Expander {
         if self.eqtb.int_par(crate::eqtb::IntPar::TracingMacros) > 0 {
             self.trace_macro(name, &param_text, &body, &args);
         }
-        let mut out = Vec::with_capacity(body.len());
+        let mut out = self.lexer.take_token_buffer(body.len());
         let mut segments: Vec<Segment> = Vec::new();
         let mut body_run: Option<(usize, usize)> = None;
         for (bi, &(token, span)) in body.iter().enumerate() {
