@@ -7,13 +7,43 @@
 
 use prelum_box::{is_running, print_scaled, Glue, GlueSetting, Node, Order, Scaled, Sign};
 
+/// Sentinel stream numbers for the `\openout` and `\closeout` whatsits,
+/// which share the `Node::Write` shape with deferred `\write`s but print
+/// and run differently when the page ships.  Real streams are 0 to 17.
+pub const OPENOUT_STREAM_BASE: i32 = 0x4000_0000;
+pub const CLOSEOUT_STREAM_BASE: i32 = 0x5000_0000;
+
 /// One point, in scaled points.
 const UNITY: i32 = 65_536;
 use prelum_input::Lexer;
+use prelum_math::{Atom, Bar, Class, Delimiter, Fraction, Item, Limits, Nucleus, Script};
 
 use crate::eqtb::{Eqtb, IntPar};
 use crate::interp::Mode;
 use crate::print;
+
+/// Internal tag values carried immediately before a kern node to keep the
+/// e-TeX kern subtype through layout.  They are never printed.
+pub(crate) const KERN_TAG_EXPLICIT: u32 = 0x4b45_0001;
+pub(crate) const KERN_TAG_ACCENT: u32 = 0x4b45_0002;
+/// Marks an hlist as e-TeX's `dlist` (a display formula): show_box prints
+/// `, display` and the node itself is not mirrored in right-to-left text.
+pub(crate) const DISPLAY_TAG: u32 = 0x4b45_0003;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KernSpelling {
+    Normal,
+    Explicit,
+    Accent,
+}
+
+fn kern_tag_kind(id: u32) -> Option<KernSpelling> {
+    match id {
+        KERN_TAG_EXPLICIT => Some(KernSpelling::Explicit),
+        KERN_TAG_ACCENT => Some(KernSpelling::Accent),
+        _ => None,
+    }
+}
 
 /// One level of the nest, as \showlists sees it.
 pub struct LevelView<'a> {
@@ -23,6 +53,8 @@ pub struct LevelView<'a> {
     pub line: i32,
     /// \prevdepth, for a vertical level.
     pub prevdepth: i32,
+    /// \spacefactor, for a horizontal level.
+    pub space_factor: i32,
     /// \prevgraf, printed after \prevdepth when it is not zero.
     pub prev_graf: i32,
     /// The level's list.  For the outermost level this is the page, which
@@ -36,6 +68,26 @@ pub struct LevelView<'a> {
     /// The page's running totals, for the outermost level, when it has
     /// measured something (tex.web:19290).
     pub page: Option<PageView>,
+    /// The formula of a math level (`Mode::Math`).
+    pub math: Option<MathView<'a>>,
+}
+
+/// One math level, as `\showlists` prints it.  TeX keeps the formula on the
+/// list stack as noads; this engine keeps the scanned [`Item`]s and the
+/// pending fraction fields in its math level, so the view hands them to the
+/// printer directly.
+pub struct MathView<'a> {
+    /// The list the level has built so far (the denominator after `\over`).
+    pub items: &'a [Item],
+    /// The numerator taken by `\over`, `\atop` or `\above`, if any.
+    pub numerator: Option<&'a [Item]>,
+    /// The fraction bar the pending fraction will draw.
+    pub bar: Option<Bar>,
+    /// The delimiters a delimited fraction will draw.
+    pub delims: (Delimiter, Delimiter),
+    /// The opening delimiter of the enclosing `\left` group, which TeX
+    /// keeps in the pending fraction's numerator as a `left_noad`.
+    pub left: Option<Delimiter>,
 }
 
 /// What show_activities says about the page after its list.
@@ -68,6 +120,7 @@ pub struct Printer<'a> {
     depth: i32,
     breadth: i32,
     out: String,
+    kern_kind: Option<KernSpelling>,
 }
 
 impl<'a> Printer<'a> {
@@ -86,6 +139,7 @@ impl<'a> Printer<'a> {
             depth,
             breadth,
             out: String::new(),
+            kern_kind: None,
         }
     }
 
@@ -148,6 +202,40 @@ impl<'a> Printer<'a> {
             if level.line < 0 {
                 self.out.push_str(" (\\output routine)");
             }
+            if let Some(math) = &level.math {
+                if math.numerator.is_none() {
+                    if let Some(left) = math.left {
+                        self.out.push('\n');
+                        self.out.push_str(&print::escape(self.eqtb));
+                        self.out.push_str("left");
+                        self.math_delimiter(left);
+                    }
+                }
+                self.math_list(math.items, "");
+                self.out.push('\n');
+                if let Some(numerator) = math.numerator {
+                    self.out.push_str("this will begin denominator of:");
+                    self.out.push('\n');
+                    self.math_fraction_header(math.bar, math.delims);
+                    let history = String::from("\\");
+                    if let Some(left) = math.left {
+                        self.out.push('\n');
+                        self.out.push_str(&history);
+                        self.out.push_str(&print::escape(self.eqtb));
+                        self.out.push_str("left");
+                        self.math_delimiter(left);
+                    }
+                    if numerator.is_empty() && math.left.is_none() {
+                        self.out.push('\n');
+                        self.out.push_str(&history);
+                        self.out.push_str("{}");
+                    } else {
+                        self.math_list(numerator, &history);
+                    }
+                    self.out.push('\n');
+                }
+                continue;
+            }
             match &level.page {
                 Some(page) => {
                     self.out.push_str("\n### current page:");
@@ -185,9 +273,265 @@ impl<'a> Printer<'a> {
                     });
                 }
                 self.out.push('\n');
+            } else {
+                self.out.push_str("spacefactor ");
+                self.out.push_str(&level.space_factor.to_string());
+                self.out.push('\n');
             }
         }
         self.out
+    }
+
+    // ---- math lists (show_node_list, tex.web:13615-13752) ----
+
+    fn math_list(&mut self, items: &[Item], history: &str) {
+        if history.len() as i32 > self.depth {
+            if !items.is_empty() {
+                self.out.push_str(" []");
+            }
+            return;
+        }
+        let mut n = 0;
+        for item in items {
+            self.out.push('\n');
+            self.out.push_str(history);
+            n += 1;
+            if n > self.breadth {
+                self.out.push_str("etc.");
+                return;
+            }
+            self.math_item(item, history);
+        }
+    }
+
+    fn math_item(&mut self, item: &Item, history: &str) {
+        match item {
+            Item::Atom(atom) => self.math_atom(atom, history),
+            Item::Style(style) => {
+                let name = match (*style as u8) / 2 {
+                    0 => "displaystyle",
+                    1 => "textstyle",
+                    2 => "scriptstyle",
+                    _ => "scriptscriptstyle",
+                };
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str(name);
+            }
+            Item::Choice {
+                display,
+                text,
+                script,
+                script_script,
+            } => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("mathchoice");
+                for (suffix, list) in [
+                    ('D', display),
+                    ('T', text),
+                    ('S', script),
+                    ('s', script_script),
+                ] {
+                    let branch = format!("{history}{suffix}");
+                    self.math_list(list, &branch);
+                }
+            }
+            Item::Middle(delimiter) => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("middle");
+                self.math_delimiter(*delimiter);
+            }
+            Item::Kern(width) => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("kern");
+                self.out.push_str(&print_scaled(*width));
+            }
+            Item::MuKern(width) => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("mkern");
+                self.out.push_str(&print_scaled(*width));
+                self.out.push_str("mu");
+            }
+            Item::Penalty(value) => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("penalty ");
+                self.out.push_str(&value.to_string());
+            }
+            Item::Glue(glue) | Item::MuGlue(glue) => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("glue");
+                if matches!(item, Item::MuGlue(_)) {
+                    self.out.push_str("(mskip)");
+                }
+                self.out.push(' ');
+                self.out.push_str(&spec(glue));
+            }
+            Item::NonScript => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("glue(\\nonscript)");
+            }
+            Item::Leaders(leaders) => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("leaders ");
+                self.out.push_str(&spec(&leaders.glue));
+            }
+            Item::Node(node) => self.node(node, history.len() as i32),
+        }
+    }
+
+    fn math_atom(&mut self, atom: &Atom, history: &str) {
+        if let Nucleus::Fraction(fraction) = &atom.nucleus {
+            self.math_fraction(fraction, history);
+            return;
+        }
+        let name = match atom.class {
+            Class::Ord => "mathord",
+            Class::Op => "mathop",
+            Class::Bin => "mathbin",
+            Class::Rel => "mathrel",
+            Class::Open => "mathopen",
+            Class::Close => "mathclose",
+            Class::Punct => "mathpunct",
+            Class::Inner => "mathinner",
+        };
+        self.out.push_str(&print::escape(self.eqtb));
+        self.out.push_str(name);
+        match atom.limits {
+            Limits::Normal => {}
+            Limits::Always => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("limits");
+            }
+            Limits::Never => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("nolimits");
+            }
+        }
+        match &atom.nucleus {
+            Nucleus::Char(ch) => {
+                let h = format!("{history}.");
+                self.out.push('\n');
+                self.out.push_str(&h);
+                self.math_fam_char(ch.family, ch.ch);
+            }
+            Nucleus::List(items) => {
+                let h = format!("{history}.");
+                if items.is_empty() {
+                    self.out.push('\n');
+                    self.out.push_str(&h);
+                    self.out.push_str("{}");
+                } else {
+                    self.math_list(items, &h);
+                }
+            }
+            Nucleus::LeftRight(lr) => {
+                let h = format!("{history}.");
+                self.out.push('\n');
+                self.out.push_str(&h);
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("left");
+                self.math_delimiter(lr.left);
+                self.math_list(&lr.body, &h);
+                self.out.push('\n');
+                self.out.push_str(&h);
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("right");
+                self.math_delimiter(lr.right);
+            }
+            Nucleus::Over(body) => self.math_delimited_body("overline", body, history),
+            Nucleus::Under(body) => self.math_delimited_body("underline", body, history),
+            Nucleus::Empty | Nucleus::Fraction(_) => {}
+            _ => {}
+        }
+        self.math_script(atom.sup.as_ref(), '^', history);
+        self.math_script(atom.sub.as_ref(), '_', history);
+    }
+
+    fn math_delimited_body(&mut self, name: &str, body: &[Item], history: &str) {
+        self.out.push_str(&print::escape(self.eqtb));
+        self.out.push_str(name);
+        let h = format!("{history}.");
+        if body.is_empty() {
+            self.out.push('\n');
+            self.out.push_str(&h);
+            self.out.push_str("{}");
+        } else {
+            self.math_list(body, &h);
+        }
+    }
+
+    fn math_script(&mut self, script: Option<&Script>, symbol: char, history: &str) {
+        let Some(script) = script else {
+            return;
+        };
+        let h = format!("{history}{symbol}");
+        match script {
+            Script::Char(ch) => {
+                self.out.push('\n');
+                self.out.push_str(&h);
+                self.math_fam_char(ch.family, ch.ch);
+            }
+            Script::List(items) => {
+                if items.is_empty() {
+                    self.out.push('\n');
+                    self.out.push_str(&h);
+                    self.out.push_str("{}");
+                } else {
+                    self.math_list(items, &h);
+                }
+            }
+        }
+    }
+
+    fn math_fraction(&mut self, fraction: &Fraction, history: &str) {
+        self.math_fraction_header(Some(fraction.bar), (fraction.left, fraction.right));
+        for (sign, items) in [("\\", &fraction.numerator), ("/", &fraction.denominator)] {
+            let h = format!("{history}{sign}");
+            if items.is_empty() {
+                self.out.push('\n');
+                self.out.push_str(&h);
+                self.out.push_str("{}");
+            } else {
+                self.math_list(items, &h);
+            }
+        }
+    }
+
+    fn math_fraction_header(&mut self, bar: Option<Bar>, delims: (Delimiter, Delimiter)) {
+        self.out.push_str(&print::escape(self.eqtb));
+        self.out.push_str("fraction, thickness ");
+        match bar.unwrap_or(Bar::Default) {
+            Bar::Default => self.out.push_str("= default"),
+            Bar::None => self.out.push_str(&print_scaled(0)),
+            Bar::Thickness(t) => self.out.push_str(&print_scaled(t)),
+        }
+        if delims.0 != Delimiter::NULL {
+            self.out.push_str(", left-delimiter ");
+            self.math_delimiter(delims.0);
+        }
+        if delims.1 != Delimiter::NULL {
+            self.out.push_str(", right-delimiter ");
+            self.math_delimiter(delims.1);
+        }
+    }
+
+    fn math_fam_char(&mut self, family: u8, ch: u32) {
+        self.out.push_str(&print::escape(self.eqtb));
+        self.out.push_str("fam");
+        self.out.push_str(&family.to_string());
+        self.out.push(' ');
+        if let Some(c) = char::from_u32(ch) {
+            self.out.push(c);
+        }
+    }
+
+    fn math_delimiter(&mut self, delimiter: Delimiter) {
+        let small = u32::from(delimiter.small.family & 0x0F) * 256
+            + (delimiter.small.ch & 0xFF);
+        let large = u32::from(delimiter.large.family & 0x0F) * 256
+            + (delimiter.large.ch & 0xFF);
+        let value = small * 0x1000 + large;
+        self.out.push('"');
+        self.out.push_str(&format!("{value:X}"));
     }
 
     /// The totals and the insertion classes of a page (tex.web:19273).
@@ -229,7 +573,17 @@ impl<'a> Printer<'a> {
             return;
         }
         let mut n = 0;
+        let mut pending_kern = None;
         for node in nodes {
+            if let Node::Tag(id) = node.borrow() {
+                if let Some(kind) = kern_tag_kind(*id) {
+                    pending_kern = Some(kind);
+                    continue;
+                }
+                if *id == DISPLAY_TAG {
+                    continue;
+                }
+            }
             self.out.push('\n');
             for _ in 0..level {
                 self.out.push('.');
@@ -239,7 +593,9 @@ impl<'a> Printer<'a> {
                 self.out.push_str("etc.");
                 return;
             }
+            self.kern_kind = pending_kern.take();
             self.node(node.borrow(), level);
+            self.kern_kind = None;
         }
     }
 
@@ -275,6 +631,9 @@ impl<'a> Printer<'a> {
             }
             Node::HList(b) => {
                 self.box_line("h", b.dims, b.shift, b.setting);
+                if matches!(b.list.first(), Some(Node::Tag(DISPLAY_TAG))) {
+                    self.out.push_str(", display");
+                }
                 self.list(&b.list, level + 1);
             }
             Node::VList(b) => {
@@ -291,11 +650,17 @@ impl<'a> Printer<'a> {
                 self.rule_dimen(r.dims.width);
             }
             Node::Glue(g) => self.glue(g),
-            // print_mark (tex.web:3793): the class is not printed, because
-            // plain TeX has only class 0.
+            // e-TeX's print_mark: a non-zero class prints as `\marks<n>`
+            // (etex.ch:322-325); class 0 stays plain TeX's `\mark`.
             Node::Mark(m) => {
                 self.out.push_str(&print::escape(self.eqtb));
-                self.out.push_str("mark{");
+                if m.class != 0 {
+                    self.out.push_str("marks");
+                    self.out.push_str(&m.class.to_string());
+                } else {
+                    self.out.push_str("mark");
+                }
+                self.out.push('{');
                 let spanned: Vec<prelum_input::Spanned> = m
                     .text
                     .iter()
@@ -309,22 +674,43 @@ impl<'a> Printer<'a> {
             // -- a number, * for the log and - for the terminal -- and the
             // text in braces.
             Node::Write(w) => {
-                self.out.push_str(&print::escape(self.eqtb));
-                self.out.push_str("write");
-                match w.stream {
-                    n if n < 16 => self.out.push_str(&n.to_string()),
-                    16 => self.out.push('*'),
-                    _ => self.out.push('-'),
+                let esc = print::escape(self.eqtb);
+                if w.stream >= CLOSEOUT_STREAM_BASE {
+                    self.out.push_str(&esc);
+                    self.out.push_str("closeout");
+                    self.out
+                        .push_str(&(w.stream - CLOSEOUT_STREAM_BASE).to_string());
+                } else if w.stream >= OPENOUT_STREAM_BASE {
+                    self.out.push_str(&esc);
+                    self.out.push_str("openout");
+                    self.out
+                        .push_str(&(w.stream - OPENOUT_STREAM_BASE).to_string());
+                    self.out.push('=');
+                    let spanned: Vec<prelum_input::Spanned> = w
+                        .tokens
+                        .iter()
+                        .map(|token| (*token, prelum_input::SourceSpan::SYNTHETIC))
+                        .collect();
+                    self.out
+                        .push_str(&print::show_tokens(self.lexer, self.eqtb, &spanned));
+                } else {
+                    self.out.push_str(&esc);
+                    self.out.push_str("write");
+                    match w.stream {
+                        n if n < 16 => self.out.push_str(&n.to_string()),
+                        16 => self.out.push('*'),
+                        _ => self.out.push('-'),
+                    }
+                    self.out.push('{');
+                    let spanned: Vec<prelum_input::Spanned> = w
+                        .tokens
+                        .iter()
+                        .map(|token| (*token, prelum_input::SourceSpan::SYNTHETIC))
+                        .collect();
+                    self.out
+                        .push_str(&print::show_tokens(self.lexer, self.eqtb, &spanned));
+                    self.out.push('}');
                 }
-                self.out.push('{');
-                let spanned: Vec<prelum_input::Spanned> = w
-                    .tokens
-                    .iter()
-                    .map(|token| (*token, prelum_input::SourceSpan::SYNTHETIC))
-                    .collect();
-                self.out
-                    .push_str(&print::show_tokens(self.lexer, self.eqtb, &spanned));
-                self.out.push('}');
             }
             // print_spec (tex.web:13520): the bytes the driver will read.
             Node::Special(s) => {
@@ -377,11 +763,18 @@ impl<'a> Printer<'a> {
                 self.list(std::slice::from_ref(&l.leader), level + 1);
             }
             Node::Kern(w) => {
-                // An explicit kern is set off from the word by a space
-                // (tex.web:3813).
+                // A normal kern has no space; explicit and accent kerns do
+                // (tex.web:3813).  Accent kerns also say what they are.
+                let kind = self.kern_kind.unwrap_or(KernSpelling::Normal);
                 self.out.push_str(&print::escape(self.eqtb));
-                self.out.push_str("kern ");
+                self.out.push_str("kern");
+                if kind != KernSpelling::Normal {
+                    self.out.push(' ');
+                }
                 self.out.push_str(&print_scaled(*w));
+                if kind == KernSpelling::Accent {
+                    self.out.push_str(" (for accent)");
+                }
             }
             Node::Penalty(p) => {
                 self.out.push_str(&print::escape(self.eqtb));
@@ -391,9 +784,25 @@ impl<'a> Printer<'a> {
             Node::Discretionary(d) => {
                 self.out.push_str(&print::escape(self.eqtb));
                 self.out.push_str("discretionary");
-                self.list(&d.pre, level + 1);
-                self.out.push('|');
-                self.list(&d.post, level + 1);
+                if !d.replace.is_empty() {
+                    self.out.push_str(" replacing ");
+                    self.out.push_str(&d.replace.len().to_string());
+                }
+                if !d.pre.is_empty() {
+                    self.list(&d.pre, level + 1);
+                }
+                if !d.post.is_empty() {
+                    // TeX prefixes every post-break node with `|` at the
+                    // discretionary's own indentation.
+                    for node in &d.post {
+                        self.out.push('\n');
+                        for _ in 0..level {
+                            self.out.push('.');
+                        }
+                        self.out.push('|');
+                        self.node(node, level);
+                    }
+                }
             }
             // @<Display adjustment |p|@>: the escape, then the material at
             // the same level.  It only reaches a listing when a line is
@@ -555,8 +964,12 @@ fn short_display_into(
             | Node::Mark(_)
             | Node::Adjust(_)
             | Node::SavePos
-            | Node::Dir(_)
-            | Node::Tag(_) => out.push_str("[]"),
+            | Node::Dir(_) => out.push_str("[]"),
+            Node::Tag(id) => {
+                if kern_tag_kind(*id).is_none() && *id != DISPLAY_TAG {
+                    out.push_str("[]");
+                }
+            }
             Node::Rule(_) => out.push('|'),
             Node::Glue(glue) => {
                 if glue.width != 0 || glue.stretch != 0 || glue.shrink != 0 {

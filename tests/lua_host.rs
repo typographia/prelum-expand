@@ -1,0 +1,129 @@
+//! LuaTeX attributes and the host seam around `\directlua`.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use prelum_expand::eqtb::{ATTRIBUTE_BASE, UNUSED_ATTRIBUTE};
+use prelum_expand::{
+    Interpreter, LuaHostChanges, LuaHostSnapshot, LuaOutput, LuaSource, Meaning,
+};
+use prelum_input::{BytesSource, CatcodeTable, Personality};
+
+#[derive(Default)]
+struct Seen {
+    snapshot: Option<LuaHostSnapshot>,
+    changes: LuaHostChanges,
+}
+
+struct HostStub {
+    seen: Rc<RefCell<Seen>>,
+}
+
+impl LuaSource for HostStub {
+    fn prime_host(&mut self, snapshot: &LuaHostSnapshot) {
+        self.seen.borrow_mut().snapshot = Some(snapshot.clone());
+    }
+
+    fn take_host_changes(&mut self) -> LuaHostChanges {
+        std::mem::take(&mut self.seen.borrow_mut().changes)
+    }
+
+    fn run(&mut self, _code: &[u8]) -> Result<LuaOutput, String> {
+        Ok(LuaOutput::default())
+    }
+}
+
+fn run_host(src: &str, changes: LuaHostChanges) -> (Interpreter, Rc<RefCell<Seen>>) {
+    let seen = Rc::new(RefCell::new(Seen {
+        snapshot: None,
+        changes,
+    }));
+    let mut it = Interpreter::plain_with_personality(Personality::LuaTeX, CatcodeTable::plain());
+    it.set_lua_source(Box::new(HostStub {
+        seen: Rc::clone(&seen),
+    }));
+    it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    it.run();
+    (it, seen)
+}
+
+#[test]
+fn attribute_primitives_assign_and_print() {
+    let (it, _seen) = run_host(
+        "\\attributedef\\attributezero=0 \\attributezero=5 \\advance\\attributezero by 2 \\message{[\\the\\attributezero]}",
+        LuaHostChanges::default(),
+    );
+    assert_eq!(it.expander().eqtb().count(ATTRIBUTE_BASE), 7);
+    assert!(it.transcript().contains("[7]"), "{}", it.transcript());
+}
+
+#[test]
+fn attributes_start_unset() {
+    let it = Interpreter::with_personality(Personality::LuaTeX, CatcodeTable::initex());
+    assert_eq!(
+        it.expander().eqtb().count(ATTRIBUTE_BASE),
+        UNUSED_ATTRIBUTE
+    );
+}
+
+#[test]
+fn directlua_host_snapshot_carries_registers_and_names() {
+    let (_it, seen) = run_host(
+        "\\count5=42 \\attributedef\\attributezero=0 \\attributezero=5 \\def\\foo{bar}\\directlua{x}",
+        LuaHostChanges::default(),
+    );
+    let snapshot = seen.borrow().snapshot.clone().expect("prime_host ran");
+    assert!(snapshot.counts.contains(&(5, 42)));
+    assert!(snapshot.attributes.contains(&(0, 5)));
+    let foo = snapshot
+        .tokens
+        .iter()
+        .find(|(name, _)| name == "foo")
+        .expect("defined macro is in the snapshot");
+    assert!(matches!(foo.1, Meaning::Macro(_)));
+    assert!(snapshot.hashtokens.iter().any(|name| name == "foo"));
+}
+
+#[test]
+fn directlua_host_changes_are_applied_after_the_chunk() {
+    let changes = LuaHostChanges {
+        counts: vec![(5, 99, true)],
+        attributes: vec![(1, -3, true)],
+        dimens: vec![(2, 1234, true)],
+        tokens: vec![("luaalias".to_string(), Meaning::Char('Z'), true)],
+        ..LuaHostChanges::default()
+    };
+    let (it, _seen) = run_host("\\directlua{x}\\message{\\the\\count5}", changes);
+    assert_eq!(it.expander().eqtb().count(5), 99);
+    assert_eq!(
+        it.expander().eqtb().count(ATTRIBUTE_BASE + 1),
+        -3
+    );
+    assert_eq!(it.expander().eqtb().dimen(2), 1234);
+    let cs = it
+        .interner()
+        .names()
+        .find(|(_, name, _)| *name == b"luaalias")
+        .map(|(cs, _, _)| cs)
+        .expect("luaalias was interned");
+    assert_eq!(it.expander().eqtb().get(cs), Meaning::Char('Z'));
+    assert!(it.transcript().contains("99"), "{}", it.transcript());
+}
+
+#[test]
+fn lastnamedcs_is_set_by_ifcsname() {
+    let (it, _seen) = run_host(
+        "\\def\\known{x}\\ifcsname known\\endcsname\\message{\\expandafter\\ifx\\lastnamedcs\\known T\\else F\\fi}\\fi",
+        LuaHostChanges::default(),
+    );
+    assert!(it.transcript().contains("T"), "{}", it.transcript());
+}
+
+#[test]
+fn pdfvariable_expands_a_backend_name() {
+    let (it, _seen) = run_host(
+        "\\edef\\x{\\pdfvariable gentounicode}\\message{\\meaning\\x}",
+        LuaHostChanges::default(),
+    );
+    assert!(it.transcript().contains('0'), "{}", it.transcript());
+}

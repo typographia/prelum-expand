@@ -14,7 +14,7 @@
 //! skipped.  Skipping would mean guessing its arity, and a wrong guess corrupts
 //! the stream silently; stopping makes the frontier a fact instead of a guess.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::diag::{Diagnostic, DiagnosticKind};
 use crate::eqtb::{
@@ -29,12 +29,12 @@ use crate::print;
 use crate::show;
 use prelum_box::{
     badness, hlist_totals, print_scaled, visit_positions, Dimensions, DirKind, Glue as BoxGlue,
-    HList, LeaderKind, Node, Order, Target, VList, NULL_DIMEN,
+    GlueSetting, HList, LeaderKind, Node, Order, Sign, Target, VList, MAX_DIMEN, NULL_DIMEN,
 };
 use prelum_hyphen::{Hyphenation, MAX_PATTERN};
 use prelum_input::{
-    BytesSource, Catcode, CatcodeTable, ContextFrame, Cs, FileEvent, NameKind, Personality, Source,
-    SourceSpan, Spanned, Token,
+    BytesSource, Catcode, CatcodeTable, ContextFrame, Cs, NameKind, Personality,
+    Source, SourceSpan, Spanned, Token,
 };
 use prelum_math::{Atom, Class, Item, Nucleus};
 
@@ -79,6 +79,66 @@ pub trait FileSink {
     fn write(&mut self, name: &str, text: &str) -> bool;
 }
 
+/// The engine state a Lua chunk may read, taken before it runs.
+///
+/// LuaTeX's `tex.*` and `token.*` libraries read the eqtb while a chunk is
+/// executing, and a write is visible to the rest of that chunk.  A `LuaSource`
+/// is a separate crate and holds no reference to the expander, so the
+/// expander hands over a snapshot of the state the libraries may read; what
+/// they changed comes back in [`LuaHostChanges`] after the chunk.
+#[derive(Clone, Debug, Default)]
+pub struct LuaHostSnapshot {
+    /// Defined control-sequence names, in interner order.
+    pub hashtokens: Vec<String>,
+    /// Every interned name with its meaning at the snapshot.
+    pub tokens: Vec<(String, Meaning)>,
+    /// Integer registers below the attribute base that are not zero.
+    pub counts: Vec<(u16, i32)>,
+    /// Attribute registers that are not unset.
+    pub attributes: Vec<(u16, i32)>,
+    /// Dimension registers that are not zero.
+    pub dimens: Vec<(u16, i32)>,
+    /// Glue registers that are not zero.
+    pub skips: Vec<(u16, Glue)>,
+    /// Muglue registers that are not zero.
+    pub mu_skips: Vec<(u16, Glue)>,
+    /// Catcodes 0..=255, in numeric order.
+    pub catcodes: Vec<u8>,
+    /// Lowercase codes 0..=255.
+    pub lower: Vec<i32>,
+    /// Uppercase codes 0..=255.
+    pub upper: Vec<i32>,
+    /// Space factors 0..=255.
+    pub sfcode: Vec<i32>,
+    /// Math codes 0..=255.
+    pub mathcode: Vec<i32>,
+    /// Delimiter codes 0..=255.
+    pub delcode: Vec<i32>,
+    /// Integer parameters by eqtb name.
+    pub int_pars: Vec<(String, i32)>,
+    /// Dimension parameters by eqtb name.
+    pub dimen_pars: Vec<(String, i32)>,
+    /// Glue parameters by eqtb name.
+    pub glue_pars: Vec<(String, Glue)>,
+}
+
+/// What a Lua chunk asked the engine to change, applied after the chunk.
+#[derive(Clone, Debug, Default)]
+pub struct LuaHostChanges {
+    pub counts: Vec<(u16, i32, bool)>,
+    pub attributes: Vec<(u16, i32, bool)>,
+    pub dimens: Vec<(u16, i32, bool)>,
+    pub skips: Vec<(u16, Glue, bool)>,
+    pub mu_skips: Vec<(u16, Glue, bool)>,
+    pub catcodes: Vec<(u32, u8, bool)>,
+    pub codes: Vec<(Code, u32, i32, bool)>,
+    pub int_pars: Vec<(String, i32, bool)>,
+    pub dimen_pars: Vec<(String, i32, bool)>,
+    pub glue_pars: Vec<(String, Glue, bool)>,
+    /// New or changed control-sequence meanings.
+    pub tokens: Vec<(String, Meaning, bool)>,
+}
+
 /// Where `\directlua` runs its chunk.
 ///
 /// LuaTeX is TeX with an embedded interpreter, and the engine has none of
@@ -94,6 +154,14 @@ pub trait LuaSource {
     /// chunk -- so the engine takes a snapshot before running, and the chunk
     /// writes through the report like everything else.
     fn prime(&mut self, _input: &LuaInput) {}
+
+    /// Hand the interpreter the eqtb snapshot host libraries read from.
+    fn prime_host(&mut self, _snapshot: &LuaHostSnapshot) {}
+
+    /// Take back what the host libraries changed during the chunk.
+    fn take_host_changes(&mut self) -> LuaHostChanges {
+        LuaHostChanges::default()
+    }
 
     /// Run `code` and return what it wrote and what it asked for.  The
     /// message is what the document is told when it raised.
@@ -259,12 +327,6 @@ enum BoxDim {
     Depth,
 }
 
-/// The box a void register gets when one of its dimensions is assigned:
-/// an empty hlist with no dimensions, TeX's `new_null_box`.
-fn void_box() -> Node {
-    Node::HList(HList::default())
-}
-
 /// The type `\lastnodetype` reports for a node (pdftex.web:10057): TeX's
 /// node type plus one, with a character node as zero.
 fn node_type(node: &Node) -> i32 {
@@ -301,23 +363,24 @@ fn tail_measure(tail: Option<&Node>) -> (i32, Glue, i32, i32) {
         Some(node) => {
             let (kern, skip, penalty) = match node {
                 Node::Kern(w) => (*w, Glue::default(), 0),
-                Node::Glue(g) => (
-                    0,
-                    Glue {
-                        width: g.width,
-                        stretch: g.stretch,
-                        shrink: g.shrink,
-                        stretch_order: g.stretch_order.index() as u8,
-                        shrink_order: g.shrink_order.index() as u8,
-                    },
-                    0,
-                ),
+                Node::Glue(g) => (0, eqtb_glue(g), 0),
                 Node::Penalty(p) => (0, Glue::default(), *p),
                 _ => (0, Glue::default(), 0),
             };
             (kern, skip, penalty, node_type(node))
         }
         None => (0, Glue::default(), 0, -1),
+    }
+}
+
+/// The eqtb's glue, from the box crate's.
+fn eqtb_glue(g: &BoxGlue) -> Glue {
+    Glue {
+        width: g.width,
+        stretch: g.stretch,
+        shrink: g.shrink,
+        stretch_order: g.stretch_order.index() as u8,
+        shrink_order: g.shrink_order.index() as u8,
     }
 }
 
@@ -372,12 +435,47 @@ fn norm_min(h: i32) -> u8 {
     h.clamp(1, 63) as u8
 }
 
-/// Every deferred \write inside a shipped node, in the order the page would
-/// draw them (tex.web:12640).  The material of an insertion is drawn from
-/// \box<n>, which is a different tree, so it is not visited here.
-fn collect_writes(node: &Node, out: &mut Vec<(i32, Vec<Token>)>) {
+/// A name with no extension gets `.tex`, as TeX's `open_write_file` does
+/// (tex.web:24930); the whatsit prints the name as written.
+fn open_name(name: String) -> String {
+    if name.contains('.') {
+        name
+    } else {
+        format!("{name}.tex")
+    }
+}
+
+/// What a whatsits node does when its page ships: a deferred `\write`,
+/// and the `\openout`/`\closeout` commands the output routine may also
+/// have left in the box.
+enum ShipWrite {
+    OpenOut { number: i32, name: Vec<Token> },
+    Write { stream: i32, tokens: Vec<Token> },
+    CloseOut { number: i32 },
+}
+
+/// Every deferred write-kind whatsit inside a shipped node, in the order the
+/// page would draw them (tex.web:12640).  The material of an insertion is
+/// drawn from \box<n>, which is a different tree, so it is not visited here.
+fn collect_writes(node: &Node, out: &mut Vec<ShipWrite>) {
     match node {
-        Node::Write(w) => out.push((w.stream, w.tokens.clone())),
+        Node::Write(w) => {
+            if w.stream >= show::CLOSEOUT_STREAM_BASE {
+                out.push(ShipWrite::CloseOut {
+                    number: w.stream - show::CLOSEOUT_STREAM_BASE,
+                });
+            } else if w.stream >= show::OPENOUT_STREAM_BASE {
+                out.push(ShipWrite::OpenOut {
+                    number: w.stream - show::OPENOUT_STREAM_BASE,
+                    name: w.tokens.clone(),
+                });
+            } else {
+                out.push(ShipWrite::Write {
+                    stream: w.stream,
+                    tokens: w.tokens.clone(),
+                });
+            }
+        }
         Node::HList(h) => h.list.iter().for_each(|n| collect_writes(n, out)),
         Node::VList(v) => v.list.iter().for_each(|n| collect_writes(n, out)),
         Node::Leaders(l) => collect_writes(&l.leader, out),
@@ -420,6 +518,7 @@ fn discretionary_item(node: &Node) -> bool {
             // `xetex` is what put one there and read as improper.
             | Node::Word(_)
             | Node::Kern(_)
+            | Node::Tag(crate::show::KERN_TAG_EXPLICIT | crate::show::KERN_TAG_ACCENT)
     )
 }
 
@@ -604,6 +703,84 @@ enum Group {
     /// (output_group, tex.web:19926).  What the routine leaves behind is
     /// discarded when the group ends.
     Output,
+}
+
+/// Which kind of formula a `$`/`$$` math shift group is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MathShiftKind {
+    Inline,
+    Display,
+}
+
+/// The context a box group was opened with, for `\showgroups`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BoxContext {
+    Plain,
+    /// `amount` is TeX's `box_context` shift (positive is down or right),
+    /// and `vertical` says whether the enclosing mode was vertical, which
+    /// selects `\moveright`/`\moveleft` over `\lower`/`\raise`.
+    Shift { amount: i32, vertical: bool },
+    SetBox { index: u16, global: bool },
+    Ship,
+    Leader(LeaderKind),
+}
+
+/// What `\showgroups` prints after a group's kind (etex.ch:3519).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GroupShow {
+    Simple,
+    Begingroup,
+    Output,
+    Math,
+    MathShift(MathShiftKind),
+    MathLeft { middle: bool },
+    MathChoice { which: u8 },
+    Disc { which: u8 },
+    Insert { class: u8 },
+    Vcenter { spec: Target },
+    Box {
+        context: BoxContext,
+        spec: Target,
+        kind: BoxKind,
+        adjusted: bool,
+    },
+    AlignOuter { halign: bool, spec: Target },
+    AlignInner,
+    NoAlign,
+}
+
+/// The metadata of one open group, mirroring the words e-TeX keeps on its
+/// save stack for a level boundary: the group code (`\currentgrouptype`),
+/// the line it was entered on, and the context `\tracinggroups` and
+/// `\showgroups` print.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct GroupInfo {
+    code: u8,
+    line: u32,
+    show: GroupShow,
+}
+
+/// `print_group`'s name for a group code (etex.ch:3304).
+pub(crate) fn group_code_name(code: u8) -> &'static str {
+    match code {
+        1 => "simple",
+        2 => "hbox",
+        3 => "adjusted hbox",
+        4 => "vbox",
+        5 => "vtop",
+        6 => "align",
+        7 => "no align",
+        8 => "output",
+        9 => "math",
+        10 => "disc",
+        11 => "insert",
+        12 => "vcenter",
+        13 => "math choice",
+        14 => "semi simple",
+        15 => "math shift",
+        16 => "math left",
+        _ => "bottom level",
+    }
 }
 
 /// Which register command is running.
@@ -814,6 +991,13 @@ pub struct Interpreter {
     /// the remainder of a fired page, ahead of anything an earlier fire left
     /// (tex.web:19937).
     resume: VecDeque<Node>,
+    /// Contributions sitting on the vertical list that `build_page` has not
+    /// examined yet (tex.web:19409): TeX appends with `tail_append` and only
+    /// measures the page when a command calls `build_page`.
+    pending_contrib: VecDeque<Node>,
+    /// The e-TeX subtype tag of the next outer-list kern while contributions
+    /// move to the page (`Node::Tag` stands in for TeX's kern subtype).
+    page_kern_tag: Option<u32>,
     /// The insertions the fired page could not hold.  They are contributed
     /// again before the remainder once the output routine ends
     /// (tex.web:19766).
@@ -839,11 +1023,6 @@ pub struct Interpreter {
     hold_page: bool,
     /// The `\prelum@endoutput` sentinel that ends an output routine.
     end_output: Cs,
-    /// The opening brace of the output routine's list is about to be read.
-    /// `fire_up` consumes it with `scan_left_brace` (tex.web:19926), so
-    /// `main_control` never sees it and `\tracingcommands` prints no line;
-    /// this port executes it as an ordinary token and only hides the trace.
-    output_brace_pending: bool,
     /// The one token saved by `\afterassignment` (tex.web:23464).  It is a
     /// single halfword, not a list, so a second `\afterassignment` replaces it.
     after_token: Option<Spanned>,
@@ -851,9 +1030,24 @@ pub struct Interpreter {
     levels: Vec<Level>,
     /// The open groups, in step with the eqtb's save stack.
     groups: Vec<Group>,
+    /// One `GroupInfo` per open group, in step with `groups`.
+    group_infos: Vec<GroupInfo>,
+    /// The info of the group `pop_group` just removed, waiting for
+    /// `close_group` to print its `{leaving ...}` line after the eqtb is
+    /// restored (etex.ch:775).
+    closing_info: Option<GroupInfo>,
     /// The hyphenation tables.  TeX keeps them in globals rather than the
     /// eqtb, because `\patterns` is an INITEX command (tex.web:18837).
     hyphen: Hyphenation,
+    /// `trie_not_ready` (tex.web:18584): true while iniTeX is still building
+    /// the format.  e-TeX's `\hyphenation` reads a language's saved codes
+    /// only after the trie is packed (etex.ch:2079).
+    trie_not_ready: bool,
+    /// This interpreter is the iniTeX run that builds a format, not the
+    /// document run of a loaded one.  TeX reports errors in both, but our
+    /// host exits nonzero on any diagnostic, so the ini-only `\patterns`
+    /// test's expected "Not a letter" must stay out of `diags`.
+    ini_build: bool,
     /// Where `\font` reads metric files.
     font_source: Option<Box<dyn FontSource>>,
     /// The open write streams, by number: a `\write` to a stream that is
@@ -871,6 +1065,14 @@ pub struct Interpreter {
     pending_leader: Option<(LeaderKind, Node)>,
     /// The open alignments, innermost last (tex.web:15306).
     aligns: Vec<align::Alignment>,
+    /// The language and hyphenation minima frozen when the paragraph began
+    /// (`clang` and the `\prevgraf` encoding, tex.web:21121).
+    para_lang: u8,
+    para_lhm: u8,
+    para_rhm: u8,
+    /// `clang` (tex.web:4337): the language of the last character appended
+    /// to the current paragraph.
+    clang: u8,
     /// `\endtemplate`, interned once.
     end_template_cs: Cs,
     /// Where the last shipped `\pdfsavepos` sat, in scaled points from the
@@ -940,6 +1142,8 @@ impl Interpreter {
             output_active: false,
             set_box_allowed: true,
             resume: VecDeque::new(),
+            pending_contrib: VecDeque::new(),
+            page_kern_tag: None,
             held: Vec::new(),
             page_discards: Vec::new(),
             split_discards: Vec::new(),
@@ -947,7 +1151,6 @@ impl Interpreter {
             deferred_break: None,
             hold_page: false,
             end_output,
-            output_brace_pending: false,
             after_token: None,
             font_source: None,
             streams: Default::default(),
@@ -965,12 +1168,28 @@ impl Interpreter {
                 space_factor: 1000,
             }],
             groups: Vec::new(),
+            group_infos: Vec::new(),
+            closing_info: None,
             hyphen: Hyphenation::new(),
+            trie_not_ready: true,
+            ini_build: true,
             aligns: Vec::new(),
+            para_lang: 0,
+            para_lhm: 2,
+            para_rhm: 2,
+            clang: 0,
             end_template_cs: ex_end_template,
             last_x_pos: 0,
             last_y_pos: 0,
         }
+    }
+
+    /// A loaded format has its hyphenation trie packed, so e-TeX's saved
+    /// codes are in force and `\patterns` is too late (tex.web:18736,
+    /// etex.ch:2079).
+    pub fn mark_format_loaded(&mut self) {
+        self.trie_not_ready = false;
+        self.ini_build = false;
     }
 
     /// An engine in the state plain.tex leaves it in.
@@ -995,6 +1214,8 @@ impl Interpreter {
         /// One point, in scaled points.
         const UNITY: i32 = 65_536;
         let mut it = Self::with_personality(personality, catcodes);
+        it.trie_not_ready = false;
+        it.ini_build = false;
         {
             let eqtb = it.ex.eqtb_mut();
             for (parameter, value) in [
@@ -1277,7 +1498,8 @@ impl Interpreter {
         if !self.started {
             self.started = true;
             let tokens = self.ex.eqtb().toks_par(ToksPar::EveryJob).to_vec();
-            self.ex.push_back_all(tokens);
+            self.ex
+                .push_tokens_as(tokens, crate::expand::TokenListKind::EveryJob);
         }
         // `PRELUM_TIMING` splits a run's time between expanding, executing
         // and the rest -- the first thing a profile would say, and the only
@@ -1437,6 +1659,9 @@ impl Interpreter {
             name: None,
         }));
         self.push_node(Node::penalty(END_PENALTY));
+        // The end-of-run eject builds the page it just contributed
+        // (tex.web:20497).
+        self.build_page();
         true
     }
 
@@ -1529,8 +1754,10 @@ impl Interpreter {
                     | Primitive::Let
                     | Primitive::Futurelet
                     | Primitive::Count
+                    | Primitive::Attribute
                     | Primitive::Dimen
                     | Primitive::Countdef
+                    | Primitive::Attributedef
                     | Primitive::Dimendef
                     | Primitive::Chardef
                     | Primitive::Mathchardef
@@ -1772,6 +1999,23 @@ impl Interpreter {
             self.diag(DiagnosticKind::LeadersNeedGlue);
             self.pending_leader = None;
         }
+        // `mmode+un_vbox` (tex.web:20407): TeX's `main_control` treats an
+        // unboxing command (\unvbox, \unvcopy, \pagediscards, \splitdiscards)
+        // in math mode like a math-only command outside it: insert `$`,
+        // report, and read the command again after the formula.
+        if self.math().is_some()
+            && matches!(
+                p,
+                Primitive::Unvbox
+                    | Primitive::Unvcopy
+                    | Primitive::Pagediscards
+                    | Primitive::Splitdiscards
+            )
+        {
+            let span = self.ex.lexer().span();
+            self.insert_dollar_sign(Token::Cs(cs), span);
+            return true;
+        }
         match p {
             Primitive::Primitive | Primitive::Pdfprimitive => {
                 self.ex.install_primitive_meaning();
@@ -1780,8 +2024,10 @@ impl Interpreter {
                 self.ex.margin_kern();
             }
             Primitive::Count => self.do_count(),
+            Primitive::Attribute => self.do_attribute(),
             Primitive::Dimen => self.do_dimen(),
             Primitive::Countdef => self.do_countdef(),
+            Primitive::Attributedef => self.do_attributedef(),
             Primitive::Dimendef => self.do_dimendef(),
             Primitive::Chardef => self.do_chardef(),
             Primitive::Mathchardef => self.do_mathchardef(),
@@ -1835,6 +2081,13 @@ impl Interpreter {
                     mode: self.mode(),
                 });
             }
+            // `non_math(left_right)` (tex.web:20403): \left, \right and
+            // e-TeX's \middle may only appear in a formula.  Outside one
+            // TeX inserts `$` and reads the command again inside it.
+            Primitive::Left | Primitive::Right | Primitive::Middle => {
+                let span = self.ex.lexer().span();
+                self.insert_dollar_sign(Token::Cs(cs), span);
+            }
             Primitive::Over
             | Primitive::Atop
             | Primitive::Above
@@ -1845,9 +2098,6 @@ impl Interpreter {
             | Primitive::TextStyle
             | Primitive::ScriptStyle
             | Primitive::ScriptScriptStyle
-            | Primitive::Left
-            | Primitive::Right
-            | Primitive::Middle
             | Primitive::Delimiter
             | Primitive::Limits
             | Primitive::NoLimits
@@ -1934,10 +2184,11 @@ impl Interpreter {
             Primitive::Aftergroup => self.ex.after_group(),
             Primitive::Afterassignment => self.do_afterassignment(),
             Primitive::Endgroup => self.do_endgroup(),
+            Primitive::Scantokens => self.ex.expand_scantokens(),
             Primitive::Message => self.do_message(),
-            Primitive::Scantokens => self.do_scantokens(),
             Primitive::Errmessage => self.do_errmessage(),
             Primitive::Dump => self.do_dump(),
+            Primitive::Partokenname => self.ex.scan_partoken_name(),
             Primitive::Show => self.do_show(),
             Primitive::Showbox => self.do_showbox(),
             Primitive::Showlists => self.do_showlists(),
@@ -1949,19 +2200,42 @@ impl Interpreter {
                 self.ex.set_random_seed(seed);
             }
             Primitive::Showifs => {
-                for line in self.ex.if_stack_lines() {
-                    self.write_line(&line);
+                let lines = self.ex.if_stack_lines();
+                if let Some(at) = self.show_stream_index() {
+                    let mut out = String::from("\n\n\n");
+                    out.push_str(&lines.join("\n"));
+                    out.push_str("\n\n\n! OK\n");
+                    self.push_show_stream(at, &out);
+                } else {
+                    for line in &lines {
+                        self.write_line(line);
+                    }
+                    self.finish_show_with_ok();
                 }
             }
             Primitive::Showgroups => {
-                for line in self.group_stack_lines() {
-                    self.write_line(&line);
+                let lines = self.group_stack_lines();
+                if let Some(at) = self.show_stream_index() {
+                    let mut iter = lines.iter();
+                    if lines.first().is_some_and(|line| line.is_empty()) {
+                        iter.next();
+                    }
+                    let body: Vec<&str> = iter.map(String::as_str).collect();
+                    let mut out = String::from("\n\n\n");
+                    out.push_str(&body.join("\n"));
+                    out.push_str("\n\n\n! OK\n");
+                    self.push_show_stream(at, &out);
+                } else {
+                    for line in &lines {
+                        self.write_line(line);
+                    }
+                    self.finish_show_with_ok();
                 }
             }
-            Primitive::Beginl => self.do_direction(DirKind::BeginL),
-            Primitive::Endl => self.do_direction(DirKind::EndL),
-            Primitive::Beginr => self.do_direction(DirKind::BeginR),
-            Primitive::Endr => self.do_direction(DirKind::EndR),
+            Primitive::Beginl => self.do_direction(DirKind::BeginL, cs),
+            Primitive::Endl => self.do_direction(DirKind::EndL, cs),
+            Primitive::Beginr => self.do_direction(DirKind::BeginR, cs),
+            Primitive::Endr => self.do_direction(DirKind::EndR, cs),
             Primitive::Uppercase => self.ex.shift_case(true),
             Primitive::Lowercase => self.ex.shift_case(false),
             // The eight page quantities are read-only in \the but writable as
@@ -2071,6 +2345,8 @@ impl Interpreter {
             Primitive::Glueshrink => self.cant_use_last_item("glueshrink"),
             Primitive::Gluestretchorder => self.cant_use_last_item("gluestretchorder"),
             Primitive::Glueshrinkorder => self.cant_use_last_item("glueshrinkorder"),
+            Primitive::Mutoglue => self.cant_use_last_item("mutoglue"),
+            Primitive::Gluetomu => self.cant_use_last_item("gluetomu"),
             Primitive::Special => self.do_special(),
             Primitive::Leaders => self.leader_ship(LeaderKind::Normal),
             Primitive::Cleaders => self.leader_ship(LeaderKind::Centered),
@@ -2114,6 +2390,13 @@ impl Interpreter {
                     }
                 } else if matches!(self.mode(), Mode::Vertical | Mode::InternalVertical) {
                     self.init_align(true);
+                } else if self.mode() == Mode::Horizontal {
+                    // `hmode+halign` (tex.web:21172) ends the paragraph and
+                    // reads the alignment again in vertical mode.
+                    let span = self.ex.lexer().span();
+                    let par = Token::Cs(self.ex.partoken());
+                    self.ex.push_back_all(vec![(par, span), (Token::Cs(cs), span)]);
+                    return true;
                 }
             }
             Primitive::Setlanguage => self.do_int_par_assign(IntPar::Language),
@@ -2153,8 +2436,19 @@ impl Interpreter {
             Primitive::Par => {
                 if self.mode() == Mode::Horizontal {
                     self.end_graf();
+                } else if self.math().is_some() {
+                    // mmode+par_end (tex.web:20407): TeX inserts a `$` and
+                    // complains unless \suppressmathparerror is set, in
+                    // which case the \par is silently ignored.
+                    if self.ex.eqtb().int_par(IntPar::SuppressMathParError) == 0 {
+                        let span = self.ex.lexer().span();
+                        self.insert_dollar_sign(Token::Cs(cs), span);
+                    }
                 } else {
                     self.normal_paragraph();
+                    if self.levels.len() == 1 && self.mode() == Mode::Vertical {
+                        self.build_page();
+                    }
                 }
             }
             // \indent and \noindent start a paragraph in vertical mode and
@@ -2205,6 +2499,9 @@ impl Interpreter {
             Primitive::Dimexpr => self.cant_use_last_item("dimexpr"),
             Primitive::Glueexpr => self.cant_use_last_item("glueexpr"),
             Primitive::Muexpr => self.cant_use_last_item("muexpr"),
+            Primitive::Parshapelength => self.cant_use_last_item("parshapelength"),
+            Primitive::Parshapeindent => self.cant_use_last_item("parshapeindent"),
+            Primitive::Parshapedimen => self.cant_use_last_item("parshapedimen"),
             Primitive::EtexVersion => self.cant_use_last_item("eTeXversion"),
             Primitive::Pdftexversion => self.cant_use_last_item("pdftexversion"),
             Primitive::XeTeXversion => self.cant_use_last_item("XeTeXversion"),
@@ -2294,6 +2591,8 @@ impl Interpreter {
             | Primitive::String
             | Primitive::Luaescapestring
             | Primitive::Directlua
+            | Primitive::Pdfvariable
+            | Primitive::Lastnamedcs
             | Primitive::Luatexrevision
             | Primitive::Meaning
             | Primitive::Romannumeral
@@ -2306,11 +2605,6 @@ impl Interpreter {
             | Primitive::XeTeXglyphName
             | Primitive::Uchar
             | Primitive::Ucharcat
-            | Primitive::Parshapelength
-            | Primitive::Parshapeindent
-            | Primitive::Parshapedimen
-            | Primitive::Mutoglue
-            | Primitive::Gluetomu
             | Primitive::Currentiflevel
             | Primitive::Pdfelapsedtime
             | Primitive::Elapsedtime
@@ -2346,6 +2640,7 @@ impl Interpreter {
             | Primitive::Or
             | Primitive::Iftrue
             | Primitive::Iffalse
+            | Primitive::Ifcondition
             | Primitive::Else
             | Primitive::Fi => {}
         }
@@ -2380,8 +2675,48 @@ impl Interpreter {
         }
     }
 
+    /// web2c partoken.ch: when `\partokencontext` asks for an automatic
+    /// paragraph token at the end of a group and a paragraph is open, put
+    /// the token in front of the closing token instead of calling
+    /// `end_graf` directly.  The closing token is read again after the
+    /// paragraph ends and then finishes the group.
+    fn reinsert_partoken_at_group_close(&mut self) -> bool {
+        let threshold = match self.groups.last() {
+            Some(Group::Output) => 1,
+            Some(Group::AlignNoAlign) => 1,
+            Some(Group::Box { target, kind }) => {
+                if matches!(kind, BoxKind::Hbox) {
+                    return false;
+                }
+                match target {
+                    BoxTarget::Insert { .. } | BoxTarget::Vadjust { .. } => 1,
+                    _ => 0,
+                }
+            }
+            _ => return false,
+        };
+        if self.mode() != Mode::Horizontal {
+            return false;
+        }
+        if self.ex.eqtb().int_par(IntPar::PartokenContext) <= threshold {
+            return false;
+        }
+        let span = self.ex.lexer().span();
+        let closing = if matches!(self.groups.last(), Some(Group::Output)) {
+            Token::Cs(self.end_output)
+        } else {
+            Token::Char('}', Catcode::EndGroup)
+        };
+        let par = Token::Cs(self.ex.partoken());
+        self.ex.push_back_all(vec![(par, span), (closing, span)]);
+        true
+    }
+
     /// A `}`: close the innermost group.  A box group packs its list first.
     fn end_group(&mut self) {
+        if self.reinsert_partoken_at_group_close() {
+            return;
+        }
         if matches!(self.groups.last(), Some(Group::Output)) {
             self.end_output_routine();
             return;
@@ -2427,10 +2762,12 @@ impl Interpreter {
                 let list = self.finish_math_level();
                 self.place_math_field(dest, list);
             }
-            // A branch of `\mathchoice` is always closed by its `Group::Math`
-            // above; reaching this one is a stray brace.
-            Some(Group::MathChoice { .. }) => {
-                self.diag(DiagnosticKind::ExtraBrace { forgotten: "" })
+            Some(Group::MathChoice { which, choices }) => {
+                // `build_choices` (tex.web:22160): unsave the branch, take
+                // its mlist, then start the next branch or append the choice.
+                self.close_group();
+                let list = self.finish_math_level();
+                self.place_choice(which, choices, list);
             }
             Some(Group::Disc {
                 which,
@@ -2468,7 +2805,7 @@ impl Interpreter {
                         }
                         let tail = tail_measure(list.last());
                         self.push_node(Node::disc(pre, post, list));
-                        if !cleared {
+                        if !cleared && tail.3 >= 0 {
                             self.remember(tail);
                         }
                         return;
@@ -2476,6 +2813,7 @@ impl Interpreter {
                 }
                 // The closing brace of one list is the opening brace of the
                 // next (tex.web:21430).
+                let line = self.ex.lexer().line();
                 if !self.scan_left_brace() {
                     return;
                 }
@@ -2484,11 +2822,15 @@ impl Interpreter {
                 // (tex.web:21408).
                 self.set_space_factor(1000);
                 self.ex.begin_group();
-                self.push_group(Group::Disc {
-                    which: which + 1,
-                    pre,
-                    post,
-                });
+                let which = which + 1;
+                self.push_group_with(
+                    Group::Disc { which, pre, post },
+                    GroupInfo {
+                        code: 10,
+                        line,
+                        show: GroupShow::Disc { which },
+                    },
+                );
             }
             Some(Group::AlignNoAlign) => {
                 // `pop_nest`, not a bare pop: the alignment's `\prevdepth`
@@ -2538,7 +2880,7 @@ impl Interpreter {
                 // vertical list after the box (tex.web:21016, 20897).
                 let adjusted = kind == BoxKind::Hbox
                     && matches!(target, BoxTarget::Append { .. })
-                    && !self.mode().is_horizontal();
+                    && self.mode().is_vertical();
                 let mut hoisted = Vec::new();
                 let mut node = match level.mode {
                     Mode::InternalVertical => {
@@ -2576,7 +2918,8 @@ impl Interpreter {
                 // popped, so the box joins its mlist.
                 if self.math().is_some() {
                     match target {
-                        BoxTarget::Append { .. } => {
+                        BoxTarget::Append { shift, .. } => {
+                            self.apply_shift(&mut node, shift);
                             self.math_push(Item::Atom(Atom::new(Class::Ord, Nucleus::Node(node))))
                         }
                         BoxTarget::Vcenter { .. } => self
@@ -2607,6 +2950,7 @@ impl Interpreter {
     }
 
     fn close_group(&mut self) {
+        let info = self.closing_info.take();
         match self.ex.end_group_with_restores() {
             Some((undos, events)) => {
                 // An assignment made inside the group prints its `{into ...}`
@@ -2624,6 +2968,43 @@ impl Interpreter {
                     };
                     let value = self.restore_value(&event.key);
                     self.write_line(&format!("{{{what} {value}}}"));
+                }
+                // `unsave` prints the leaving line at `done`, after the
+                // entries above it have been restored (etex.ch:775).
+                let mut closed_info = info;
+                if let Some(info) = info {
+                    if self.ex.eqtb().int_par(IntPar::TracingGroups) > 0 {
+                        let line = if info.line != 0 {
+                            format!(" entered at line {}", info.line)
+                        } else {
+                            String::new()
+                        };
+                        self.write_line(&format!(
+                            "{{leaving {} group (level {}){line}}}",
+                            group_code_name(info.code),
+                            self.groups.len() + 1
+                        ));
+                    }
+                }
+                let level = self.groups.len() + 1;
+                let changed = self.ex.group_closed(level);
+                let nesting = self.ex.eqtb().int_par(IntPar::TracingNesting);
+                if changed && nesting > 0 {
+                    if let Some(info) = closed_info.take() {
+                        let line = if info.line != 0 {
+                            format!(" entered at line {}", info.line)
+                        } else {
+                            String::new()
+                        };
+                        self.write_line(&format!(
+                            "Warning: end of {} group (level {}){line} of a different file",
+                            group_code_name(info.code),
+                            level
+                        ));
+                        if nesting > 1 {
+                            self.show_context();
+                        }
+                    }
                 }
             }
             None => self.diag(DiagnosticKind::ExtraBrace { forgotten: "" }),
@@ -2674,6 +3055,21 @@ impl Interpreter {
             Token::Char(_, Catcode::AlignTab) => {
                 self.diag(DiagnosticKind::MisplacedAlignmentTab);
             }
+            Token::Char(
+                c,
+                cat @ (Catcode::Parameter | Catcode::Superscript | Catcode::Subscript),
+            ) => {
+                let mode = self.mode();
+                if mode.is_horizontal() {
+                    let ch = *c;
+                    let what = match cat {
+                        Catcode::Parameter => format!("macro parameter character {ch}"),
+                        Catcode::Superscript => format!("superscript character {ch}"),
+                        _ => format!("subscript character {ch}"),
+                    };
+                    self.diag(DiagnosticKind::CantUseTokenInMode { what, mode });
+                }
+            }
             Token::Char(c, Catcode::Letter | Catcode::Other) => {
                 if !self.mode().is_horizontal() {
                     // A character in vertical mode starts a paragraph.  TeX
@@ -2706,6 +3102,30 @@ impl Interpreter {
         self.ligature(ch);
     }
 
+    /// The normalized language number (`set_cur_lang`, tex.web:18261).
+    fn normalized_language(&self) -> u8 {
+        match self.ex.eqtb().int_par(IntPar::Language) {
+            n if (1..=255).contains(&n) => n as u8,
+            _ => 0,
+        }
+    }
+
+    /// `fix_language` (tex.web:24945): a character about to be appended
+    /// under a different `\language` gets a language node first, so the
+    /// hyphenator sees each word's language.
+    pub(super) fn fix_language(&mut self) {
+        if self.mode() != Mode::Horizontal {
+            return;
+        }
+        let language = self.normalized_language();
+        if language != self.clang {
+            self.clang = language;
+            let left = norm_min(self.ex.eqtb().int_par(IntPar::LeftHyphenMin));
+            let right = norm_min(self.ex.eqtb().int_par(IntPar::RightHyphenMin));
+            self.push_node(Node::Tag(prelum_par::language_tag(language, left, right)));
+        }
+    }
+
     /// A character the font has no metrics for.  \tracinglostchars decides
     /// whether the warning is printed at all (char_warning, tex.web:11299),
     /// and it starts at zero.
@@ -2729,9 +3149,9 @@ impl Interpreter {
     /// character over the character that follows it.
     ///
     /// TeX centres the accent with two kerns and lifts it to the font's
-    /// x-height.  The kerns carry the `acc_kern` subtype so `\lastkern` and
-    /// the hyphenation pass ignore them; this engine has one kind of kern
-    /// node, so they are ordinary kerns here.
+    /// x-height.  The kerns carry the `acc_kern` subtype, which the printer
+    /// shows as ` (for accent)`; the subtype travels as a reserved tag before
+    /// each kern, as the explicit-`\kern` one does.
     fn do_accent(&mut self, cs: Cs) {
         // `vmode+accent` backs the token up and starts a paragraph
         // (tex.web:21105).
@@ -2788,9 +3208,9 @@ impl Interpreter {
                 let num = i64::from(w - a) * 32_768 + i64::from(h) * i64::from(body_slant)
                     - i64::from(x_height) * i64::from(accent_slant);
                 let delta = round_half_away(num, 65_536);
-                self.push_node(Node::Kern(delta));
+                self.push_kern_node(delta, Some(crate::show::KERN_TAG_ACCENT));
                 self.push_node(accent_node);
-                self.push_node(Node::Kern(-a - delta));
+                self.push_kern_node(-a - delta, Some(crate::show::KERN_TAG_ACCENT));
                 self.push_node(Node::glyph(
                     body_font,
                     u32::from(ch),
@@ -3035,97 +3455,130 @@ impl Interpreter {
         self.ex
             .eqtb_mut()
             .set_int_par(IntPar::PrevGraf, level.saved_prev_graf, true);
-        let tail = tail_measure(self.levels.last().and_then(|level| level.list.last()));
+        let tail = match self.levels.last() {
+            Some(level) if level.math.is_some() => level
+                .math
+                .as_ref()
+                .expect("checked")
+                .tail,
+            Some(level) => tail_measure(level.list.last()),
+            None => tail_measure(None),
+        };
         self.remember(tail);
         Some(level)
     }
 
-    /// The name `\showgroups` prints for a group, matching `print_group`
-/// (etex.ch:3304).  The mapping follows the codes `\currentgrouptype`
-/// reports, so the two views of a level cannot disagree.
-fn group_kind_name(group: &Group) -> &'static str {
-    match group {
-        Group::Plain => "simple",
-        Group::SemiSimple => "semi simple",
-        Group::Math { dest } => match dest {
-            math::MathDest::Formula => "math shift",
-            math::MathDest::Left { .. } => "math left",
-            math::MathDest::Choice { .. } => "math choice",
-            _ => "math",
-        },
-        Group::MathChoice { .. } => "math choice",
-        Group::Box { kind, .. } => match kind {
-            BoxKind::Hbox => "hbox",
-            BoxKind::Vbox => "vbox",
-            BoxKind::Vtop => "vtop",
-        },
-        Group::Align => "align",
-        Group::AlignNoAlign => "no align",
-        Group::Disc { .. } => "disc",
-        Group::Output => "output",
+    fn group_label(group: &Group) -> String {
+        format!("{group:?}")
     }
-}
 
-/// `\currentgrouptype` (etex.ch:4745): the kind of the innermost open
+    /// `\currentgrouptype` (etex.ch:4745): the kind of the innermost open
     /// group, in e-TeX's numbering.  LaTeX reads it to decide whether an
     /// `\aftergroup` can carry `\@endpe` out of an environment.
     fn group_type(&self) -> i32 {
-        const BOTTOM: i32 = 0;
-        const SIMPLE: i32 = 1;
-        const HBOX: i32 = 2;
-        const VBOX: i32 = 4;
-        const VTOP: i32 = 5;
-        const ALIGN: i32 = 6;
-        const NO_ALIGN: i32 = 7;
-        const OUTPUT: i32 = 8;
-        const DISC: i32 = 10;
-        match self.groups.last() {
-            None => BOTTOM,
-            Some(Group::Plain) => SIMPLE,
-            // `semi_simple_group` is 14 (tex.web:5884), and LaTeX's
-            // `\@endpetrue` branches on it to carry the end-of-paragraph
-            // flag past a list: reporting 1 dropped the paragraph's
-            // \parindent suppression after an enumerate.
-            Some(Group::SemiSimple) => 14,
-            // The group codes of `tex.web:5880`: `math_group`,
-            // `math_choice_group`, `math_shift_group` and `math_left_group`.
-            Some(Group::Math { dest }) => match dest {
-                math::MathDest::Formula => 15,
-                math::MathDest::Left { .. } => 16,
-                math::MathDest::Choice { .. } => 13,
-                _ => 9,
+        self.group_infos.last().map_or(0, |info| i32::from(info.code))
+    }
+
+    /// The `GroupInfo` for a group whose metadata is all implied by its
+    /// variant, entered on the current input line.
+    fn default_group_info(&self, group: &Group) -> GroupInfo {
+        let line = self.ex.lexer().line();
+        let (code, show) = match group {
+            Group::Plain => (1, GroupShow::Simple),
+            Group::SemiSimple => (14, GroupShow::Begingroup),
+            Group::Output => (8, GroupShow::Output),
+            Group::Disc { which, .. } => (10, GroupShow::Disc { which: *which }),
+            Group::MathChoice { which, .. } => (13, GroupShow::MathChoice { which: *which }),
+            Group::Align => (6, GroupShow::AlignInner),
+            Group::AlignNoAlign => (7, GroupShow::NoAlign),
+            Group::Math { dest } => match dest {
+                math::MathDest::Formula => (
+                    15,
+                    GroupShow::MathShift(MathShiftKind::Inline),
+                ),
+                math::MathDest::Left { .. } => (16, GroupShow::MathLeft { middle: false }),
+                _ => (9, GroupShow::Math),
             },
-            Some(Group::MathChoice { .. }) => 13,
-            Some(Group::Box { kind, .. }) => match kind {
-                BoxKind::Hbox => HBOX,
-                BoxKind::Vbox => VBOX,
-                BoxKind::Vtop => VTOP,
+            Group::Box { target, kind } => match target {
+                BoxTarget::Insert { class, .. } => (11, GroupShow::Insert { class: *class }),
+                BoxTarget::Vadjust { .. } => (11, GroupShow::Insert { class: 255 }),
+                BoxTarget::Vcenter { spec } => (12, GroupShow::Vcenter { spec: *spec }),
+                _ => {
+                    let code = match kind {
+                        BoxKind::Hbox => 2,
+                        BoxKind::Vbox => 4,
+                        BoxKind::Vtop => 5,
+                    };
+                    let context = match target {
+                        BoxTarget::Append { shift, .. } if *shift != 0 => BoxContext::Shift {
+                            amount: *shift,
+                            vertical: false,
+                        },
+                        BoxTarget::Register { index, global, .. } => BoxContext::SetBox {
+                            index: *index,
+                            global: *global,
+                        },
+                        BoxTarget::Ship { .. } => BoxContext::Ship,
+                        BoxTarget::Leader { kind, .. } => BoxContext::Leader(*kind),
+                        _ => BoxContext::Plain,
+                    };
+                    (
+                        code,
+                        GroupShow::Box {
+                            context,
+                            spec: target.spec(),
+                            kind: *kind,
+                            adjusted: false,
+                        },
+                    )
+                }
             },
-            Some(Group::Align) => ALIGN,
-            Some(Group::AlignNoAlign) => NO_ALIGN,
-            Some(Group::Output) => OUTPUT,
-            Some(Group::Disc { .. }) => DISC,
-        }
+        };
+        GroupInfo { code, line, show }
     }
 
     /// Open a group and tell the expander what kind it is, because
     /// `\currentgrouptype` is read while tokens expand.
     fn push_group(&mut self, group: Group) {
-        self.trace_groups(&format!("{group:?}"));
+        let info = self.default_group_info(&group);
+        self.push_group_with(group, info);
+    }
+
+    /// Open a group with explicit e-TeX metadata: the adjusted-hbox and
+    /// insert/vcenter forms, the formula kinds, and the alignment's outer
+    /// group all need more than their `Group` carries.
+    fn push_group_with(&mut self, group: Group, info: GroupInfo) {
+        self.trace_groups(&Self::group_label(&group));
         self.groups.push(group);
-        let kind = self.group_type();
-        self.ex.set_group_type(kind);
+        self.group_infos.push(info);
+        self.ex.set_group_type(i32::from(info.code));
+        self.ex.push_group_meta(info.code, info.line);
+        if self.ex.eqtb().int_par(IntPar::TracingGroups) > 0 {
+            let line = if info.line != 0 {
+                format!(" at line {}", info.line)
+            } else {
+                String::new()
+            };
+            self.write_line(&format!(
+                "{{entering {} group (level {}){line}}}",
+                group_code_name(info.code),
+                self.groups.len()
+            ));
+        }
     }
 
     /// Close a group and tell the expander the new innermost kind.
     fn pop_group(&mut self) -> Option<Group> {
         let group = self.groups.pop();
+        let info = self.group_infos.pop();
+        self.closing_info = info;
         let kind = self.group_type();
         self.ex.set_group_type(kind);
+        self.ex.pop_group_meta();
         group
     }
 
-    /// Record what the tail node says, for `\lastkern`, `\lastskip`,
+/// Record what the tail node says, for `\lastkern`, `\lastskip`,
     /// `\lastpenalty` and `\lastnodetype`.  All four read the same node, so
     /// they are written together and cannot disagree (tex.web:8543).
     fn remember(&mut self, (kern, skip, penalty, kind): (i32, Glue, i32, i32)) {
@@ -3136,6 +3589,24 @@ fn group_kind_name(group: &Group) -> &'static str {
         eqtb.set_last_node_type(kind);
     }
 
+    /// Push a kern with its e-TeX subtype encoded in a reserved tag before
+    /// it.  Tags are zero-size, ignored by layout and drivers, and hidden by
+    /// the node-list printer.
+    fn push_kern_node(&mut self, width: i32, tag: Option<u32>) {
+        if let Some(tag) = tag {
+            if self.levels.len() > 1 {
+                self.levels
+                    .last_mut()
+                    .expect("there is always a level")
+                    .list
+                    .push(Node::Tag(tag));
+            } else {
+                self.pending_contrib.push_back(Node::Tag(tag));
+            }
+        }
+        self.push_node(Node::Kern(width));
+    }
+
     fn push_node(&mut self, node: Node) {
         // `\lastkern`, `\lastskip` and `\lastpenalty` read the tail, so they
         // are kept here, where every node joins its list (tex.web:19235).
@@ -3143,7 +3614,7 @@ fn group_kind_name(group: &Group) -> &'static str {
         // The outermost vertical list is the page, so what is appended to it
         // is also a contribution the page builder measures (tex.web:19460).
         if self.levels.len() == 1 {
-            self.contribute(node);
+            self.pending_contrib.push_back(node);
             return;
         }
         self.levels
@@ -3169,6 +3640,10 @@ fn group_kind_name(group: &Group) -> &'static str {
             BoxTarget::Append { shift, .. } if !self.mode().is_horizontal() => {
                 self.apply_shift(&mut node, shift);
                 self.append_to_vlist(node);
+                // `box_end`: `if mode>0 then build_page` (tex.web:20903).
+                if self.levels.len() == 1 {
+                    self.build_page();
+                }
             }
             BoxTarget::Append { shift, .. } => {
                 self.apply_shift(&mut node, shift);
@@ -3217,6 +3692,12 @@ fn group_kind_name(group: &Group) -> &'static str {
                 // moved to the vertical list when the line is packed
                 // (tex.web:12956).
                 self.push_node(ins);
+                // `insert_group`: `if nest_ptr=0 then build_page`
+                // (tex.web:21230): an insertion contributed directly to the
+                // page is measured at once.
+                if self.levels.len() == 1 && self.mode() == Mode::Vertical {
+                    self.build_page();
+                }
             }
             // The box a \leaders scanned is the pattern; the glue that
             // follows turns it into a leader node (tex.web:20902).
@@ -3238,6 +3719,9 @@ fn group_kind_name(group: &Group) -> &'static str {
                     self.math_push(Item::Node(Node::Adjust(list)));
                 } else {
                     self.push_node(Node::Adjust(list));
+                    if self.levels.len() == 1 && self.mode() == Mode::Vertical {
+                        self.build_page();
+                    }
                 }
             }
             BoxTarget::Ship { .. } => {
@@ -3343,7 +3827,12 @@ fn group_kind_name(group: &Group) -> &'static str {
     /// Start a box: scan the target and the brace, then push a level.  The
     /// main loop fills it until the matching brace, which packs it.
     fn make_box(&mut self, kind: BoxKind, target: BoxTarget) {
+        // `scan_spec` opens the group before it reads the brace, so the line
+        // recorded for `\tracinggroups` is the one the specification ends
+        // on (tex.web:12875).
+        let enclosing_vertical = self.mode().is_vertical();
         let spec = self.scan_box_spec();
+        let line = self.ex.lexer().line();
         if !self.scan_left_brace() {
             return;
         }
@@ -3363,12 +3852,53 @@ fn group_kind_name(group: &Group) -> &'static str {
             // box's group (tex.web:21021).
             self.normal_paragraph();
         }
+        let target = target.with_spec(spec);
+        // `begin_box`: an \hbox appended (or moved) in a vertical mode is an
+        // adjusted hbox group; one inside `\setbox` or in a formula is a
+        // plain hbox group (tex.web:21013).
+        let adjusted = kind == BoxKind::Hbox
+            && matches!(target, BoxTarget::Append { .. })
+            && enclosing_vertical;
+        let (code, show) = match target {
+            BoxTarget::Insert { class, .. } => (11, GroupShow::Insert { class }),
+            BoxTarget::Vadjust { .. } => (11, GroupShow::Insert { class: 255 }),
+            BoxTarget::Vcenter { spec } => (12, GroupShow::Vcenter { spec }),
+            _ => {
+                let code = match kind {
+                    BoxKind::Vtop => 5,
+                    BoxKind::Vbox => 4,
+                    BoxKind::Hbox if adjusted => 3,
+                    BoxKind::Hbox => 2,
+                };
+                let context = match target {
+                    BoxTarget::Append { shift, .. } if shift != 0 => BoxContext::Shift {
+                        amount: shift,
+                        vertical: enclosing_vertical,
+                    },
+                    BoxTarget::Register { index, global, .. } => {
+                        BoxContext::SetBox { index, global }
+                    }
+                    BoxTarget::Ship { .. } => BoxContext::Ship,
+                    BoxTarget::Leader { kind, .. } => BoxContext::Leader(kind),
+                    _ => BoxContext::Plain,
+                };
+                (
+                    code,
+                    GroupShow::Box {
+                        context,
+                        spec: target.spec(),
+                        kind,
+                        adjusted,
+                    },
+                )
+            }
+        };
         // A box set inside a formula holds text, not math; the formula stays
         // on its own level below until the box closes (tex.web:21883).
-        self.push_group(Group::Box {
-            target: target.with_spec(spec),
-            kind,
-        });
+        self.push_group_with(
+            Group::Box { target, kind },
+            GroupInfo { code, line, show },
+        );
     }
 
     /// `scan_box` (tex.web:21035): the next thing must make a box.
@@ -3439,6 +3969,9 @@ fn group_kind_name(group: &Group) -> &'static str {
         let height = self.ex.scan_dimen();
         let split_depth = self.ex.eqtb().dimen_par(DimenPar::SplitMaxDepth);
         let split_top = box_glue(self.ex.eqtb().glue_par(GluePar::SplitTopSkip));
+        // `vsplit_init` (etex.ch:19054): every class loses its split marks
+        // before the box is inspected, even when the split then fails.
+        self.ex.eqtb_mut().clear_split_marks();
         let node = self.ex.eqtb().box_register(n).cloned()?;
         let Node::VList(v) = node else {
             self.diag(DiagnosticKind::VsplitNeedsVbox);
@@ -3449,9 +3982,19 @@ fn group_kind_name(group: &Group) -> &'static str {
         let at = split.at.min(list.len());
         // The marks of the head become \splitfirstmark and \splitbotmark
         // (tex.web:19090).
+        // A kern's e-TeX subtype tag sits before it in our list; keep the
+        // tag with its kern when the break falls between the two.
+        let at = if at > 0
+            && matches!(list.get(at), Some(Node::Kern(_)))
+            && matches!(list.get(at - 1), Some(Node::Tag(_)))
+        {
+            at - 1
+        } else {
+            at
+        };
         self.remember_split_marks(&list[..at]);
         let (rest, removed) =
-            prelum_box::prune_page_top_saving(list.split_off(at), split_top);
+            page::prune_page_top_saving_tagged(list.split_off(at), split_top);
         // The discards of the previous \vsplit are gone before this one
         // prunes its remainder, and this one's are saved when
         // \savingvdiscards is positive (etex.ch:2180, 2192).
@@ -3479,34 +4022,29 @@ fn group_kind_name(group: &Group) -> &'static str {
         )))
     }
 
-    /// \splitfirstmark and \splitbotmark: the first and last mark in the
-    /// part a \vsplit took (tex.web:19090).
+    /// \splitfirstmark and \splitbotmark, per class: the first and last
+    /// mark in the part a \vsplit took (etex.ch:5849, 19088).
     fn remember_split_marks(&mut self, head: &[Node]) {
-        let marks: Vec<&prelum_box::Mark> = head
-            .iter()
-            .filter_map(|node| match node {
-                Node::Mark(m) => Some(&**m),
-                _ => None,
-            })
-            .collect();
-        // A head with no marks leaves both empty: they describe the part
-        // that was cut off, not the box it came from (tex.web:19090).
-        let spanned = |text: &[Token]| -> Vec<Spanned> {
-            text.iter()
+        let mut marks: BTreeMap<u16, (Vec<Spanned>, Vec<Spanned>)> = BTreeMap::new();
+        for node in head {
+            let Node::Mark(m) = node else {
+                continue;
+            };
+            let text: Vec<Spanned> = m
+                .text
+                .iter()
                 .map(|token| (*token, SourceSpan::SYNTHETIC))
-                .collect()
-        };
-        let first = marks.first().map(|m| spanned(&m.text)).unwrap_or_default();
-        let last = marks
-            .last()
-            .map(|m| spanned(&m.text))
-            .unwrap_or_else(|| first.clone());
-        self.ex
-            .eqtb_mut()
-            .set_toks_par(ToksPar::SplitFirstMark, first, true);
-        self.ex
-            .eqtb_mut()
-            .set_toks_par(ToksPar::SplitBotMark, last, true);
+                .collect();
+            match marks.get_mut(&m.class) {
+                Some((_, last)) => *last = text,
+                None => {
+                    marks.insert(m.class, (text.clone(), text));
+                }
+            }
+        }
+        // A head with no mark for a class leaves its split marks empty:
+        // they describe the part that was cut off (tex.web:19090).
+        self.ex.eqtb_mut().set_split_marks(&marks);
     }
 
     /// `\setbox<n>=`: the box is stored when its closing brace arrives.
@@ -3644,9 +4182,22 @@ fn group_kind_name(group: &Group) -> &'static str {
             _ => return,
         };
         // Splicing is not appending: no interline glue is added and
-        // `\prevdepth` keeps the value the previous box set.
+        // `\prevdepth` keeps the value the previous box set.  TeX links the
+        // list with `tail_append` without calling `build_page`
+        // (tex.web:21357), so on the page list the nodes wait for the next
+        // command that does.
+        if self.levels.len() == 1 && self.mode() == Mode::Vertical {
+            for node in list {
+                self.remember(tail_measure(Some(&node)));
+                self.pending_contrib.push_back(node);
+            }
+            return;
+        }
         for node in list {
             self.push_node(node);
+        }
+        if self.levels.len() == 1 && self.mode() == Mode::Vertical {
+            self.build_page();
         }
     }
 
@@ -3676,6 +4227,9 @@ fn group_kind_name(group: &Group) -> &'static str {
         for node in list {
             self.push_node(node);
         }
+        if self.levels.len() == 1 && self.mode() == Mode::Vertical {
+            self.build_page();
+        }
     }
 
     /// `\wd`, `\ht`, `\dp`: write one dimension of a box in a register.  A
@@ -3684,14 +4238,13 @@ fn group_kind_name(group: &Group) -> &'static str {
         let n = self.ex.scan_register();
         self.maybe_equals();
         let value = self.ex.scan_dimen();
-        let global = self.ex.take_global();
-        let mut node = self
-            .ex
-            .eqtb()
-            .box_register(n)
-            .cloned()
-            .unwrap_or_else(void_box);
-        let dims = match &mut node {
+        let _ = self.ex.take_global();
+        // `alter_box_dimen` (tex.web:23264): a void box stays void, and an
+        // existing node is changed in place without a save entry.
+        let Some(node) = self.ex.eqtb_mut().box_register_mut(n) else {
+            return;
+        };
+        let dims = match node {
             Node::HList(b) => Some(&mut b.dims),
             Node::VList(b) => Some(&mut b.dims),
             Node::Rule(r) => Some(&mut r.dims),
@@ -3704,7 +4257,6 @@ fn group_kind_name(group: &Group) -> &'static str {
                 BoxDim::Depth => dims.depth = value,
             }
         }
-        self.ex.eqtb_mut().set_box_register(n, Some(node), global);
     }
 
     /// `\hrule` and `\vrule` as commands: a rule belongs to the mode that
@@ -3847,6 +4399,9 @@ fn group_kind_name(group: &Group) -> &'static str {
             self.diag(DiagnosticKind::CantUseInVerticalMode { name });
             return;
         }
+        // `begin_insert_or_adjust` records the class before the brace
+        // (tex.web:21212).
+        let line = self.ex.lexer().line();
         if !self.scan_left_brace() {
             return;
         }
@@ -3857,12 +4412,19 @@ fn group_kind_name(group: &Group) -> &'static str {
         // paragraph shape belongs to the enclosing paragraph and a
         // `\looseness` is cleared *before* anything inside the braces runs.
         self.normal_paragraph();
-        self.push_group(Group::Box {
-            target: BoxTarget::Vadjust {
-                spec: Target::Natural,
+        self.push_group_with(
+            Group::Box {
+                target: BoxTarget::Vadjust {
+                    spec: Target::Natural,
+                },
+                kind: BoxKind::Vbox,
             },
-            kind: BoxKind::Vbox,
-        });
+            GroupInfo {
+                code: 11,
+                line,
+                show: GroupShow::Insert { class: 255 },
+            },
+        );
     }
 
     /// `\ ` (ex_space, tex.web:5657): a normal inter-word space, whatever
@@ -3923,16 +4485,24 @@ fn group_kind_name(group: &Group) -> &'static str {
             self.new_graf(true);
             return;
         }
+        let line = self.ex.lexer().line();
         if !self.scan_left_brace() {
             return;
         }
         self.push_level(Mode::RestrictedHorizontal, self.ex.lexer().line() as i32);
         self.ex.begin_group();
-        self.push_group(Group::Disc {
-            which: 0,
-            pre: Vec::new(),
-            post: Vec::new(),
-        });
+        self.push_group_with(
+            Group::Disc {
+                which: 0,
+                pre: Vec::new(),
+                post: Vec::new(),
+            },
+            GroupInfo {
+                code: 10,
+                line,
+                show: GroupShow::Disc { which: 0 },
+            },
+        );
     }
 
     /// `\-` (`append_discretionary` with `cur_chr=1`, tex.web:21399): a
@@ -3962,6 +4532,12 @@ fn group_kind_name(group: &Group) -> &'static str {
             return;
         }
         level.list.pop();
+        if matches!(
+            level.list.last(),
+            Some(Node::Tag(crate::show::KERN_TAG_EXPLICIT | crate::show::KERN_TAG_ACCENT))
+        ) {
+            level.list.pop();
+        }
         // `\lastkern` and `\lastskip` describe whatever the tail is now.
         let tail = tail_measure(level.list.last());
         self.remember(tail);
@@ -4037,7 +4613,7 @@ fn group_kind_name(group: &Group) -> &'static str {
             })
             .map_or(0, |info| info.italic);
         if italic > 0 {
-            self.push_node(Node::Kern(italic));
+            self.push_kern_node(italic, Some(crate::show::KERN_TAG_EXPLICIT));
         }
     }
 
@@ -4087,8 +4663,9 @@ fn group_kind_name(group: &Group) -> &'static str {
     /// `\marks<n>{...}` (etex.ch): the same text as `\mark`, in mark class
     /// `n`.  LaTeX's mark classes (`2e-left` and the like) are built on it.
     fn do_marks(&mut self) {
-        let class = self.ex.scan_int();
-        let class = u8::try_from(class).unwrap_or(0);
+        // `make_mark` scans the class with `scan_register_num`
+        // (etex.ch:21237), the same 0..32767 range as a register number.
+        let class = self.ex.scan_register();
         let text = self
             .ex
             .scan_tokens(true)
@@ -4130,13 +4707,30 @@ fn group_kind_name(group: &Group) -> &'static str {
     /// `\kern`: a width with no stretch and no shrink, in either mode.
     fn append_kern(&mut self) {
         let width = self.ex.scan_dimen();
-        self.push_node(Node::kern(width));
+        self.push_kern_node(width, Some(crate::show::KERN_TAG_EXPLICIT));
     }
 
     /// `\penalty`: a number a line or page breaker may read.
+    /// `insert_dollar_sign` (tex.web:20411): a math-only command appeared
+    /// outside a formula.  The command goes back on the input with an
+    /// inserted `$` in front of it, and the error is reported with the
+    /// inserted token as the current context.
+    fn insert_dollar_sign(&mut self, token: Token, span: SourceSpan) {
+        self.ex.push_back((token, span));
+        let dollar = Token::Char('$', Catcode::MathShift);
+        self.ex.push_tokens_as(
+            vec![(dollar, SourceSpan::SYNTHETIC)],
+            crate::expand::TokenListKind::Inserted,
+        );
+        self.diag(DiagnosticKind::MissingMathShiftInserted);
+    }
+
     fn append_penalty(&mut self) {
         let value = self.ex.scan_int();
         self.push_node(Node::penalty(value));
+        if self.mode() == Mode::Vertical {
+            self.build_page();
+        }
     }
 
     /// `\noboundary` (tex.web:20047): the next character is set without the
@@ -4197,19 +4791,23 @@ fn group_kind_name(group: &Group) -> &'static str {
         // routine then runs *below* the paragraph, and the routine's own
         // `\par` would end the document's paragraph -- leaving an empty line
         // at the top of the next page.
-        let mut deferred = false;
         if self.mode() == Mode::Vertical || !self.list().is_empty() {
             let g = self.ex.eqtb().glue_par(GluePar::ParSkip);
             let glue = Node::glue(box_glue(g).named(b"parskip"));
-            self.defer_page = self.levels.len() == 1;
-            deferred = self.defer_page;
+            // `tail_append(par_skip)` puts the glue on the contribution list;
+            // the page is built after the paragraph's level exists
+            // (tex.web:21125-21128).
             self.push_node(glue);
-            self.defer_page = false;
         }
         self.push_level(Mode::Horizontal, self.ex.lexer().line() as i32);
-        // `new_graf` starts the paragraph's space factor at 1000
+        // `new_graf` starts the paragraph's space factor at 1000 and freezes
+        // the language and hyphenation minima for the whole paragraph
         // (tex.web:21121).
         self.set_space_factor(1000);
+        self.para_lang = self.normalized_language();
+        self.clang = self.para_lang;
+        self.para_lhm = norm_min(self.ex.eqtb().int_par(IntPar::LeftHyphenMin));
+        self.para_rhm = norm_min(self.ex.eqtb().int_par(IntPar::RightHyphenMin));
         // TeX packs the hyphenation minima and the language into this
         // level's \prevgraf for line_break to read back (tex.web:21122).
         // This engine reads them from the parameters directly, so the value
@@ -4230,20 +4828,17 @@ fn group_kind_name(group: &Group) -> &'static str {
         // runs again.
         let every_par = self.ex.eqtb().toks_par(ToksPar::EveryPar).to_vec();
         if !every_par.is_empty() {
-            self.ex.push_tokens(every_par);
+            self.ex
+                .push_tokens_as(every_par, crate::expand::TokenListKind::EveryPar);
         }
         // A paragraph that starts on the page level measures the glue that
         // was waiting for a box, so \pagetotal already includes the
         // \parskip it just appended (tex.web:21128).
         if self.levels.len() == 2 {
-            if deferred {
-                // The \parskip is a breakpoint, and it is costed now that the
-                // paragraph's level exists.  TeX tests the break before it
-                // measures the glue (tex.web:19496), so the order matters.
-                if let Some(at) = self.deferred_break.take() {
-                    self.break_at(at, 0);
-                }
-            }
+            // `if nest_ptr=1 then build_page` (tex.web:21128): the
+            // contributions before the paragraph, then its \parskip, are
+            // measured in list order.
+            self.build_page();
             self.flush_page_pending();
         }
     }
@@ -4257,11 +4852,19 @@ fn group_kind_name(group: &Group) -> &'static str {
         if self.list().is_empty() {
             let _ = self.pop_level();
         } else {
-            let _ = self.break_paragraph();
+            let _ = self.break_paragraph(false);
         }
+        // `if LR_save<>null then begin flush_list(LR_save); LR_save:=null; end`
+        // (etex.ch:2441): the LR stack a paragraph leaves open is cleared when
+        // the paragraph ends, so it does not leak into the next paragraph.
+        self.lr_stack.clear();
         // The shape belongs to the paragraph that just ended, so the next
         // one starts full width again (tex.web:20756).
         self.normal_paragraph();
+        // `hmode+par_end`: `if mode=vmode then build_page` (tex.web:21158).
+        if self.levels.len() == 1 && self.mode() == Mode::Vertical {
+            self.build_page();
+        }
     }
 
     /// `normal_paragraph` (tex.web:20756): the paragraph shape reverts to
@@ -4283,6 +4886,11 @@ fn group_kind_name(group: &Group) -> &'static str {
         if !e.par_shape().is_empty() {
             e.set_par_shape(Vec::new(), false);
         }
+        // e-TeX clears the interline penalty array with the paragraph
+        // shape (etex.ch:2298), but not the other three.
+        if !e.penalty_array(PenaltyArray::Interline).is_empty() {
+            e.set_penalty_array(PenaltyArray::Interline, Vec::new(), false);
+        }
     }
 
     /// The end of an `\output` routine: TeX ends the paragraph it may have
@@ -4295,6 +4903,21 @@ fn group_kind_name(group: &Group) -> &'static str {
     /// contributions that were already waiting, so the routine can put
     /// material at the top of the next page (tex.web:19944).
     fn end_output_routine(&mut self) {
+        // The closing brace of the routine has already resumed the page
+        // builder; the synthetic terminator after it arrives when there is
+        // no `output_group` left and has nothing to do.
+        if !self.output_active && !matches!(self.groups.last(), Some(Group::Output)) {
+            return;
+        }
+        if self.mode() == Mode::Horizontal
+            && self.ex.eqtb().int_par(IntPar::PartokenContext) > 1
+        {
+            let span = self.ex.lexer().span();
+            let par = Token::Cs(self.ex.partoken());
+            let closing = Token::Cs(self.end_output);
+            self.ex.push_back_all(vec![(par, span), (closing, span)]);
+            return;
+        }
         self.output_active = false;
         self.end_graf();
         // Whatever the routine left open inside its group is dropped.
@@ -4330,7 +4953,32 @@ fn group_kind_name(group: &Group) -> &'static str {
         // (etex.ch:2287); what resuming the page builder discards is the
         // next page's.
         self.page_discards.clear();
+        // The closing brace ended the token list, but the synthetic guard
+        // after it is still at its head.  TeX pops the list in
+        // `<Resume the page builder...>` before the next page can fire;
+        // consuming the guard here keeps the finished routine out of the
+        // context of a page that fires while the builder resumes.
+        if self.output_sentinel_pending() {
+            let _ = self.ex.next_expanded();
+        }
         self.resume_page_builder();
+    }
+
+    /// Whether the next token of the input stack is the guard that ends an
+    /// output routine's token list.  Exhausted lists above it are skipped,
+    /// as the lexer would skip them.
+    fn output_sentinel_pending(&self) -> bool {
+        for frame in self.ex.lexer().context_frames() {
+            match frame {
+                ContextFrame::Tokens { list, pos } => {
+                    if let Some((token, _)) = list.get(pos) {
+                        return *token == Token::Cs(self.end_output);
+                    }
+                }
+                ContextFrame::File { .. } => return false,
+            }
+        }
+        false
     }
 
     /// `line_break` (tex.web:16054) and `post_line_break` (tex.web:17260):
@@ -4342,6 +4990,81 @@ fn group_kind_name(group: &Group) -> &'static str {
             rule: self.ex.eqtb().dimen_par(DimenPar::OverfullRule),
             fuzz: self.ex.eqtb().dimen_par(DimenPar::HFuzz),
         }
+    }
+
+    /// The location suffix common_ending prints for a packing diagnostic
+    /// (tex.web:13089).
+    fn pack_context(&self, pack_begin_line: i32) -> String {
+        let line = self.ex.lexer().line() as i32;
+        if pack_begin_line > 0 {
+            format!("in paragraph at lines {pack_begin_line}--{line}")
+        } else {
+            format!("detected at line {line}")
+        }
+    }
+
+    /// e-TeX's hpack LR check (etex.ch:3954-3975): walk the line's direction
+    /// nodes with a stack, turn an end that matches nothing into a zero kern,
+    /// close what the line left open at its tail, and count missing
+    /// (10000 each) and extra (1 each) problems.
+    fn fix_line_lr(&mut self, nodes: &mut Vec<Node>) -> u32 {
+        let mut stack: Vec<DirKind> = Vec::new();
+        let mut problems = 0u32;
+        let mut i = 0;
+        while i < nodes.len() {
+            let replace = match &nodes[i] {
+                Node::Dir(
+                    kind @ (DirKind::BeginL | DirKind::BeginR | DirKind::BeginM),
+                ) => {
+                    stack.push(*kind);
+                    false
+                }
+                Node::Dir(kind @ (DirKind::EndL | DirKind::EndR | DirKind::EndM)) => {
+                    let want = match kind {
+                        DirKind::EndL => DirKind::BeginL,
+                        DirKind::EndR => DirKind::BeginR,
+                        _ => DirKind::BeginM,
+                    };
+                    if stack.last() == Some(&want) {
+                        stack.pop();
+                        false
+                    } else {
+                        if !matches!(kind, DirKind::EndM) {
+                            problems += 1;
+                        }
+                        true
+                    }
+                }
+                Node::Math(m) => {
+                    if m.before {
+                        stack.push(DirKind::BeginM);
+                        false
+                    } else if stack.last() == Some(&DirKind::BeginM) {
+                        stack.pop();
+                        false
+                    } else {
+                        true
+                    }
+                }
+                _ => false,
+            };
+            if replace {
+                nodes[i] = Node::Tag(crate::show::KERN_TAG_EXPLICIT);
+                nodes.insert(i + 1, Node::kern(0));
+                i += 1;
+            }
+            i += 1;
+        }
+        while let Some(open) = stack.pop() {
+            let end = match open {
+                DirKind::BeginL => DirKind::EndL,
+                DirKind::BeginR => DirKind::EndR,
+                _ => DirKind::EndM,
+            };
+            nodes.push(Node::Dir(end));
+            problems += 10000;
+        }
+        problems
     }
 
     /// The overfull/underfull report `hpack` prints as it packs a paragraph
@@ -4413,7 +5136,7 @@ fn group_kind_name(group: &Group) -> &'static str {
         }
         let dump = show::Printer::new(self.ex.lexer(), self.ex.eqtb())
             .box_dump(&Node::HList(line_box.clone()));
-        self.push_text(dump.trim_start_matches('\n'));
+        self.push_text(&dump);
         self.push_line_break();
     }
 
@@ -4421,7 +5144,10 @@ fn group_kind_name(group: &Group) -> &'static str {
     ///
     /// Returns where the last line box landed in the enclosing list, which is
     /// what a display needs to measure `\predisplaysize` (tex.web:21760).
-    fn break_paragraph(&mut self) -> Option<usize> {
+    fn break_paragraph(&mut self, display_widow: bool) -> Option<i32> {
+        // The first line break of an iniTeX run packs the packed trie
+        // (tex.web:17513); after it, saved hyph codes are in force.
+        self.trie_not_ready = false;
         // `line_break` numbers the lines from `prev_graf+1` and leaves
         // `best_line-1` behind (tex.web:17272, 17283), so a paragraph that a
         // display interrupted keeps the lines the display counted: the value
@@ -4460,17 +5186,14 @@ fn group_kind_name(group: &Group) -> &'static str {
         // e-TeX's `\savinghyphcodes`: `\patterns` may have kept the codes
         // that were in force when it ran, and they replace the current ones
         // (etex.ch:6289).
-        let language = self.cur_lang();
-        if let Some(saved) = self.hyphen.hyph_codes(language) {
-            lccode = *saved;
-        }
+        let language = self.para_lang;
         let metrics = ParagraphMetrics(self.ex.eqtb());
         let hyphenator = self.hyphen_glyph().map(|hyphen| prelum_par::Hyphenator {
             table: &self.hyphen,
             lccode: &lccode,
             language,
-            left: norm_min(self.ex.eqtb().int_par(IntPar::LeftHyphenMin)),
-            right: norm_min(self.ex.eqtb().int_par(IntPar::RightHyphenMin)),
+            left: self.para_lhm,
+            right: self.para_rhm,
             hyphen,
             metrics: Some(&metrics),
             reshape: Some(&metrics),
@@ -4484,14 +5207,40 @@ fn group_kind_name(group: &Group) -> &'static str {
             hang_after: self.ex.eqtb().int_par(IntPar::HangAfter),
             hang_indent: self.ex.eqtb().dimen_par(DimenPar::HangIndent),
         };
-        let (lines, lr_stack) = prelum_par::break_lines_with_lr(
-            &list,
-            &params,
-            shape,
-            hyphenator.as_ref(),
-            &self.lr_stack,
-        );
+        let looseness = self.ex.eqtb().int_par(IntPar::Looseness);
+        let tracing_paragraphs =
+            self.ex.eqtb().int_par(IntPar::TracingParagraphs) > 0;
+        let start_line = prev_graf.saturating_add(1).max(1);
+        let (lines, lr_stack, trace) = if tracing_paragraphs {
+            let (lines, lr_stack, trace) =
+                prelum_par::break_lines_with_lr_looseness_from_traced(
+                    &list,
+                    &params,
+                    shape,
+                    hyphenator.as_ref(),
+                    &self.lr_stack,
+                    looseness,
+                    start_line,
+                );
+            (lines, lr_stack, Some(trace))
+        } else {
+            let (lines, lr_stack) = prelum_par::break_lines_with_lr_looseness_from(
+                &list,
+                &params,
+                shape,
+                hyphenator.as_ref(),
+                &self.lr_stack,
+                looseness,
+                start_line,
+            );
+            (lines, lr_stack, None)
+        };
         self.lr_stack = lr_stack;
+        if let Some(trace) = trace {
+            for line in trace.lines() {
+                self.write_line(line);
+            }
+        }
 
         let count = lines.len();
         // \prevgraf is the number of lines the paragraph made, and it
@@ -4505,22 +5254,49 @@ fn group_kind_name(group: &Group) -> &'static str {
                 .saturating_add(prev_graf),
             true,
         );
+        let quad = self
+            .ex
+            .eqtb()
+            .font(self.ex.eqtb().cur_font())
+            .params
+            .get(5)
+            .copied()
+            .unwrap_or(0);
         let mut last_line = None;
         for (i, line) in lines.into_iter().enumerate() {
             // Each line is packed to its own width and shifted right by its
             // own indent (tex.web:17433); with no shape both come from
             // \hsize and zero.
             let (indent, width) = shape.at(i as i32 + 1, params.width);
+            let mut line_nodes = line.nodes;
+            let lr_problems = if params.text_direction {
+                self.fix_line_lr(&mut line_nodes)
+            } else {
+                0
+            };
             let (mut line_box, hoisted) =
-                HList::packed_detaching(line.nodes, Target::To(width), self.overfull());
+                HList::packed_detaching(line_nodes, Target::To(width), self.overfull());
+            if lr_problems > 0 {
+                let missing = lr_problems / 10000;
+                let extra = lr_problems % 10000;
+                let message = format!(
+                    "\\endL or \\endR problem ({missing} missing, {extra} extra) {}",
+                    self.pack_context(pack_begin_line)
+                );
+                self.report_box(message, &line_box);
+            }
             self.report_pack(width, &line_box, pack_begin_line);
             line_box.shift = indent;
-            self.append_to_vlist(Node::HList(line_box));
-            // `append_to_vlist` puts the box on the contribution list unless
-            // the page fired on the glue above it.
-            if matches!(self.list().last(), Some(Node::HList(_))) {
-                last_line = Some(self.list().len() - 1);
+            // `\predisplaysize` needs the natural width of the final line
+            // (`just_box`), which includes its shift and two quads
+            // (tex.web:21781).  Measure the packed line before it leaves for
+            // the contribution list: at the outermost level `push_node`
+            // queues it as a page contribution, so it is no longer in
+            // `self.list()` afterwards.
+            if i + 1 == count {
+                last_line = Some(natural_width(&line_box, quad));
             }
+            self.append_to_vlist(Node::HList(line_box));
             // The insertions, marks and adjustments the line held follow it
             // on the vertical list, without interline glue of their own
             // (tex.web:17415).  Glue among them is measured at once, as TeX
@@ -4540,8 +5316,13 @@ fn group_kind_name(group: &Group) -> &'static str {
                 // (etex.ch:1985): the interline array by the line number,
                 // the club array by the line number in the paragraph, and
                 // the widow array by the lines still to come.
-                let line_no = (i + 1) as i32;
+                let local_no = (i + 1) as i32;
+                // `cur_line` in `post_line_break` is the paragraph-global
+                // line number (`prev_graf` counts the lines before a display,
+                // e.g.), while the club index is local (etex.ch:1985).
+                let cur_line = prev_graf.saturating_add(local_no);
                 let total = count as i32;
+                let best_line = prev_graf.saturating_add(total).saturating_add(1);
                 let e = self.ex.eqtb();
                 let pick = |arr: &[i32], r: i32| -> Option<i32> {
                     if arr.is_empty() {
@@ -4550,11 +5331,11 @@ fn group_kind_name(group: &Group) -> &'static str {
                         Some(arr[(r.min(arr.len() as i32) - 1) as usize])
                     }
                 };
-                let mut pen = match pick(e.penalty_array(PenaltyArray::Interline), line_no) {
+                let mut pen = match pick(e.penalty_array(PenaltyArray::Interline), cur_line) {
                     Some(v) => v,
                     None => e.int_par(IntPar::InterLinePenalty),
                 };
-                match pick(e.penalty_array(PenaltyArray::Club), line_no) {
+                match pick(e.penalty_array(PenaltyArray::Club), local_no) {
                     Some(v) => pen += v,
                     None => {
                         if i == 0 {
@@ -4562,15 +5343,24 @@ fn group_kind_name(group: &Group) -> &'static str {
                         }
                     }
                 }
-                let widow_r = total - line_no;
-                // A line that ends with a display uses the display widow
-                // array; the line record does not say so yet, so every line
-                // takes the text one here.
-                match pick(e.penalty_array(PenaltyArray::Widow), widow_r) {
+                let widow_r = best_line - cur_line - 1;
+                // e-TeX's `line_break(d)` (etex.ch:1822): a partial paragraph
+                // cut off by a display uses the display widow array (and
+                // scalar) for the penalty before its final line
+                // (etex.ch:1999-2008).
+                let (widow_array, widow_scalar) = if display_widow {
+                    (
+                        PenaltyArray::DisplayWidow,
+                        IntPar::DisplayWidowPenalty,
+                    )
+                } else {
+                    (PenaltyArray::Widow, IntPar::WidowPenalty)
+                };
+                match pick(e.penalty_array(widow_array), widow_r) {
                     Some(v) => pen += v,
                     None => {
                         if i + 2 == count {
-                            pen += e.int_par(IntPar::WidowPenalty);
+                            pen += e.int_par(widow_scalar);
                         }
                     }
                 }
@@ -4805,7 +5595,7 @@ fn group_kind_name(group: &Group) -> &'static str {
             };
             match self.char_token(token) {
                 Token::Char(c, Catcode::Letter | Catcode::Other) => {
-                    self.hyph_char(c, &mut word, &mut positions);
+                    self.hyph_char(language, c, &mut word, &mut positions);
                 }
                 // A character command is a character: `\?` from `\chardef`
                 // and `\char` followed by a number.
@@ -4813,9 +5603,9 @@ fn group_kind_name(group: &Group) -> &'static str {
                     Meaning::Primitive(Primitive::Char) => {
                         let n = self.ex.scan_int();
                         let c = self.ex.char_code(n);
-                        self.hyph_char(c, &mut word, &mut positions);
+                        self.hyph_char(language, c, &mut word, &mut positions);
                     }
-                    Meaning::Char(c) => self.hyph_char(c, &mut word, &mut positions),
+                    Meaning::Char(c) => self.hyph_char(language, c, &mut word, &mut positions),
                     Meaning::Undefined => {
                         let name = self.control_sequence_name(cs);
                         self.diag_at(DiagnosticKind::UndefinedControlSequence { name }, span);
@@ -4838,7 +5628,13 @@ fn group_kind_name(group: &Group) -> &'static str {
 
     /// One character of an exception: a hyphen records a position, anything
     /// else is lowercased and appended (tex.web:18290).
-    fn hyph_char(&mut self, ch: char, word: &mut Vec<u8>, positions: &mut Vec<u8>) {
+    fn hyph_char(
+        &mut self,
+        language: u8,
+        ch: char,
+        word: &mut Vec<u8>,
+        positions: &mut Vec<u8>,
+    ) {
         // Hyphenation is still byte-based: an exception is a word of bytes
         // (docs/12 phase 2 owns the Unicode case).
         let Ok(ch) = u8::try_from(ch) else {
@@ -4850,11 +5646,19 @@ fn group_kind_name(group: &Group) -> &'static str {
             }
             return;
         }
-        let lc = self.ex.eqtb().code(Code::Lower, ch);
+        // e-TeX's `set_lc_code` (etex.ch:6289): with `\savinghyphcodes` the
+        // language's stored codes replace the document's, and a character
+        // they leave out is not a letter.
+        let lc = match self.hyphen.hyph_codes(language) {
+            Some(codes) if !self.trie_not_ready => codes[usize::from(ch)],
+            _ => self.ex.eqtb().code(Code::Lower, ch) as u8,
+        };
         if lc == 0 {
-            self.diag(DiagnosticKind::NotALetter);
+            if !self.ini_build {
+                self.diag(DiagnosticKind::NotALetter);
+            }
         } else if word.len() < MAX_PATTERN {
-            word.push(lc as u8);
+            word.push(lc);
         }
     }
 
@@ -4869,24 +5673,41 @@ fn group_kind_name(group: &Group) -> &'static str {
     /// is easier to test than two, and TeX has one, so they are merged here
     /// after every step.
     fn absorb(&mut self) {
-        let trace = self.ex.take_trace();
-        if !trace.is_empty() {
-            // A trace line is a line of its own; whatever the transcript
-            // last said does not have to have ended with one.
-            if self.column > 0 {
-                self.push_line_break();
-            }
-            self.push_text(&trace);
-        }
+        self.drain_trace();
+        self.trace_files();
+        // An error raised while scanning an assignment's operand is printed
+        // before the assignment it belongs to is carried out, so the
+        // `{changing ...}`/`{into ...}` lines that follow it come after.
+        self.report_pending_diagnostics();
         // `\tracingassigns`: the eqtb reported each `{changing ...}` and
         // `{into ...}` line with its values, and the lexer renders them
         // (etex.ch:5365).  The queue is empty unless a document turned the
         // parameter on.
         self.drain_assigns();
+    }
+
+    /// Append what `\tracingmacros` has written to the transcript, on a
+    /// line of its own: `macro_call` starts with `print_nl`, so a message
+    /// printed earlier in the same step does not share its line.
+    fn drain_trace(&mut self) {
+        let trace = self.ex.take_trace();
+        if !trace.is_empty() {
+            if self.column > 0 {
+                self.push_line_break();
+            }
+            self.push_text(&trace);
+        }
+    }
+
+    /// Print every diagnostic the expander raised since the last drain, with
+    /// the context it captured when it was raised.
+    fn report_pending_diagnostics(&mut self) {
         let diags = self.ex.take_diagnostics();
-        self.complaints
-            .extend(diags.iter().map(|d| d.kind.to_string()));
-        self.diags.extend(diags);
+        for d in diags {
+            self.complaints.push(d.kind.to_string());
+            self.report_diagnostic(&d);
+            self.diags.push(d);
+        }
     }
 
     /// Render and write the `\tracingassigns` lines the eqtb has queued.
@@ -4973,6 +5794,24 @@ fn group_kind_name(group: &Group) -> &'static str {
     fn do_count(&mut self) {
         let i = self.ex.scan_register();
         self.do_count_assign(i);
+    }
+
+    fn do_attribute(&mut self) {
+        let i = self.ex.scan_register();
+        self.do_count_assign(crate::eqtb::ATTRIBUTE_BASE + i);
+    }
+
+    fn do_attributedef(&mut self) {
+        let Some(cs) = self.ex.scan_cs() else {
+            return;
+        };
+        let global = self.ex.take_global();
+        self.ex.eqtb_mut().set(cs, Meaning::Relax, global);
+        self.maybe_equals();
+        let i = self.ex.scan_register();
+        self.ex
+            .eqtb_mut()
+            .set(cs, Meaning::Count(crate::eqtb::ATTRIBUTE_BASE + i), global);
     }
 
     /// Assign one integer register.  Aliases made by \countdef land here too.
@@ -5093,7 +5932,7 @@ fn group_kind_name(group: &Group) -> &'static str {
         let before = self.scan_char_class();
         let after = self.scan_char_class();
         self.maybe_equals();
-        let Some(value) = self.scan_token_list() else {
+        let Some((value, _)) = self.scan_token_list() else {
             return;
         };
         let global = self.ex.take_global();
@@ -5204,8 +6043,9 @@ fn group_kind_name(group: &Group) -> &'static str {
     fn do_skip_assign(&mut self, i: u16) {
         self.maybe_equals();
         let g = self.ex.scan_glue();
+        let id = self.ex.scanned_glue_id();
         let global = self.ex.take_global();
-        self.ex.eqtb_mut().set_skip(i, g, global);
+        self.ex.eqtb_mut().set_skip_with_id(i, g, id, global);
     }
 
     /// Assign one integer parameter.  The scanner is scan_int, so the `=` is
@@ -5282,8 +6122,9 @@ fn group_kind_name(group: &Group) -> &'static str {
         } else {
             self.ex.scan_glue()
         };
+        let id = self.ex.scanned_glue_id();
         let global = self.ex.take_global();
-        self.ex.eqtb_mut().set_glue_par(p, g, global);
+        self.ex.eqtb_mut().set_glue_par_with_id(p, g, id, global);
     }
 
     /// The primitive `\muskip<n>`.
@@ -5296,8 +6137,9 @@ fn group_kind_name(group: &Group) -> &'static str {
     fn do_mu_skip_assign(&mut self, i: u16) {
         self.maybe_equals();
         let g = self.ex.scan_glue_mu();
+        let id = self.ex.scanned_glue_id();
         let global = self.ex.take_global();
-        self.ex.eqtb_mut().set_mu_skip(i, g, global);
+        self.ex.eqtb_mut().set_mu_skip_with_id(i, g, id, global);
     }
 
     /// `\muskipdef\cs<n>`: give `\cs` the meaning of `\muskip<n>`.
@@ -5390,6 +6232,9 @@ fn group_kind_name(group: &Group) -> &'static str {
                 Meaning::DimenPar(p) => Place::DimenPar(p),
                 Meaning::GluePar(p) => Place::GluePar(p),
                 Meaning::Primitive(Primitive::Count) => Place::Count(self.ex.scan_register()),
+                Meaning::Primitive(Primitive::Attribute) => {
+                    Place::Count(crate::eqtb::ATTRIBUTE_BASE + self.ex.scan_register())
+                }
                 Meaning::Primitive(Primitive::Dimen) => Place::Dimen(self.ex.scan_register()),
                 Meaning::Primitive(Primitive::Skip) => Place::Skip(self.ex.scan_register()),
                 Meaning::Primitive(Primitive::Muskip) => Place::MuSkip(self.ex.scan_register()),
@@ -5466,11 +6311,11 @@ fn group_kind_name(group: &Group) -> &'static str {
     /// @<Assignments@>, tex.web:22945).
     fn do_toks_assign(&mut self, i: u16) {
         self.maybe_equals();
-        let Some(value) = self.scan_token_list() else {
+        let Some((value, id)) = self.scan_token_list() else {
             return;
         };
         let global = self.ex.take_global();
-        self.ex.eqtb_mut().set_toks(i, value, global);
+        self.ex.eqtb_mut().set_toks_with_id(i, value, id, global);
     }
 
     /// Assign one token parameter (\everypar, \output, ...).  The list is
@@ -5479,7 +6324,7 @@ fn group_kind_name(group: &Group) -> &'static str {
     /// (tex.web:22959).
     fn do_toks_par_assign(&mut self, p: ToksPar) {
         self.maybe_equals();
-        let Some(mut value) = self.scan_token_list() else {
+        let Some((mut value, _)) = self.scan_token_list() else {
             return;
         };
         if p == ToksPar::Output && !value.is_empty() {
@@ -5494,7 +6339,7 @@ fn group_kind_name(group: &Group) -> &'static str {
     /// The right-hand side of a token-list assignment: a braced list, or a
     /// token parameter or token register whose list is copied
     /// (@<If the right-hand side is a token parameter...@>, tex.web:22970).
-    fn scan_token_list(&mut self) -> Option<Vec<Spanned>> {
+    fn scan_token_list(&mut self) -> Option<(Vec<Spanned>, u32)> {
         // @<Get the next non-blank non-relax non-call token@> (tex.web:22950):
         // spaces and \relax are skipped, and nothing is expanded.
         let (token, span) = loop {
@@ -5509,29 +6354,44 @@ fn group_kind_name(group: &Group) -> &'static str {
             }
             break (t, sp);
         };
-        let value = match token {
+        let braced = |this: &mut Self| -> (Vec<Spanned>, u32) {
+            let value = this.ex.scan_tokens(false);
+            let id = if value.is_empty() {
+                0
+            } else {
+                this.ex.eqtb_mut().fresh_toks_id()
+            };
+            (value, id)
+        };
+        let (value, id) = match token {
             Token::Char(_, Catcode::BeginGroup) => {
                 self.ex.push_back((token, span));
-                self.ex.scan_tokens(false)
+                braced(self)
             }
             Token::Cs(cs) => match self.ex.eqtb().get(cs) {
-                Meaning::Toks(j) => self.ex.eqtb().toks(j).to_vec(),
-                Meaning::ToksPar(p) => self.ex.eqtb().toks_par(p).to_vec(),
+                Meaning::Toks(j) => {
+                    let id = self.ex.eqtb().toks_id(j);
+                    let value = self.ex.eqtb().toks(j).to_vec();
+                    (value, id)
+                }
+                Meaning::ToksPar(p) => (self.ex.eqtb().toks_par(p).to_vec(), 0),
                 Meaning::Primitive(Primitive::Toks) => {
                     let j = self.ex.scan_register();
-                    self.ex.eqtb().toks(j).to_vec()
+                    let id = self.ex.eqtb().toks_id(j);
+                    let value = self.ex.eqtb().toks(j).to_vec();
+                    (value, id)
                 }
                 _ => {
                     self.ex.push_back((token, span));
-                    self.ex.scan_tokens(false)
+                    braced(self)
                 }
             },
             _ => {
                 self.ex.push_back((token, span));
-                self.ex.scan_tokens(false)
+                braced(self)
             }
         };
-        Some(value)
+        Some((value, id))
     }
 
     /// \toksdef\cs<n>: give \cs the meaning of \toks<n>.
@@ -5980,27 +6840,21 @@ fn group_kind_name(group: &Group) -> &'static str {
 
     /// \message<token list> (\issue_message\, tex.web:23542).  The argument is
     /// scanned *with* expansion, so \message{\the\count0} prints the number.
-    /// `\scantokens` (etex.ch:4599): the balanced text is rendered the way
-    /// `token_show` renders it -- control words with a space, unprintable
-    /// characters in `^^` notation -- and read back as a file of its own, so
-    /// the catcodes in force apply to it afresh.
-    fn do_scantokens(&mut self) {
-        let tokens = self.ex.scan_tokens(false);
-        let mut text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens);
-        // `str_pool[pool_ptr]:=si(" ")` (etex.ch:4601): TeX adds a space
-        // after the rendered text, which ends the last control word.
-        text.push(' ');
-        self.push_source(Box::new(BytesSource::new("*scantokens*", text.into_bytes())));
-    }
-
     fn do_message(&mut self) {
         let tokens = self.ex.scan_tokens(true);
+        // A macro call while the text is expanded prints its trace before
+        // the message text is written.
+        self.drain_trace();
+        // `\input` inside the argument opens the file while it is being
+        // scanned, so TeX's `(name)` trace precedes the message text.
+        self.trace_files();
+        self.report_pending_diagnostics();
         let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens);
         // @<Print string |s| on the terminal@> (tex.web:23556): a new line
-        // first when the message would run past `max_print_line` (79), else a
+        // first when the message would run past `max_print_line`, else a
         // space, unless the terminal is already at the start of a line.
-        const MAX_PRINT_LINE: usize = 79;
-        if self.column + text.chars().count() > MAX_PRINT_LINE - 2 {
+        let max_print = max_print_line(self.ex.lexer().has_file_source());
+        if self.column + text.chars().count() > max_print - 2 {
             if self.column > 0 {
                 self.push_line_break();
             }
@@ -6127,6 +6981,7 @@ fn group_kind_name(group: &Group) -> &'static str {
     /// goes on -- what TeX does in `\nonstopmode`.
     fn do_errmessage(&mut self) {
         let tokens = self.ex.scan_tokens(true);
+        self.report_pending_diagnostics();
         let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens);
         let help = self.ex.eqtb().toks_par(ToksPar::ErrHelp).to_vec();
         let help = if help.is_empty() {
@@ -6182,6 +7037,8 @@ fn group_kind_name(group: &Group) -> &'static str {
         self.ex.set_no_mode(true);
         let expanded = self.ex.expand_token_list(tokens);
         self.ex.set_no_mode(false);
+        self.drain_trace();
+        self.report_pending_diagnostics();
         let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &expanded);
         self.write_to(stream, &text);
     }
@@ -6190,12 +7047,6 @@ fn group_kind_name(group: &Group) -> &'static str {
     /// deferred \write inside it runs now, in the order the page would draw
     /// them.
     fn ship(&mut self, node: Node) {
-        let mut writes = Vec::new();
-        collect_writes(&node, &mut writes);
-        for (stream, tokens) in writes {
-            self.write_token_list(stream, &tokens);
-        }
-        self.record_save_positions(&node);
         // \count0 through \count9 are read now, not when the file is written:
         // an output routine sets them per page (tex.web:12650).
         let mut counts = [0i32; 10];
@@ -6205,8 +7056,108 @@ fn group_kind_name(group: &Group) -> &'static str {
                 .eqtb()
                 .count(u16::try_from(index).expect("ten counters"));
         }
+        // `ship_out` prints the tracing header and box before it ships the
+        // box, whose whatsits then run the deferred writes (tex.web:12687).
+        let tracing = self.ex.eqtb().int_par(IntPar::TracingOutput) > 0;
+        if tracing {
+            self.trace_shipout(&node, &counts);
+        } else if self.ex.lexer().has_file_source() {
+            self.print_shipout_page(&counts);
+        }
+        let mut writes = Vec::new();
+        collect_writes(&node, &mut writes);
+        for action in writes {
+            match action {
+                ShipWrite::OpenOut { number, name } => {
+                    let name: String = name
+                        .iter()
+                        .filter_map(|token| match token {
+                            Token::Char(ch, _) => Some(*ch),
+                            _ => None,
+                        })
+                        .collect();
+                    self.open_write_stream(number, open_name(name));
+                }
+                ShipWrite::Write { stream, tokens } => {
+                    self.write_token_list(stream, &tokens);
+                }
+                ShipWrite::CloseOut { number } => self.close_write_stream(number),
+            }
+        }
+        if !tracing && self.ex.lexer().has_file_source() {
+            self.push_char(']');
+            // With `\tracingstats>1` TeX's ship_out ends the page marker line
+            // with the memory report (`tex.web:12713`); the gate filters that
+            // report away, but its newline is what separates `[1]` from the
+            // next page's `[1]`.
+            if self.ex.eqtb().int_par(IntPar::TracingStats) > 1 {
+                self.push_line_break();
+            }
+        }
+        self.record_save_positions(&node);
         self.page_counts.push(counts);
         self.pages.push(node);
+    }
+
+    /// The `[count0.count1...` progress line `ship_out` always writes
+    /// (tex.web:12690): a separating space when the transcript is mid-line,
+    /// and a new line when the bracket would run past `max_print_line`.
+    fn print_shipout_page(&mut self, counts: &[i32; 10]) {
+        let max_print = max_print_line(self.ex.lexer().has_file_source());
+        if self.column > max_print - 9 {
+            self.push_line_break();
+        } else if self.column > 0 {
+            self.push_char(' ');
+        }
+        self.push_char('[');
+        let mut last = 9;
+        while last > 0 && counts[last] == 0 {
+            last -= 1;
+        }
+        for (index, &value) in counts[..=last].iter().enumerate() {
+            if index > 0 {
+                self.push_char('.');
+            }
+            self.push_text(&value.to_string());
+        }
+    }
+
+    /// The `\tracingoutput>0` part of `ship_out` (tex.web:12687): a blank
+    /// line, `Completed box being shipped out [count0.count1...]`, then
+    /// `show_box` at `\showboxdepth`/`\showboxbreadth`, and the blank line
+    /// `end_diagnostic(true)` adds after it (tex.web:5284).
+    fn trace_shipout(&mut self, node: &Node, counts: &[i32; 10]) {
+        /// `max_print_line` (tex.web:402), also used by `\message`.
+        const MAX_PRINT_LINE: usize = 79;
+        // `print_nl(""); print_ln` before the header (tex.web:12688).
+        self.write_line("");
+        self.push_text("Completed box being shipped out");
+        if self.column > MAX_PRINT_LINE - 9 {
+            self.push_line_break();
+        } else if self.column > 0 {
+            self.push_text(" ");
+        }
+        // The counter list runs from count0 through the last nonzero
+        // count(j), with a period between them and trailing zeros omitted
+        // (tex.web:12694).
+        let mut last = 9;
+        while last > 0 && counts[last] == 0 {
+            last -= 1;
+        }
+        self.push_text("[");
+        for (index, &value) in counts[..=last].iter().enumerate() {
+            if index > 0 {
+                self.push_text(".");
+            }
+            self.push_text(&value.to_string());
+        }
+        self.push_text("]");
+        let dump = show::Printer::new(self.ex.lexer(), self.ex.eqtb()).box_dump(node);
+        self.push_text(&dump);
+        // `show_box` ends with `print_ln`, and `end_diagnostic(true)` then
+        // starts the blank line after the listing (tex.web:3897, 5284).
+        self.push_line_break();
+        self.push_line_break();
     }
 
     /// `\pdfsavepos` in DVI mode (pdftex.web:36161): the position is read
@@ -6293,31 +7244,49 @@ fn group_kind_name(group: &Group) -> &'static str {
     /// \openout (tex.web:24930): `\openout<number>=<file name>`.
     fn do_openout(&mut self, immediate: bool) {
         let number = self.scan_stream_number();
-        let at = stream_index(number).expect("a stream number is 0 to 15");
         self.skip_optional_equals();
         let Some(name) = self.scan_file_name() else {
             self.diag(DiagnosticKind::MissingFileName);
             return;
         };
-        // A name with no extension gets `.tex`, as TeX's `open_write_file`
-        // does (tex.web:24930).
-        let name = if name.contains('.') {
-            name
+        // TeX opens the file when the page ships, through a whatsit.
+        // `\immediate` opens it now; otherwise the whatsits node carries the
+        // name as written until the page is shipped (and the `.tex`
+        // extension and the already-open check happen then, in
+        // `open_write_stream`).
+        if immediate {
+            let name = open_name(name);
+            self.open_write_stream(number, name);
         } else {
-            format!("{name}.tex")
-        };
+            let tokens: Vec<Token> = name
+                .chars()
+                .map(|ch| Token::Char(ch, Catcode::Other))
+                .collect();
+            self.append_whatsit(Node::write(show::OPENOUT_STREAM_BASE + number, tokens));
+        }
+    }
+
+    /// Open an output stream: the `\openout` whatsit's action at ship time.
+    fn open_write_stream(&mut self, number: i32, name: String) {
+        let at = stream_index(number).expect("a stream number is 0 to 15");
         if self.streams[at].is_some() {
             self.diag(DiagnosticKind::StreamAlreadyOpen { number });
             return;
         }
-        // TeX opens the file when the page ships, through a whatsit.  This
-        // engine has no whatsit, so the file is opened now; nothing is lost,
-        // because the text is held until the stream closes anyway.
-        let _ = immediate;
         self.streams[at] = Some(Stream {
             name,
             text: String::new(),
         });
+    }
+
+    /// Close an output stream: the `\closeout` whatsit's action at ship time.
+    fn close_write_stream(&mut self, number: i32) {
+        let Some(at) = stream_index(number) else {
+            return;
+        };
+        if let Some(stream) = self.streams[at].take() {
+            self.flush(stream);
+        }
     }
 
     /// \insert<n>{<vertical material>} (tex.web:21191): the material becomes
@@ -6337,6 +7306,7 @@ fn group_kind_name(group: &Group) -> &'static str {
                 return;
             }
         };
+        let line = self.ex.lexer().line();
         if !self.scan_left_brace() {
             return;
         }
@@ -6345,16 +7315,23 @@ fn group_kind_name(group: &Group) -> &'static str {
         // The insertion's own list starts a fresh paragraph shape
         // (tex.web:21209).
         self.normal_paragraph();
-        self.push_group(Group::Box {
-            target: BoxTarget::Insert {
-                class,
-                spec: Target::Natural,
-                split_top: box_glue(self.ex.eqtb().glue_par(GluePar::SplitTopSkip)),
-                split_depth: self.ex.eqtb().dimen_par(DimenPar::SplitMaxDepth),
-                float_cost: self.ex.eqtb().int_par(IntPar::FloatingPenalty),
+        self.push_group_with(
+            Group::Box {
+                target: BoxTarget::Insert {
+                    class,
+                    spec: Target::Natural,
+                    split_top: box_glue(self.ex.eqtb().glue_par(GluePar::SplitTopSkip)),
+                    split_depth: self.ex.eqtb().dimen_par(DimenPar::SplitMaxDepth),
+                    float_cost: self.ex.eqtb().int_par(IntPar::FloatingPenalty),
+                },
+                kind: BoxKind::Vbox,
             },
-            kind: BoxKind::Vbox,
-        });
+            GroupInfo {
+                code: 11,
+                line,
+                show: GroupShow::Insert { class },
+            },
+        );
     }
 
     /// \closeout (tex.web:24956): the stream's file is written and the number
@@ -6364,15 +7341,21 @@ fn group_kind_name(group: &Group) -> &'static str {
     /// when `write_open[j]` is true and says nothing otherwise
     /// (tex.web:24923), which is what latex.ltx relies on when it closes
     /// stream 15 a second time.
-    fn do_closeout(&mut self, _immediate: bool) {
+    fn do_closeout(&mut self, immediate: bool) {
         let number = self.scan_write_stream();
         // 16 and 17 are the log and the terminal, which this engine has as
         // one transcript that is never closed, so there is nothing to do.
-        let Some(at) = stream_index(number) else {
-            return;
-        };
-        if let Some(stream) = self.streams[at].take() {
-            self.flush(stream);
+        if let Some(at) = stream_index(number) {
+            if immediate {
+                if let Some(stream) = self.streams[at].take() {
+                    self.flush(stream);
+                }
+            } else {
+                self.append_whatsit(Node::write(
+                    show::CLOSEOUT_STREAM_BASE + number,
+                    Vec::new(),
+                ));
+            }
         }
     }
 
@@ -6412,13 +7395,74 @@ fn group_kind_name(group: &Group) -> &'static str {
     /// `start_input`/`end_file_reading` (tex.web:10392, 7572): the transcript
     /// names a file as `(name` when it opens and closes it with `)`.
     fn trace_files(&mut self) {
-        for event in self.ex.lexer_mut().take_file_events() {
-            match event {
-                FileEvent::Open(name) => {
+        let stack_levels = self.ex.eqtb().int_par(IntPar::TracingStackLevels);
+        for notice in self.ex.take_notices() {
+            match notice {
+                crate::expand::Notice::Warning { text, context } => {
+                    self.write_line(&text);
+                    if let Some(context) = &context {
+                        self.show_context_with(Some(context));
+                    }
+                }
+                crate::expand::Notice::FileOpen(name) => {
+                    if let Some(traced) = crate::expand::pseudo_file_traced(&name) {
+                        if traced {
+                            let max_print = max_print_line(self.ex.lexer().has_file_source());
+                            if self.column > max_print.saturating_sub(3) {
+                                if self.column > 0 {
+                                    self.push_line_break();
+                                }
+                            } else if self.column > 0 {
+                                self.push_char(' ');
+                            }
+                            self.push_text("( ");
+                        }
+                        continue;
+                    }
+                    let max_print = max_print_line(self.ex.lexer().has_file_source());
+                    if self.column + name.chars().count() > max_print - 2 {
+                        self.push_line_break();
+                    } else if self.column > 0 {
+                        self.push_char(' ');
+                    }
                     self.push_char('(');
                     self.push_text(&name);
+                    if stack_levels > 0 {
+                        // tracingstacklevels.ch: after `(name`, print_ln, then
+                        // `~` with `input_ptr-1` dots (or a second `~` when
+                        // the depth reaches the threshold) and `INPUT name`.
+                        self.push_line_break();
+                        let depth = self.ex.lexer().depth() as i32;
+                        let v = (depth - 1).max(0);
+                        let mut line = String::from("~");
+                        if v < stack_levels {
+                            for _ in 0..v {
+                                line.push('.');
+                            }
+                        } else {
+                            line.push('~');
+                        }
+                        line.push_str("INPUT ");
+                        line.push_str(name.strip_prefix("./").unwrap_or(&name));
+                        self.push_text(&line);
+                        self.push_line_break();
+                    }
                 }
-                FileEvent::Close => self.push_char(')'),
+                crate::expand::Notice::FileClose {
+                    lines,
+                    context,
+                    prints_paren,
+                } => {
+                    for line in lines {
+                        self.write_line(&line);
+                    }
+                    if let Some(context) = &context {
+                        self.show_context_with(Some(context));
+                    }
+                    if prints_paren {
+                        self.push_char(')');
+                    }
+                }
             }
         }
     }
@@ -6426,7 +7470,7 @@ fn group_kind_name(group: &Group) -> &'static str {
     /// `final_cleanup` (tex.web:24386): a file still open when the run ends
     /// is closed with ` )` -- the space is TeX's.
     fn trace_open_files_at_end(&mut self) {
-        let open = self.ex.lexer().open_file_count();
+        let open = self.ex.open_paren_file_count();
         for _ in 0..open {
             self.push_text(" )");
         }
@@ -6440,86 +7484,77 @@ fn group_kind_name(group: &Group) -> &'static str {
     /// pseudoprint widths are TeX's `error_line` and `half_error_line`
     /// (72 and 42, tex.web:399-400).
     fn show_context(&mut self) {
-        if !self.ex.lexer().has_file_source() {
+        self.show_context_with(None);
+    }
+
+    fn show_context_with(&mut self, context: Option<&[crate::expand::ContextEntry]>) {
+        // A saved context can outlive the file level: an error raised at the
+        // end of an input file is reported after the lexer has popped it.
+        if context.is_none() && !self.ex.lexer().has_file_source() {
             return;
         }
-        let frames = self.ex.lexer().context_frames();
-        let Some(top) = frames.first().cloned() else {
-            return;
+        let entries = match context {
+            Some(entries) => entries.to_vec(),
+            None => self.ex.context_entries(),
         };
-        let limit = self.ex.eqtb().int_par(IntPar::ErrorContextLines);
-        let top_omitted = matches!(&top, ContextFrame::Tokens { list, pos } if *pos >= list.len());
-        if !top_omitted {
-            self.show_context_frame(&top);
-        }
-        if matches!(top, ContextFrame::File { .. }) {
+        if entries.is_empty() {
             return;
         }
-        let mut shown = 0;
-        let mut omitted = false;
-        for frame in frames.iter().skip(1) {
-            if matches!(frame, ContextFrame::File { .. }) {
-                self.show_context_frame(frame);
-                return;
+        let limit = self.ex.eqtb().int_par(IntPar::ErrorContextLines);
+        let mut nn: i32 = -1;
+        for entry in &entries {
+            let bottom = entry.bottom;
+            if entry.top || bottom || nn < limit {
+                self.show_context_entry(entry);
+                nn += 1;
+            } else if nn == limit {
+                self.write_line("...");
+                nn += 1;
             }
-            if limit < 0 || shown > limit {
-                if !omitted {
-                    self.write_line(" ...");
-                    omitted = true;
-                }
-                continue;
+            if bottom {
+                break;
             }
-            self.show_context_frame(frame);
-            shown += 1;
         }
     }
 
-    fn show_context_frame(&mut self, frame: &ContextFrame) {
-        const ERROR_LINE: usize = 72;
-        const HALF_ERROR_LINE: usize = 50;
-        let (description, first_count, chars): (String, usize, Vec<char>) = match frame {
-            ContextFrame::File { line, text, loc } => {
-                let whole = String::from_utf8_lossy(text);
-                let byte = (*loc).min(whole.len());
-                let prefix = String::from_utf8_lossy(&text[..byte]).into_owned();
-                let suffix = String::from_utf8_lossy(&text[byte..]).into_owned();
-                let first = prefix.chars().count();
-                let chars = format!("{prefix}{suffix}").chars().collect();
-                (format!("l.{line} "), first, chars)
-            }
-            ContextFrame::Tokens { list, pos } => {
-                let first = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &list[..*pos]);
-                let rest = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &list[*pos..]);
-                let count = first.chars().count();
-                let chars = format!("{first}{rest}").chars().collect();
-                ("<inserted text> ".to_string(), count, chars)
-            }
-        };
+    fn show_context_entry(&mut self, entry: &crate::expand::ContextEntry) {
+        let error_line = error_line();
+        let half_error_line = half_error_line(error_line);
+        let before = entry.before.clone();
+        let after = entry.after.clone();
+        let first_count = before.chars().count();
+        let chars: Vec<char> = format!("{before}{after}").chars().collect();
         let total = chars.len();
         let first_count = first_count.min(total);
-        let l = description.chars().count();
-        let mut line = description;
-        let n;
-        if l + first_count <= HALF_ERROR_LINE {
+        let l = entry.description.chars().count();
+        let mut line = entry.description.clone();
+        let n = if l + first_count <= half_error_line {
             line.extend(&chars[..first_count]);
-            n = l + first_count;
+            l + first_count
         } else {
             line.push_str("...");
-            let start = l + first_count - HALF_ERROR_LINE + 3;
+            let start = (l + first_count - half_error_line + 3).min(first_count);
             line.extend(&chars[start..first_count]);
-            n = HALF_ERROR_LINE;
-        }
+            half_error_line
+        };
         self.write_line(&line);
-        let trick_count = (first_count + 1 + ERROR_LINE - HALF_ERROR_LINE).max(ERROR_LINE);
-        let m = trick_count.min(total) - first_count;
+        let trick_count = (first_count + 1 + error_line - half_error_line).max(error_line);
+        let m = trick_count.min(total).saturating_sub(first_count);
         let mut second = " ".repeat(n);
-        if n + m <= ERROR_LINE {
-            second.extend(&chars[first_count..first_count + m]);
+        if n + m <= error_line {
+            second.extend(&chars[first_count..(first_count + m).min(total)]);
         } else {
-            second.extend(&chars[first_count..first_count + (ERROR_LINE - n - 3)]);
+            let take = error_line.saturating_sub(n + 3);
+            second.extend(&chars[first_count..(first_count + take).min(total)]);
             second.push_str("...");
         }
-        self.write_line(&second);
+        let max = max_print_line(self.ex.lexer().has_file_source());
+        for c in second.chars() {
+            self.push_char(c);
+            if c != '\n' && max > 0 && self.column >= max {
+                self.push_line_break();
+            }
+        }
     }
 
     /// Print one diagnostic in TeX's error shape, then the context.
@@ -6527,6 +7562,18 @@ fn group_kind_name(group: &Group) -> &'static str {
     /// `\errmessage` has already printed its own text, so its
     /// `ErrorMessage` diagnostic is not printed again.
     fn report_error(&mut self, kind: &DiagnosticKind) {
+        self.report_error_with(kind, None);
+    }
+
+    fn report_diagnostic(&mut self, diagnostic: &Diagnostic) {
+        self.report_error_with(&diagnostic.kind, diagnostic.context.as_deref());
+    }
+
+    fn report_error_with(
+        &mut self,
+        kind: &DiagnosticKind,
+        context: Option<&[crate::expand::ContextEntry]>,
+    ) {
         if matches!(kind, DiagnosticKind::ErrorMessage(_)) {
             return;
         }
@@ -6537,30 +7584,154 @@ fn group_kind_name(group: &Group) -> &'static str {
             self.write_line(&kind.to_string());
             return;
         }
-        if !self.ex.lexer().has_file_source() {
+        if !self.ex.lexer().has_file_source() && context.is_none() {
             return;
+        }
+        if let DiagnosticKind::ParagraphEnded { runaway, .. } = kind {
+            self.write_line("Runaway argument?");
+            if !runaway.is_empty() {
+                self.write_line(runaway);
+            }
+        }
+        if let DiagnosticKind::FileEndedScanningDefinition { runaway, .. } = kind {
+            self.write_line("Runaway definition?");
+            if !runaway.is_empty() {
+                self.write_line(&format!("->{runaway}"));
+            }
         }
         let mut message = kind.to_string();
         if !matches!(message.chars().last(), Some('.' | '!' | '?')) {
             message.push('.');
         }
         self.write_line(&format!("! {message}"));
-        self.show_context();
+        self.show_context_with(context);
         // `<Put help message on the transcript file>` (tex.web:2022-2032):
         // the help lines follow the context, and in batch mode they go to the
-        // transcript without the terminal.  `eTeX_enabled` gives this one
-        // (etex.ch:3251).
-        if matches!(kind, DiagnosticKind::ImproperDirection(_)) {
-            self.write_line("Sorry, this optional e-TeX feature has been disabled.");
+        // transcript without the terminal.
+        let help = match kind {
+            DiagnosticKind::UndefinedControlSequence { .. } => Some(
+                "The control sequence at the end of the top line\n\
+                 of your error message was never \\def'ed. If you have\n\
+                 misspelled it (e.g., `\\hobx'), type `I' and the correct\n\
+                 spelling (e.g., `I\\hbox'). Otherwise just continue,\n\
+                 and I'll forget about whatever was undefined.",
+            ),
+            DiagnosticKind::ImproperDirection(_) => {
+                Some("Sorry, this optional e-TeX feature has been disabled.")
+            }
+            DiagnosticKind::MissingEndCsname => Some(
+                "The control sequence marked <to be read again> should\n\
+                 not appear between \\csname and \\endcsname.",
+            ),
+            DiagnosticKind::BadRegisterCode(_) => Some(
+                "A register number must be between 0 and 32767.\n\
+                 I changed this one to zero.",
+            ),
+            DiagnosticKind::BadInteractionMode(_) => Some(
+                "Modes are 0=batch, 1=nonstop, 2=scroll, and\n\
+                 3=errorstop. Proceed, and I'll ignore this case.",
+            ),
+            DiagnosticKind::MissingMathShiftInserted => Some(
+                "I've inserted a begin-math/end-math symbol since I think\n\
+                 you left one out. Proceed, with fingers crossed.",
+            ),
+            DiagnosticKind::MissingDelimiter => Some(
+                "I was expecting to see something like `(' or `\\{' or\n\
+                 `\\}' here. If you typed, e.g., `{' instead of `\\{', you\n\
+                 should probably delete the `{' by typing `1' now, so that\n\
+                 braces don't get unbalanced. Otherwise just proceed.\n\
+                 Acceptable delimiters are characters whose \\delcode is\n\
+                 nonnegative, or you can use `\\delimiter <delimiter code>'.",
+            ),
+            DiagnosticKind::ExtraMiddle => {
+                Some("I'm ignoring a \\middle that had no matching \\left.")
+            }
+            DiagnosticKind::ExtraRight => {
+                Some("I'm ignoring a \\right that had no matching \\left.")
+            }
+            DiagnosticKind::IncompleteConditional { .. } => Some(
+                "The file ended while I was skipping conditional text.\n\
+                 This kind of error happens when you say `\\if...' and forget\n\
+                 the matching `\\fi'. I've inserted a `\\fi'; this might work.",
+            ),
+            DiagnosticKind::FileEndedScanningDefinition { .. } => Some(
+                "I suspect you have forgotten a `}', causing me\n\
+                 to read past where you wanted me to stop.\n\
+                 I'll try to recover; but if the error is serious,\n\
+                 you'd better type `E' or `X' now and fix your file.",
+            ),
+            DiagnosticKind::DelimiterNotFound { .. } => Some(
+                "If you say, e.g., `\\def\\a1{...}', then you must always\n\
+                 put `1' after `\\a', since control sequence names are\n\
+                 made up of letters only. The macro here has not been\n\
+                 followed by the required stuff, so I'm ignoring it.",
+            ),
+            DiagnosticKind::ParagraphEnded { .. } => Some(
+                "I suspect you've forgotten a `}', causing me to apply this\n\
+                 control sequence to too much text. How can we recover?\n\
+                 My plan is to forget the whole thing and hope for the best.",
+            ),
+            DiagnosticKind::CantUseTokenInMode { .. }
+            | DiagnosticKind::CantUseInMode { .. }
+            | DiagnosticKind::CantUseInVerticalMode { .. }
+            | DiagnosticKind::CantUseInHorizontalMode { .. }
+            | DiagnosticKind::CantUseInMathMode { .. } => Some(
+                "Sorry, but I'm not programmed to handle this case;\n\
+                 I'll just pretend that you didn't ask for it.\n\
+                 If you're in the wrong mode, you might be able to\n\
+                 return to the right one by typing `I}' or `I$' or `I\\par'.",
+            ),
+            DiagnosticKind::MissingFontIdentifier => Some(
+                "I was looking for a control sequence whose\n\
+                 current meaning has been defined by \\font.",
+            ),
+            DiagnosticKind::MissingNumber => Some(
+                "A number should have been here; I inserted `0'.\n\
+                 (If you can't figure out why I needed to see a number,\n\
+                 look up `weird error' in the index to The TeXbook.)",
+            ),
+            DiagnosticKind::BadCharacterCode(_) => Some(
+                "A character number must be between 0 and 255.\n\
+                 I changed this one to zero.",
+            ),
+            DiagnosticKind::BadMathChar(_) => Some(
+                "A mathchar number must be between 0 and 32767.\n\
+                 I changed this one to zero.",
+            ),
+            DiagnosticKind::MissingRightParen => Some(
+                "I was expecting to see `+', `-', `*', `/', or `)'. Didn't.",
+            ),
+            DiagnosticKind::DimensionTooLarge => Some(
+                "I can't work with sizes bigger than about 19 feet.\n\
+                 Continue and I'll use the largest value I can.",
+            ),
+            DiagnosticKind::ArithmeticOverflow => Some(
+                "I can't evaluate this expression,\nsince the result is out of range.",
+            ),
+            DiagnosticKind::IncompatibleGlueUnits => {
+                Some("I'm going to assume that 1mu=1pt when they're mixed.")
+            }
+            _ => None,
+        };
+        if let Some(help) = help {
+            self.write_line(help);
         }
     }
 
-    /// Send one line to the transcript.
+    /// Send one line to the transcript (`write_out`, tex.web:24847): text
+    /// is printed through `print_char`, so it breaks at `max_print_line`
+    /// wherever the boundary falls.
     fn write_out(&mut self, text: &str) {
         if self.column > 0 {
             self.push_line_break();
         }
-        self.push_text(text);
+        let max = max_print_line(self.ex.lexer().has_file_source());
+        for c in text.chars() {
+            self.push_char(c);
+            if c != '\n' && max > 0 && self.column >= max {
+                self.push_line_break();
+            }
+        }
         self.push_line_break();
     }
 
@@ -6576,11 +7747,8 @@ fn group_kind_name(group: &Group) -> &'static str {
         };
         // TeX appends `.tex` to a name with no extension (tex.web:10260), and
         // the transcript prints the name the file was found under.
-        let display = if std::path::Path::new(&name).extension().is_some() {
-            name
-        } else {
-            format!("{name}.tex")
-        };
+        let display = crate::expand::input_display_name(&name);
+        let bytes = crate::expand::trim_trailing_blanks(&bytes);
         self.push_source(Box::new(BytesSource::file(display, bytes)));
     }
 
@@ -6616,7 +7784,7 @@ fn group_kind_name(group: &Group) -> &'static str {
                     }
                 }
                 Token::Char(c, Catcode::Letter | Catcode::Other | Catcode::Space) => {
-                    name.push(char::from(c));
+                    name.push(c);
                 }
                 // Not a character: it ends the name and is put back, so a
                 // `\relax` after the name is executed next (tex.ch:1994).
@@ -6642,27 +7810,68 @@ fn group_kind_name(group: &Group) -> &'static str {
         (!name.is_empty()).then_some(name)
     }
 
+    /// The open write stream `\showstream` selects, if any.  showstream.ch:
+    /// a value in `0..no_print` (0..=15) naming an open stream redirects the
+    /// show output there; -1 (the default), 16 and above, and a closed
+    /// stream leave it on the terminal/log transcript.
+    fn show_stream_index(&self) -> Option<usize> {
+        let n = self.ex.eqtb().int_par(IntPar::ShowStream);
+        let at = usize::try_from(n).ok()?;
+        if at < 16 && self.streams[at].is_some() {
+            Some(at)
+        } else {
+            None
+        }
+    }
+
+    fn push_show_stream(&mut self, at: usize, text: &str) {
+        if let Some(stream) = self.streams.get_mut(at).and_then(Option::as_mut) {
+            stream.text.push_str(text);
+        }
+    }
+
     /// \show<token> (\show_whatever\, tex.web:23664): the meaning of a token.
     fn do_show(&mut self) {
         let Some((token, _)) = self.ex.next_nonspace() else {
             self.diag(DiagnosticKind::MissingToken);
             return;
         };
-        let mut line = String::from("> ");
-        if let Token::Cs(cs) = token {
-            line.push_str(&print::sprint_cs(self.ex.lexer(), self.ex.eqtb(), cs));
-            line.push('=');
-            line.push_str(&print::meaning(self.ex.lexer(), self.ex.eqtb(), cs));
+        let mut body = String::new();
+        let shown = match token {
+            Token::Char(ch, Catcode::Active) => Token::Cs(
+                self.ex
+                    .lexer_mut()
+                    .interner_mut()
+                    .intern_active(u32::from(ch)),
+            ),
+            other => other,
+        };
+        if let Token::Cs(cs) = shown {
+            body.push_str(&print::sprint_cs(self.ex.lexer(), self.ex.eqtb(), cs));
+            body.push('=');
+            body.push_str(&print::meaning(self.ex.lexer(), self.ex.eqtb(), cs));
         } else {
-            line.push_str(&print::describe_token(
+            body.push_str(&print::describe_token(
                 self.ex.lexer(),
                 self.ex.eqtb(),
-                token,
+                shown,
             ));
         }
-        line.push('.');
-        self.write_line(&line);
-        self.show_context();
+        if let Some(at) = self.show_stream_index() {
+            // showstream.ch: print_nl("> ") in a write-stream selector always
+            // emits a newline first, and common_ending ends the line without
+            // calling error(), so there is no trailing period or context.
+            let mut out = String::from("\n> ");
+            out.push_str(&body);
+            out.push('\n');
+            self.push_show_stream(at, &out);
+        } else {
+            let mut line = String::from("> ");
+            line.push_str(&body);
+            line.push('.');
+            self.write_line(&line);
+            self.show_context();
+        }
     }
 
     /// `\beginL`, `\endL`, `\beginR`, `\endR` (etex.ch:3873-3882): a
@@ -6671,32 +7880,183 @@ fn group_kind_name(group: &Group) -> &'static str {
     /// with the switch off e-TeX reports `Improper \beginL` and appends
     /// nothing, which is what this does.
     ///
-    /// e-TeX allows the directive in horizontal mode only (it is an
-    /// `hmode+valign` command).  The marker is inert in a vertical list here,
-    /// so a document that puts one there is not stopped; that difference is
-    /// recorded rather than hidden.
-    fn do_direction(&mut self, kind: DirKind) {
+    /// In a vertical mode the primitive is an `hmode` command and starts a
+    /// paragraph first (`vmode+valign` in tex.web:21106), putting itself back
+    /// on the input so `\everypar` runs before it appends its marker.
+    fn do_direction(&mut self, kind: DirKind, cs: Cs) {
         if self.ex.eqtb().int_par(IntPar::TeXXeTstate) <= 0 {
             self.diag(DiagnosticKind::ImproperDirection(kind.name()));
+            return;
+        }
+        if matches!(self.mode(), Mode::Vertical | Mode::InternalVertical) {
+            let span = self.ex.lexer().span();
+            self.ex.push_back((Token::Cs(cs), span));
+            self.new_graf(true);
             return;
         }
         self.append_whatsit(Node::Dir(kind));
     }
 
+    /// The box packaging `to`/`spread` that `\showgroups` prints after a
+    /// box or alignment name (etex.ch:3601).  A zero dimension prints
+    /// nothing, because TeX tests `saved(-2)<>0` before deciding `to` over
+    /// `spread`.
+    fn show_packaging(spec: Target) -> String {
+        match spec {
+            Target::To(v) if v != 0 => {
+                format!(" to{}pt", prelum_box::print_scaled(v))
+            }
+            Target::Spread(v) if v != 0 => {
+                format!(" spread{}pt", prelum_box::print_scaled(v))
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// What `<Show the box context>` prints for a box group's saved context
+    /// (etex.ch:3608): `\setbox<n>=`, a shift, or a leaders command.
+    fn show_box_context(context: BoxContext) -> String {
+        match context {
+            BoxContext::Plain => String::new(),
+            BoxContext::Shift { amount, vertical } => {
+                let name = match (vertical, amount > 0) {
+                    (true, true) => "moveright",
+                    (true, false) => "moveleft",
+                    (false, true) => "lower",
+                    (false, false) => "raise",
+                };
+                format!(
+                    "\\{name}{}pt",
+                    prelum_box::print_scaled(amount.abs())
+                )
+            }
+            BoxContext::SetBox { index, global } => {
+                if global {
+                    format!("\\global\\setbox{index}=")
+                } else {
+                    format!("\\setbox{index}=")
+                }
+            }
+            BoxContext::Ship => "\\shipout".to_string(),
+            BoxContext::Leader(kind) => match kind {
+                LeaderKind::Normal => "\\leaders".to_string(),
+                LeaderKind::Centered => "\\cleaders".to_string(),
+                LeaderKind::Expanded => "\\xleaders".to_string(),
+            },
+        }
+    }
+
+    /// The parenthesised annotation `\showgroups` prints after one level
+    /// (etex.ch:3541-3590).  The alignment cases are handled by the caller,
+    /// which carries TeX's `a` state across levels.
+    fn show_group_annotation(show: GroupShow) -> String {
+        match show {
+            GroupShow::Simple => "({)".to_string(),
+            GroupShow::Begingroup => "(\\begingroup)".to_string(),
+            GroupShow::Output => "(\\output)".to_string(),
+            GroupShow::Math => "({)".to_string(),
+            GroupShow::MathShift(kind) => match kind {
+                MathShiftKind::Inline => "($)".to_string(),
+                MathShiftKind::Display => "($$)".to_string(),
+            },
+            GroupShow::MathLeft { middle } => {
+                if middle {
+                    "(\\middle)".to_string()
+                } else {
+                    "(\\left)".to_string()
+                }
+            }
+            GroupShow::MathChoice { which } => {
+                let mut out = String::from("(\\mathchoice");
+                for _ in 0..which.min(3) {
+                    out.push_str("{}");
+                }
+                out.push_str("{)");
+                out
+            }
+            GroupShow::Disc { which } => {
+                let mut out = String::from("(\\discretionary");
+                for _ in 0..which.min(3) {
+                    out.push_str("{}");
+                }
+                out.push_str("{)");
+                out
+            }
+            GroupShow::Insert { class } => {
+                if class == 255 {
+                    "(\\vadjust{)".to_string()
+                } else {
+                    format!("(\\insert{class}{{)")
+                }
+            }
+            GroupShow::Vcenter { spec } => {
+                format!("(\\vcenter{}{{)", Self::show_packaging(spec))
+            }
+            GroupShow::Box {
+                context,
+                spec,
+                kind,
+                ..
+            } => {
+                let name = match kind {
+                    BoxKind::Hbox => "hbox",
+                    BoxKind::Vbox => "vbox",
+                    BoxKind::Vtop => "vtop",
+                };
+                format!(
+                    "({}\\{name}{}{{)",
+                    Self::show_box_context(context),
+                    Self::show_packaging(spec)
+                )
+            }
+            // Handled by `group_stack_lines`, which carries `a`.
+            GroupShow::AlignOuter { .. } | GroupShow::AlignInner => String::new(),
+            GroupShow::NoAlign => "(\\noalign{)".to_string(),
+        }
+    }
+
     /// `\showgroups` (etex.ch:3490): a blank line, then one line per open
-    /// grouping level, innermost first, then the bottom level.  Each line is
-    /// `### <kind> group (level N)`, the form `print_group` writes
-    /// (etex.ch:3304).  The reference also
-    /// annotates a level with the enclosing box or alignment it sits in; that
-    /// part is not written yet.
+    /// grouping level, innermost first, then the bottom level.
     fn group_stack_lines(&self) -> Vec<String> {
         let mut lines = vec![String::new()];
-        let depth = self.groups.len();
-        for (index, group) in self.groups.iter().rev().enumerate() {
-            let level = depth - index;
+        let mut align_seen = 1i32;
+        for (index, info) in self.group_infos.iter().rev().enumerate() {
+            let level = self.group_infos.len() - index;
+            let line_part = if info.line != 0 {
+                format!(" entered at line {}", info.line)
+            } else {
+                String::new()
+            };
+            let annotation = match info.show {
+                GroupShow::AlignInner | GroupShow::AlignOuter { .. } => {
+                    let inner = if align_seen == 0 {
+                        align_seen = 1;
+                        if let GroupShow::AlignOuter { halign, spec } = info.show {
+                            let name = if halign { "halign" } else { "valign" };
+                            format!("(\\{name}{}{{)", Self::show_packaging(spec))
+                        } else {
+                            "(\\cr)".to_string()
+                        }
+                    } else {
+                        let out = if align_seen == 1 {
+                            "(align entry)".to_string()
+                        } else {
+                            "(\\cr)".to_string()
+                        };
+                        align_seen = 0;
+                        out
+                    };
+                    inner
+                }
+                GroupShow::NoAlign => {
+                    align_seen = -1;
+                    "(\\noalign{)".to_string()
+                }
+                other => Self::show_group_annotation(other),
+            };
             lines.push(format!(
-                "### {} group (level {level})",
-                Self::group_kind_name(group)
+                "### {} group (level {level}){line_part} {annotation}",
+                group_code_name(info.code)
             ));
         }
         lines.push("### bottom level".to_string());
@@ -6719,7 +8079,13 @@ fn group_kind_name(group: &Group) -> &'static str {
             Some(Value::MuGlue(g)) => print::print_mu_glue(&g),
             None => String::new(),
         };
-        self.write_line(&format!("> {text}."));
+        if let Some(at) = self.show_stream_index() {
+            let out = format!("\n> {text}\n");
+            self.push_show_stream(at, &out);
+        } else {
+            self.write_line(&format!("> {text}."));
+            self.show_context();
+        }
     }
 
     /// `\dump` (tex.web:20471): the tables are written by the host and the
@@ -6736,13 +8102,32 @@ fn group_kind_name(group: &Group) -> &'static str {
     /// `\showbox<n>` (tex.web:23714): the box in register n, or "void".
     fn do_showbox(&mut self) {
         let n = self.ex.scan_register();
+        self.report_pending_diagnostics();
         let text = {
             let node = self.ex.eqtb().box_register(n);
             show::Printer::new(self.ex.lexer(), self.ex.eqtb()).show_box(n, node)
         };
-        self.write_line(&text);
-        // `show_whatever` falls through to <Complete a potentially long
-        // \show command> for \showbox, which prints "! OK." (tex.web:23729).
+        if let Some(at) = self.show_stream_index() {
+            let mut out = String::from("\n");
+            out.push_str(&text);
+            out.push_str("\n\n\n! OK\n");
+            self.push_show_stream(at, &out);
+        } else {
+            self.write_line(&text);
+            // `show_whatever` falls through to <Complete a potentially long
+            // \show command> for \showbox, which prints "! OK." (tex.web:23729).
+            self.finish_show_with_ok();
+        }
+    }
+
+    /// The `! OK.` and context after `\showbox`, `\showlists`, `\showgroups`
+    /// and `\showifs` (tex.web:23729).  A redirected stream gets its own
+    /// `! OK` without a period or context, handled by the caller.
+    fn finish_show_with_ok(&mut self) {
+        if self.ex.lexer().has_file_source() {
+            self.write_line("! OK.");
+            self.show_context();
+        }
         self.complaints.push("OK".to_string());
     }
 
@@ -6790,7 +8175,11 @@ fn group_kind_name(group: &Group) -> &'static str {
         // The contributions are what a fire left over: while the output
         // routine runs they are the only thing on the outermost level, since
         // `fire_up` has already taken the page (tex.web:4415).
-        let contributions: Vec<&Node> = self.resume.iter().collect();
+        let contributions: Vec<&Node> = self
+            .resume
+            .iter()
+            .chain(self.pending_contrib.iter())
+            .collect();
         // show_activities prints the nest from the top down, so the output
         // routine comes before the list it fired from (tex.web:4403).  A
         // level's own \prevdepth and \prevgraf are the values the level above
@@ -6809,6 +8198,7 @@ fn group_kind_name(group: &Group) -> &'static str {
                 } else {
                     self.levels[i + 1].saved_prevdepth
                 },
+                space_factor: level.space_factor,
                 prev_graf: if i == last {
                     prev_graf
                 } else {
@@ -6817,11 +8207,31 @@ fn group_kind_name(group: &Group) -> &'static str {
                 list: &level.list,
                 contributions: if i == 0 { &contributions } else { &[] },
                 page: if i == 0 { page.clone() } else { None },
+                math: level.math.as_ref().map(|state| show::MathView {
+                    items: &state.items,
+                    numerator: state.numerator.as_deref(),
+                    bar: state.bar,
+                    delims: state.delims,
+                    left: state.left,
+                }),
             })
             .collect();
         let text = show::Printer::new(self.ex.lexer(), self.ex.eqtb()).show_lists(&views);
-        self.write_line(&text);
-        self.complaints.push("OK".to_string());
+        if let Some(at) = self.show_stream_index() {
+            let adjusted = text
+                .replace("\nprevdepth ", "\n\nprevdepth ")
+                .replace("\ntotal height ", "\n\ntotal height ");
+            let mut out = String::from("\n\n");
+            out.push_str(&adjusted);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str("\n\n! OK\n");
+            self.push_show_stream(at, &out);
+        } else {
+            self.write_line(&text);
+            self.finish_show_with_ok();
+        }
     }
 
     /// `show_cur_cmd_chr` for a token about to run (`if
@@ -6865,14 +8275,6 @@ fn group_kind_name(group: &Group) -> &'static str {
             if ends_entry {
                 return;
             }
-        }
-        // The output routine's opening brace was read by `scan_left_brace`
-        // in TeX, not by `main_control`; the closing one is still an
-        // ordinary token there, and is traced.
-        if std::mem::take(&mut self.output_brace_pending)
-            && matches!(token, Token::Char(_, Catcode::BeginGroup))
-        {
-            return;
         }
         let is_prefix = matches!(
             token,
@@ -6953,8 +8355,13 @@ fn group_kind_name(group: &Group) -> &'static str {
     fn do_show_tokens(&mut self) {
         let tokens = self.ex.scan_tokens(false);
         let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens);
-        self.write_line(&format!("> {text}."));
-        self.show_context();
+        if let Some(at) = self.show_stream_index() {
+            let out = format!("\n> {text}\n");
+            self.push_show_stream(at, &out);
+        } else {
+            self.write_line(&format!("> {text}."));
+            self.show_context();
+        }
     }
 
     /// `print_nl` plus `print_ln` (tex.web:1464): a diagnostic starts on a
@@ -6963,7 +8370,15 @@ fn group_kind_name(group: &Group) -> &'static str {
         if self.column > 0 {
             self.push_line_break();
         }
-        self.push_text(line);
+        // `print_char` breaks a line after `max_print_line` characters
+        // wherever they fall (tex.web:1492): TeX has no word wrapping.
+        let max = max_print_line(self.ex.lexer().has_file_source());
+        for c in line.chars() {
+            self.push_char(c);
+            if c != '\n' && max > 0 && self.column >= max {
+                self.push_line_break();
+            }
+        }
         self.push_line_break();
     }
 
@@ -6984,23 +8399,112 @@ fn group_kind_name(group: &Group) -> &'static str {
         // scanner's "Missing number" comes before the error the caller raises
         // after the scan returns.
         let earlier = self.ex.take_diagnostics();
-        self.complaints.extend(earlier.iter().map(|d| d.kind.to_string()));
-        self.diags.extend(earlier);
+        for d in earlier {
+            self.complaints.push(d.kind.to_string());
+            self.report_diagnostic(&d);
+            self.diags.push(d);
+        }
         self.complaints.push(kind.to_string());
         self.report_error(&kind);
-        self.diags.push(Diagnostic { kind, span });
+        self.diags.push(Diagnostic {
+            kind,
+            span,
+            context: None,
+        });
     }
 }
 
 // PORT STATUS: confidence=medium todos=0 spec=spec/interp.allium
 
+/// `max_print_line` (tex.web:402), with web2c's environment override as
+/// l3build sets it (`max_print_line=9999`).  A file-backed run is the
+/// transcript-suite shape, whose reference logs are generated with the
+/// l3build width; an in-memory source keeps TeX's compiled default of 79.
+fn max_print_line(file_backed: bool) -> usize {
+    std::env::var("max_print_line")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&value| value >= 60)
+        .unwrap_or(if file_backed { 9999 } else { 79 })
+}
+
+/// `error_line` (tex.web:399-400) with web2c's environment override.  The
+/// LaTeX test suite uses 79; the e-Trip configuration uses 64.
+fn error_line() -> usize {
+    std::env::var("error_line")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&value| value >= 60)
+        .unwrap_or(79)
+}
+
+/// `half_error_line`: l3build uses 50, e-Trip 32.
+fn half_error_line(error_line: usize) -> usize {
+    std::env::var("half_error_line")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&value| value >= 30 && value < error_line)
+        .unwrap_or(50)
+}
+
 /// pdfTeX's `round_xn_over_d` (pdftex.web:15856): `x*n/d`, rounded half up
 /// away from zero, computed in 64 bits so no TeX magnitude overflows.
 fn round_xn_over_d(x: i32, n: i32, d: i32) -> i32 {
-    let value = ((i64::from(x).abs() * i64::from(n) + i64::from(d) / 2) / i64::from(d)) as i32;
-    if x >= 0 {
-        value
-    } else {
+    let negative = (x < 0) != (n < 0);
+    let value = ((i64::from(x).abs() * i64::from(n).abs() + i64::from(d).abs() / 2)
+        / i64::from(d).abs()) as i32;
+    if negative {
         -value
+    } else {
+        value
+    }
+}
+
+/// The natural width a paragraph's final line reaches right of the
+/// reference point, plus two ems: `\predisplaysize` (tex.web:21781).
+fn natural_width(line: &HList, quad: i32) -> i32 {
+    let mut v = line.shift + 2 * quad;
+    let mut w = -MAX_DIMEN;
+    for node in &line.list {
+        let (width, visible) = match node {
+            Node::Glyph(glyph) => (glyph.dims.width, true),
+            Node::Ligature(ligature) => (ligature.dims.width, true),
+            Node::HList(boxed) => (boxed.dims.width, true),
+            Node::VList(boxed) => (boxed.dims.width, true),
+            Node::Rule(rule) => (rule.dims.width, true),
+            Node::Leaders(leaders) => (leaders.glue.width, true),
+            Node::Kern(width) => (*width, false),
+            Node::Glue(glue) => {
+                if stretches(glue, line.setting) {
+                    v = MAX_DIMEN;
+                }
+                (glue.width, false)
+            }
+            // A whatsit has a width but is not something to look at; the
+            // rest of the nodes take no room in a line at all.
+            Node::Special(_) | Node::Write(_) | Node::SavePos => (0, false),
+            _ => (0, false),
+        };
+        if v < MAX_DIMEN {
+            v += width;
+        }
+        if visible {
+            if v < MAX_DIMEN {
+                w = v;
+            } else {
+                return MAX_DIMEN;
+            }
+        }
+    }
+    w
+}
+
+/// Whether `glue` is the glue the box actually stretched or shrank, which is
+/// what makes a line's natural width meaningless (tex.web:21821).
+fn stretches(glue: &BoxGlue, setting: GlueSetting) -> bool {
+    match setting.sign {
+        Sign::Stretching => glue.stretch_order == setting.order && glue.stretch != 0,
+        Sign::Shrinking => glue.shrink_order == setting.order && glue.shrink != 0,
+        Sign::Normal => false,
     }
 }

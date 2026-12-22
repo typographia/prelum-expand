@@ -113,7 +113,9 @@ fn rule_success_tracingrestores_prints_one_line_per_slot_per_group() {
 fn rule_success_tracingrestores_says_retaining_when_a_global_survives() {
     // The global assignment is at `level_one`, so the save gives way
     // (tex.web:6080).
-    let it = run("\\tracingrestores=1 {\\count0=1\\global\\count0=2}\\relax");
+    // `\count0` is plain's `\pageno` 1 already: assigning 1 would be e-TeX's
+    // `reassigning` and save nothing, so the local assignment changes it.
+    let it = run("\\tracingrestores=1 {\\count0=5\\global\\count0=2}\\relax");
     assert_eq!(it.transcript(), "{retaining \\count0=2}\n");
 }
 

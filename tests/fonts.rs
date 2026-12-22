@@ -425,7 +425,7 @@ fn inserted(it: &Interpreter) -> String {
         .tokens()
         .iter()
         .map(|t| match t {
-            prelum_input::Token::Char(c, _) => char::from(*c),
+            prelum_input::Token::Char(c, _) => *c,
             _ => '?',
         })
         .collect();

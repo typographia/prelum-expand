@@ -44,6 +44,16 @@ impl Interpreter {
             self.missing_character(first);
             return;
         };
+        // `main_loop_move+2` (tex.web:20191): a character the font does not
+        // have is warned about and left out before the lookahead runs, so
+        // the characters after it are read as commands of their own.
+        if u16::try_from(u32::from(first))
+            .ok()
+            .map_or(true, |code| !tfm.char_exists(code))
+        {
+            self.missing_character(first);
+            return;
+        }
         let boundary = tfm.boundary().map(|(_, ch)| ch);
         let cancel = std::mem::take(&mut self.cancel_boundary);
 
@@ -61,7 +71,16 @@ impl Interpreter {
                 break;
             }
             match ch {
-                Some(c) => chars.push(c),
+                Some(c) => {
+                    if u16::try_from(c)
+                        .ok()
+                        .map_or(true, |code| !tfm.char_exists(code))
+                    {
+                        self.missing_character(char::from_u32(c).unwrap_or('\0'));
+                        break;
+                    }
+                    chars.push(c);
+                }
                 None => break,
             }
         }
@@ -73,6 +92,10 @@ impl Interpreter {
             self.adjust_space_factor(char::from_u32(ch).unwrap_or('\0'));
         }
 
+        // A word in a different `\language` from the previous character
+        // gets a language node before its glyphs (`fix_language`,
+        // tex.web:24945); the hyphenator reads it per word.
+        self.fix_language();
         // `wrapup`'s `ins_disc` (tex.web:20182): a hyphen character is a
         // legal breakpoint in a paragraph, and only there -- `\-` inside an
         // `\hbox` stays a plain character (tex.web:20164).  The node is an

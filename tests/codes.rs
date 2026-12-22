@@ -32,7 +32,7 @@ fn inserted(it: &Interpreter) -> String {
         .tokens()
         .iter()
         .map(|t| match t {
-            Token::Char(c, _) => char::from(*c),
+            Token::Char(c, _) => *c,
             _ => '?',
         })
         .collect();

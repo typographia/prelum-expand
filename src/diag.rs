@@ -13,7 +13,13 @@ use prelum_input::{SourceSpan, Token, MEM_MAX};
 pub enum DiagnosticKind {
     /// `Paragraph ended before \x was complete` — a `\par` inside the
     /// argument of a macro that is not `\long`.
-    ParagraphEnded,
+    ParagraphEnded {
+        /// The macro being scanned, as `sprint_cs` prints it.
+        name: String,
+        /// The argument scanned so far, for TeX's `Runaway argument?`
+        /// display; empty when there is nothing to show.
+        runaway: String,
+    },
     /// `#` not followed by `1`..`9` where a parameter was expected, or
     /// parameters out of order.
     IllegalParameter,
@@ -70,7 +76,17 @@ pub enum DiagnosticKind {
     /// "Extra \endcsname" (tex.web:7873): `\endcsname` outside a name.
     ExtraEndcsname,
     /// The delimiter of a delimited parameter did not appear.
-    DelimiterNotFound,
+    DelimiterNotFound {
+        /// The macro being matched, as `sprint_cs` prints it.
+        name: String,
+    },
+    /// `\primitive`/`\pdfprimitive` was followed by a control sequence
+    /// with no primitive meaning (LuaTeX's "Missing primitive name").
+    MissingPrimitiveName,
+    /// An `\outer` macro turned up while a scanner was reading an argument,
+    /// a definition, a token list or skipped conditional text; suppressed
+    /// by `\suppressoutererror`.
+    ForbiddenControlSequence,
     /// `\expandafter` at the end of the input.
     MissingToken,
     /// `\vsplit<n>` without the keyword `to` (tex.web:20997).
@@ -94,6 +110,12 @@ pub enum DiagnosticKind {
     /// `\else` or `\fi` with no conditional open, or a conditional that
     /// ran to the end of the input.
     UnbalancedConditional,
+    /// A file ended while its tokens were being skipped for a conditional
+    /// (`check_outer_validity`, tex.web:7157).
+    IncompleteConditional { name: String, line: u32 },
+    /// A file ended while a definition body was being scanned
+    /// (`check_outer_validity`, tex.web:7186).
+    FileEndedScanningDefinition { name: String, runaway: String },
     /// `\unless` before a token that is not a conditional (etex.ch:4745).
     UnlessNotConditional,
     /// `\errmessage`: the document's own error text, already expanded.
@@ -217,6 +239,9 @@ pub enum DiagnosticKind {
     /// one mode only, met in another (`you_cant`, tex.web:20436).  The mode is
     /// the one in force, so the message changes with it.
     CantUseInMode { command: &'static str, mode: crate::interp::Mode },
+    /// "You can't use `macro parameter character #' in horizontal mode":
+    /// `you_cant` for a character token with no meaning in the current mode.
+    CantUseTokenInMode { what: String, mode: crate::interp::Mode },
     /// "You can't use `\inputlineno' in vertical mode": a `last_item` used
     /// as a command, which cannot be assigned.  Every command is in vertical
     /// mode here, because there is no paragraph builder yet, and this is the
@@ -386,12 +411,19 @@ pub enum DiagnosticKind {
 pub struct Diagnostic {
     pub kind: DiagnosticKind,
     pub span: SourceSpan,
+    /// The `show_context` entries captured when the expander raised it.
+    /// Scanners run inside a command, and the transcript is written after,
+    /// so the input stack has usually moved on by the time the interpreter
+    /// prints the error.
+    pub context: Option<Vec<crate::expand::ContextEntry>>,
 }
 
 impl std::fmt::Display for DiagnosticKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::ParagraphEnded => write!(f, "Paragraph ended before the argument was complete"),
+            Self::ParagraphEnded { name, .. } => {
+                write!(f, "Paragraph ended before {name} was complete")
+            }
             Self::IllegalParameter => write!(f, "Illegal parameter number in definition"),
             Self::MissingBrace => write!(f, "File ended while scanning a definition"),
             Self::MissingLeftBrace => write!(f, "Missing {{ inserted"),
@@ -422,7 +454,13 @@ impl std::fmt::Display for DiagnosticKind {
             }
             Self::MissingDelimiter => write!(f, "Missing delimiter (. inserted)"),
             Self::ExtraEndcsname => write!(f, "Extra \\endcsname"),
-            Self::DelimiterNotFound => write!(f, "Use of a macro did not match its definition"),
+            Self::DelimiterNotFound { name } => {
+                write!(f, "Use of {name} doesn't match its definition")
+            }
+            Self::MissingPrimitiveName => write!(f, "Missing primitive name"),
+            Self::ForbiddenControlSequence => {
+                write!(f, "Forbidden control sequence found while scanning text")
+            }
             Self::MissingToken => write!(f, "Missing token inserted"),
             Self::MissingTo => write!(f, "Missing `to' inserted"),
             Self::VsplitNeedsVbox => write!(f, "\\vsplit needs a \\vbox"),
@@ -437,6 +475,12 @@ impl std::fmt::Display for DiagnosticKind {
             Self::ExpansionLimit => write!(f, "Expansion limit exceeded"),
             Self::MissingNumber => write!(f, "Missing number, treated as zero"),
             Self::UnbalancedConditional => write!(f, "Unbalanced conditional"),
+            Self::IncompleteConditional { name, line } => {
+                write!(f, "Incomplete {name}; all text was ignored after line {line}")
+            }
+            Self::FileEndedScanningDefinition { name, .. } => {
+                write!(f, "File ended while scanning definition of {name}")
+            }
             Self::UnlessNotConditional => {
                 write!(f, "You can't use `\\unless' before this token")
             }
@@ -520,6 +564,13 @@ impl std::fmt::Display for DiagnosticKind {
                     crate::show::mode_name(*mode)
                 )
             }
+            Self::CantUseTokenInMode { what, mode } => {
+                write!(
+                    f,
+                    "You can't use `{what}' in {}",
+                    crate::show::mode_name(*mode)
+                )
+            }
             Self::MissingDoubleDollar => {
                 write!(f, "Missing $$ inserted")
             }
@@ -593,9 +644,7 @@ impl std::fmt::Display for DiagnosticKind {
             Self::InfiniteShrinkageInParagraph => {
                 write!(f, "Infinite glue shrinkage found in a paragraph")
             }
-            Self::BadInteractionMode(n) => {
-                write!(f, "Bad interaction mode ({n}); modes are 0 to 3")
-            }
+            Self::BadInteractionMode(n) => write!(f, "Bad interaction mode ({n})"),
             Self::StreamAlreadyOpen { number } => {
                 write!(f, "Stream {number} is already open")
             }

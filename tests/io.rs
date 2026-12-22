@@ -111,7 +111,7 @@ fn rule_failure_a_deferred_write_expands_when_the_page_ships_1() {
 #[test]
 fn rule_success_input_runs_a_file() {
     let it = run_with(r"\input a", &[("a", r"\message{in}")]);
-    assert_eq!(it.transcript(), "(a.tex in)");
+    assert_eq!(it.transcript(), "(./a.tex in)");
     assert!(it.diagnostics().is_empty());
 }
 
@@ -143,7 +143,7 @@ fn rule_success_input_reads_the_name_up_to_a_space() {
     // The space ends the name and is not part of it, so the rest of the line
     // runs after the file.
     let it = run_with(r"\input a \message{after}", &[("a", r"\message{in}")]);
-    assert_eq!(it.transcript(), "(a.tex in) after");
+    assert_eq!(it.transcript(), "(./a.tex in) after");
 }
 
 // ----------------------------------------------------------------
@@ -218,7 +218,7 @@ fn rule_success_the_line_is_trimmed_and_the_end_is_an_empty_line() {
     // `fileread.tex` uses, and the lines themselves are the same.
     assert_eq!(
         it.transcript(),
-        "[lf line ] [crlf line ] [cr line ] [trailing spaces ] [] [] [no final newline ] []"
+        "[lf line ] [crlf line ] [cr line ] [trailing spaces ] [] []\n[no final newline ] []"
     );
 }
 
@@ -278,7 +278,7 @@ fn rule_success_endinput_ends_the_file() {
             "\\message{in}\\endinput\\message{line}\n\\message{next}",
         )],
     );
-    assert_eq!(it.transcript(), "(a.tex in line) outer");
+    assert_eq!(it.transcript(), "(./a.tex in line) outer");
 }
 
 // ----------------------------------------------------------------
@@ -315,7 +315,7 @@ fn rule_failure_endinput_ends_the_file_1() {
         r"\input a ",
         &[("a", "\\message{in}\\message{line}\n\\message{next}")],
     );
-    assert_eq!(it.transcript(), "(a.tex in line next)");
+    assert_eq!(it.transcript(), "(./a.tex in line next)");
 }
 
 // ----------------------------------------------------------------
@@ -402,7 +402,7 @@ fn rule_failure_input_runs_a_file_1() {
     // An empty file is still a file: it runs, contributes nothing, and the
     // rest of the source follows.
     let it = run_with(r"\input a \message{after}", &[("a", "")]);
-    assert_eq!(it.transcript(), "(a.tex) after");
+    assert_eq!(it.transcript(), "(./a.tex) after");
     assert!(it.diagnostics().is_empty());
 }
 
@@ -414,7 +414,7 @@ fn rule_failure_input_runs_a_file_1() {
 fn rule_failure_input_reads_the_name_up_to_a_space_1() {
     // Everything before the space is one name, so ab is not a followed by b.
     let it = run_with(r"\input ab \message{after}", &[("ab", r"\message{in}")]);
-    assert_eq!(it.transcript(), "(ab.tex in) after");
+    assert_eq!(it.transcript(), "(./ab.tex in) after");
     assert!(it.diagnostics().is_empty());
 }
 
@@ -481,7 +481,7 @@ fn rule_success_an_open_stream_is_a_file() {
 #[test]
 fn rule_success_a_write_goes_to_its_stream() {
     let (it, files) = run_to_files(
-        r"\openout0=aux \immediate\write0{to the file}\immediate\write16{to the log}\closeout0",
+        r"\immediate\openout0=aux \immediate\write0{to the file}\immediate\write16{to the log}\immediate\closeout0",
     );
     assert_eq!(files["aux.tex"], "to the file\n");
     assert_eq!(it.transcript(), "to the log\n");
@@ -490,7 +490,7 @@ fn rule_success_a_write_goes_to_its_stream() {
 #[test]
 fn rule_success_a_closed_stream_is_a_file_no_more() {
     let (it, files) =
-        run_to_files(r"\openout0=aux \immediate\write0{one}\closeout0 \immediate\write0{two}");
+        run_to_files(r"\immediate\openout0=aux \immediate\write0{one}\immediate\closeout0 \immediate\write0{two}");
     assert_eq!(files["aux.tex"], "one\n");
     assert_eq!(it.transcript(), "two\n", "a closed stream is the terminal");
     // TeX does not report it: write_out only checks write_open and prints on
@@ -499,7 +499,7 @@ fn rule_success_a_closed_stream_is_a_file_no_more() {
     // Closing it again is not an error: TeX closes only a stream that is open
     // and says nothing otherwise (tex.web:24923).  latex.ltx closes stream 15
     // twice for that reason.
-    let (it, _) = run_to_files(r"\openout0=aux \closeout0 \closeout0");
+    let (it, _) = run_to_files(r"\immediate\openout0=aux \immediate\closeout0 \immediate\closeout0");
     assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
 }
 
@@ -507,7 +507,7 @@ fn rule_success_a_closed_stream_is_a_file_no_more() {
 fn rule_success_a_stream_number_must_be_a_stream() {
     // A number that is not 0 to 15 is reported and becomes zero, so the bad
     // number names stream 0 and the write that follows reaches its file.
-    let (it, files) = run_to_files(r"\openout16=log \immediate\write0{one}\closeout0");
+    let (it, files) = run_to_files(r"\immediate\openout16=log \immediate\write0{one}\immediate\closeout0");
     assert_eq!(files["log.tex"], "one\n");
     assert!(
         it.diagnostics()
@@ -520,7 +520,7 @@ fn rule_success_a_stream_number_must_be_a_stream() {
     // The name after the bad number is still read.  \openout-'78terminal
     // stops at the 8, which is not an octal digit, so the name is "8terminal"
     // and the word is not left behind to be typeset.
-    let (it, files) = run_to_files(r"\openout-'78terminal \closeout0");
+    let (it, files) = run_to_files(r"\immediate\openout-'78terminal \immediate\closeout0");
     assert_eq!(files.len(), 1, "{:?}", files.keys().collect::<Vec<_>>());
     assert!(
         files.contains_key("8terminal.tex"),
@@ -556,14 +556,14 @@ fn rule_success_a_write_stream_number_is_never_wrong() {
 
 #[test]
 fn an_open_stream_is_closed_at_the_end() {
-    let (_, files) = run_to_files(r"\openout0=aux \immediate\write0{one}\end");
+    let (_, files) = run_to_files(r"\immediate\openout0=aux \immediate\write0{one}\end");
     assert_eq!(files["aux.tex"], "one\n", "\\end closes the streams");
 }
 
 #[test]
 fn a_stream_cannot_be_opened_twice() {
     let (it, files) =
-        run_to_files(r"\openout0=aux \openout0=other \immediate\write0{one}\closeout0");
+        run_to_files(r"\immediate\openout0=aux \immediate\openout0=other \immediate\write0{one}\immediate\closeout0");
     assert_eq!(files["aux.tex"], "one\n", "the first name wins");
     assert!(
         it.diagnostics()
@@ -572,6 +572,18 @@ fn a_stream_cannot_be_opened_twice() {
         "{:?}",
         it.diagnostics()
     );
+}
+
+#[test]
+fn a_deferred_openout_and_closeout_run_when_the_page_ships() {
+    // `\openout`, `\write` and `\closeout` without `\immediate` are
+    // whatsits: the page is shipped, then the file is opened, written and
+    // closed in the order the nodes sit in the box (tex.web:24847).
+    let (it, files) = run_to_files(
+        r"\shipout\vbox{\openout0=aux \write0{deferred}\closeout0}",
+    );
+    assert_eq!(files["aux.tex"], "deferred\n");
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
 }
 
 // ----------------------------------------------------------------
@@ -596,7 +608,7 @@ fn rule_failure_a_write_goes_to_its_stream_1() {
 #[test]
 fn rule_failure_a_stream_number_must_be_a_stream_1() {
     // A number that is a stream is not reported.
-    let (it, _) = run_to_files(r"\openout15=x \closeout15");
+    let (it, _) = run_to_files(r"\immediate\openout15=x \immediate\closeout15");
     assert!(
         !it.diagnostics()
             .iter()
@@ -614,7 +626,7 @@ fn rule_failure_a_stream_number_must_be_a_stream_1() {
 fn rule_failure_a_write_stream_number_is_never_wrong_1() {
     // A number that is a stream is a file, not a pseudo-stream: the text
     // reaches the file and the transcript stays empty.
-    let (it, files) = run_to_files(r"\openout3=aux \immediate\write3{one}\closeout3");
+    let (it, files) = run_to_files(r"\immediate\openout3=aux \immediate\write3{one}\immediate\closeout3");
     assert_eq!(files["aux.tex"], "one\n");
     assert_eq!(it.transcript(), "");
     assert!(

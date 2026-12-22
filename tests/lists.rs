@@ -396,10 +396,11 @@ fn rule_success_a_box_dimension_can_be_assigned() {
 
 #[test]
 fn rule_failure_a_box_dimension_can_be_assigned_1() {
-    // A void register gets a void box first, so the value has a home.
-    let it = run("\\wd0=5pt");
-    assert_eq!(dims_of(&it, 0), Dimensions::new(5 * 65_536, 0, 0));
-    assert!(list_of(&it, 0).is_empty());
+    // `alter_box_dimen` leaves a void register alone (tex.web:23264): the
+    // assignment is dropped and reading the dimension gives zero.
+    let it = run("\\wd0=5pt\\showthe\\wd0");
+    assert!(it.expander().eqtb().box_register(0).is_none());
+    assert_eq!(it.transcript(), "> 0.0pt.\n");
 }
 
 // ----------------------------------------------------------------
@@ -537,7 +538,12 @@ fn rule_failure_a_skip_is_read_again_after_everypar_1() {
 #[test]
 fn rule_success_a_kern_and_a_penalty_are_nodes() {
     let it = run("\\setbox0=\\hbox{\\kern 3pt}\\setbox1=\\vbox{\\penalty100}");
-    assert_eq!(list_of(&it, 0), [Node::kern(3 * 65_536)]);
+    let kern: Vec<Node> = list_of(&it, 0)
+        .iter()
+        .filter(|n| !matches!(n, Node::Tag(_)))
+        .cloned()
+        .collect();
+    assert_eq!(kern, [Node::kern(3 * 65_536)]);
     assert_eq!(list_of(&it, 1), [Node::penalty(100)]);
 }
 
@@ -545,7 +551,12 @@ fn rule_success_a_kern_and_a_penalty_are_nodes() {
 fn rule_failure_a_kern_and_a_penalty_are_nodes_1() {
     // A kern is a width and nothing else; a negative one is legal.
     let it = run("\\setbox0=\\hbox{\\kern -3pt}");
-    assert_eq!(list_of(&it, 0), [Node::kern(-3 * 65_536)]);
+    let kern: Vec<Node> = list_of(&it, 0)
+        .iter()
+        .filter(|n| !matches!(n, Node::Tag(_)))
+        .cloned()
+        .collect();
+    assert_eq!(kern, [Node::kern(-3 * 65_536)]);
     assert_eq!(dims_of(&it, 0).width, -3 * 65_536);
     assert_eq!(dims_of(&it, 0).height, 0);
 }

@@ -33,6 +33,6 @@ pub use eqtb::{
 };
 pub use expand::{DefKind, Expander, Value};
 pub use interp::{
-    BoxMove, ChunkDestination, FileSink, FileSource, FontSource, Interpreter, LuaChunk, LuaInput,
-    LuaOutput, LuaSource, Mode, Stop,
+    BoxMove, ChunkDestination, FileSink, FileSource, FontSource, Interpreter, LuaChunk,
+    LuaHostChanges, LuaHostSnapshot, LuaInput, LuaOutput, LuaSource, Mode, Stop,
 };

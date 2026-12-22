@@ -177,22 +177,24 @@ fn rule_success_an_unvbox_ends_the_paragraph() {
     // hmode+un_vbox inserts \par: the paragraph's line box comes first and the
     // box's rule follows it on the page.
     let Some(it) = run_with_cmr10(
-        r"\font\a=cmr10 \a \hsize=100pt \parfillskip=0pt plus 1fil \setbox0=\vbox{\hrule width 3pt height 2pt}A\unvbox0",
+        r"\font\a=cmr10 \a \hsize=100pt \parfillskip=0pt plus 1fil \setbox0=\vbox{\hrule width 3pt height 2pt}A\unvbox0\showlists",
     ) else {
         return;
     };
     assert_eq!(it.mode(), Mode::Vertical);
     assert!(it.expander().eqtb().box_register(0).is_none());
     let list = it.list();
-    // new_graf appends \parskip in vertical mode (tex.web:21120), then the
-    // line box, then the rule the box contributed.
-    assert_eq!(list.len(), 3, "parskip, one line box and the unboxed rule");
+    // The page has \topskip and the line box; the unboxed rule waits on the
+    // contribution list until the next command builds the page
+    // (tex.web:21357).
+    assert_eq!(list.len(), 2, "topskip and one line box");
     assert!(matches!(list[0], Node::Glue(_)));
     assert!(matches!(list[1], Node::HList(_)));
-    match &list[2] {
-        Node::Rule(r) => assert_eq!(r.dims.width, 3 * 65_536),
-        other => panic!("expected the unboxed rule, got {other:?}"),
-    }
+    assert!(
+        it.transcript().contains("\\rule(2.0+0.0)x3.0"),
+        "the unboxed rule is a recent contribution: {}",
+        it.transcript()
+    );
 }
 
 #[test]

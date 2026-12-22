@@ -4,8 +4,6 @@
 //! they are scaled points.  The font is Latin Modern Math; the test skips
 //! when it is not installed.
 
-use std::path::Path;
-use std::sync::Arc;
 
 use prelum_expand::{FontSource, Interpreter};
 use prelum_input::{BytesSource, CatcodeTable, Personality};

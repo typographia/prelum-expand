@@ -22,7 +22,7 @@ fn text(it: &Interpreter) -> String {
     it.tokens()
         .iter()
         .map(|t| match t {
-            Token::Char(c, _) => char::from(*c),
+            Token::Char(c, _) => *c,
             _ => '?',
         })
         .collect()
@@ -940,12 +940,27 @@ fn trip_dumps_at_line_92() {
     // line 23 selected, then the empty page's shrink and goal; line 60 adds
     // its \message.
     let transcript = it.transcript();
-    assert!(transcript.starts_with(
-        // Line 27 loads the same file at the same size, so the record is
-        // reused and renamed: the current font now prints as \rip.
-        "\n> \\errorstopmode=\\errorstopmode.\n> \\rip .\n> 0.0pt.\n> 16383.99998pt.\n\
-         \\one \\csname on line 60"
-    ));
+    // Lines 26 and 28 report the invalid mathchar and magnification; the
+    // transcript also traces the opened file.  The `\show`/`\showthe`
+    // outputs come before line 60's message.
+    assert!(transcript.contains("! Bad mathchar (32768)."));
+    assert!(transcript.contains("! Illegal magnification has been changed to 1000."));
+    // Line 27 loads the same file at the same size, so the record is
+    // reused and renamed: the current font now prints as \rip.
+    let shown = [
+        "> \\errorstopmode=\\errorstopmode.",
+        "> \\rip .",
+        "> 0.0pt.",
+        "> 16383.99998pt.",
+        "\\one \\csname on line 60",
+    ];
+    let mut at = 0;
+    for part in shown {
+        let Some(found) = transcript[at..].find(part) else {
+            panic!("missing transcript part {part:?}");
+        };
+        at += found + part.len();
+    }
     // Line 78's \showlists prints the nest the alignment left behind, and
     // line 79's \showbox0 prints the box line 76 built.
     assert!(transcript.contains("### horizontal mode entered at line 77"));

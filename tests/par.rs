@@ -577,3 +577,26 @@ fn rule_success_a_paragraphs_glue_has_finite_shrink() {
         .count();
     assert_eq!(count, 1, "{:?}", it.diagnostics());
 }
+
+#[test]
+fn rule_success_looseness_reaches_the_paragraph_breaker() {
+    let words = [
+        "aaa", "bbb", "ccc", "ddd", "eee", "fff", "ggg", "hhh", "iii", "jjj", "kkk",
+        "lll", "mmm", "nnn",
+    ];
+    let body: Vec<&str> = (0..140).map(|i| words[i % words.len()]).collect();
+    let src = format!(
+        "\\hsize=120pt \\parindent=0pt \\parfillskip=0pt plus 1fil \
+         \\baselineskip=12pt \\tolerance=10000 \\pretolerance=100 \
+         \\font\\a=cmr10 \\a \\looseness=2 {}\\par\\message{{PG=\\the\\prevgraf}}",
+        body.join(" ")
+    );
+    let Some(it) = run_with_cmr10(&src) else {
+        return;
+    };
+    assert!(
+        it.transcript().contains("PG=22"),
+        "looseness should add two lines: {}",
+        it.transcript()
+    );
+}

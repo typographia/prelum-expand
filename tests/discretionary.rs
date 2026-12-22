@@ -43,6 +43,16 @@ fn run(src: &str) -> Interpreter {
     it
 }
 
+/// The list without the reserved `Tag` nodes that carry the kern subtype
+/// between the printer and the box crate.  They are metadata, not material:
+/// the tests below assert the nodes TeX would have.
+fn strip_tags(list: &[Node]) -> Vec<Node> {
+    list.iter()
+        .filter(|node| !matches!(node, Node::Tag(_)))
+        .cloned()
+        .collect()
+}
+
 fn list_of(it: &Interpreter, n: u16) -> &[Node] {
     match it.expander().eqtb().box_register(n).expect("a box") {
         Node::HList(b) => &b.list,
@@ -77,14 +87,17 @@ fn rule_success_a_discretionary_takes_three_lists() {
         })
         .expect("a discretionary node");
     // The widths are in scaled points: 2pt, 3pt and 4pt.
-    assert!(matches!(disc.pre[..], [Node::Kern(131_072)]), "{disc:?}");
-    assert!(matches!(disc.post[..], [Node::Kern(196_608)]), "{disc:?}");
+    let pre = strip_tags(&disc.pre);
+    let post = strip_tags(&disc.post);
+    let replace = strip_tags(&disc.replace);
+    assert!(matches!(pre[..], [Node::Kern(131_072)]), "{disc:?}");
+    assert!(matches!(post[..], [Node::Kern(196_608)]), "{disc:?}");
     assert!(
-        matches!(disc.replace[..], [Node::Kern(262_144)]),
+        matches!(replace[..], [Node::Kern(262_144)]),
         "{disc:?}"
     );
     // The third list stands where the node does, so it is part of the width.
-    assert_eq!(list_of(&it, 0).len(), 2);
+    assert_eq!(strip_tags(list_of(&it, 0)).len(), 2);
     assert_eq!(
         it.expander().eqtb().box_register(0).unwrap().dims().width,
         5 * 65_536
@@ -141,7 +154,11 @@ fn rule_success_an_improper_discretionary_list_is_deleted() {
             _ => None,
         })
         .expect("a discretionary node");
-    assert_eq!(disc.pre.len(), 1, "the kern before the skip survives");
+    assert_eq!(
+        strip_tags(&disc.pre).len(),
+        1,
+        "the kern before the skip survives"
+    );
 }
 
 #[test]
@@ -157,7 +174,7 @@ fn rule_failure_an_improper_discretionary_list_is_deleted_1() {
             _ => None,
         })
         .expect("a discretionary node");
-    assert_eq!(disc.pre.len(), 3);
+    assert_eq!(strip_tags(&disc.pre).len(), 3);
 }
 
 // ----------------------------------------------------------------
@@ -188,8 +205,8 @@ fn rule_success_a_unkern_removes_the_tail_kern() {
     // \unkern removes the kern at the tail and nothing else
     // (tex.web:21256).
     let it = run(r"\setbox0=\hbox{\kern1pt\kern2pt\unkern}");
-    let list = list_of(&it, 0);
-    assert!(matches!(list, [Node::Kern(65_536)]), "{list:?}");
+    let stripped = strip_tags(list_of(&it, 0));
+    assert!(matches!(stripped[..], [Node::Kern(65_536)]), "{stripped:?}");
     // The width \lastkern reports follows the new tail.
     let it = run(r"\setbox0=\hbox{a\kern1pt\kern2pt\unkern\showthe\lastkern}");
     let shown = it
@@ -204,7 +221,7 @@ fn rule_success_a_unkern_removes_the_tail_kern() {
 fn rule_failure_a_unkern_removes_the_tail_kern_1() {
     // With a box at the tail there is no kern to remove.
     let it = run(r"\setbox0=\hbox{\kern1pt\hbox{}\unkern}");
-    let list = list_of(&it, 0);
+    let list = strip_tags(list_of(&it, 0));
     assert_eq!(list.len(), 2, "{list:?}");
     assert!(matches!(list[0], Node::Kern(65_536)), "{list:?}");
 }
@@ -267,8 +284,8 @@ fn rule_success_an_unpenalty_removes_the_tail_penalty() {
 fn rule_failure_an_unpenalty_removes_the_tail_penalty_1() {
     // A tail that is not a penalty stays.
     let it = run(r"\setbox0=\hbox{\kern1pt\unpenalty}");
-    let list = list_of(&it, 0);
-    assert!(matches!(list, [Node::Kern(65_536)]), "{list:?}");
+    let stripped = strip_tags(list_of(&it, 0));
+    assert!(matches!(stripped[..], [Node::Kern(65_536)]), "{stripped:?}");
 }
 
 // ----------------------------------------------------------------

@@ -212,8 +212,10 @@ prelum_macros::named_enum! {
         Aftergroup => b"aftergroup",
         Afterassignment => b"afterassignment",
         Count => b"count",
+        Attribute => b"attribute" [luatex],
         Dimen => b"dimen",
         Countdef => b"countdef",
+        Attributedef => b"attributedef" [luatex],
         Dimendef => b"dimendef",
         Chardef => b"chardef",
         Mathchardef => b"mathchardef",
@@ -799,6 +801,12 @@ prelum_macros::named_enum! {
         /// The interpreter has no Lua of its own -- a host that wants one
         /// hands over a [`LuaSource`](crate::interp::LuaSource).
         Directlua => b"directlua" [luatex],
+        /// LuaTeX's `\pdfvariable` (luatex: `variable_cmd`): names a
+        /// backend variable such as `gentounicode` or `horigin`.
+        Pdfvariable => b"pdfvariable" [luatex],
+        /// LuaTeX's `\lastnamedcs` (luatex: `cs_name_cmd` chr 1): the
+        /// control sequence the last `\ifcsname` tested.
+        Lastnamedcs => b"lastnamedcs" [luatex],
         /// LuaTeX's `\luaescapestring` (luatex: `lua_escape_string_code`):
         /// a general text as characters, with what Lua reads specially
         /// inside a string literal escaped, ready to sit between quotes in
@@ -815,6 +823,15 @@ prelum_macros::named_enum! {
         /// copy of the one in force.
         Initcatcodetable => b"initcatcodetable" [luatex],
         Savecatcodetable => b"savecatcodetable" [luatex],
+        /// web2c's `\partokenname` (partoken.ch: new in TeX Live 2022):
+        /// choose the control sequence emitted where TeX would insert
+        /// `\par` (a blank line, a runaway recovery, ...).
+        Partokenname => b"partokenname",
+        /// LuaTeX's `\ifcondition` (commands.c, if_condition_code): a
+        /// no-op flagged as an if-test, so a macro that expands to a real
+        /// conditional can supply the test while branch skipping still
+        /// counts this token as an opener.
+        Ifcondition => b"ifcondition",
     }
 }
 
@@ -1197,6 +1214,19 @@ prelum_macros::named_enum! {
         /// Assigning it switches; a group that restores it switches back,
         /// because the value is what the scanner reads.
         Catcodetable => b"catcodetable" [luatex],
+        /// pdfTeX's PDF output configuration integers
+        /// (`pdftex.web:5684-5704`): compression levels, number precision,
+        /// image/PK resolutions and the produced PDF version.  The initial
+        /// values are pdfTeX's `@<Initialize table entries...@>`
+        /// (`pdftex.web:15127-15136`); `pdftexconfig.tex` overrides them for
+        /// a PDF-producing format.
+        PdfCompressLevel => b"pdfcompresslevel" [pdftex],
+        PdfObjCompressLevel => b"pdfobjcompresslevel" [pdftex],
+        PdfDecimalDigits => b"pdfdecimaldigits" [pdftex],
+        PdfImageResolution => b"pdfimageresolution" [pdftex],
+        PdfPkResolution => b"pdfpkresolution" [pdftex],
+        PdfMajorVersion => b"pdfmajorversion" [pdftex],
+        PdfMinorVersion => b"pdfminorversion" [pdftex],
         /// e-TeX's TeX-XeT switch (etex.ch:3847): positive enables the
         /// direction directives.  The value is stored and the directives are
         /// gated on it (see `Beginl` and its relatives).
@@ -1236,6 +1266,31 @@ prelum_macros::named_enum! {
         /// patterns, and hyphenation then uses those instead of the ones in
         /// force at paragraph time (etex.ch:6230).
         SavingHyphcodes => b"savinghyphcodes",
+        /// web2c's `\showstream` (showstream.ch): the write stream that
+        /// `\show`, `\showbox`, `\showlists`, `\showthe` and the e-TeX
+        /// show commands print to.  A number in 0..=15 that names an open
+        /// stream redirects the output there; -1 (the default), 16 and
+        /// above, or a closed stream leave it on the normal transcript.
+        ShowStream => b"showstream",
+        /// web2c's `\tracingstacklevels` (tracingstacklevels.ch): when
+        /// positive, macro and input traces carry the input stack depth as
+        /// a `~...` prefix, and expansion is abbreviated at or beyond this
+        /// level.
+        TracingStackLevels => b"tracingstacklevels",
+        /// web2c's `\partokencontext` (partoken.ch): where TeX emits an
+        /// automatic paragraph-ending token instead of calling `end_graf`
+        /// directly.  0 is classic TeX; 1 adds the end of `\vbox`,
+        /// `\vtop` and `\vcenter`; 2 adds `\noalign`, `\vadjust`,
+        /// `\output`, `\insert` and `\valign`.
+        PartokenContext => b"partokencontext",
+        /// LuaTeX's error-suppression switches (commands.c,
+        /// suppress_*_error_code): each is an assignable integer whose
+        /// non-zero value hides one class of error.
+        SuppressLongError => b"suppresslongerror",
+        SuppressOuterError => b"suppressoutererror",
+        SuppressMathParError => b"suppressmathparerror",
+        SuppressIfcsnameError => b"suppressifcsnameerror",
+        SuppressPrimitiveError => b"suppressprimitiveerror",
     }
 }
 
@@ -1275,6 +1330,16 @@ impl IntPar {
             // XeTeX_hyphenatable_length:=63 at startup (xetex.web:34278),
             // for compatibility with plain TeX six-letter words.
             Self::XeTeXhyphenatableLength => 63,
+            // showstream.ch: "assign a default value since it's not the
+            // normal 0" -- -1 means the normal terminal/log transcript.
+            Self::ShowStream => -1,
+            // pdfTeX's own defaults (`pdftex.web:15127-15136`); iniTeX sets
+            // these, and `pdftexconfig.tex` overrides them for a format.
+            Self::PdfCompressLevel => 9,
+            Self::PdfDecimalDigits => 3,
+            Self::PdfImageResolution => 72,
+            Self::PdfMajorVersion => 1,
+            Self::PdfMinorVersion => 4,
             _ => 0,
         }
     }
@@ -1322,6 +1387,11 @@ prelum_macros::named_enum! {
         /// measures from the top of this page, so the value is read there.
         PdfPageWidth => b"pdfpagewidth",
         PdfPageHeight => b"pdfpageheight",
+        /// pdfTeX's `\pdfhorigin` and `\pdfvorigin`
+        /// (`pdftex.web:6260-6261`): the DVI page origin offset from the
+        /// upper-left corner of the paper, one inch by default.
+        PdfHOrigin => b"pdfhorigin",
+        PdfVOrigin => b"pdfvorigin",
     }
 }
 
@@ -1342,13 +1412,19 @@ impl DimenPar {
     pub const fn initial(self) -> i32 {
         match self {
             Self::Prevdepth => crate::interp::IGNORE_DEPTH,
+            // `1 true in`: one inch in scaled points as `pdftexconfig.tex`
+            // sets both origins for a PDF-producing format.  Raw pdfTeX's
+            // `(one_hundred_inch + 50) div 100` (pdftex.web:15128) rounds to
+            // 4_736_287; TeX's `1in` unit and the format configuration are
+            // 4_736_286, which is what LaTeX's shipout origins expect.
+            Self::PdfHOrigin | Self::PdfVOrigin => 4_736_286,
             _ => 0,
         }
     }
 }
 
 /// How many dimension parameters exist (`dimen_pars`, `tex.web:5323`).
-pub const DIMEN_PARS: usize = 24;
+pub const DIMEN_PARS: usize = 26;
 
 prelum_macros::named_enum! {
     /// A glue parameter: the `glue_par` region (`tex.web:4600`), in the order of
@@ -1466,6 +1542,103 @@ impl ToksPar {
 
 /// How many token parameters exist (`every_cr_loc-local_base+1`, `tex.web:4727`).
 pub const TOKS_PARS: usize = ToksPar::ALL.len();
+
+/// The five mark values e-TeX keeps for each mark class (etex.ch:5807).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MarkKind {
+    /// `\topmark`: the mark in force at the previous page break.
+    Top,
+    /// `\firstmark`: the first mark of the page being shipped.
+    First,
+    /// `\botmark`: the last mark of the page being shipped.
+    Bot,
+    /// `\splitfirstmark`: the first mark of the last `\vsplit`.
+    SplitFirst,
+    /// `\splitbotmark`: the last mark of the last `\vsplit`.
+    SplitBot,
+}
+
+impl MarkKind {
+    /// All five mark values, in e-TeX's `cur_mark` order
+    /// (`top_mark_code`..`split_bot_mark_code`, tex.web:7864).
+    pub const ALL: [Self; 5] = [
+        Self::Top,
+        Self::First,
+        Self::Bot,
+        Self::SplitFirst,
+        Self::SplitBot,
+    ];
+
+    /// The class-0 token parameter slot q, e-TeX's `cur_mark[t]`
+    /// (tex.web:7869).
+    #[must_use]
+    pub const fn toks_par(self) -> ToksPar {
+        match self {
+            Self::Top => ToksPar::TopMark,
+            Self::First => ToksPar::FirstMark,
+            Self::Bot => ToksPar::BotMark,
+            Self::SplitFirst => ToksPar::SplitFirstMark,
+            Self::SplitBot => ToksPar::SplitBotMark,
+        }
+    }
+}
+
+/// The current marks of one non-zero mark class (etex.ch:5807).
+///
+/// `None` is a null token-list pointer, while `Some(Vec::new())` is a
+/// non-null empty token list.  e-TeX distinguishes the two when moving
+/// `bot_mark` to `top_mark` at `fire_up` (etex.ch:5867): an empty token list
+/// is discarded there, while a missing mark does nothing.  Queries render
+/// both as empty tokens.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct MarkClassState {
+    pub top: Option<Vec<Spanned>>,
+    pub first: Option<Vec<Spanned>>,
+    pub bot: Option<Vec<Spanned>>,
+    pub split_first: Option<Vec<Spanned>>,
+    pub split_bot: Option<Vec<Spanned>>,
+}
+
+impl MarkClassState {
+    /// One of the five mark values, as a nullable token list.
+    #[must_use]
+    pub fn value(&self, kind: MarkKind) -> &Option<Vec<Spanned>> {
+        match kind {
+            MarkKind::Top => &self.top,
+            MarkKind::First => &self.first,
+            MarkKind::Bot => &self.bot,
+            MarkKind::SplitFirst => &self.split_first,
+            MarkKind::SplitBot => &self.split_bot,
+        }
+    }
+
+    /// One of the five mark values, mutably.
+    pub fn value_mut(&mut self, kind: MarkKind) -> &mut Option<Vec<Spanned>> {
+        match kind {
+            MarkKind::Top => &mut self.top,
+            MarkKind::First => &mut self.first,
+            MarkKind::Bot => &mut self.bot,
+            MarkKind::SplitFirst => &mut self.split_first,
+            MarkKind::SplitBot => &mut self.split_bot,
+        }
+    }
+
+    /// Whether the class holds no mark at all and can be dropped.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.top.is_none()
+            && self.first.is_none()
+            && self.bot.is_none()
+            && self.split_first.is_none()
+            && self.split_bot.is_none()
+    }
+}
+
+/// The marks a page contributes, per class: `(first, bot)`.
+pub(crate) type PageMarkMap = BTreeMap<u16, (Option<Vec<Spanned>>, Option<Vec<Spanned>>)>;
+
+/// The first and last mark of a `\vsplit` head, per class.
+pub(crate) type SplitMarkMap = BTreeMap<u16, (Vec<Spanned>, Vec<Spanned>)>;
 
 /// How many math families each of the three tables holds (`tex.web:4745`).
 pub const MATH_FAMILIES: usize = 16;
@@ -1593,11 +1766,15 @@ enum Save {
     WideCode(Code, u32, Option<i32>),
     /// An inter-character token list: the pair key and the old list.
     InterCharToks(u32, Option<Vec<Spanned>>),
-    Toks(u16, Vec<Spanned>),
-    Skip(u16, Glue),
-    MuSkip(u16, Glue),
+    /// Beginning of a group's sparse-array save chain (`restore_sa`,
+    /// etex.ch:5967): the main stack entry remembers where the enclosing
+    /// chain ended and the level it belonged to.
+    SparseStart { prev_len: usize, prev_level: u16 },
+    Toks(u16, Vec<Spanned>, u32, u16),
+    Skip(u16, Glue, u32, u16),
+    MuSkip(u16, Glue, u32, u16),
     DimenPar(DimenPar, i32, u16),
-    GluePar(GluePar, Glue),
+    GluePar(GluePar, Glue, u32),
     ToksPar(ToksPar, Vec<Spanned>),
     /// `\parshape` (tex.web:23285): the shape is a pointer in TeX, so the
     /// assignment saves the old one and a group restores it.
@@ -1606,7 +1783,7 @@ enum Save {
     PenaltyArray(PenaltyArray, Vec<i32>),
     MathFont(MathSize, u8, i32),
     CurFont(u16),
-    Box(u16, Option<Node>),
+    Box(u16, Option<Node>, u16),
 }
 
 /// Which eqtb slot a save stack entry belongs to, without the value.
@@ -1675,7 +1852,7 @@ pub enum AssignValue {
     /// `show_eqtb` prints only how many lines the shape has.
     ParShape(usize),
     /// A penalty array and how many entries it has.
-    PenaltyArray(PenaltyArray, usize),
+    PenaltyArray(PenaltyArray, usize, i32),
     MathFont(u16),
     CurFont(u16),
     Box(Option<Node>),
@@ -1717,17 +1894,18 @@ impl Save {
             // not reported by tracingrestores.
             Save::WideMath(..) | Save::WideDelimiter(..) | Save::WideCode(..) => return None,
             Save::InterCharToks(..) => return None,
-            Save::Toks(i, _) => SaveKey::Toks(*i),
-            Save::Skip(i, _) => SaveKey::Skip(*i),
-            Save::MuSkip(i, _) => SaveKey::MuSkip(*i),
+            Save::SparseStart { .. } => return None,
+            Save::Toks(i, ..) => SaveKey::Toks(*i),
+            Save::Skip(i, ..) => SaveKey::Skip(*i),
+            Save::MuSkip(i, ..) => SaveKey::MuSkip(*i),
             Save::DimenPar(p, ..) => SaveKey::DimenPar(*p),
-            Save::GluePar(p, _) => SaveKey::GluePar(*p),
+            Save::GluePar(p, ..) => SaveKey::GluePar(*p),
             Save::ToksPar(p, _) => SaveKey::ToksPar(*p),
             Save::ParShape(_) => SaveKey::ParShape,
             Save::PenaltyArray(w, _) => SaveKey::PenaltyArray(*w),
             Save::MathFont(size, family, _) => SaveKey::MathFont(*size, *family),
             Save::CurFont(_) => SaveKey::CurFont,
-            Save::Box(i, _) => SaveKey::Box(*i),
+            Save::Box(i, ..) => SaveKey::Box(*i),
         })
     }
 }
@@ -1743,6 +1921,12 @@ impl Save {
 /// or not — that allocating the full e-TeX range is the simpler reading of
 /// the format.
 pub const REGISTERS: usize = 32768;
+
+/// The first slot of the LuaTeX attribute registers.
+pub const ATTRIBUTE_BASE: u16 = REGISTERS as u16;
+
+/// The value an unset LuaTeX attribute has.
+pub const UNUSED_ATTRIBUTE: i32 = -0x7FFF_FFFF;
 
 /// The metrics a font identifier holds.
 ///
@@ -1981,6 +2165,16 @@ pub struct Glue {
     pub shrink_order: u8,
 }
 
+/// `trap_zero_glue`: an all-zero specification becomes the shared
+/// `zero_glue`, whose pointer identity is 0.
+fn canonical_glue_id(value: Glue, id: u32) -> (Glue, u32) {
+    if value.width == 0 && value.stretch == 0 && value.shrink == 0 {
+        (Glue::default(), 0)
+    } else {
+        (value, id)
+    }
+}
+
 /// How much the page builder has seen (`page_contents`, tex.web:19199).
 ///
 /// The three values are ordered in the original so that `>= box_there`
@@ -2041,10 +2235,6 @@ pub struct PageSoFar {
     /// the goal as they arrive, so the page is packed at the goal that was in
     /// force when the break was chosen (tex.web:19564).
     pub best_size: i32,
-    /// `first_mark`: the first mark contributed to this page (tex.web:19212).
-    pub first_mark: Option<Vec<Spanned>>,
-    /// `bot_mark`: the last mark contributed to this page.
-    pub bot_mark: Option<Vec<Spanned>>,
 }
 
 impl Default for PageSoFar {
@@ -2060,8 +2250,6 @@ impl Default for PageSoFar {
             least_cost: 1_073_741_823,
             best_break: None,
             best_size: 0,
-            first_mark: None,
-            bot_mark: None,
         }
     }
 }
@@ -2141,7 +2329,14 @@ pub struct Eqtb {
     int_pars: [i32; INT_PARS],
     dimen_pars: [i32; DIMEN_PARS],
     glue_pars: [Glue; GLUE_PARS],
+    /// Pointer-identity tokens for the glue specifications, used to
+    /// reproduce TeX's `reassigning` test (`equiv(p)=e`).
+    glue_par_ids: [u32; GLUE_PARS],
     toks_pars: Vec<Vec<Spanned>>,
+    /// e-TeX's current marks for the non-zero mark classes
+    /// (etex.ch:5807).  Class 0 lives in the `ToksPar` mark slots; the
+    /// non-zero classes are sparse, as e-TeX's `sa_mark` tree is.
+    mark_classes: BTreeMap<u16, MarkClassState>,
     codes: [[i32; 256]; CODES],
     /// XeTeX's math and delimiter codes are indexed by the scalar, not by an
     /// eight-bit slot (xetex.web:5654).  A sparse map above the 256 dense
@@ -2159,7 +2354,21 @@ pub struct Eqtb {
     inter_char_toks: BTreeMap<u32, Vec<Spanned>>,
     toks: Vec<Vec<Spanned>>,
     skips: Vec<Glue>,
+    skip_ids: Vec<u32>,
+    skip_levels: Vec<u16>,
     mu_skips: Vec<Glue>,
+    mu_skip_ids: Vec<u32>,
+    mu_skip_levels: Vec<u16>,
+    toks_levels: Vec<u16>,
+    toks_ids: Vec<u32>,
+    box_levels: Vec<u16>,
+    next_glue_id: u32,
+    next_toks_id: u32,
+    /// e-TeX's `sa_chain` and `sa_level` (etex.ch:5945): registers 256 and
+    /// above save into a separate chain, restored when the `SparseStart`
+    /// marker on the main stack is reached.
+    sparse_saves: Vec<Save>,
+    sparse_level: u16,
     fonts: Vec<Font>,
     /// The three math font tables (`math_font_base`, `tex.web:4745`).
     math_fonts: [[i32; MATH_FAMILIES]; 3],
@@ -2187,6 +2396,7 @@ pub struct Eqtb {
     /// tail, and it is a whole glue specification because `\lastskip` is one:
     /// `\@tempskipa\lastskip` keeps the stretch and the shrink.
     last_skip: Glue,
+    last_skip_id: u32,
     /// `\parshape` (tex.web:4732): the indent and width of each line of the
     /// paragraph, in order.  An empty shape is the normal one, where every
     /// line is `\hsize` wide.
@@ -2253,8 +2463,15 @@ impl Eqtb {
             dimen_pars[p.index()] = p.initial();
         }
         let mut glue_pars = [Glue::default(); GLUE_PARS];
+        let mut glue_par_ids = [0u32; GLUE_PARS];
+        let mut next_glue_id = 1u32;
         for &p in GluePar::ALL {
-            glue_pars[p.index()] = p.initial();
+            let g = p.initial();
+            glue_pars[p.index()] = g;
+            if g.width != 0 || g.stretch != 0 || g.shrink != 0 {
+                glue_par_ids[p.index()] = next_glue_id;
+                next_glue_id += 1;
+            }
         }
         Self {
             meanings: Vec::new(),
@@ -2266,8 +2483,14 @@ impl Eqtb {
             macro_refs: Vec::new(),
             free_macros: Vec::new(),
             levels: Vec::new(),
-            counts: vec![0; REGISTERS],
-            count_levels: vec![0; REGISTERS],
+            counts: {
+                let mut counts = vec![0; REGISTERS * 2];
+                for value in &mut counts[REGISTERS..] {
+                    *value = UNUSED_ATTRIBUTE;
+                }
+                counts
+            },
+            count_levels: vec![0; REGISTERS * 2],
             dimens: vec![0; REGISTERS],
             dimen_levels: vec![0; REGISTERS],
             int_par_levels: vec![0; INT_PARS],
@@ -2275,12 +2498,15 @@ impl Eqtb {
             int_pars,
             dimen_pars,
             glue_pars,
+            glue_par_ids,
             toks_pars: vec![Vec::new(); TOKS_PARS],
+            mark_classes: BTreeMap::new(),
             last_kern: 0,
             last_penalty: 0,
             par_shape: Vec::new(),
             penalty_arrays: Default::default(),
             last_skip: Glue::default(),
+            last_skip_id: 0,
             last_node_type: -1,
             codes: initial_codes(),
             wide_math: BTreeMap::new(),
@@ -2291,7 +2517,18 @@ impl Eqtb {
             // empty one read the same, which is why one Vec is enough.
             toks: vec![Vec::new(); REGISTERS],
             skips: vec![Glue::default(); REGISTERS],
+            skip_ids: vec![0; REGISTERS],
+            skip_levels: vec![0; REGISTERS],
             mu_skips: vec![Glue::default(); REGISTERS],
+            mu_skip_ids: vec![0; REGISTERS],
+            mu_skip_levels: vec![0; REGISTERS],
+            toks_levels: vec![0; REGISTERS],
+            toks_ids: vec![0; REGISTERS],
+            box_levels: vec![0; REGISTERS],
+            next_glue_id,
+            next_toks_id: 1,
+            sparse_saves: Vec::new(),
+            sparse_level: 0,
             // Font 0 is the null font, which exists before any \font runs.
             fonts: vec![Font::null()],
             // Every math slot starts as the null font (tex.web:4833).
@@ -2304,6 +2541,52 @@ impl Eqtb {
             page: PageSoFar::default(),
             assign_events: Vec::new(),
         }
+    }
+
+    /// Fill the read side of the Lua host boundary from the eqtb.
+    pub(crate) fn fill_lua_host_snapshot(&self, snapshot: &mut crate::interp::LuaHostSnapshot) {
+        for (index, &value) in self.counts[..REGISTERS].iter().enumerate() {
+            if value != 0 {
+                snapshot.counts.push((index as u16, value));
+            }
+        }
+        for (index, &value) in self.counts[REGISTERS..].iter().enumerate() {
+            if value != UNUSED_ATTRIBUTE {
+                snapshot.attributes.push((index as u16, value));
+            }
+        }
+        for (index, &value) in self.dimens.iter().enumerate() {
+            if value != 0 {
+                snapshot.dimens.push((index as u16, value));
+            }
+        }
+        for (index, &value) in self.skips.iter().enumerate() {
+            if value != Glue::default() {
+                snapshot.skips.push((index as u16, value));
+            }
+        }
+        for (index, &value) in self.mu_skips.iter().enumerate() {
+            if value != Glue::default() {
+                snapshot.mu_skips.push((index as u16, value));
+            }
+        }
+        let mut lower = Vec::with_capacity(256);
+        let mut upper = Vec::with_capacity(256);
+        let mut sfcode = Vec::with_capacity(256);
+        let mut mathcode = Vec::with_capacity(256);
+        let mut delcode = Vec::with_capacity(256);
+        for ch in 0..=255u8 {
+            lower.push(self.code(Code::Lower, ch));
+            upper.push(self.code(Code::Upper, ch));
+            sfcode.push(self.code(Code::SpaceFactor, ch));
+            mathcode.push(self.code(Code::Math, ch));
+            delcode.push(self.code(Code::Delimiter, ch));
+        }
+        snapshot.lower = lower;
+        snapshot.upper = upper;
+        snapshot.sfcode = sfcode;
+        snapshot.mathcode = mathcode;
+        snapshot.delcode = delcode;
     }
 
     /// The meaning of `cs`, or `Undefined` if the slot has never been written.
@@ -2397,6 +2680,28 @@ impl Eqtb {
         !global && !self.boundaries.is_empty()
     }
 
+    /// Whether a register lives in e-TeX's sparse array (`sa_level`).
+    const fn is_sparse_register(i: u16) -> bool {
+        i >= 256
+    }
+
+    /// Push a saved sparse register onto the current group's `sa_chain`,
+    /// inserting the `restore_sa` marker on the main stack when a new group
+    /// level first touches the chain (`sa_save`, etex.ch:5961).
+    fn save_sparse(&mut self, entry: Save) {
+        let level = self.current_level();
+        if self.sparse_level != level {
+            let prev_len = self.sparse_saves.len();
+            let prev_level = self.sparse_level;
+            self.save.push(Save::SparseStart {
+                prev_len,
+                prev_level,
+            });
+            self.sparse_level = level;
+        }
+        self.sparse_saves.push(entry);
+    }
+
     /// The level of the group being defined in: `cur_level` (tex.web:5993),
     /// which is 1 at top level and one more for every open group.
     fn current_level(&self) -> u16 {
@@ -2439,7 +2744,7 @@ impl Eqtb {
         old: AssignValue,
     ) -> bool {
         if !self.tracing_assigns() {
-            return false;
+            return !global && same;
         }
         if !global && same {
             self.assign_events.push(AssignEvent {
@@ -2499,17 +2804,21 @@ impl Eqtb {
         // a new one even when the body prints the same, so only the same
         // identifier reassigns (etex.ch:6017).
         let old_meaning = self.get(cs);
-        let tracked = if self.tracing_assigns() {
-            Some(self.snapshot_meaning(old_meaning))
+        let same = old_meaning == meaning;
+        let skip_into = if self.tracing_assigns() {
+            let old = self.snapshot_meaning(old_meaning);
+            self.assign_before(SaveKey::Meaning(cs), global, same, old)
         } else {
-            None
+            !global && same
         };
-        let skip_into = match tracked {
-            Some(old) => {
-                self.assign_before(SaveKey::Meaning(cs), global, old_meaning == meaning, old)
+        if skip_into {
+            if let Meaning::Macro(id) = meaning {
+                self.macro_refs[id.0 as usize] += 1;
             }
-            None => false,
-        };
+            let old = std::mem::replace(&mut self.meanings[slot], meaning);
+            self.release(old);
+            return;
+        }
         if let Meaning::Macro(id) = meaning {
             self.macro_refs[id.0 as usize] += 1;
         }
@@ -2568,6 +2877,9 @@ impl Eqtb {
             old == new,
             AssignValue::Catcode(u32::from(old.as_u8())),
         );
+        if skip_into {
+            return;
+        }
         if global {
             self.supersede(|entry| matches!(entry, Save::Catcode(other, _) if *other == ch));
         } else if self.saves_locally(global) {
@@ -2588,6 +2900,9 @@ impl Eqtb {
             old_value == new_value,
             AssignValue::Endlinechar(old_value),
         );
+        if skip_into {
+            return;
+        }
         if global {
             self.supersede(|entry| matches!(entry, Save::Endlinechar(_)));
         } else if self.saves_locally(global) {
@@ -2629,6 +2944,9 @@ impl Eqtb {
             old == value,
             AssignValue::Count(old),
         );
+        if skip_into {
+            return;
+        }
         if global {
             self.supersede(|entry| matches!(entry, Save::Count(other, ..) if *other == i));
             self.count_levels[slot] = 1;
@@ -2639,7 +2957,13 @@ impl Eqtb {
             // save, which is what fixes the restore order at trip.tex:57.
             let level = self.current_level();
             if self.count_levels[slot] != level {
-                self.save.push(Save::Count(i, self.counts[slot], self.count_levels[slot]));
+                let entry =
+                    Save::Count(i, self.counts[slot], self.count_levels[slot]);
+                if Self::is_sparse_register(i) {
+                    self.save_sparse(entry);
+                } else {
+                    self.save.push(entry);
+                }
                 self.count_levels[slot] = level;
             }
         }
@@ -2659,6 +2983,9 @@ impl Eqtb {
             old == value,
             AssignValue::Dimen(old),
         );
+        if skip_into {
+            return;
+        }
         if global {
             // `geq_word_define` sets `xeq_level:=level_one` and does not
             // look at the save stack at all (tex.web:6021); the restore at
@@ -2673,7 +3000,13 @@ impl Eqtb {
             // assignment afterwards walks all of them.
             let level = self.current_level();
             if self.dimen_levels[slot] != level {
-                self.save.push(Save::Dimen(i, self.dimens[slot], self.dimen_levels[slot]));
+                let entry =
+                    Save::Dimen(i, self.dimens[slot], self.dimen_levels[slot]);
+                if Self::is_sparse_register(i) {
+                    self.save_sparse(entry);
+                } else {
+                    self.save.push(entry);
+                }
                 self.dimen_levels[slot] = level;
             }
         }
@@ -2694,31 +3027,84 @@ impl Eqtb {
         &self.toks[usize::from(i)]
     }
 
+    /// The pointer-identity token of a token register, 0 for the shared
+    /// empty list (`null`).
+    #[must_use]
+    pub fn toks_id(&self, i: u16) -> u32 {
+        self.toks_ids[usize::from(i)]
+    }
+
+    /// Allocate a fresh token-list pointer identity (`get_avail`).
+    pub fn fresh_toks_id(&mut self) -> u32 {
+        let id = self.next_toks_id;
+        self.next_toks_id = self.next_toks_id.wrapping_add(1);
+        if self.next_toks_id == 0 {
+            self.next_toks_id = 1;
+        }
+        id
+    }
+
     /// Assign a token register, saving the old list unless the assignment is
     /// global.
     pub fn set_toks(&mut self, i: u16, value: Vec<Spanned>, global: bool) {
+        let id = self.fresh_toks_id();
+        self.set_toks_with_id(i, value, id, global);
+    }
+
+    /// Assign a token register carrying the identity of the scanned list.
+    /// An empty list is TeX's shared `null` pointer (identity 0); two
+    /// references to the same non-empty list are the same pointer, which is
+    /// what makes `{reassigning \toks...}` appear (etex.ch:6017).
+    pub fn set_toks_with_id(
+        &mut self,
+        i: u16,
+        value: Vec<Spanned>,
+        id: u32,
+        global: bool,
+    ) {
         let slot = usize::from(i);
-        // A token list is compared by identity in TeX: a fresh `\toks0={a}`
-        // is a different pointer even when it prints the same, so it is
-        // "changing" and never "reassigning" (etex.ch:6017).
+        let (value, id) = if value.is_empty() {
+            (Vec::new(), 0)
+        } else if id == 0 {
+            (value, self.fresh_toks_id())
+        } else {
+            (value, id)
+        };
+        let old_id = self.toks_ids[slot];
+        let same = old_id == id;
         let skip_into = if self.tracing_assigns() {
             self.assign_before(
                 SaveKey::Toks(i),
                 global,
-                false,
+                same,
                 AssignValue::Toks(self.toks[slot].clone()),
             )
         } else {
-            false
+            !global && same
         };
+        if skip_into {
+            return;
+        }
         if global {
-            self.supersede(|entry| matches!(entry, Save::Toks(other, _) if *other == i));
+            self.supersede(|entry| matches!(entry, Save::Toks(other, ..) if *other == i));
+            self.toks_levels[slot] = 1;
         } else if self.saves_locally(global) {
-            self.save
-                .push(Save::Toks(i, std::mem::take(&mut self.toks[slot])));
+            let level = self.current_level();
+            if self.toks_levels[slot] != level {
+                let old = std::mem::take(&mut self.toks[slot]);
+                let old_level = self.toks_levels[slot];
+                let entry = Save::Toks(i, old, old_id, old_level);
+                if Self::is_sparse_register(i) {
+                    self.save_sparse(entry);
+                } else {
+                    self.save.push(entry);
+                }
+                self.toks_levels[slot] = level;
+            }
         }
         self.toks[slot] = value;
-        if !skip_into && self.tracing_assigns() {
+        self.toks_ids[slot] = id;
+        if self.tracing_assigns() {
             self.assign_after(
                 SaveKey::Toks(i),
                 AssignValue::Toks(self.toks[slot].clone()),
@@ -2736,27 +3122,64 @@ impl Eqtb {
         self.skips[usize::from(i)]
     }
 
-    /// Assign a glue register, saving the old value unless the assignment is
-    /// global.
+    /// Allocate a fresh glue specification identity, as `new_spec` does.
+    pub fn fresh_glue_id(&mut self) -> u32 {
+        let id = self.next_glue_id;
+        self.next_glue_id = self.next_glue_id.wrapping_add(1);
+        if self.next_glue_id == 0 {
+            self.next_glue_id = 1;
+        }
+        id
+    }
+
+    /// The pointer-identity token of a glue register.
+    #[must_use]
+    pub fn skip_id(&self, i: u16) -> u32 {
+        self.skip_ids[usize::from(i)]
+    }
+
+    /// Assign a glue register with a fresh specification pointer.
     pub fn set_skip(&mut self, i: u16, value: Glue, global: bool) {
+        let id = self.fresh_glue_id();
+        self.set_skip_with_id(i, value, id, global);
+    }
+
+    /// Assign a glue register carrying the identity of the scanned
+    /// specification.  TeX compares the pointer (`equiv(p)=e`), so the same
+    /// pointer is `{reassigning ...}` even when it prints the same
+    /// (`etex.ch:6017`).
+    pub fn set_skip_with_id(&mut self, i: u16, value: Glue, id: u32, global: bool) {
         let slot = usize::from(i);
-        // A glue specification is a pointer in TeX, so a fresh value is
-        // always "changing", even when it prints the same (etex.ch:6017).
+        let (value, id) = canonical_glue_id(value, id);
+        let old = self.skips[slot];
+        let old_id = self.skip_ids[slot];
         let skip_into = self.assign_before(
             SaveKey::Skip(i),
             global,
-            false,
-            AssignValue::Skip(self.skips[slot]),
+            old_id == id,
+            AssignValue::Skip(old),
         );
+        if skip_into {
+            return;
+        }
         if global {
-            self.supersede(|entry| matches!(entry, Save::Skip(other, _) if *other == i));
+            self.supersede(|entry| matches!(entry, Save::Skip(other, ..) if *other == i));
+            self.skip_levels[slot] = 1;
         } else if self.saves_locally(global) {
-            self.save.push(Save::Skip(i, self.skips[slot]));
+            let level = self.current_level();
+            if self.skip_levels[slot] != level {
+                let entry = Save::Skip(i, old, old_id, self.skip_levels[slot]);
+                if Self::is_sparse_register(i) {
+                    self.save_sparse(entry);
+                } else {
+                    self.save.push(entry);
+                }
+                self.skip_levels[slot] = level;
+            }
         }
         self.skips[slot] = value;
-        if !skip_into {
-            self.assign_after(SaveKey::Skip(i), AssignValue::Skip(value));
-        }
+        self.skip_ids[slot] = id;
+        self.assign_after(SaveKey::Skip(i), AssignValue::Skip(value));
     }
 
     /// The box in a box register, or `None` when the register is void.
@@ -2767,6 +3190,12 @@ impl Eqtb {
     #[must_use]
     pub fn box_register(&self, i: u16) -> Option<&Node> {
         self.boxes[usize::from(i)].as_ref()
+    }
+
+    /// A box register for in-place modification, as `alter_box_dimen`
+    /// (tex.web:23264) writes the node's dimensions without saving it.
+    pub fn box_register_mut(&mut self, i: u16) -> Option<&mut Node> {
+        self.boxes[usize::from(i)].as_mut()
     }
 
     /// Store a box in a box register, saving the old contents unless the
@@ -2785,9 +3214,23 @@ impl Eqtb {
             false
         };
         if global {
-            self.supersede(|entry| matches!(entry, Save::Box(other, _) if *other == i));
+            self.supersede(|entry| matches!(entry, Save::Box(other, ..) if *other == i));
+            self.box_levels[slot] = 1;
         } else if self.saves_locally(global) {
-            self.save.push(Save::Box(i, self.boxes[slot].clone()));
+            let level = self.current_level();
+            if self.box_levels[slot] != level {
+                let entry = Save::Box(
+                    i,
+                    self.boxes[slot].clone(),
+                    self.box_levels[slot],
+                );
+                if Self::is_sparse_register(i) {
+                    self.save_sparse(entry);
+                } else {
+                    self.save.push(entry);
+                }
+                self.box_levels[slot] = level;
+            }
         }
         self.boxes[slot] = value;
         if !skip_into && self.tracing_assigns() {
@@ -2846,6 +3289,9 @@ impl Eqtb {
         } else {
             false
         };
+        if skip_into {
+            return;
+        }
         if global {
             // `geq_word_define` sets `xeq_level:=level_one` and does not look
             // at the save stack (tex.web:6021); the restore at the end of the
@@ -2900,6 +3346,9 @@ impl Eqtb {
             self.dimen_pars[slot] == value,
             AssignValue::DimenPar(self.dimen_pars[slot]),
         );
+        if skip_into {
+            return;
+        }
         if global {
             self.supersede(|entry| matches!(entry, Save::DimenPar(other, ..) if *other == p));
             self.dimen_par_levels[slot] = 1;
@@ -2926,24 +3375,52 @@ impl Eqtb {
         self.mu_skips[usize::from(i)]
     }
 
-    /// Assign a muglue register.
+    /// The pointer-identity token of a muglue register.
+    #[must_use]
+    pub fn mu_skip_id(&self, i: u16) -> u32 {
+        self.mu_skip_ids[usize::from(i)]
+    }
+
+    /// Assign a muglue register with a fresh specification pointer.
     pub fn set_mu_skip(&mut self, i: u16, value: Glue, global: bool) {
+        let id = self.fresh_glue_id();
+        self.set_mu_skip_with_id(i, value, id, global);
+    }
+
+    /// Assign a muglue register carrying the scanned specification identity.
+    pub fn set_mu_skip_with_id(&mut self, i: u16, value: Glue, id: u32, global: bool) {
         let slot = usize::from(i);
+        let (value, id) = canonical_glue_id(value, id);
+        let old = self.mu_skips[slot];
+        let old_id = self.mu_skip_ids[slot];
         let skip_into = self.assign_before(
             SaveKey::MuSkip(i),
             global,
-            false,
-            AssignValue::MuSkip(self.mu_skips[slot]),
+            old_id == id,
+            AssignValue::MuSkip(old),
         );
+        if skip_into {
+            return;
+        }
         if global {
-            self.supersede(|entry| matches!(entry, Save::MuSkip(other, _) if *other == i));
+            self.supersede(|entry| matches!(entry, Save::MuSkip(other, ..) if *other == i));
+            self.mu_skip_levels[slot] = 1;
         } else if self.saves_locally(global) {
-            self.save.push(Save::MuSkip(i, self.mu_skips[slot]));
+            let level = self.current_level();
+            if self.mu_skip_levels[slot] != level {
+                let entry =
+                    Save::MuSkip(i, old, old_id, self.mu_skip_levels[slot]);
+                if Self::is_sparse_register(i) {
+                    self.save_sparse(entry);
+                } else {
+                    self.save.push(entry);
+                }
+                self.mu_skip_levels[slot] = level;
+            }
         }
         self.mu_skips[slot] = value;
-        if !skip_into {
-            self.assign_after(SaveKey::MuSkip(i), AssignValue::MuSkip(value));
-        }
+        self.mu_skip_ids[slot] = id;
+        self.assign_after(SaveKey::MuSkip(i), AssignValue::MuSkip(value));
     }
 
     /// The value of a glue parameter.
@@ -2998,6 +3475,9 @@ impl Eqtb {
             same,
             AssignValue::ParShape(old_len),
         );
+        if skip_into {
+            return;
+        }
         if global {
             self.supersede(|entry| matches!(entry, Save::ParShape(_)));
         } else if self.saves_locally(global) {
@@ -3022,13 +3502,18 @@ impl Eqtb {
         let slot = which.index();
         let same = self.penalty_arrays[slot].is_empty() && value.is_empty();
         let old_len = self.penalty_arrays[slot].len();
+        let old_first = self.penalty_arrays[slot].first().copied().unwrap_or(0);
         let new_len = value.len();
+        let new_first = value.first().copied().unwrap_or(0);
         let skip_into = self.assign_before(
             SaveKey::PenaltyArray(which),
             global,
             same,
-            AssignValue::PenaltyArray(which, old_len),
+            AssignValue::PenaltyArray(which, old_len, old_first),
         );
+        if skip_into {
+            return;
+        }
         if global {
             self.supersede(|entry| matches!(entry, Save::PenaltyArray(w, _) if *w == which));
         } else if self.saves_locally(global) {
@@ -3041,7 +3526,7 @@ impl Eqtb {
         if !skip_into {
             self.assign_after(
                 SaveKey::PenaltyArray(which),
-                AssignValue::PenaltyArray(which, new_len),
+                AssignValue::PenaltyArray(which, new_len, new_first),
             );
         }
     }
@@ -3063,9 +3548,16 @@ impl Eqtb {
         self.last_skip
     }
 
+    /// The pointer-identity token of the tail glue, for `\lastskip`.
+    #[must_use]
+    pub fn last_skip_id(&self) -> u32 {
+        self.last_skip_id
+    }
+
     /// Remember the tail glue, or forget it when something else is appended.
     pub fn set_last_skip(&mut self, value: Glue) {
         self.last_skip = value;
+        self.last_skip_id = self.fresh_glue_id();
     }
 
     /// The type of the tail node (`\lastnodetype`), or -1 when the list is
@@ -3081,24 +3573,62 @@ impl Eqtb {
         self.last_node_type = value;
     }
 
-    /// Assign a glue parameter.
+    /// The pointer-identity token of a glue parameter.
+    #[must_use]
+    pub fn glue_par_id(&self, p: GluePar) -> u32 {
+        self.glue_par_ids[p.index()]
+    }
+
+    /// Assign a glue parameter with a fresh specification pointer.
     pub fn set_glue_par(&mut self, p: GluePar, value: Glue, global: bool) {
+        let id = self.fresh_glue_id();
+        self.set_glue_par_with_id(p, value, id, global);
+    }
+
+    /// Assign a glue parameter carrying the scanned specification identity.
+    pub fn set_glue_par_with_id(&mut self, p: GluePar, value: Glue, id: u32, global: bool) {
+        self.set_glue_par_impl(p, value, id, global, true);
+    }
+
+    /// Assign a glue parameter without `trap_zero_glue`, as the alignment
+    /// preamble's `\tabskip` does (`tex.web:15436`).
+    pub fn set_glue_par_raw(&mut self, p: GluePar, value: Glue, id: u32, global: bool) {
+        self.set_glue_par_impl(p, value, id, global, false);
+    }
+
+    fn set_glue_par_impl(
+        &mut self,
+        p: GluePar,
+        value: Glue,
+        id: u32,
+        global: bool,
+        trap_zero: bool,
+    ) {
         let slot = p.index();
+        let (value, id) = if trap_zero {
+            canonical_glue_id(value, id)
+        } else {
+            (value, id)
+        };
+        let old = self.glue_pars[slot];
+        let old_id = self.glue_par_ids[slot];
         let skip_into = self.assign_before(
             SaveKey::GluePar(p),
             global,
-            false,
-            AssignValue::GluePar(self.glue_pars[slot]),
+            old_id == id,
+            AssignValue::GluePar(old),
         );
+        if skip_into {
+            return;
+        }
         if global {
-            self.supersede(|entry| matches!(entry, Save::GluePar(other, _) if *other == p));
+            self.supersede(|entry| matches!(entry, Save::GluePar(other, ..) if *other == p));
         } else if self.saves_locally(global) {
-            self.save.push(Save::GluePar(p, self.glue_pars[slot]));
+            self.save.push(Save::GluePar(p, old, old_id));
         }
         self.glue_pars[slot] = value;
-        if !skip_into {
-            self.assign_after(SaveKey::GluePar(p), AssignValue::GluePar(value));
-        }
+        self.glue_par_ids[slot] = id;
+        self.assign_after(SaveKey::GluePar(p), AssignValue::GluePar(value));
     }
 
     /// The contents of a token parameter, as a token list.  An unassigned
@@ -3140,6 +3670,133 @@ impl Eqtb {
         }
     }
 
+    /// The current text of one mark value for `class` (etex.ch:7908).
+    ///
+    /// Class 0 reads e-TeX's `cur_mark` slots, stored in the token
+    /// parameters; every other class reads the sparse mark-class state.  A
+    /// missing mark and an empty token list both read as an empty slice,
+    /// which is what the expander inserts.
+    #[must_use]
+    pub fn mark(&self, class: u16, kind: MarkKind) -> &[Spanned] {
+        if class == 0 {
+            return self.toks_par(kind.toks_par());
+        }
+        self.mark_classes
+            .get(&class)
+            .and_then(|state| state.value(kind).as_deref())
+            .unwrap_or(&[])
+    }
+
+    /// The stored sparse state of the non-zero mark classes, in class
+    /// order, for the format writer.
+    pub fn mark_class_states(&self) -> impl Iterator<Item = (u16, &MarkClassState)> {
+        self.mark_classes.iter().map(|(&class, state)| (class, state))
+    }
+
+    /// Restore one mark class from a format image.
+    pub fn set_mark_class_state(&mut self, class: u16, state: MarkClassState) {
+        if class == 0 || state.is_empty() {
+            self.mark_classes.remove(&class);
+        } else {
+            self.mark_classes.insert(class, state);
+        }
+    }
+
+    /// `fire_up_init`/`fire_up_done` and the page scan of `fire_up`, for
+    /// every mark class (etex.ch:5859, 5867, 5878, 5883).
+    ///
+    /// `page` holds the first and last mark each class contributed to the
+    /// page about to be shipped, collected from the vlist nodes before the
+    /// break.  Class 0 and the sparse classes follow e-TeX's slightly
+    /// different rules: class 0 keeps an empty `\botmark` as a non-null
+    /// token list, while a non-zero class discards an empty one when it
+    /// becomes the new `\topmark` (etex.ch:5867).
+    pub(crate) fn apply_fire_up_marks(&mut self, page: &PageMarkMap) {
+        // Class 0: tex.web:19719, 19727, 19764.
+        let old_bot = self.toks_par(ToksPar::BotMark).to_vec();
+        self.set_toks_par(ToksPar::TopMark, old_bot.clone(), true);
+        if let Some((first, bot)) = page.get(&0) {
+            if let Some(first) = first {
+                self.set_toks_par(ToksPar::FirstMark, first.clone(), true);
+            }
+            if let Some(bot) = bot {
+                self.set_toks_par(ToksPar::BotMark, bot.clone(), true);
+            }
+        } else {
+            // A page with no marks keeps the previous otmark for both
+            // irstmark and otmark (tex.web:19730).
+            self.set_toks_par(ToksPar::FirstMark, old_bot, true);
+        }
+
+        // Non-zero classes: e-TeX's sa_mark tree, walked for every class
+        // that already has state or contributes a mark to this page.
+        let mut classes: Vec<u16> = self.mark_classes.keys().copied().collect();
+        for &class in page.keys() {
+            if class != 0 && !self.mark_classes.contains_key(&class) {
+                classes.push(class);
+            }
+        }
+        classes.sort_unstable();
+        classes.dedup();
+        for class in classes {
+            let old = self.mark_classes.get(&class).cloned().unwrap_or_default();
+            let mut state = old.clone();
+            if let Some(bot) = old.bot {
+                state.first = None;
+                if bot.is_empty() {
+                    state.top = None;
+                    state.bot = None;
+                } else {
+                    state.top = Some(bot.clone());
+                    state.bot = Some(bot);
+                }
+            }
+            if let Some((first, bot)) = page.get(&class) {
+                if state.first.is_none() {
+                    state.first = first.clone();
+                }
+                if let Some(bot) = bot {
+                    state.bot = Some(bot.clone());
+                }
+            }
+            if state.top.is_some() && state.first.is_none() {
+                state.first = state.top.clone();
+            }
+            if state.is_empty() {
+                self.mark_classes.remove(&class);
+            } else {
+                self.mark_classes.insert(class, state);
+            }
+        }
+    }
+
+    /// `vsplit_init` (etex.ch:5840): discard the split marks of every class
+    /// before a new `\vsplit`, freeing classes that then hold no mark.
+    pub(crate) fn clear_split_marks(&mut self) {
+        self.set_toks_par(ToksPar::SplitFirstMark, Vec::new(), true);
+        self.set_toks_par(ToksPar::SplitBotMark, Vec::new(), true);
+        self.mark_classes.retain(|_, state| {
+            state.split_first = None;
+            state.split_bot = None;
+            !state.is_empty()
+        });
+    }
+
+    /// Record the first and last mark of every class in a `\vsplit` head
+    /// (etex.ch:5849).  The caller has already run [`Self::clear_split_marks`].
+    pub(crate) fn set_split_marks(&mut self, marks: &SplitMarkMap) {
+        for (&class, (first, last)) in marks {
+            if class == 0 {
+                self.set_toks_par(ToksPar::SplitFirstMark, first.clone(), true);
+                self.set_toks_par(ToksPar::SplitBotMark, last.clone(), true);
+            } else {
+                let state = self.mark_classes.entry(class).or_default();
+                state.split_first = Some(first.clone());
+                state.split_bot = Some(last.clone());
+            }
+        }
+    }
+
     /// A character code from one of the five tables.
     ///
     /// # Panics
@@ -3161,6 +3818,9 @@ impl Eqtb {
             old == value,
             AssignValue::Code(old),
         );
+        if skip_into {
+            return;
+        }
         if global {
             self.supersede(
                 |entry| matches!(entry, Save::Code(other, ch2, _) if *other == kind && *ch2 == ch),
@@ -3363,7 +4023,7 @@ impl Eqtb {
     /// ends.
     pub fn end_group_with_restores(&mut self) -> Option<(Vec<Undo>, Vec<RestoreEvent>)> {
         let boundary = self.boundaries.pop()?;
-        let tracing = self.int_par(IntPar::TracingRestores) > 0;
+        let mut tracing = self.int_par(IntPar::TracingRestores) > 0;
         // A slot's first save in this group is the one TeX would have
         // written; later saves of the same slot restore intermediate values
         // and print nothing.
@@ -3392,6 +4052,12 @@ impl Eqtb {
             pos -= 1;
             let report = tracing && reported[pos - boundary];
             match self.save.pop().expect("length checked") {
+                Save::SparseStart {
+                    prev_len,
+                    prev_level,
+                } => {
+                    self.restore_sparse_chain(prev_len, prev_level, tracing, &mut events);
+                }
                 Save::Nothing(key) => {
                     if report {
                         events.push(RestoreEvent {
@@ -3489,7 +4155,10 @@ impl Eqtb {
                     } else {
                         retained = true;
                     }
-                    if report {
+                    if p == IntPar::TracingRestores {
+                        tracing = self.int_pars[slot] > 0;
+                    }
+                    if report && tracing {
                         events.push(RestoreEvent {
                             key: SaveKey::IntPar(p),
                             retained,
@@ -3541,30 +4210,54 @@ impl Eqtb {
                         self.inter_char_toks.remove(&key);
                     }
                 },
-                Save::Toks(i, old) => {
-                    self.toks[usize::from(i)] = old;
+                Save::Toks(i, old, old_id, level) => {
+                    let slot = usize::from(i);
+                    let mut retained = false;
+                    if self.toks_levels[slot] == 1 {
+                        retained = true;
+                    } else {
+                        self.toks[slot] = old;
+                        self.toks_ids[slot] = old_id;
+                        self.toks_levels[slot] = level;
+                    }
                     if report {
                         events.push(RestoreEvent {
                             key: SaveKey::Toks(i),
-                            retained: false,
+                            retained,
                         });
                     }
                 }
-                Save::Skip(i, old) => {
-                    self.skips[usize::from(i)] = old;
+                Save::Skip(i, old, old_id, level) => {
+                    let slot = usize::from(i);
+                    let mut retained = false;
+                    if self.skip_levels[slot] == 1 {
+                        retained = true;
+                    } else {
+                        self.skips[slot] = old;
+                        self.skip_ids[slot] = old_id;
+                        self.skip_levels[slot] = level;
+                    }
                     if report {
                         events.push(RestoreEvent {
                             key: SaveKey::Skip(i),
-                            retained: false,
+                            retained,
                         });
                     }
                 }
-                Save::MuSkip(i, old) => {
-                    self.mu_skips[usize::from(i)] = old;
+                Save::MuSkip(i, old, old_id, level) => {
+                    let slot = usize::from(i);
+                    let mut retained = false;
+                    if self.mu_skip_levels[slot] == 1 {
+                        retained = true;
+                    } else {
+                        self.mu_skips[slot] = old;
+                        self.mu_skip_ids[slot] = old_id;
+                        self.mu_skip_levels[slot] = level;
+                    }
                     if report {
                         events.push(RestoreEvent {
                             key: SaveKey::MuSkip(i),
-                            retained: false,
+                            retained,
                         });
                     }
                 }
@@ -3586,8 +4279,9 @@ impl Eqtb {
                         });
                     }
                 }
-                Save::GluePar(p, old) => {
+                Save::GluePar(p, old, old_id) => {
                     self.glue_pars[p.index()] = old;
+                    self.glue_par_ids[p.index()] = old_id;
                     if report {
                         events.push(RestoreEvent {
                             key: SaveKey::GluePar(p),
@@ -3640,18 +4334,143 @@ impl Eqtb {
                         });
                     }
                 }
-                Save::Box(i, old) => {
-                    self.boxes[usize::from(i)] = old;
+                Save::Box(i, old, level) => {
+                    let slot = usize::from(i);
+                    let mut retained = false;
+                    if self.box_levels[slot] == 1 {
+                        retained = true;
+                    } else {
+                        self.boxes[slot] = old;
+                        self.box_levels[slot] = level;
+                    }
                     if report {
                         events.push(RestoreEvent {
                             key: SaveKey::Box(i),
-                            retained: false,
+                            retained,
                         });
                     }
                 }
             }
         }
         Some((undos, events))
+    }
+
+    /// `sa_restore` (etex.ch:6067): restore the sparse-array chain entries
+    /// saved since `prev_len`, most recent first, then the enclosing chain
+    /// level.
+    fn restore_sparse_chain(
+        &mut self,
+        prev_len: usize,
+        prev_level: u16,
+        tracing: bool,
+        events: &mut Vec<RestoreEvent>,
+    ) {
+        while self.sparse_saves.len() > prev_len {
+            let entry = self.sparse_saves.pop().expect("length checked");
+            match entry {
+                Save::Count(i, old, level) => {
+                    let slot = usize::from(i);
+                    let mut retained = false;
+                    if self.count_levels[slot] == 1 {
+                        retained = true;
+                    } else {
+                        self.counts[slot] = old;
+                        self.count_levels[slot] = level;
+                    }
+                    if tracing {
+                        events.push(RestoreEvent {
+                            key: SaveKey::Count(i),
+                            retained,
+                        });
+                    }
+                }
+                Save::Dimen(i, old, level) => {
+                    let slot = usize::from(i);
+                    let mut retained = false;
+                    if self.dimen_levels[slot] == 1 {
+                        retained = true;
+                    } else {
+                        self.dimens[slot] = old;
+                        self.dimen_levels[slot] = level;
+                    }
+                    if tracing {
+                        events.push(RestoreEvent {
+                            key: SaveKey::Dimen(i),
+                            retained,
+                        });
+                    }
+                }
+                Save::Skip(i, old, old_id, level) => {
+                    let slot = usize::from(i);
+                    let mut retained = false;
+                    if self.skip_levels[slot] == 1 {
+                        retained = true;
+                    } else {
+                        self.skips[slot] = old;
+                        self.skip_ids[slot] = old_id;
+                        self.skip_levels[slot] = level;
+                    }
+                    if tracing {
+                        events.push(RestoreEvent {
+                            key: SaveKey::Skip(i),
+                            retained,
+                        });
+                    }
+                }
+                Save::MuSkip(i, old, old_id, level) => {
+                    let slot = usize::from(i);
+                    let mut retained = false;
+                    if self.mu_skip_levels[slot] == 1 {
+                        retained = true;
+                    } else {
+                        self.mu_skips[slot] = old;
+                        self.mu_skip_ids[slot] = old_id;
+                        self.mu_skip_levels[slot] = level;
+                    }
+                    if tracing {
+                        events.push(RestoreEvent {
+                            key: SaveKey::MuSkip(i),
+                            retained,
+                        });
+                    }
+                }
+                Save::Toks(i, old, old_id, level) => {
+                    let slot = usize::from(i);
+                    let mut retained = false;
+                    if self.toks_levels[slot] == 1 {
+                        retained = true;
+                    } else {
+                        self.toks[slot] = old;
+                        self.toks_ids[slot] = old_id;
+                        self.toks_levels[slot] = level;
+                    }
+                    if tracing {
+                        events.push(RestoreEvent {
+                            key: SaveKey::Toks(i),
+                            retained,
+                        });
+                    }
+                }
+                Save::Box(i, old, level) => {
+                    let slot = usize::from(i);
+                    let mut retained = false;
+                    if self.box_levels[slot] == 1 {
+                        retained = true;
+                    } else {
+                        self.boxes[slot] = old;
+                        self.box_levels[slot] = level;
+                    }
+                    if tracing {
+                        events.push(RestoreEvent {
+                            key: SaveKey::Box(i),
+                            retained,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.sparse_level = prev_level;
     }
 
     /// How many groups are open.
@@ -3729,6 +4548,9 @@ impl Eqtb {
             old == i32::from(font),
             AssignValue::MathFont(old as u16),
         );
+        if skip_into {
+            return;
+        }
         if global {
             self.supersede(
                 |entry| matches!(entry, Save::MathFont(s, f, _) if *s == size && *f == family),
@@ -3762,6 +4584,9 @@ impl Eqtb {
             old == font,
             AssignValue::CurFont(old),
         );
+        if skip_into {
+            return;
+        }
         if !self.boundaries.is_empty() {
             self.save.push(Save::CurFont(self.cur_font));
         }

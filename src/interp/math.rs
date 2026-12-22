@@ -17,7 +17,7 @@
 
 use std::cell::RefCell;
 
-use prelum_box::{Glue, GlueSetting, HList, MathNode, Node, Order, Sign, Target, MAX_DIMEN};
+use prelum_box::{DirKind, HList, MathNode, Node, Order, Target, MAX_DIMEN};
 use prelum_font::Metrics;
 use prelum_input::{Catcode, Cs, Personality, SourceSpan, Token};
 use prelum_math::{
@@ -36,7 +36,10 @@ use crate::eqtb::{
     Code, DimenPar, Eqtb, GluePar, IntPar, MathSize, Meaning, Primitive, ACTIVE_MATH_CHAR,
 };
 
-use super::{box_glue, infinite_glue, Group, Interpreter, Mode};
+use super::{
+    box_glue, eqtb_glue, infinite_glue, tail_measure as node_tail_measure, Group, GroupInfo,
+    GroupShow, Interpreter, MathShiftKind, Mode,
+};
 
 /// A formula being built: the `cur_list` of a math level.
 pub(super) struct MathState {
@@ -47,7 +50,7 @@ pub(super) struct MathState {
     /// The numerator taken by `\over`, `\atop` or `\above`, if one came.
     pub(super) numerator: Option<Vec<Item>>,
     /// Its bar.
-    bar: Option<Bar>,
+    pub(super) bar: Option<Bar>,
     /// The body of a display formula, set aside when `\eqno` or `\leqno`
     /// starts the number (tex.web:21745).
     body: Option<Vec<Item>>,
@@ -55,7 +58,34 @@ pub(super) struct MathState {
     number_left: bool,
     /// The delimiter pair a `\overwithdelims` and its relatives put around
     /// the fraction (tex.web:22260).
-    delims: (Delimiter, Delimiter),
+    pub(super) delims: (Delimiter, Delimiter),
+    /// The opening delimiter of the `\left` group this level belongs to, if
+    /// any.  TeX keeps the `left_noad` in the list itself; this engine keeps
+    /// it beside the list, and `\showlists` needs it back for the incomplete
+    /// fraction's numerator.
+    pub(super) left: Option<Delimiter>,
+    /// What `\lastkern`, `\lastskip`, `\lastpenalty` and `\lastnodetype`
+    /// read from the tail of this mlist: the same tuple `tail_measure` gives
+    /// for a list of nodes.  A noad reports type 15 ("math mode node",
+    /// etex.ch:1276).
+    pub(super) tail: (i32, crate::eqtb::Glue, i32, i32),
+}
+
+/// The tail quantities for one mlist item (etex.ch:1276): noads and style
+/// nodes report 15, nodes keep their normal type, and a char node is gone
+/// (there are no char items without a nucleus).
+fn math_tail_measure(item: Option<&Item>) -> (i32, crate::eqtb::Glue, i32, i32) {
+    let zero = crate::eqtb::Glue::default();
+    match item {
+        None => (0, zero, 0, -1),
+        Some(Item::Kern(w)) | Some(Item::MuKern(w)) => (*w, zero, 0, 12),
+        Some(Item::Penalty(p)) => (0, zero, *p, 13),
+        Some(Item::Glue(g)) | Some(Item::MuGlue(g)) => (0, eqtb_glue(g), 0, 11),
+        Some(Item::Leaders(l)) => (0, eqtb_glue(&l.glue), 0, 11),
+        Some(Item::NonScript) => (0, zero, 0, 11),
+        Some(Item::Node(n)) => node_tail_measure(Some(n)),
+        Some(_) => (0, zero, 0, 15),
+    }
 }
 
 impl MathState {
@@ -68,6 +98,8 @@ impl MathState {
             body: None,
             number_left: false,
             delims: (Delimiter::NULL, Delimiter::NULL),
+            left: None,
+            tail: math_tail_measure(None),
         }
     }
 }
@@ -90,8 +122,6 @@ pub(super) enum MathDest {
     /// A `\left...\right` body.  `\right` reads the closing delimiter and
     /// finishes the group itself.
     Left { left: Delimiter },
-    /// Branch `which` of a `\mathchoice`.
-    Choice { which: u8 },
 }
 
 /// The three `\textfont`/`\scriptfont`/`\scriptscriptfont` tables as
@@ -131,10 +161,29 @@ impl MathFonts for EqtbFonts<'_> {
 
     /// `\fontdimen` writes the font definition, so the axis height (fontdimen
     /// 22 of the symbol font) is read from there, not from the metric file
-    /// (tex.web:13834, 13968).
+    /// (tex.web:13834, 13968).  A native OpenType math font maps the TFM
+    /// parameter index through its MATH table (`mathsy_param`/`mathex_param`).
     fn param(&self, size: Size, family: u8, index: usize) -> Option<i32> {
         let id = self.eqtb.math_font(math_size(size), family);
         self.eqtb.font(id).params.get(index).copied()
+    }
+
+    fn mathsy_param(&self, size: Size, family: u8, index: usize) -> Option<i32> {
+        let id = self.eqtb.math_font(math_size(size), family);
+        let font = self.eqtb.font(id);
+        match font.metrics.as_ref()? {
+            crate::FontMetrics::Tfm(_) => font.params.get(index).copied(),
+            metrics => metrics.metrics().mathsy_param(index),
+        }
+    }
+
+    fn mathex_param(&self, size: Size, family: u8, index: usize) -> Option<i32> {
+        let id = self.eqtb.math_font(math_size(size), family);
+        let font = self.eqtb.font(id);
+        match font.metrics.as_ref()? {
+            crate::FontMetrics::Tfm(_) => font.params.get(index).copied(),
+            metrics => metrics.metrics().mathex_param(index),
+        }
     }
 
     fn lost(&self, lost: Lost) {
@@ -232,6 +281,7 @@ fn finish_math(
                 bar,
                 left: delims.0,
                 right: delims.1,
+                align: prelum_math::FractionAlign::Center,
             })),
         ))],
         _ => items,
@@ -267,11 +317,17 @@ impl Interpreter {
     /// `flush_math` (tex.web:15364): the formula being built is thrown away,
     /// which is what an improper `\halign` in a display does.
     pub(super) fn flush_math(&mut self) {
-        if let Some(state) = self.math_mut() {
+        let measure = {
+            let Some(state) = self.math_mut() else {
+                return;
+            };
             state.items.clear();
             state.numerator = None;
             state.bar = None;
-        }
+            state.tail = math_tail_measure(None);
+            state.tail
+        };
+        self.remember(measure);
     }
 
     fn math_mut(&mut self) -> Option<&mut MathState> {
@@ -328,21 +384,93 @@ impl Interpreter {
         self.push_math_level(MathState::new(false));
     }
 
+    /// Open the `$`/`$$` formula level, recording whether it is display or
+    /// inline for `\showgroups` (etex.ch:3578).
+    fn open_formula_group(&mut self, display: bool) {
+        self.ex.begin_group();
+        let line = self.ex.lexer().line();
+        let kind = if display {
+            MathShiftKind::Display
+        } else {
+            MathShiftKind::Inline
+        };
+        self.push_group_with(
+            Group::Math {
+                dest: MathDest::Formula,
+            },
+            GroupInfo {
+                code: 15,
+                line,
+                show: GroupShow::MathShift(kind),
+            },
+        );
+        self.push_math_level(MathState::new(false));
+    }
+
+    /// Open a `\left` or `\middle` body.  Both are `math_left_group` in
+    /// e-TeX; `middle` only changes what `\showgroups` prints.
+    fn open_math_left_group(&mut self, left: Delimiter, middle: bool) {
+        self.ex.begin_group();
+        let line = self.ex.lexer().line();
+        self.push_group_with(
+            Group::Math {
+                dest: MathDest::Left { left },
+            },
+            GroupInfo {
+                code: 16,
+                line,
+                show: GroupShow::MathLeft { middle },
+            },
+        );
+        self.push_math_level(MathState::new(false));
+        if let Some(state) = self.math_mut() {
+            state.left = Some(left);
+        }
+    }
+
+    /// Open one branch of a `\mathchoice`: a `math_choice_group` whose
+    /// saved branch counter is `which` (etex.ch:22160).
+    fn open_choice_group(&mut self, which: u8, choices: [Vec<Item>; 4], line: u32) {
+        self.ex.begin_group();
+        self.push_group_with(
+            Group::MathChoice { which, choices },
+            GroupInfo {
+                code: 13,
+                line,
+                show: GroupShow::MathChoice { which },
+            },
+        );
+        self.push_math_level(MathState::new(false));
+    }
+
     /// Append an atom to the formula the main loop is reading.
     pub(super) fn math_push(&mut self, item: Item) {
-        if let Some(state) = self.math_mut() {
+        let measure = {
+            let Some(state) = self.math_mut() else {
+                return;
+            };
             state.items.push(item);
-        }
+            state.tail = math_tail_measure(state.items.last());
+            state.tail
+        };
+        self.remember(measure);
     }
 
     /// Append a noad with the given nucleus and return its index, which is
     /// what a field pushed for it is addressed by.
     fn push_placeholder(&mut self, nucleus: Nucleus) -> usize {
-        let Some(state) = self.math_mut() else {
-            return 0;
+        let (at, measure) = {
+            let Some(state) = self.math_mut() else {
+                return 0;
+            };
+            state
+                .items
+                .push(Item::Atom(Atom::new(Class::Ord, nucleus)));
+            state.tail = math_tail_measure(state.items.last());
+            (state.items.len() - 1, state.tail)
         };
-        state.items.push(Item::Atom(Atom::new(Class::Ord, nucleus)));
-        state.items.len() - 1
+        self.remember(measure);
+        at
     }
 
     // ------------------------------------------------------------
@@ -397,7 +525,7 @@ impl Interpreter {
         } else {
             None
         };
-        self.open_math_group(MathDest::Formula);
+        self.open_formula_group(display);
         if let Some(state) = self.math_mut() {
             state.display = display;
         }
@@ -415,14 +543,20 @@ impl Interpreter {
             eqtb.set_dimen_par(DimenPar::DisplayWidth, width, false);
             eqtb.set_dimen_par(DimenPar::DisplayIndent, indent, false);
         }
-        let every = if display {
-            crate::eqtb::ToksPar::EveryDisplay
+        let (every, kind) = if display {
+            (
+                crate::eqtb::ToksPar::EveryDisplay,
+                crate::expand::TokenListKind::EveryDisplay,
+            )
         } else {
-            crate::eqtb::ToksPar::EveryMath
+            (
+                crate::eqtb::ToksPar::EveryMath,
+                crate::expand::TokenListKind::EveryMath,
+            )
         };
         let tokens = self.ex.eqtb().toks_par(every).to_vec();
         if !tokens.is_empty() {
-            self.ex.push_tokens(tokens);
+            self.ex.push_tokens_as(tokens, kind);
         }
     }
 
@@ -438,25 +572,33 @@ impl Interpreter {
     /// a `{restoring \displaywidth=...}` line comes out where tex prints
     /// one.
     fn start_display(&mut self) -> (i32, i32, i32) {
-        let last_line = if self.list().is_empty() {
-            // `\noindent$$` or a display that opens a paragraph: there is
-            // nothing to break, and TeX drops the empty level.
-            let _ = self.pop_level();
-            None
-        } else {
-            self.break_paragraph()
-        };
         // `\predisplaysize` (tex.web:21781): the natural width the last line
         // of the paragraph reaches, plus two ems, or `\maxdimen` when that
         // line was stretched or shrunk.  The short display skips are chosen
-        // from it in `finish_display`.
-        let size = last_line.map_or(-MAX_DIMEN, |index| {
-            let quad = self.current_quad();
-            match &self.list()[index] {
-                Node::HList(line) => natural_width(line, quad),
-                _ => -MAX_DIMEN,
+        // from it in `finish_display`.  The paragraph breaker measures the
+        // final packed line before it becomes a page contribution.
+        let size = if self.list().is_empty() {
+            // `\noindent$$` or a display that opens a paragraph: there is
+            // nothing to break, and TeX drops the empty level.
+            let _ = self.pop_level();
+            -MAX_DIMEN
+        } else {
+            self.break_paragraph(true).unwrap_or(-MAX_DIMEN)
+        };
+        // e-TeX's `\predisplaydirection` (etex.ch:3847, 3852): the paragraph
+        // line before the display leaves the LR stack open in a direction, or
+        // empty for ordinary left-to-right text.  The sign is the side the
+        // display line starts from.
+        let pre_dir = if self.ex.eqtb().int_par(IntPar::TeXXeTstate) > 0 {
+            match self.lr_stack.last() {
+                None => 0,
+                Some(DirKind::BeginR | DirKind::EndR) => -1,
+                Some(_) => 1,
             }
-        });
+        } else {
+            0
+        };
+        self.ex.set_predisplay_direction(pre_dir);
         // The display is three lines long, so `\parshape` and `\hangindent`
         // are asked for line `\prevgraf+2` (tex.web:21836).
         let hsize = self.ex.eqtb().dimen_par(DimenPar::HSize);
@@ -469,17 +611,6 @@ impl Interpreter {
         };
         let (indent, width) = shape.at(prev_graf + 2, hsize);
         (indent, width, size)
-    }
-
-    /// `\quad` of the current text font: fontdimen 6, which is the em a
-    /// `\predisplaysize` adds two of (tex.web:21782).
-    fn current_quad(&self) -> i32 {
-        let eqtb = self.ex.eqtb();
-        eqtb.font(eqtb.cur_font())
-            .params
-            .get(5)
-            .copied()
-            .unwrap_or(0)
     }
 
     /// Whether the token after the opening `$` is another `$`, consuming it.
@@ -668,7 +799,7 @@ impl Interpreter {
                         let value = self.ex.scan_int();
                         let ch = self.ex.char_code(value);
                         self.ex
-                            .push_back((Token::Char(char::from(ch), Catcode::Other), SourceSpan::SYNTHETIC));
+                            .push_back((Token::Char(ch, Catcode::Other), SourceSpan::SYNTHETIC));
                     }
                     // `\mathchar` in a field sets the field's character
                     // (`math_char_num` in `scan_math`).
@@ -807,45 +938,32 @@ impl Interpreter {
                     body: list,
                 })),
             ))),
-            MathDest::Choice { which } => self.place_choice(which, list),
             MathDest::Formula => {}
         }
     }
 
     /// Close one `\mathchoice` branch: the next branch starts, or the four
     /// lists become one `\mathchoice` atom (tex.web:22160).
-    fn place_choice(&mut self, which: u8, list: Vec<Item>) {
-        let next = match self.groups.last_mut() {
-            Some(Group::MathChoice {
-                which: current,
-                choices,
-            }) => {
-                choices[usize::from(which)] = list;
-                *current = which + 1;
-                Some(which + 1)
+    pub(super) fn place_choice(&mut self, which: u8, mut choices: [Vec<Item>; 4], list: Vec<Item>) {
+        choices[usize::from(which)] = list;
+        let next = which + 1;
+        if next < 4 {
+            // `build_choices`: the next branch's group is opened before its
+            // brace is read, on the line the previous one closed on
+            // (tex.web:22171).
+            let line = self.ex.lexer().line();
+            if self.scan_left_brace() {
+                self.open_choice_group(next, choices, line);
             }
-            _ => None,
-        };
-        match next {
-            Some(n) if n < 4 => {
-                if self.scan_left_brace() {
-                    self.open_math_group(MathDest::Choice { which: n });
-                }
-            }
-            _ => {
-                let choices = match self.pop_group() {
-                    Some(Group::MathChoice { choices, .. }) => choices,
-                    _ => std::array::from_fn(|_| Vec::new()),
-                };
-                let [display, text, script, script_script] = choices;
-                self.math_push(Item::Choice {
-                    display,
-                    text,
-                    script,
-                    script_script,
-                });
-            }
+            return;
         }
+        let [display, text, script, script_script] = choices;
+        self.math_push(Item::Choice {
+            display,
+            text,
+            script,
+            script_script,
+        });
     }
 
     // ------------------------------------------------------------
@@ -972,7 +1090,7 @@ impl Interpreter {
             }
             Meaning::Primitive(Primitive::Left) => {
                 let left = self.scan_math_delimiter();
-                self.open_math_group(MathDest::Left { left });
+                self.open_math_left_group(left, false);
                 true
             }
             // `\right` scans its delimiter and finishes the `\left` group
@@ -1005,17 +1123,38 @@ impl Interpreter {
             // mlist_to_hlist.
             Meaning::Primitive(Primitive::Middle) => {
                 let delimiter = self.scan_math_delimiter();
-                if matches!(
-                    self.groups.last(),
+                let left = match self.groups.last() {
                     Some(Group::Math {
-                        dest: MathDest::Left { .. }
-                    })
-                ) {
-                    self.math_push(Item::Middle(delimiter));
-                } else {
-                    // "Extra \middle": there is no pair to sit in
-                    // (etex.ch:2637).
-                    self.diag(crate::diag::DiagnosticKind::ExtraMiddle);
+                        dest: MathDest::Left { left },
+                    }) => Some(*left),
+                    _ => None,
+                };
+                match left {
+                    Some(left) => {
+                        // `math_left_right` (etex.ch:2612): the segment so
+                        // far ends with the middle noad, the old
+                        // `math_left_group` is unsaved, and a new one starts
+                        // holding everything read so far.
+                        let mut list = self.finish_math_level();
+                        list.push(Item::Middle(delimiter));
+                        self.pop_group();
+                        self.close_group();
+                        self.open_math_left_group(left, true);
+                        let measure = {
+                            let Some(state) = self.math_mut() else {
+                                return true;
+                            };
+                            state.items.extend(list);
+                            state.tail = math_tail_measure(state.items.last());
+                            state.tail
+                        };
+                        self.remember(measure);
+                    }
+                    None => {
+                        // "Extra \middle": there is no pair to sit in
+                        // (etex.ch:2637).
+                        self.diag(crate::diag::DiagnosticKind::ExtraMiddle);
+                    }
                 }
                 true
             }
@@ -1099,14 +1238,11 @@ impl Interpreter {
                 true
             }
             Meaning::Primitive(Primitive::Mathchoice) => {
-                // Each branch is one braced field; the brace is the branch
-                // group's own, so it is scanned here (tex.web:22160).
-                self.push_group(Group::MathChoice {
-                    which: 0,
-                    choices: std::array::from_fn(|_| Vec::new()),
-                });
+                // Each branch is a `math_choice_group` of its own; the brace
+                // belongs to the branch's group (tex.web:22151).
+                let line = self.ex.lexer().line();
                 if self.scan_left_brace() {
-                    self.open_math_group(MathDest::Choice { which: 0 });
+                    self.open_choice_group(0, std::array::from_fn(|_| Vec::new()), line);
                 }
                 true
             }
@@ -1175,6 +1311,16 @@ impl Interpreter {
             self.diag(DiagnosticKind::MisplacedEqNo);
             return;
         }
+        // The number starts a fresh mlist (`push_math`, tex.web:21721), so
+        // its tail reads as empty.
+        let measure = {
+            let Some(state) = self.math_mut() else {
+                return;
+            };
+            state.tail = math_tail_measure(None);
+            state.tail
+        };
+        self.remember(measure);
         // `start_eq_no` goes into *ordinary* math mode for the number
         // (`push_math`, tex.web:21721): the trace says `math mode` from
         // here, and `close_math` turns the display back on when it converts
@@ -1301,12 +1447,17 @@ impl Interpreter {
             self.diag(crate::diag::DiagnosticKind::AmbiguousFraction);
             return;
         }
-        let Some(state) = self.math_mut() else {
-            return;
+        let measure = {
+            let Some(state) = self.math_mut() else {
+                return;
+            };
+            state.numerator = Some(std::mem::take(&mut state.items));
+            state.bar = Some(bar);
+            state.delims = delims;
+            state.tail = math_tail_measure(None);
+            state.tail
         };
-        state.numerator = Some(std::mem::take(&mut state.items));
-        state.bar = Some(bar);
-        state.delims = delims;
+        self.remember(measure);
     }
 
     /// The two delimiters a `\overwithdelims` and its relatives name
@@ -1491,7 +1642,34 @@ impl Interpreter {
     fn finish_left(&mut self, left: Delimiter, right: Delimiter) {
         self.pop_group();
         self.close_group();
-        let body = self.finish_math_level();
+        let body = match self.pop_math_level() {
+            Some(state) => match (state.numerator, state.bar) {
+                (Some(numerator), Some(bar)) => {
+                    // e-TeX's `Compleat the incompleat noad` uses `delim_ptr`,
+                    // the most recent left or middle noad, to find where the
+                    // numerator begins (etex.ch:2584): everything before and
+                    // including the last `\middle` stays in the left/right
+                    // body, and only what follows becomes the fraction's
+                    // numerator.
+                    let split = numerator
+                        .iter()
+                        .rposition(|item| matches!(item, Item::Middle(_)));
+                    let (mut body, numerator) = match split {
+                        Some(at) => (numerator[..=at].to_vec(), numerator[at + 1..].to_vec()),
+                        None => (Vec::new(), numerator),
+                    };
+                    body.extend(finish_math(
+                        state.items,
+                        Some(numerator),
+                        Some(bar),
+                        state.delims,
+                    ));
+                    body
+                }
+                (numerator, bar) => finish_math(state.items, numerator, bar, state.delims),
+            },
+            None => Vec::new(),
+        };
         self.math_push(Item::Atom(Atom::new(
             Class::Inner,
             Nucleus::LeftRight(Box::new(LeftRight { left, right, body })),
@@ -1504,7 +1682,7 @@ impl Interpreter {
     /// (tex.web:14235).  The conversion borrows the eqtb, so the complaints
     /// are collected and reported as soon as the box is made -- which is
     /// still before the caller does anything with it.
-    fn to_hlist(&mut self, items: &[Item], style: Style, penalties: bool) -> HList {
+    fn make_hlist(&mut self, items: &[Item], style: Style, penalties: bool) -> HList {
         let (boxed, lost) = {
             let eqtb = self.ex.eqtb();
             let fonts = EqtbFonts::new(eqtb);
@@ -1577,6 +1755,7 @@ impl Interpreter {
             body,
             number_left,
             delims,
+            ..
         } = state;
         // `@<Check that the necessary fonts for math symbols are present; if
         // not, flush the current math lists and set danger:=true@>`
@@ -1609,7 +1788,7 @@ impl Interpreter {
         // order trip.tex's hairy display shows.
         let number = number.map(|(left, items)| {
             let items: &[Item] = if missing.is_some() { &[] } else { &items };
-            (left, self.to_hlist(items, Style::Text, false))
+            (left, self.make_hlist(items, Style::Text, false))
         });
         // The number's group is off the nest, so the body is converted in
         // display math again (`unsave` returns to -mmode, tex.web:22418).
@@ -1626,7 +1805,7 @@ impl Interpreter {
         // `mode>0` in `Finish math in text` (tex.web:22463), so a formula in
         // an \hbox has none.
         let penalties = self.mode() == Mode::Horizontal;
-        let boxed = self.to_hlist(formula, style, penalties);
+        let boxed = self.make_hlist(formula, style, penalties);
         if !display {
             // `Finish math in text` (tex.web:22461): `\mathon`, the
             // formula's nodes, `\mathoff`.  The hlist is spliced rather than
@@ -1768,13 +1947,46 @@ impl Interpreter {
         } else {
             body
         };
-        line.shift = indent + if left && e > 0 { 0 } else { d };
-        // The display is a box on a vertical list like any other, so the
-        // interline glue in front of it is `append_to_vlist`'s (tex.web:22592).
-        // With a tall formula the baseline skip is less than `\lineskiplimit`,
-        // and `\lineskip` is used instead; the box's depth then decides the
-        // glue before the line that follows.
-        self.append_to_vlist(Node::HList(line));
+        let pre_dir = self.ex.predisplay_direction();
+        let text_direction = self.ex.eqtb().int_par(IntPar::TeXXeTstate) > 0;
+        // e-TeX's `app_display` (etex.ch:4475): with a direction before the
+        // display the formula is wrapped between `\beginM` and `\endM`
+        // with kerns taking up the left/right space, so the formula is a
+        // unit that is never mirrored.  The display's own hlist is marked
+        // `dlist` so show_box prints `, display`.
+        if pre_dir != 0 {
+            let inner_width = line.dims.width;
+            let (d_kern, e_kern) = if pre_dir > 0 {
+                (d, width - d - inner_width)
+            } else {
+                (width - d - inner_width, d)
+            };
+            line.shift = 0;
+            if text_direction {
+                line.list.insert(0, Node::Tag(crate::show::DISPLAY_TAG));
+            }
+            let list = vec![
+                Node::Dir(DirKind::BeginM),
+                Node::Kern(d_kern),
+                Node::HList(line),
+                Node::Kern(e_kern),
+                Node::Dir(DirKind::EndM),
+            ];
+            let mut outer = HList::packed(list, Target::Natural);
+            outer.shift = indent;
+            self.append_to_vlist(Node::HList(outer));
+        } else {
+            if text_direction {
+                line.list.insert(0, Node::Tag(crate::show::DISPLAY_TAG));
+            }
+            line.shift = indent + if left && e > 0 { 0 } else { d };
+            // The display is a box on a vertical list like any other, so the
+            // interline glue in front of it is `append_to_vlist`'s (tex.web:22592).
+            // With a tall formula the baseline skip is less than
+            // `\lineskiplimit`, and `\lineskip` is used instead; the box's
+            // depth then decides the glue before the line that follows.
+            self.append_to_vlist(Node::HList(line));
+        }
 
         let mut below = true;
         if let Some((_, boxed)) = number.take() {
@@ -1866,58 +2078,6 @@ fn has_infinite_shrink(nodes: &[Node]) -> bool {
         Node::Glue(glue) => glue.shrink_order != Order::Normal,
         _ => false,
     })
-}
-
-/// `\predisplaysize` for one line (tex.web:21781): the width its last visible
-/// box or character reaches, plus two ems, or `\maxdimen` when glue the box
-/// stretched or shrank comes before that, because then the line has no
-/// natural width to speak of.
-fn natural_width(line: &HList, quad: i32) -> i32 {
-    let mut v = line.shift + 2 * quad;
-    let mut w = -MAX_DIMEN;
-    for node in &line.list {
-        let (width, visible) = match node {
-            Node::Glyph(glyph) => (glyph.dims.width, true),
-            Node::Ligature(ligature) => (ligature.dims.width, true),
-            Node::HList(boxed) => (boxed.dims.width, true),
-            Node::VList(boxed) => (boxed.dims.width, true),
-            Node::Rule(rule) => (rule.dims.width, true),
-            Node::Leaders(leaders) => (leaders.glue.width, true),
-            Node::Kern(width) => (*width, false),
-            Node::Glue(glue) => {
-                if stretches(glue, line.setting) {
-                    v = MAX_DIMEN;
-                }
-                (glue.width, false)
-            }
-            // A whatsit has a width but is not something to look at; the
-            // rest of the nodes take no room in a line at all.
-            Node::Special(_) | Node::Write(_) | Node::SavePos => (0, false),
-            _ => (0, false),
-        };
-        if v < MAX_DIMEN {
-            v += width;
-        }
-        if visible {
-            if v < MAX_DIMEN {
-                w = v;
-            } else {
-                return MAX_DIMEN;
-            }
-        }
-    }
-    w
-}
-
-/// Whether `glue` is the glue the box actually stretched or shrank, which is
-/// what makes a line's natural width meaningless (`Let |d| be the natural
-/// width of this glue`, tex.web:21821).
-fn stretches(glue: &Glue, setting: GlueSetting) -> bool {
-    match setting.sign {
-        Sign::Stretching => glue.stretch_order == setting.order && glue.stretch != 0,
-        Sign::Shrinking => glue.shrink_order == setting.order && glue.shrink != 0,
-        Sign::Normal => false,
-    }
 }
 
 #[cfg(test)]

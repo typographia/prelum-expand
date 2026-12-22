@@ -8,7 +8,9 @@
 //! Everything here returns a `String` rather than writing to a file: the only
 //! consumer is the transcript, and a `String` is what a test can compare.
 
-use crate::eqtb::{AssignValue, Eqtb, Glue, IntPar, Macro, MathSize, Meaning, SaveKey};
+use crate::eqtb::{
+    AssignValue, Eqtb, Glue, IntPar, Macro, MathSize, Meaning, SaveKey, ATTRIBUTE_BASE,
+};
 use prelum_box::print_scaled;
 use prelum_input::{Catcode, Cs, Lexer, Spanned, Token};
 
@@ -212,8 +214,8 @@ pub fn show_token(lexer: &Lexer, eqtb: &Eqtb, token: Token) -> String {
         Token::Param(n) => format!("#{n}"),
         Token::Char(c, Catcode::Parameter) => {
             let mut out = String::new();
-            out.push(char::from(c));
-            out.push(char::from(c));
+            out.push(c);
+            out.push(c);
             out
         }
         Token::Char(c, _) => print_char_with(eqtb, c as u32),
@@ -323,6 +325,9 @@ pub fn meaning_value(
             let mut out = esc(eqtb);
             out.push_str(&String::from_utf8_lossy(p.name()));
             out
+        }
+        Meaning::Count(i) if i >= ATTRIBUTE_BASE => {
+            format!("{}attribute{}", esc(eqtb), i - ATTRIBUTE_BASE)
         }
         Meaning::Count(i) => format!("{}count{i}", esc(eqtb)),
         Meaning::Dimen(i) => format!("{}dimen{i}", esc(eqtb)),
@@ -520,6 +525,9 @@ pub fn trace_cs(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
         Meaning::Primitive(p) => {
             format!("{e}{}", String::from_utf8_lossy(p.name()))
         }
+        Meaning::Count(i) if i >= ATTRIBUTE_BASE => {
+            format!("{e}attribute{}", i - ATTRIBUTE_BASE)
+        }
         Meaning::Count(i) => format!("{e}count{i}"),
         Meaning::Dimen(i) => format!("{e}dimen{i}"),
         Meaning::Font(f) => select_font(eqtb, f),
@@ -546,7 +554,7 @@ pub fn describe_token(lexer: &Lexer, eqtb: &Eqtb, token: Token) -> String {
     match token {
         Token::Cs(_) | Token::Param(_) | Token::DontExpand => show_token(lexer, eqtb, token),
         Token::Char(c, cat) => {
-            let ch = char::from(c);
+            let ch = c;
             match cat {
                 Catcode::BeginGroup => format!("begin-group character {ch}"),
                 Catcode::EndGroup => format!("end-group character {ch}"),
@@ -611,7 +619,10 @@ fn current_value(lexer: &Lexer, eqtb: &Eqtb, key: &SaveKey) -> AssignValue {
         SaveKey::GluePar(p) => AssignValue::GluePar(eqtb.glue_par(p)),
         SaveKey::ToksPar(p) => AssignValue::ToksPar(eqtb.toks_par(p).to_vec()),
         SaveKey::ParShape => AssignValue::ParShape(eqtb.par_shape().len()),
-        SaveKey::PenaltyArray(w) => AssignValue::PenaltyArray(w, eqtb.penalty_array(w).len()),
+        SaveKey::PenaltyArray(w) => {
+            let arr = eqtb.penalty_array(w);
+            AssignValue::PenaltyArray(w, arr.len(), arr.first().copied().unwrap_or(0))
+        }
         SaveKey::MathFont(size, family) => AssignValue::MathFont(eqtb.math_font(size, family)),
         SaveKey::CurFont => AssignValue::CurFont(eqtb.cur_font()),
         SaveKey::Box(i) => AssignValue::Box(eqtb.box_register(i).cloned()),
@@ -645,6 +656,9 @@ pub fn show_value(lexer: &Lexer, eqtb: &Eqtb, key: &SaveKey, value: &AssignValue
         }
         (SaveKey::Endlinechar, AssignValue::Endlinechar(v)) => {
             format!("{esc}endlinechar={v}")
+        }
+        (SaveKey::Count(i), AssignValue::Count(v)) if *i >= ATTRIBUTE_BASE => {
+            format!("{esc}attribute{}={v}", i - ATTRIBUTE_BASE)
         }
         (SaveKey::Count(i), AssignValue::Count(v)) => format!("{esc}count{i}={v}"),
         (SaveKey::Dimen(i), AssignValue::Dimen(v)) => {
@@ -682,8 +696,17 @@ pub fn show_value(lexer: &Lexer, eqtb: &Eqtb, key: &SaveKey, value: &AssignValue
             show_tokens_limited(lexer, eqtb, list)
         ),
         (SaveKey::ParShape, AssignValue::ParShape(n)) => format!("{esc}parshape={n}"),
-        (SaveKey::PenaltyArray(w), AssignValue::PenaltyArray(_, n)) => {
-            format!("{esc}{}={n}", String::from_utf8_lossy(w.name()))
+        (SaveKey::PenaltyArray(w), AssignValue::PenaltyArray(_, n, first)) => {
+            let name = String::from_utf8_lossy(w.name());
+            if *n == 0 {
+                format!("{esc}{name}=0")
+            } else {
+                let mut text = format!("{esc}{name}={n} {first}");
+                if *n > 1 {
+                    text.push_str(&format!("{esc}ETC."));
+                }
+                text
+            }
         }
         (SaveKey::MathFont(size, family), AssignValue::MathFont(f)) => {
             let table = match size {

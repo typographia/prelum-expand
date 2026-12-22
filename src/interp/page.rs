@@ -14,10 +14,10 @@
 //! vertical list, which is the page.  A box inside a \vbox is packed by
 //! prelum-box and never contributes on its own.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use prelum_box::{is_running, print_scaled, Glue, Node, Target, VList, MAX_DIMEN};
-use prelum_input::{Catcode, SourceSpan, Spanned};
+use prelum_input::{SourceSpan, Spanned};
 
 use crate::diag::DiagnosticKind;
 use crate::eqtb::{DimenPar, GluePar, IntPar, PageContents, ToksPar};
@@ -76,16 +76,37 @@ const DEPLORABLE: i32 = 100_000;
 impl Interpreter {
     /// Contribute one node to the page (tex.web:19460).
     pub(super) fn contribute(&mut self, node: Node) {
+        if !matches!(node, Node::Kern(_)) {
+            // A tag only belongs to the kern right after it.
+            if !matches!(node, Node::Glue(_) | Node::Leaders(_) | Node::Penalty(_)) {
+                self.page_kern_tag = None;
+            }
+        }
         match node {
             // Glue and kerns at the top of a page are discarded: there is
             // nothing for them to separate (tex.web:19495).  A positive
             // \savingvdiscards keeps them for \pagediscards instead
             // (etex.ch:6301, 19479).
-            Node::Glue(_) | Node::Leaders(_) | Node::Kern(_) | Node::Penalty(_)
+            Node::Glue(_) | Node::Leaders(_) | Node::Penalty(_)
                 if !self.ex.eqtb().page().contents.is_box_there() =>
             {
                 if self.ex.eqtb().int_par(IntPar::SavingVdiscards) > 0 {
+                    if let Some(tag) = self.page_kern_tag.take() {
+                        self.page_discards.push(Node::Tag(tag));
+                    }
                     self.page_discards.push(node);
+                } else {
+                    self.page_kern_tag = None;
+                }
+            }
+            Node::Kern(_) if !self.ex.eqtb().page().contents.is_box_there() => {
+                if self.ex.eqtb().int_par(IntPar::SavingVdiscards) > 0 {
+                    if let Some(tag) = self.page_kern_tag.take() {
+                        self.page_discards.push(Node::Tag(tag));
+                    }
+                    self.page_discards.push(node);
+                } else {
+                    self.page_kern_tag = None;
                 }
             }
             // A glue after a box is a legal breakpoint with no penalty, and
@@ -112,12 +133,28 @@ impl Interpreter {
                     self.deferred_break = Some(at);
                     return;
                 }
-                self.page_pending.push(node);
                 if breakpoint {
+                    // A glue break is costed before this glue is measured,
+                    // but after the glue that preceded it (tex.web:19460).
+                    self.flush_page_pending();
+                    self.page_pending.push(node);
                     self.break_at(at, 0);
+                    if !self.output_active {
+                        // `update_heights` runs after the breakpoint check
+                        // (tex.web:19451, 19485).
+                        self.flush_page_pending();
+                    }
+                } else {
+                    // Not a breakpoint: `goto update_heights` measures the
+                    // glue at once.
+                    self.page_pending.push(node);
+                    self.flush_page_pending();
                 }
             }
             Node::Kern(_) => {
+                if let Some(tag) = self.page_kern_tag.take() {
+                    self.levels[0].list.push(Node::Tag(tag));
+                }
                 self.page_pending.push(node.clone());
                 self.levels[0].list.push(node);
             }
@@ -167,21 +204,11 @@ impl Interpreter {
                 self.append_insertion(&ins, at);
                 self.page_list().push(Node::Ins(ins));
             }
-            // A mark takes no room, but the page remembers the first and the
-            // last of them (tex.web:19212).
-            Node::Mark(mark) => {
-                let spanned: Vec<Spanned> = mark
-                    .text
-                    .iter()
-                    .map(|token| (*token, SourceSpan::SYNTHETIC))
-                    .collect();
-                let page = self.ex.eqtb_mut().page_mut();
-                if page.first_mark.is_none() {
-                    page.first_mark = Some(spanned.clone());
-                }
-                page.bot_mark = Some(spanned);
-                self.page_list().push(Node::Mark(mark));
-            }
+            // A mark takes no room.  Its class's first and last marks are
+            // read when the page fires, walking only up to the break
+            // (tex.web:19212, 19764); marks contributed after the best
+            // break belong to the next page.
+            Node::Mark(mark) => self.page_list().push(Node::Mark(mark)),
             other => self.page_list().push(other),
         }
     }
@@ -692,6 +719,10 @@ impl Interpreter {
             self.ex.eqtb_mut().set_box_register(255, None, true);
         }
         let mut rest: VecDeque<Node> = self.levels[0].list.split_off(cut).into();
+        // Every class' first and last mark before the break; e-TeX scans
+        // this list in `fire_up` and updates only classes that have a mark
+        // node there (tex.web:19212, 19764; etex.ch:5883).
+        let page_marks = collect_page_marks(&self.levels[0].list);
         // The node that asked for the page was never linked into it, so TeX
         // leaves it at the head of the contribution list, where the page
         // builder sees it again once the routine has ended (tex.web:19738).
@@ -716,27 +747,11 @@ impl Interpreter {
             .collect();
         let packed = VList::packed(body, Target::To(page.best_size), page.max_depth);
         // \topmark is the mark that was in force when this page began,
-        // which is the \botmark the last fire left (tex.web:19730).
-        self.remember_top_mark();
-        // The marks of the page become \firstmark and \botmark while the
-        // routine runs; a page without marks keeps the last fire's.
-        if let Some(text) = page.first_mark.clone() {
-            self.ex
-                .eqtb_mut()
-                .set_toks_par(ToksPar::FirstMark, text, true);
-        }
-        if let Some(text) = page.bot_mark.clone() {
-            self.ex
-                .eqtb_mut()
-                .set_toks_par(ToksPar::BotMark, text, true);
-        } else {
-            // A page with no marks of its own has the marks of the page
-            // before it: \firstmark follows \botmark (tex.web:19730).
-            let bot = self.ex.eqtb().toks_par(ToksPar::BotMark).to_vec();
-            self.ex
-                .eqtb_mut()
-                .set_toks_par(ToksPar::FirstMark, bot, true);
-        }
+        // which is the \botmark the last fire left (tex.web:19730).  The
+        // marks of the page become \firstmark/\botmark, per class, while
+        // the routine runs; a page without a class's mark keeps the last
+        // fire's (etex.ch:5859, 5867, 5878).
+        self.ex.eqtb_mut().apply_fire_up_marks(&page_marks);
         *self.ex.eqtb_mut().page_mut() = crate::eqtb::PageSoFar::default();
         self.page_pending.clear();
         // \prevdepth is *not* reset here.  The first box on the new page takes
@@ -798,27 +813,20 @@ impl Interpreter {
         // The routine starts with a paragraph shape of its own
         // (tex.web:19929).
         self.normal_paragraph();
-        self.groups.push(Group::Output);
+        self.push_group(Group::Output);
         let mut tokens = routine;
+        // `fire_up` reads the list's opening brace itself with
+        // `scan_left_brace` (tex.web:19926): it consumes the token without
+        // executing it, so no `simple_group` is opened inside the output
+        // group.  The token stays in the list, which is what the context
+        // display shows.  The closing brace stays in the list; `end_group`
+        // sees the `output_group` under it and resumes the page builder.  The
+        // synthetic token after it is a no-op guard for an unbalanced list.
         tokens.push((Token::Cs(self.end_output), SourceSpan::SYNTHETIC));
-        // `fire_up` reads the list's opening brace itself, with
-        // `scan_left_brace` (tex.web:19926); the token is pushed here so
-        // that its group still matches, but `\tracingcommands` must not
-        // print it.
-        self.output_brace_pending = self.ex.eqtb().int_par(IntPar::TracingCommands) > 0
-            && matches!(
-                tokens.first(),
-                Some((Token::Char(_, Catcode::BeginGroup), _))
-            );
-        self.ex.push_tokens(tokens);
+        self.ex
+            .push_tokens_as(tokens, crate::expand::TokenListKind::Output);
+        self.scan_left_brace();
         true
-    }
-
-    /// \topmark is the mark that was in force at the top of the page, which
-    /// is the \botmark the last fire left (tex.web:1013).
-    pub(super) fn remember_top_mark(&mut self) {
-        let bot = self.ex.eqtb().toks_par(ToksPar::BotMark).to_vec();
-        self.ex.eqtb_mut().set_toks_par(ToksPar::TopMark, bot, true);
     }
 
     /// Contribute what the last fire left over, once the routine has ended.
@@ -836,7 +844,103 @@ impl Interpreter {
                 break;
             }
         }
+        if !self.output_active {
+            self.build_page();
+        }
     }
+
+    /// `build_page` (tex.web:19416): give the page builder the nodes that
+    /// were appended to the vertical list since the last call.  A page that
+    /// fires stops the walk; what is left waits for the output routine.
+    pub(super) fn build_page(&mut self) {
+        while let Some(node) = self.pending_contrib.pop_front() {
+            if let Node::Tag(tag) = node {
+                if matches!(self.pending_contrib.front(), Some(Node::Kern(_))) {
+                    self.page_kern_tag = Some(tag);
+                    continue;
+                }
+            }
+            self.contribute(node);
+            if self.output_active {
+                break;
+            }
+        }
+    }
+}
+
+
+/// `prune_page_top_saving` with our `Node::Tag` metadata kept with the kern
+/// it qualifies: a tag must not stay in the remainder while its kern moves
+/// to the discarded list.
+pub(super) fn prune_page_top_saving_tagged(
+    list: Vec<Node>,
+    split_top: prelum_box::Glue,
+) -> (Vec<Node>, Vec<Node>) {
+    let mut out: Vec<Node> = Vec::with_capacity(list.len());
+    let mut removed: Vec<Node> = Vec::new();
+    let mut tags: Vec<Node> = Vec::new();
+    let mut rest = list.into_iter();
+    for node in rest.by_ref() {
+        if let Node::Tag(_) = node {
+            tags.push(node);
+            continue;
+        }
+        match node {
+            Node::HList(_) | Node::VList(_) | Node::Rule(_) => {
+                let height = node.dims().height;
+                let width = if split_top.width > height {
+                    split_top.width - height
+                } else {
+                    0
+                };
+                out.extend(tags);
+                out.push(Node::glue(prelum_box::Glue {
+                    width,
+                    ..split_top.named(b"splittopskip")
+                }));
+                out.push(node);
+                out.extend(rest);
+                return (out, removed);
+            }
+            Node::Glue(_) | Node::Kern(_) | Node::Penalty(_) => {
+                removed.append(&mut tags);
+                removed.push(node);
+            }
+            other => {
+                out.append(&mut tags);
+                out.push(other);
+            }
+        }
+    }
+    (out, removed)
+}
+
+/// The first and last mark of each class in the page material up to the
+/// break (`first_mark`/`bot_mark` in tex.web:19212; the per-class update in
+/// etex.ch:5883).  An empty token list is kept as `Some(Vec::new())`: it is
+/// a real mark and must stop a later mark from becoming the first one.
+type PageMarkPair = (Option<Vec<Spanned>>, Option<Vec<Spanned>>);
+
+fn collect_page_marks(list: &[Node]) -> BTreeMap<u16, PageMarkPair> {
+    let mut marks = BTreeMap::new();
+    for node in list {
+        let Node::Mark(m) = node else {
+            continue;
+        };
+        let spanned: Vec<Spanned> = m
+            .text
+            .iter()
+            .map(|token| (*token, SourceSpan::SYNTHETIC))
+            .collect();
+        let entry = marks
+            .entry(m.class)
+            .or_insert((None, None));
+        if entry.0.is_none() {
+            entry.0 = Some(spanned.clone());
+        }
+        entry.1 = Some(spanned);
+    }
+    marks
 }
 
 /// `precedes_break` (tex.web:3109): whether a break may follow this node.

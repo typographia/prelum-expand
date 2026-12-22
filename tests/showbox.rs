@@ -177,6 +177,7 @@ fn rule_success_showlists_prints_every_level() {
             // plain's parindent makes the indent box 20pt wide.
             r"\hbox(0.0+0.0)x20.0",
             r"\a A",
+            r"spacefactor 999",
             r"### vertical mode entered at line 0",
             // The \parskip before the first paragraph is discarded by the
             // page builder, so pdftex prints no glue here either.

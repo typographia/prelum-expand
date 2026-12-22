@@ -124,6 +124,9 @@ impl Interpreter {
         // brace too deep and miss its next tab.
         let saved_align_state = self.ex.align_state();
         let spec = self.scan_box_spec();
+        // `scan_spec` opens the alignment's outer group before the brace
+        // (tex.web:12875).
+        let outer_line = self.ex.lexer().line();
         if !self.scan_left_brace() {
             return;
         }
@@ -145,7 +148,14 @@ impl Interpreter {
                 self.flush_math();
             }
         }
-        self.groups.push(super::Group::Align);
+        self.push_group_with(
+            super::Group::Align,
+            super::GroupInfo {
+                code: 6,
+                line: outer_line,
+                show: super::GroupShow::AlignOuter { halign, spec },
+            },
+        );
         self.ex.set_align_state(-1_000_000);
         let (preamble, loop_at) = self.scan_preamble();
         let cur_loop = loop_at.map(|start| (start, preamble.len() - start));
@@ -169,6 +179,12 @@ impl Interpreter {
             omit: false,
             saved_align_state,
         });
+        let first_v = self
+            .aligns
+            .last()
+            .and_then(|a| a.preamble.get(a.cur_align))
+            .map_or_else(Vec::new, |r| r.v.clone());
+        self.ex.push_align_hook(first_v);
         // `new_save_level(align_group)` (tex.web:15338): the alignment keeps
         // two groups open, this one for the body and the one opened above it
         // for the specification and the preamble.  The first cell runs in
@@ -176,7 +192,7 @@ impl Interpreter {
         // preamble's assignments survive until `fin_align` and each cell's
         // end with the cell.
         self.ex.begin_group();
-        self.groups.push(super::Group::Align);
+        self.push_group(super::Group::Align);
         // The alignment's own level: the rows are appended to it in the
         // alignment's mode, and they are set when the closing brace arrives.
         // In vertical modes the alignment keeps the enclosing list's
@@ -207,7 +223,8 @@ impl Interpreter {
             .toks_par(crate::eqtb::ToksPar::EveryCr)
             .to_vec();
         if !tokens.is_empty() {
-            self.ex.push_tokens(tokens);
+            self.ex
+                .push_tokens_as(tokens, crate::expand::TokenListKind::EveryCr);
         }
     }
 
@@ -331,16 +348,25 @@ impl Interpreter {
             let raw = self.ex.next_token()?;
             let mut token = self.char_token(raw);
             while self.is_span(&token) {
-                let raw = self.ex.next_expanded()?;
-                token = self.char_token(raw);
+                // tex.web:15442: `get_token; if cur_cmd>max_command then
+                // begin expand; get_token; end;` -- one expansion, then the
+                // next token is what the preamble keeps.
+                let raw = self.ex.next_token()?;
+                let token_after = self.char_token(raw);
+                let next = self.ex.expand_once_next(token_after)?;
+                token = self.char_token(next);
             }
             if let Some(glue) = self.tabskip_assignment(&token) {
                 // `if global_defs>0 then geq_define else eq_define`
                 // (tex.web:15436): a positive `\globaldefs` makes the
                 // preamble's `\tabskip` global, and a negative one leaves
-                // it local.
+                // it local.  The preamble scans tabskip without trapping
+                // zero glue (tex.web:23000).
+                let id = self.ex.scanned_glue_id();
                 let global = self.ex.eqtb().int_par(IntPar::GlobalDefs) > 0;
-                self.ex.eqtb_mut().set_glue_par(GluePar::TabSkip, glue, global);
+                self.ex
+                    .eqtb_mut()
+                    .set_glue_par_raw(GluePar::TabSkip, glue, id, global);
                 continue;
             }
             return Some(token);
@@ -362,7 +388,7 @@ impl Interpreter {
     fn align_peek(&mut self) {
         loop {
             self.ex.set_align_state(1_000_000);
-            let Some((token, span)) = self.ex.next_expanded_nonspace() else {
+            let Some((token, span)) = self.ex.next_x_or_protected_nonspace() else {
                 return;
             };
             if self.is_cr_cr(&token) {
@@ -383,7 +409,12 @@ impl Interpreter {
                 self.ex
                     .eqtb_mut()
                     .set_dimen_par(DimenPar::Prevdepth, prev, true);
-                self.groups.push(super::Group::AlignNoAlign);
+                self.push_group(super::Group::AlignNoAlign);
+                // TeX's `\noalign` does not push a nest: the current list is
+                // the alignment's, whose tail is the unset node the last row
+                // or column left (tex.web:15731), so `\lastnodetype` is the
+                // unset node here.
+                self.remember((0, crate::eqtb::Glue::default(), 0, 14));
                 self.ex.begin_group();
                 return;
             }
@@ -437,7 +468,13 @@ impl Interpreter {
         } else {
             align.preamble[align.cur_align].u.clone()
         };
+        let v = if omit {
+            vec![self.end_template()]
+        } else {
+            align.preamble[align.cur_align].v.clone()
+        };
         self.aligns.last_mut().expect("checked").omit = omit;
+        self.ex.update_align_hook(v);
         if !omit {
             // The list has no end marker: running out is what sets
             // `align_state` to zero (tex.web:7007), so a look-ahead inside
@@ -574,7 +611,7 @@ impl Interpreter {
             self.push_level(mode, self.ex.lexer().line() as i32);
         }
         // `Get the next non-blank non-call token`, then start the template.
-        let Some((token, span)) = self.ex.next_expanded_nonspace() else {
+        let Some((token, span)) = self.ex.next_x_or_protected_nonspace() else {
             return;
         };
         self.init_col(token, span);
@@ -641,6 +678,7 @@ impl Interpreter {
         let Some(mut align) = self.aligns.pop() else {
             return;
         };
+        self.ex.pop_align_hook();
         // `pop_alignment` (tex.web:15300): the enclosing alignment gets its
         // own align_state back.  Without this a nested \halign leaves the
         // outer one's tabs and \cr unseen, as "Misplaced alignment tab".
@@ -990,6 +1028,27 @@ impl Interpreter {
         };
         match self.meaning(token) {
             Some(Primitive::EndTemplate) => {
+                if let Some(end) = self.ex.align_hook_end() {
+                    if let Some(align) = self.aligns.last_mut() {
+                        align.end = match end {
+                            crate::expand::AlignScanEnd::Tab => ColumnEnd::Tab,
+                            crate::expand::AlignScanEnd::Span => ColumnEnd::Span,
+                            crate::expand::AlignScanEnd::Cr => ColumnEnd::Cr,
+                        };
+                    }
+                }
+                // partoken.ch: `vmode+endv, hmode+endv` emits the paragraph
+                // token instead of ending the cell when partokencontext>1
+                // and a paragraph is open.  The end-template token is put
+                // back behind it and read again once the paragraph has ended.
+                if self.mode() == Mode::Horizontal
+                    && self.ex.eqtb().int_par(IntPar::PartokenContext) > 1
+                {
+                    let span = self.ex.lexer().span();
+                    let par = Token::Cs(self.ex.partoken());
+                    self.ex.push_back_all(vec![(par, span), (*token, span)]);
+                    return true;
+                }
                 // The `endv` command that `get_x_token` made from
                 // `\endtemplate`: `main_control` traces it and then runs
                 // `do_endv`, which is `fin_col` here.
@@ -1033,7 +1092,8 @@ impl Interpreter {
             align.preamble[align.cur_align].v.clone()
         };
         let spanned = self.spanned(tokens);
-        self.ex.push_tokens(spanned);
+        self.ex
+            .push_tokens_as(spanned, crate::expand::TokenListKind::Template);
     }
 }
 

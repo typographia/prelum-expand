@@ -13,16 +13,18 @@ use crate::diag::{Diagnostic, DiagnosticKind};
 use crate::eqtb::{
     CharCodeKind, PenaltyArray,
     Code, DimenPar, Eqtb, FontMetrics, Glue, GluePar, IntPar, Macro, MacroId, Meaning, Primitive,
-    ToksPar, Undo, ACTIVE_MATH_CHAR, CHAR_FIELD, MATH_FAMILIES, REGISTERS,
+    MarkKind, ToksPar, Undo, ACTIVE_MATH_CHAR, CHAR_FIELD, MATH_FAMILIES, REGISTERS,
 };
-use crate::interp::{ChunkDestination, FileSource, LuaInput, LuaSource, Mode};
+use crate::interp::{
+    ChunkDestination, FileSource, LuaHostChanges, LuaHostSnapshot, LuaInput, LuaSource, Mode,
+};
 use crate::print::{print_glue, print_int, print_mu_glue, print_roman_int};
 use md5::{Digest, Md5};
 use prelum_input::MEM_MAX;
 use prelum_box::{print_scaled, Node};
 use prelum_input::{
-    push_char_code, BytesSource, Catcode, CatcodeTable, Cs, Lexer, Personality, Source,
-    SourceSpan, Spanned, Token,
+    push_char_code, BytesSource, Catcode, CatcodeTable, ContextFrame, Cs, Lexer, Personality,
+    Source, SourceSpan, Spanned, Token,
 };
 
 /// Which of the four definition commands was read.
@@ -107,6 +109,10 @@ enum Cond {
 
 /// The number `\currentiftype` reports for a conditional: the command code
 /// in tex.web/etex.ch plus one (etex.ch:3378).
+fn is_if_test(p: Primitive) -> bool {
+    if_type_code(p) != 0
+}
+
 fn if_type_code(p: Primitive) -> i32 {
     match p {
         Primitive::If => 1,
@@ -133,6 +139,7 @@ fn if_type_code(p: Primitive) -> i32 {
         Primitive::Ifpdfprimitive | Primitive::Ifprimitive => 22,
         Primitive::Ifpdfabsnum => 23,
         Primitive::Ifpdfabsdim => 24,
+        Primitive::Ifcondition => 25,
         _ => 0,
     }
 }
@@ -159,6 +166,18 @@ enum Delim {
     Or,
     Else,
     Fi,
+}
+
+/// TeX's `scanner_status` (tex.web:6597): what the expander is currently
+/// scanning.  An `\outer` macro is forbidden while this is not `Normal`, and
+/// `\suppressoutererror` turns that error off.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ScanStatus {
+    Normal,
+    Skipping,
+    Defining,
+    Matching,
+    Absorbing,
 }
 
 /// pdfTeX's lagged-Fibonacci random numbers (pdftex web, line 2545).
@@ -212,7 +231,7 @@ fn make_frac(p: i32, q: i32) -> i32 {
     let mut f: i64 = 1;
     loop {
         let careful = p - q;
-        p = careful + p;
+        p += careful;
         if p >= 0 {
             f = f * 2 + 1;
         } else {
@@ -358,10 +377,280 @@ impl Randoms {
     }
 }
 
+/// The alignment token that ended a column, as the scanner's alignment
+/// intercept saw it (`etex.ch:1785`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AlignScanEnd {
+    Tab,
+    Span,
+    Cr,
+}
+
+#[derive(Clone)]
+struct AlignScanHook {
+    v: Vec<Token>,
+    end: AlignScanEnd,
+}
+
+/// What one input level came from, for `show_context` (tex.web:6765).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TokenListKind {
+    Inserted,
+    BackedUp,
+    Deferred,
+    Template,
+    Mark,
+    Output,
+    EveryPar,
+    EveryMath,
+    EveryDisplay,
+    EveryJob,
+    EveryCr,
+    EveryEof,
+}
+
+impl TokenListKind {
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Inserted => "<inserted text> ",
+            Self::BackedUp => "<recently read> ",
+            Self::Deferred => "",
+            Self::Template => "<template> ",
+            Self::Mark => "<mark> ",
+            Self::Output => "<output> ",
+            Self::EveryPar => "<everypar> ",
+            Self::EveryMath => "<everymath> ",
+            Self::EveryDisplay => "<everydisplay> ",
+            Self::EveryJob => "<everyjob> ",
+            Self::EveryCr => "<everycr> ",
+            Self::EveryEof => "<everyeof> ",
+        }
+    }
+}
+
+/// Which part of a macro call produced a token in a flattened macro frame.
+#[derive(Clone, Copy, Debug)]
+enum SegmentBody {
+    Body { body_start: usize },
+    Argument { body_after: usize },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Segment {
+    start: usize,
+    len: usize,
+    body: SegmentBody,
+}
+
+#[derive(Clone, Debug)]
+enum TokenContextKind {
+    List(TokenListKind),
+    Macro {
+        name: Option<Cs>,
+        param_text: Vec<Token>,
+        body: Vec<Spanned>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct TokensMeta {
+    kind: TokenContextKind,
+    segments: Vec<Segment>,
+}
+
+impl TokensMeta {
+    fn list(kind: TokenListKind) -> Self {
+        Self {
+            kind: TokenContextKind::List(kind),
+            segments: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum FrameMeta {
+    File,
+    Tokens(TokensMeta),
+}
+
+/// One logical input context as `show_context` prints it.
+///
+/// `before` is the text printed on the first line after the descriptive
+/// prefix (up to TeX's `loc`), and `after` is the rest of the line's
+/// contents, printed on the second line after the indentation (tex.web:6890).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ContextEntry {
+    pub description: String,
+    pub before: String,
+    pub after: String,
+    pub bottom: bool,
+    pub top: bool,
+}
+
+pub(crate) fn input_display_name(name: &str) -> String {
+    let file = if std::path::Path::new(name).extension().is_some() {
+        name.to_string()
+    } else {
+        format!("{name}.tex")
+    };
+    if std::path::Path::new(&file).is_absolute()
+        || file.starts_with("./")
+        || file.starts_with("../")
+    {
+        file
+    } else {
+        format!("./{file}")
+    }
+}
+
+pub(crate) const PSEUDO_FILE_PREFIX: &str = "\u{0}scantokens";
+
+pub(crate) fn pseudo_file_name(traced: bool) -> String {
+    format!("{PSEUDO_FILE_PREFIX}:{}", u8::from(traced))
+}
+
+pub(crate) fn pseudo_file_traced(name: &str) -> Option<bool> {
+    match name.strip_prefix(PSEUDO_FILE_PREFIX)? {
+        ":1" => Some(true),
+        ":0" => Some(false),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct SourceTail {
+    line: u32,
+    eof_line: Option<u32>,
+    last_line: Vec<u8>,
+}
+
+const EOF_SENTINEL_NAME: &[u8] = b"prelumeofsentinelinternal";
+const EOF_SENTINEL_LINE: &[u8] = b"\\prelumeofsentinelinternal";
+
+struct TrackedSource {
+    inner: Box<dyn Source>,
+    tail: std::rc::Rc<std::cell::RefCell<SourceTail>>,
+    sentinel_sent: bool,
+}
+
+impl Source for TrackedSource {
+    fn read_line(&mut self, out: &mut Vec<u8>) -> std::io::Result<Option<u32>> {
+        let result = self.inner.read_line(out)?;
+        let mut tail = self.tail.borrow_mut();
+        match &result {
+            Some(_) => {
+                tail.line += 1;
+                tail.last_line.clear();
+                tail.last_line.extend_from_slice(out);
+            }
+            None => {
+                if tail.eof_line.is_none() {
+                    tail.eof_line = Some(tail.line + 1);
+                }
+                if !self.sentinel_sent {
+                    self.sentinel_sent = true;
+                    out.clear();
+                    out.extend_from_slice(EOF_SENTINEL_LINE);
+                    return Ok(Some(0));
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn is_file(&self) -> bool {
+        self.inner.is_file()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct FileFrame {
+    pub group_mark: usize,
+    pub if_mark: usize,
+    pub pseudo: Option<bool>,
+    pub outer_context: Vec<ContextEntry>,
+    eof_seen: bool,
+    tail: std::rc::Rc<std::cell::RefCell<SourceTail>>,
+}
+
+impl FileFrame {
+    pub(crate) fn prints_paren(&self) -> bool {
+        self.pseudo != Some(false)
+    }
+
+    fn is_fake_eof_line(&self, line: u32) -> bool {
+        self.eof_seen && self.tail.borrow().eof_line == Some(line)
+    }
+
+    pub(crate) fn eof_context_line(&self) -> (u32, String) {
+        let tail = self.tail.borrow();
+        let line = tail.eof_line.unwrap_or(tail.line + 1);
+        let text = String::from_utf8_lossy(&tail.last_line)
+            .trim_end_matches([' ', '\t'])
+            .to_string();
+        (line, text)
+    }
+}
+
+pub(crate) enum Notice {
+    Warning {
+        text: String,
+        context: Option<Vec<ContextEntry>>,
+    },
+    FileOpen(String),
+    FileClose {
+        lines: Vec<String>,
+        context: Option<Vec<ContextEntry>>,
+        prints_paren: bool,
+    },
+}
+
+pub(crate) fn trim_trailing_blanks(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut line_start = 0;
+    for (at, &byte) in bytes.iter().enumerate() {
+        if byte == b'\n' {
+            let mut end = at;
+            while end > line_start && matches!(bytes[end - 1], b' ' | b'\t') {
+                end -= 1;
+            }
+            out.extend_from_slice(&bytes[line_start..end]);
+            out.push(b'\n');
+            line_start = at + 1;
+        }
+    }
+    if line_start < bytes.len() {
+        let mut end = bytes.len();
+        while end > line_start && matches!(bytes[end - 1], b' ' | b'\t') {
+            end -= 1;
+        }
+        out.extend_from_slice(&bytes[line_start..end]);
+    }
+    out
+}
+
 /// Tokens in, expanded tokens out.
 pub struct Expander {
     lexer: Lexer,
     eqtb: Eqtb,
+    /// One entry per lexer input level, in the same order.  The tokenizer
+    /// flattens macro bodies, arguments and backed-up tokens into one kind of
+    /// level; this shadow stack keeps the token-list type TeX's `show_context`
+    /// distinguishes (`<argument>`, `<recently read>`, `<macro>`).
+    context_meta: Vec<FrameMeta>,
+    /// The macro whose arguments are being scanned, TeX's `warning_index`
+    /// (tex.web:7952): error messages name it (`\foo was complete`).
+    warning_cs: Option<Cs>,
+    /// The context outside an isolated token list (`\write` expansion), so a
+    /// diagnostic raised inside it still ends at the enclosing file line.
+    isolated_context: Option<Vec<ContextEntry>>,
+    /// The file line outside an isolated token list, so `\inputlineno` in a
+    /// `\write` expansion still names the line that wrote it.
+    isolated_line: Option<u32>,
     /// The primitive meaning `\primitive`/`\pdfprimitive` installed on the
     /// next token, whatever name it carries: TeX's `frozen_primitive`
     /// (pdftex web, line 6872).
@@ -383,6 +672,14 @@ pub struct Expander {
     arith_error: bool,
     /// How deep the expression scanner is nested.
     expr_depth: u32,
+    /// How many parentheses are open in the current `scan_expr` call.  Each
+    /// nested expression primitive starts its own stack, so a `)` at its top
+    /// level is put back for the enclosing expression rather than consumed
+    /// (`scan_expr` keeps `p` local, etex.ch:5009).
+    expr_paren_depth: u32,
+    /// Pointer identity of the glue specification most recently scanned or
+    /// read, which is what TeX compares for `{reassigning ...}`.
+    glue_id: u32,
     /// The control sequence `\relax`, which `insert_relax` puts before a
     /// conditional delimiter that a scanner met too early.
     relax: Cs,
@@ -420,6 +717,14 @@ pub struct Expander {
     /// to date by the interpreter because `\currentgrouptype` is read while
     /// tokens expand, where the group stack is not in reach.
     group_type: i32,
+    group_depth: usize,
+    group_meta: Vec<(u8, u32)>,
+    file_frames: Vec<FileFrame>,
+    notices: Vec<Notice>,
+    skip_line: u32,
+    closed_outer_context: Option<Vec<ContextEntry>>,
+    runaway_definition: Vec<Spanned>,
+    eof_sentinel: Cs,
     /// Where the last shipped `\pdfsavepos` sat, kept up to date by the
     /// interpreter for the same reason as `group_type`: `\pdflastxpos` is
     /// read while tokens expand, where the page list is not in reach.
@@ -457,6 +762,9 @@ pub struct Expander {
     /// begins.  TeX keeps one `after_token` list and saves it per level.
     after_tokens: Vec<Spanned>,
     after_marks: Vec<usize>,
+    /// Scanner-side mirror of each open alignment's current `v` template,
+    /// for `get_next`'s alignment intercept (`tex.web:7264`).
+    align_hooks: Vec<AlignScanHook>,
     /// `\unless` was read and the conditional it names is to be inverted.
     /// The negation belongs to the conditional's own entry, because the
     /// scan of its operands may expand other conditionals in between
@@ -493,6 +801,19 @@ pub struct Expander {
     /// TeX falls back to `texput` when it was never given one
     /// (tex.web:10319).
     jobname: Vec<u8>,
+    /// The control sequence TeX emits where it inserts an automatic
+    /// paragraph token (web2c `par_token`): `\par` unless `\partokenname`
+    /// changed it.  The setting is global, as it is in partoken.ch.
+    partoken: Cs,
+    /// The control sequence the last `\ifcsname` tested, for LuaTeX's
+    /// `\lastnamedcs`.
+    last_named_cs: Option<Cs>,
+    /// What the scanners are reading, for `\outer` validity
+    /// (`scanner_status`, tex.web:6572).
+    scanner: ScanStatus,
+    /// e-TeX's `\predisplaydirection` (etex.ch:3847): the text direction
+    /// before the last display, -1 right-to-left, 0 none, +1 left-to-right.
+    predisplay_direction: i32,
 }
 
 /// One open read stream: the file's lines and how many have been read.
@@ -674,6 +995,8 @@ impl Expander {
         // undefined name (`tex.web:7866`).
         let relax = lexer.interner_mut().intern_multi(b"relax");
         eqtb.set(relax, Meaning::Relax, true);
+        let partoken = lexer.par_cs();
+        let eof_sentinel = lexer.interner_mut().intern_multi(EOF_SENTINEL_NAME);
         Self {
             lexer,
             eqtb,
@@ -685,10 +1008,20 @@ impl Expander {
             protected: false,
             relax_guard: None,
             group_type: 0,
+            group_depth: 0,
+            group_meta: Vec::new(),
+            file_frames: Vec::new(),
+            notices: Vec::new(),
+            skip_line: 0,
+            closed_outer_context: None,
+            runaway_definition: Vec::new(),
+            eof_sentinel,
             last_x_pos: 0,
             last_y_pos: 0,
             arith_error: false,
             expr_depth: 0,
+            expr_paren_depth: 0,
+            glue_id: 0,
             relax,
             scan_trace: std::env::var_os("PRELUM_TRACE_SCAN")
                 .map(|_| std::collections::VecDeque::new()),
@@ -717,21 +1050,482 @@ impl Expander {
             pending_if: None,
             after_tokens: Vec::new(),
             after_marks: Vec::new(),
+            align_hooks: Vec::new(),
             unless_next: false,
             unless_at: None,
             reads: std::array::from_fn(|_| None),
             file_source: None,
             lua: None,
             lua_boxes: Vec::new(),
+            context_meta: Vec::new(),
+            warning_cs: None,
+            isolated_context: None,
+            isolated_line: None,
             mode: Mode::Vertical,
             space_factor: 1000,
             in_csname: false,
             jobname: b"texput".to_vec(),
+            partoken,
+            last_named_cs: None,
+            scanner: ScanStatus::Normal,
+            predisplay_direction: 0,
         }
     }
 
     pub fn push_source(&mut self, source: Box<dyn Source>) {
-        self.lexer.push(source);
+        self.sync_context_meta();
+        if source.is_file() {
+            let pseudo = pseudo_file_traced(source.name());
+            let outer_context = if pseudo.is_some() {
+                self.context_entries()
+            } else {
+                Vec::new()
+            };
+            let tail = std::rc::Rc::new(std::cell::RefCell::new(SourceTail::default()));
+            self.lexer.push(Box::new(TrackedSource {
+                inner: source,
+                tail: tail.clone(),
+                sentinel_sent: false,
+            }));
+            self.context_meta.push(FrameMeta::File);
+            self.file_frames.push(FileFrame {
+                group_mark: self.group_depth,
+                if_mark: self.cond.len(),
+                pseudo,
+                outer_context,
+                eof_seen: false,
+                tail,
+            });
+            self.capture_file_events();
+        } else {
+            self.lexer.push(source);
+            self.context_meta.push(FrameMeta::File);
+        }
+    }
+
+    fn capture_file_events(&mut self) -> bool {
+        let events = self.lexer.take_file_events();
+        let mut closed = false;
+        self.closed_outer_context = None;
+        for event in events {
+            match event {
+                prelum_input::FileEvent::Open(name) => {
+                    self.notices.push(Notice::FileOpen(name));
+                }
+                prelum_input::FileEvent::Close => {
+                    closed = true;
+                    let frame = self.file_frames.pop();
+                    self.push_file_close(frame);
+                }
+            }
+        }
+        closed
+    }
+
+    fn push_file_close(&mut self, frame: Option<FileFrame>) {
+        if self.closed_outer_context.is_none() {
+            self.closed_outer_context =
+                Some(frame.as_ref().map(|f| f.outer_context.clone()).unwrap_or_default());
+        }
+        let (lines, context, prints_paren) = if let Some(frame) = frame {
+            let nesting = self.eqtb.int_par(IntPar::TracingNesting);
+            let mut lines = Vec::new();
+            if nesting > 0
+                && (frame.group_mark != self.group_meta.len()
+                    || frame.if_mark != self.cond.len())
+            {
+                for index in (frame.group_mark..self.group_meta.len()).rev() {
+                    let (code, line) = self.group_meta[index];
+                    let line = if line != 0 {
+                        format!(" entered at line {line}")
+                    } else {
+                        String::new()
+                    };
+                    lines.push(format!(
+                        "Warning: end of file when {} group (level {}){line} is incomplete",
+                        crate::interp::group_code_name(code),
+                        index + 1
+                    ));
+                }
+                for label in self.file_conditional_warnings(frame.if_mark) {
+                    lines.push(format!(
+                        "Warning: end of file when {label} is incomplete"
+                    ));
+                }
+            }
+            let context = if !lines.is_empty() && nesting > 1 {
+                let (line, text) = frame.eof_context_line();
+                let bottom = frame.pseudo.is_none();
+                let mut entries = vec![ContextEntry {
+                    description: format!("l.{line} "),
+                    before: text,
+                    after: String::new(),
+                    bottom,
+                    top: true,
+                }];
+                if !bottom {
+                    entries.extend(frame.outer_context.iter().cloned().map(|mut entry| {
+                        entry.top = false;
+                        entry
+                    }));
+                }
+                Some(entries)
+            } else {
+                None
+            };
+            (lines, context, frame.prints_paren())
+        } else {
+            (Vec::new(), None, true)
+        };
+        self.notices.push(Notice::FileClose {
+            lines,
+            context,
+            prints_paren,
+        });
+    }
+
+    pub(crate) fn push_group_meta(&mut self, code: u8, line: u32) {
+        self.group_meta.push((code, line));
+        self.group_depth = self.group_meta.len();
+    }
+
+    pub(crate) fn pop_group_meta(&mut self) {
+        self.group_meta.pop();
+        self.group_depth = self.group_meta.len();
+    }
+
+    pub(crate) fn group_closed(&mut self, before: usize) -> bool {
+        self.group_depth = before.saturating_sub(1);
+        let mut changed = false;
+        for frame in &mut self.file_frames {
+            if frame.group_mark == before {
+                frame.group_mark = before.saturating_sub(1);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn open_paren_file_count(&self) -> usize {
+        self.file_frames.iter().filter(|frame| frame.prints_paren()).count()
+    }
+
+    pub(crate) fn take_notices(&mut self) -> Vec<Notice> {
+        std::mem::take(&mut self.notices)
+    }
+
+    pub(crate) fn file_conditional_warnings(&self, mark: usize) -> Vec<String> {
+        let esc = crate::print::escape_char(&self.eqtb).unwrap_or('\\');
+        let mut out = Vec::new();
+        for i in (mark..self.cond.len()).rev() {
+            let (kind, unless) = self.cond_kind[i];
+            let name = String::from_utf8_lossy(kind.name());
+            let mut label = if unless {
+                format!("{esc}unless{esc}{name}")
+            } else {
+                format!("{esc}{name}")
+            };
+            if self.cond_else[i] {
+                label.push(esc);
+                label.push_str("else");
+            }
+            let line = self.cond_line[i];
+            if line != 0 {
+                label.push_str(&format!(" entered on line {line}"));
+            }
+            out.push(label);
+        }
+        out
+    }
+
+    /// Keep the shadow context stack in step with the lexer after it has
+    /// popped exhausted token levels on its own.
+    fn sync_context_meta(&mut self) {
+        let depth = self.lexer.depth();
+        while self.context_meta.len() > depth {
+            self.context_meta.pop();
+        }
+        while self.context_meta.len() < depth {
+            self.context_meta
+                .push(FrameMeta::Tokens(TokensMeta::list(TokenListKind::Inserted)));
+        }
+    }
+
+    fn push_token_level(&mut self, list: Vec<Spanned>, meta: TokensMeta, u_template: bool) {
+        self.sync_context_meta();
+        if u_template {
+            self.lexer.push_u_template(list);
+        } else {
+            self.lexer.push_tokens(list);
+        }
+        let depth = self.lexer.depth();
+        while self.context_meta.len() >= depth {
+            self.context_meta.pop();
+        }
+        self.context_meta.push(FrameMeta::Tokens(meta));
+    }
+
+    fn warning_name(&self) -> String {
+        match self.warning_cs {
+            Some(cs) => crate::print::sprint_cs(&self.lexer, &self.eqtb, cs),
+            None => String::from("\\???"),
+        }
+    }
+
+    fn runaway_text(&self, tokens: &[Spanned]) -> String {
+        if tokens.is_empty() {
+            String::new()
+        } else {
+            self.render_token_slice(tokens)
+        }
+    }
+
+    fn render_token_slice(&self, list: &[Spanned]) -> String {
+        let mut out = String::new();
+        for &(token, _) in list {
+            if matches!(token, Token::Cs(cs) if cs == self.eof_sentinel) {
+                continue;
+            }
+            if matches!(token, Token::Cs(cs) if self.lexer.interner().name(cs) == b"prelum@endoutput") {
+                continue;
+            }
+            out.push_str(&crate::print::show_token(&self.lexer, &self.eqtb, token));
+        }
+        out
+    }
+
+    fn macro_context_entry(
+        &self,
+        name: Option<Cs>,
+        param_text: &[Token],
+        body: &[Spanned],
+        body_consumed: usize,
+        top: bool,
+    ) -> ContextEntry {
+        let description = match name {
+            Some(cs) => crate::print::print_cs(&self.lexer, &self.eqtb, cs),
+            None => String::from("<macro>"),
+        };
+        let mut before = String::new();
+        for &token in param_text {
+            before.push_str(&crate::print::show_token(&self.lexer, &self.eqtb, token));
+        }
+        before.push_str("->");
+        let cut = body_consumed.min(body.len());
+        for &(token, _) in &body[..cut] {
+            before.push_str(&crate::print::show_token(&self.lexer, &self.eqtb, token));
+        }
+        let mut after = String::new();
+        for &(token, _) in &body[cut..] {
+            after.push_str(&crate::print::show_token(&self.lexer, &self.eqtb, token));
+        }
+        ContextEntry {
+            description,
+            before,
+            after,
+            bottom: false,
+            top,
+        }
+    }
+
+    /// The logical input contexts from innermost outwards, as TeX's
+    /// `show_context` walks them (`tex.web:6765`).  A flattened macro frame
+    /// can yield two levels: the parameter list being read and the macro
+    /// definition it came from.
+    #[must_use]
+    pub fn context_entries(&self) -> Vec<ContextEntry> {
+        let frames = self.lexer.context_frames();
+        let depth = frames.len();
+        let mut entries = Vec::new();
+        let mut first = true;
+        let mut tracked = self.file_frames.iter().rev();
+        for (idx, frame) in frames.iter().enumerate() {
+            match frame {
+                ContextFrame::File { line, text, loc } => {
+                    let byte = (*loc).min(text.len());
+                    let render = |bytes: &[u8]| -> String {
+                        bytes
+                            .iter()
+                            .map(|&b| crate::print::print_char_with(&self.eqtb, u32::from(b)))
+                            .collect()
+                    };
+                    let before = render(&text[..byte]);
+                    let after = render(&text[byte..]);
+                    let tracked_frame = tracked.next();
+                    let pseudo = tracked_frame.and_then(|frame| frame.pseudo);
+                    let bottom = pseudo.is_none();
+                    let (before, after) = if tracked_frame
+                        .is_some_and(|frame| frame.is_fake_eof_line(*line))
+                    {
+                        (String::new(), String::new())
+                    } else {
+                        (before, after)
+                    };
+                    entries.push(ContextEntry {
+                        description: format!("l.{line} "),
+                        before,
+                        after,
+                        bottom,
+                        top: first,
+                    });
+                    first = false;
+                    if bottom {
+                        break;
+                    }
+                }
+                ContextFrame::Tokens { list, pos } => {
+                    let meta_idx = depth.saturating_sub(1 + idx);
+                    let meta = self
+                        .context_meta
+                        .get(meta_idx)
+                        .or_else(|| self.context_meta.last());
+                    let meta = match meta {
+                        Some(FrameMeta::Tokens(meta)) => Some(meta),
+                        _ => None,
+                    };
+                    if let Some(TokensMeta {
+                        kind: TokenContextKind::List(TokenListKind::Output),
+                        ..
+                    }) = meta
+                    {
+                        if *pos >= list.len() {
+                            continue;
+                        }
+                    }
+                    let was_top = first;
+                    if let Some(TokensMeta {
+                        kind: TokenContextKind::Macro {
+                            name,
+                            param_text,
+                            body,
+                        },
+                        segments,
+                    }) = meta
+                    {
+                        let last_index = pos.checked_sub(1).filter(|_| *pos <= list.len() + 1);
+                        let mut parameter_segment = None;
+                        if let Some(li) = last_index {
+                            for &segment in segments {
+                                if li >= segment.start
+                                    && li < segment.start.saturating_add(segment.len)
+                                {
+                                    if let SegmentBody::Argument { body_after } = segment.body
+                                    {
+                                        parameter_segment = Some((segment, body_after));
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if parameter_segment.is_none() && *pos < list.len() {
+                            for &segment in segments {
+                                if *pos >= segment.start
+                                    && *pos < segment.start.saturating_add(segment.len)
+                                {
+                                    if let SegmentBody::Argument { body_after } = segment.body
+                                    {
+                                        parameter_segment = Some((segment, body_after));
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some((segment, body_after)) = parameter_segment {
+                            let arg_end = (segment.start + segment.len).min(list.len());
+                            let arg_start = segment.start.min(arg_end);
+                            let arg = &list[arg_start..arg_end];
+                            let relative = pos.saturating_sub(arg_start).min(arg.len());
+                            let before = self.render_token_slice(&arg[..relative]);
+                            let after = self.render_token_slice(&arg[relative..]);
+                            entries.push(ContextEntry {
+                                description: String::from("<argument> "),
+                                before,
+                                after,
+                                bottom: false,
+                                top: first,
+                            });
+                            first = false;
+                            entries.push(self.macro_context_entry(
+                                *name,
+                                param_text,
+                                body,
+                                body_after,
+                                false,
+                            ));
+                        } else {
+                            let body_consumed = if *pos == 0 {
+                                0
+                            } else {
+                                let li = (*pos - 1).min(list.len().saturating_sub(1));
+                                let mut consumed = body.len();
+                                for &segment in segments {
+                                    if li >= segment.start
+                                        && li < segment.start.saturating_add(segment.len)
+                                    {
+                                        consumed = match segment.body {
+                                            SegmentBody::Body { body_start } => {
+                                                body_start + (li - segment.start) + 1
+                                            }
+                                            SegmentBody::Argument { body_after } => body_after,
+                                        };
+                                        break;
+                                    }
+                                }
+                                consumed
+                            };
+                            entries.push(self.macro_context_entry(
+                                *name,
+                                param_text,
+                                body,
+                                body_consumed,
+                                was_top,
+                            ));
+                            first = false;
+                        }
+                    } else {
+                        let kind = match meta.map(|meta| &meta.kind) {
+                            Some(TokenContextKind::List(kind)) => *kind,
+                            _ => TokenListKind::Inserted,
+                        };
+                        if kind == TokenListKind::Deferred {
+                            continue;
+                        }
+                        let marker = if kind == TokenListKind::BackedUp && *pos < list.len() {
+                            "<to be read again> "
+                        } else {
+                            kind.marker()
+                        };
+                        let split = (*pos).min(list.len());
+                        let (before, after) = if *pos >= list.len() {
+                            (self.render_token_slice(list), String::new())
+                        } else {
+                            (
+                                self.render_token_slice(&list[..split]),
+                                self.render_token_slice(&list[split..]),
+                            )
+                        };
+                        entries.push(ContextEntry {
+                            description: String::from(marker),
+                            before,
+                            after,
+                            bottom: false,
+                            top: was_top,
+                        });
+                        first = false;
+                    }
+                }
+            }
+        }
+        if let Some(outer) = &self.isolated_context {
+            if !entries.iter().any(|entry| entry.bottom) {
+                entries.extend(outer.iter().map(|entry| {
+                    let mut entry = entry.clone();
+                    entry.top = false;
+                    entry
+                }));
+            }
+        }
+        entries
     }
 
     /// Give `\input`, `\openin` and `\pdffilesize` a place to read files.
@@ -755,13 +1549,18 @@ impl Expander {
     }
 
     pub fn push_tokens(&mut self, list: Vec<Spanned>) {
-        self.lexer.push_tokens(list);
+        self.push_token_level(list, TokensMeta::list(TokenListKind::Inserted), false);
+    }
+
+    /// Push a token list with the context marker `show_context` gives it.
+    pub(crate) fn push_tokens_as(&mut self, list: Vec<Spanned>, kind: TokenListKind) {
+        self.push_token_level(list, TokensMeta::list(kind), false);
     }
 
     /// Push an alignment's `u` template, whose end sets `align_state` to
     /// zero (tex.web:7007) rather than reading a marker token.
     pub fn push_u_template(&mut self, list: Vec<Spanned>) {
-        self.lexer.push_u_template(list);
+        self.push_token_level(list, TokensMeta::list(TokenListKind::Template), true);
     }
 
     #[must_use]
@@ -822,6 +1621,30 @@ impl Expander {
         self.jobname = name.as_bytes().to_vec();
     }
 
+    /// The control sequence automatic paragraph tokens use (web2c
+    /// `par_token`), `\par` unless `\partokenname` changed it.
+    #[must_use]
+    pub fn partoken(&self) -> Cs {
+        self.partoken
+    }
+
+    /// `\partokenname` (partoken.ch): read the next token unexpanded; a
+    /// control sequence becomes the paragraph token, globally.
+    pub fn scan_partoken_name(&mut self) {
+        if let Some((token, _span)) = self.next_spanned() {
+            let cs = match token {
+                Token::Cs(cs) => Some(cs),
+                Token::Char(c, Catcode::Active) => {
+                    Some(self.lexer.interner_mut().intern_active(u32::from(c)))
+                }
+                _ => None,
+            };
+            if let Some(cs) = cs {
+                self.partoken = cs;
+            }
+        }
+    }
+
     #[must_use]
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diags
@@ -843,6 +1666,8 @@ impl Expander {
         self.define_primitive(b"luaescapestring", Primitive::Luaescapestring);
         self.define_primitive(b"luatexversion", Primitive::Luatexversion);
         self.define_primitive(b"luatexrevision", Primitive::Luatexrevision);
+        self.define_primitive(b"pdfvariable", Primitive::Pdfvariable);
+        self.define_primitive(b"lastnamedcs", Primitive::Lastnamedcs);
         self.define_primitive(b"initcatcodetable", Primitive::Initcatcodetable);
         self.define_primitive(b"savecatcodetable", Primitive::Savecatcodetable);
         // `\Ustack` is LuaTeX's math primitive, and `amsmath` chooses its
@@ -908,10 +1733,7 @@ impl Expander {
             if self.budget == 0 {
                 let span = self.lexer.span();
                 self.report_runaway();
-                self.diags.push(Diagnostic {
-                    kind: DiagnosticKind::ExpansionLimit,
-                    span,
-                });
+                self.diag_at(DiagnosticKind::ExpansionLimit, span);
                 self.limit_hit = true;
                 return None;
             }
@@ -1000,11 +1822,17 @@ impl Expander {
         }
         match meaning {
             Meaning::Macro(id) => self.call(id, Some(cs)),
+            // `input` is expandable (tex.web:7686): `\message{\input file}`
+            // scans the file's tokens as part of the message, and `\@@input`
+            // in LaTeX's `\SHOWFILE` relies on it.
+            Meaning::Primitive(Primitive::Input) => self.expand_input(),
+            Meaning::Primitive(Primitive::Scantokens) => self.expand_scantokens(),
+            Meaning::Primitive(Primitive::Endinput) => self.lexer.end_input(),
             // `top_bot_mark` (tex.web:7907): the mark's text is read as if it
             // stood in the input, so `\botmark` expands to the tokens of the
-            // last mark.  e-TeX's plural forms put a class digit in front;
-            // this engine keeps one class, so class 0 reads the value and
-            // any other class is empty.
+            // last mark.  The singular primitives are class 0; e-TeX's plural
+            // forms scan a class digit first (etex.ch:1042) and read that
+            // class's cur_mark slot.
             Meaning::ToksPar(
                 p @ (ToksPar::TopMark
                 | ToksPar::FirstMark
@@ -1013,7 +1841,7 @@ impl Expander {
                 | ToksPar::SplitBotMark),
             ) => {
                 let tokens = self.eqtb.toks_par(p).to_vec();
-                self.push_back_all(tokens);
+                self.push_tokens_as(tokens, TokenListKind::Mark);
             }
             Meaning::Primitive(
                 p @ (Primitive::TopMarks
@@ -1022,17 +1850,16 @@ impl Expander {
                 | Primitive::SplitFirstMarks
                 | Primitive::SplitBotMarks),
             ) => {
-                if self.scan_marks_class() == 0 {
-                    let q = match p {
-                        Primitive::TopMarks => ToksPar::TopMark,
-                        Primitive::FirstMarks => ToksPar::FirstMark,
-                        Primitive::BotMarks => ToksPar::BotMark,
-                        Primitive::SplitFirstMarks => ToksPar::SplitFirstMark,
-                        _ => ToksPar::SplitBotMark,
-                    };
-                    let tokens = self.eqtb.toks_par(q).to_vec();
-                    self.push_back_all(tokens);
-                }
+                let class = self.scan_register();
+                let kind = match p {
+                    Primitive::TopMarks => MarkKind::Top,
+                    Primitive::FirstMarks => MarkKind::First,
+                    Primitive::BotMarks => MarkKind::Bot,
+                    Primitive::SplitFirstMarks => MarkKind::SplitFirst,
+                    _ => MarkKind::SplitBot,
+                };
+                let tokens = self.eqtb.mark(class, kind).to_vec();
+                self.push_tokens_as(tokens, TokenListKind::Mark);
             }
             // `expand` complains and does not put the token back
             // (tex.web:7693), so `\edef\x{\undefined y}` is `y` in TeX.
@@ -1060,7 +1887,10 @@ impl Expander {
             // The read is `get_token` (tex.web:7715), which does not skip a
             // blank.
             Meaning::Primitive(Primitive::Noexpand) => {
-                if let Some((token, span)) = self.next_spanned() {
+                let saved_scanner = std::mem::replace(&mut self.scanner, ScanStatus::Normal);
+                let next = self.next_spanned();
+                self.scanner = saved_scanner;
+                if let Some((token, span)) = next {
                     self.push_back((token, span));
                     // Only something that can expand is marked
                     // (tex.web:7716).  An active character is marked as
@@ -1111,6 +1941,8 @@ impl Expander {
             }
             // e-TeX's `\detokenize`: the text becomes characters, which
             // the loop then reads like any other token.
+            Meaning::Primitive(Primitive::Pdfvariable) => self.pdf_variable(),
+            Meaning::Primitive(Primitive::Lastnamedcs) => self.inject_last_named_cs(),
             Meaning::Primitive(Primitive::Directlua) => self.directlua(),
             Meaning::Primitive(Primitive::Luaescapestring) => self.lua_escape_string(),
             Meaning::Primitive(Primitive::Detokenize) => {
@@ -1277,6 +2109,7 @@ impl Expander {
                 | Primitive::Ifcase
                 | Primitive::Iftrue
                 | Primitive::Iffalse
+                | Primitive::Ifcondition
                 | Primitive::Or
                 | Primitive::Else
                 | Primitive::Fi),
@@ -1299,6 +2132,40 @@ impl Expander {
         true
     }
 
+    /// `\pdfvariable` (luatex: `variable_cmd`): names one of pdfTeX's
+    /// backend variables.  LuaTeX turns the keyword into an internal
+    /// register token so both `\pdfvariable horigin` and
+    /// `\pdfvariable gentounicode=1` work.  This engine keeps the backend
+    /// state outside the TeX eqtb, so the value is read back as dimension or
+    /// integer text and an assignment is consumed.
+    fn pdf_variable(&mut self) {
+        let (keyword_int, keyword_text) = if self.scan_keyword(b"gentounicode") {
+            (true, "0")
+        } else if self.scan_keyword(b"horigin") || self.scan_keyword(b"vorigin") {
+            (false, "1in")
+        } else {
+            self.diag(DiagnosticKind::MissingNumber);
+            return;
+        };
+        let mut next = self.next_expanded_spanned();
+        while let Some((Token::Char(' ', _), _)) = next {
+            next = self.next_expanded_spanned();
+        }
+        if let Some((Token::Char('=', _), _)) = next {
+            if keyword_int {
+                let _ = self.scan_int();
+            } else {
+                let _ = self.scan_dimen();
+            }
+            return;
+        }
+        if let Some(token) = next {
+            self.push_back(token);
+        }
+        let span = self.lexer.span();
+        self.push_back_all(string_tokens(keyword_text, span));
+    }
+
     /// `\directlua` (luatex: `lua_code`): a convert, so it expands -- inside
     /// an `\edef` its output is part of the body -- and the chunk's
     /// `tex.print` output is read back as input.
@@ -1315,13 +2182,17 @@ impl Expander {
             toks: self.lua_toks_snapshot(),
             reads: Vec::new(),
         };
+        let snapshot = self.lua_host_snapshot();
         let Some(lua) = self.lua.as_mut() else {
             self.diag(DiagnosticKind::LuaUnavailable);
             return;
         };
         lua.prime(&input);
+        lua.prime_host(&snapshot);
         match lua.run(code.as_bytes()) {
             Ok(output) => {
+                let changes = lua.take_host_changes();
+                self.apply_lua_host_changes(changes);
                 for (prefix, name) in &output.primitives {
                     self.enable_primitive(prefix, name);
                 }
@@ -1566,7 +2437,7 @@ impl Expander {
                                 ));
                                 text.push(' ');
                             }
-                            Token::Char(ch, _) => text.push(char::from(*ch)),
+                            Token::Char(ch, _) => text.push(*ch),
                             other => text.push_str(&format!("{other:?}")),
                         }
                     }
@@ -1597,6 +2468,8 @@ impl Expander {
                 | Primitive::Expanded
                 | Primitive::Detokenize
                 | Primitive::Directlua
+                | Primitive::Pdfvariable
+                | Primitive::Lastnamedcs
                 | Primitive::Luaescapestring
                 | Primitive::Luatexrevision
                 | Primitive::Number
@@ -1646,6 +2519,7 @@ impl Expander {
                 | Primitive::Ifcase
                 | Primitive::Iftrue
                 | Primitive::Iffalse
+                | Primitive::Ifcondition
                 | Primitive::Or
                 | Primitive::Else
                 | Primitive::Fi,
@@ -1669,20 +2543,148 @@ impl Expander {
     /// tex.web:7486: the marker is not a token of the document.  It makes the
     /// next one come out as it is, and the reader that would have expanded it
     /// must not: `\edef\x{\noexpand\a}` stores `\a`, not its body.
+    fn fetch_raw_with_eof(&mut self) -> (Option<(Token, SourceSpan)>, bool) {
+        loop {
+            let next = self.lexer.next_token();
+            let closed = self.capture_file_events();
+            self.sync_context_meta();
+            if matches!(next, Some(Token::Cs(cs)) if cs == self.eof_sentinel) {
+                let every_eof = self.eqtb.toks_par(ToksPar::EveryEof).to_vec();
+                if let Some(frame) = self.file_frames.last_mut() {
+                    if !frame.eof_seen && !every_eof.is_empty() {
+                        frame.eof_seen = true;
+                        self.push_tokens_as(every_eof, TokenListKind::EveryEof);
+                        continue;
+                    }
+                }
+                continue;
+            }
+            let span = self.lexer.span();
+            return (next.map(|token| (token, span)), closed);
+        }
+    }
+
     fn next_raw(&mut self) -> Option<(Token, SourceSpan, bool)> {
         self.sync_catcode_table();
-        let token = self.lexer.next_token()?;
+        let (mut next, closed) = self.fetch_raw_with_eof();
+        if closed && matches!(self.scanner, ScanStatus::Defining) {
+            let span = next.as_ref().map(|(_, s)| *s).unwrap_or_else(|| self.lexer.span());
+            if let Some(token) = next.take() {
+                self.push_deferred(token);
+            }
+            let name = self.warning_name();
+            let runaway = self.runaway_text(&self.runaway_definition);
+            let brace = Token::Char('}', Catcode::EndGroup);
+            let inserted = crate::print::show_token(&self.lexer, &self.eqtb, brace);
+            let mut context = vec![ContextEntry {
+                description: String::from("<inserted text> "),
+                before: String::new(),
+                after: inserted,
+                bottom: false,
+                top: true,
+            }];
+            if let Some(outer) = self.closed_outer_context.take() {
+                context.extend(outer.into_iter().map(|mut entry| {
+                    entry.top = false;
+                    entry
+                }));
+            }
+            self.push_tokens_as(vec![(brace, span)], TokenListKind::Inserted);
+            self.diags.push(Diagnostic {
+                kind: DiagnosticKind::FileEndedScanningDefinition { name, runaway },
+                span,
+                context: Some(context),
+            });
+            return self.next_raw();
+        }
+        if closed && matches!(self.scanner, ScanStatus::Skipping) {
+            let span = next.as_ref().map(|(_, s)| *s).unwrap_or_else(|| self.lexer.span());
+            if let Some(token) = next.take() {
+                self.push_deferred(token);
+            }
+            let esc = crate::print::escape_char(&self.eqtb).unwrap_or('\\');
+            let (kind, unless) = self.cond_kind.last().copied().unwrap_or((Primitive::If, false));
+            let name = String::from_utf8_lossy(kind.name());
+            let label = if unless {
+                format!("{esc}unless{esc}{name}")
+            } else {
+                format!("{esc}{name}")
+            };
+            let fi = self.lexer.interner_mut().intern_multi(b"fi");
+            let fi_token = Token::Cs(fi);
+            let inserted = crate::print::show_token(&self.lexer, &self.eqtb, fi_token);
+            let mut context = vec![ContextEntry {
+                description: String::from("<inserted text> "),
+                before: String::new(),
+                after: inserted,
+                bottom: false,
+                top: true,
+            }];
+            if let Some(outer) = self.closed_outer_context.take() {
+                context.extend(outer.into_iter().map(|mut entry| {
+                    entry.top = false;
+                    entry
+                }));
+            }
+            self.push_tokens_as(vec![(fi_token, span)], TokenListKind::Inserted);
+            self.diags.push(Diagnostic {
+                kind: DiagnosticKind::IncompleteConditional {
+                    name: label,
+                    line: self.skip_line,
+                },
+                span,
+                context: Some(context),
+            });
+            return self.next_raw();
+        }
+        if closed && next.is_none() {
+            return self.next_raw();
+        }
+        let (mut token, span) = next?;
+        // A blank line (or the end of a line in new_line state) is the only
+        // place the lexer emits its fixed `\par`; web2c lets `\partokenname`
+        // change that token.  The emitted token's span covers the single
+        // endline character, while a typed `\par` spans the whole name.
+        if token == Token::Cs(self.lexer.par_cs())
+            && span.len() <= 1
+            && self.partoken != self.lexer.par_cs()
+        {
+            token = Token::Cs(self.partoken);
+        }
         if let Some(trace) = &mut self.scan_trace {
-            trace.push_back((token, self.lexer.span()));
+            trace.push_back((token, span));
             if trace.len() > 120 {
                 trace.pop_front();
             }
         }
         if token == Token::DontExpand {
-            let token = self.lexer.next_token()?;
-            return Some((token, self.lexer.span(), true));
+            let saved_scanner = std::mem::replace(&mut self.scanner, ScanStatus::Normal);
+            let (next, _) = self.fetch_raw_with_eof();
+            self.scanner = saved_scanner;
+            let (token, span) = next?;
+            if self.align_intercept_token(&token) {
+                return self.next_raw();
+            }
+            return Some((token, span, true));
         }
-        Some((token, self.lexer.span(), false))
+        // `check_outer_validity` (tex.web:7149): an `\outer` macro may not
+        // be read while a scanner is active, unless `\suppressoutererror`.
+        if self.scanner != ScanStatus::Normal {
+            if let Token::Cs(cs) = token {
+                if let Meaning::Macro(id) = self.eqtb.get(cs) {
+                    if self.eqtb.macro_(id).outer
+                        && self.eqtb.int_par(IntPar::SuppressOuterError) == 0
+                    {
+                        self.diag_at(DiagnosticKind::ForbiddenControlSequence, span);
+                        token = Token::Char(' ', Catcode::Space);
+                    }
+                }
+            }
+        }
+        if self.align_intercept_token(&token) {
+            return self.next_raw();
+        }
+        Some((token, span, false))
     }
 
     /// Follow `\catcodetable`: the value in the eqtb names the table in
@@ -1719,7 +2721,19 @@ impl Expander {
             Token::Char('}', Catcode::EndGroup) => self.lexer.set_align_state(state + 1),
             _ => {}
         }
-        self.lexer.push_tokens(vec![token]);
+        self.push_token_level(
+            vec![token],
+            TokensMeta::list(TokenListKind::BackedUp),
+            false,
+        );
+    }
+
+    fn push_deferred(&mut self, token: Spanned) {
+        self.push_token_level(
+            vec![token],
+            TokensMeta::list(TokenListKind::Deferred),
+            false,
+        );
     }
 
     /// Push several tokens back, in the order given.
@@ -1728,8 +2742,60 @@ impl Expander {
     /// reverse the tokens; this keeps them in one list.
     pub fn push_back_all(&mut self, tokens: Vec<Spanned>) {
         if !tokens.is_empty() {
-            self.lexer.push_tokens(tokens);
+            self.push_tokens_as(tokens, TokenListKind::Inserted);
         }
+    }
+
+    pub(crate) fn push_align_hook(&mut self, v: Vec<Token>) {
+        self.align_hooks.push(AlignScanHook {
+            v,
+            end: AlignScanEnd::Tab,
+        });
+    }
+
+    pub(crate) fn update_align_hook(&mut self, v: Vec<Token>) {
+        if let Some(hook) = self.align_hooks.last_mut() {
+            hook.v = v;
+        }
+    }
+
+    pub(crate) fn pop_align_hook(&mut self) {
+        self.align_hooks.pop();
+    }
+
+    pub(crate) fn align_hook_end(&self) -> Option<AlignScanEnd> {
+        self.align_hooks.last().map(|hook| hook.end)
+    }
+
+    /// `@<If an alignment entry has just ended...@>` (`tex.web:7264`): a
+    /// tab mark, `\span` or `\cr` read at `align_state=0` consumes the
+    /// token and puts the current column's `v` template in front of the
+    /// rest of the input.
+    fn align_intercept_token(&mut self, token: &Token) -> bool {
+        if self.align_hooks.is_empty() || self.lexer.align_state() != 0 {
+            return false;
+        }
+        let end = match token {
+            Token::Char(_, Catcode::AlignTab) => AlignScanEnd::Tab,
+            Token::Cs(cs) => match self.eqtb.get(*cs) {
+                Meaning::Primitive(Primitive::Cr | Primitive::Crcr) => AlignScanEnd::Cr,
+                Meaning::Primitive(Primitive::Span) => AlignScanEnd::Span,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let tokens = {
+            let hook = self.align_hooks.last_mut().expect("non-empty checked");
+            hook.end = end;
+            hook.v.clone()
+        };
+        self.lexer.set_align_state(1_000_000);
+        let spanned: Vec<Spanned> = tokens
+            .into_iter()
+            .map(|token| (token, SourceSpan::SYNTHETIC))
+            .collect();
+        self.push_tokens_as(spanned, TokenListKind::Template);
+        true
     }
 
     /// A control sequence, or `\inaccessible` in its place (`get_r_token`,
@@ -1791,7 +2857,9 @@ impl Expander {
         let (undos, events) = self.eqtb.end_group_with_restores()?;
         if let Some(mark) = self.after_marks.pop() {
             let tokens = self.after_tokens.split_off(mark);
-            self.push_back_all(tokens);
+            if !tokens.is_empty() {
+                self.push_tokens_as(tokens, TokenListKind::BackedUp);
+            }
         }
         Some((undos, events))
     }
@@ -1848,6 +2916,17 @@ impl Expander {
         self.display_math = display;
     }
 
+    /// The direction before the most recent display.
+    #[must_use]
+    pub fn predisplay_direction(&self) -> i32 {
+        self.predisplay_direction
+    }
+
+    /// Record the direction before a display.
+    pub fn set_predisplay_direction(&mut self, direction: i32) {
+        self.predisplay_direction = direction;
+    }
+
     /// The `MODE: ` prefix `show_cur_cmd_chr` prints, empty when the mode
     /// has not changed since the last trace line (tex.web:6423).
     pub fn trace_prefix(&mut self) -> String {
@@ -1895,6 +2974,100 @@ impl Expander {
     /// Only the non-empty ones: a register the engine never assigned prints
     /// as nothing, and sending 256 empty strings per chunk would be work for
     /// the interpreter to throw away.
+    /// The engine state the Lua host libraries may read before a chunk.
+    fn lua_host_snapshot(&self) -> LuaHostSnapshot {
+        let mut snapshot = LuaHostSnapshot::default();
+        self.eqtb.fill_lua_host_snapshot(&mut snapshot);
+        let catcodes = self.lexer.catcodes();
+        snapshot.catcodes = (0..256u32)
+            .map(|ch| catcodes.get(ch).as_u8())
+            .collect();
+        for &par in IntPar::ALL {
+            snapshot.int_pars.push((
+                String::from_utf8_lossy(par.name()).into_owned(),
+                self.eqtb.int_par(par),
+            ));
+        }
+        for &par in DimenPar::ALL {
+            snapshot.dimen_pars.push((
+                String::from_utf8_lossy(par.name()).into_owned(),
+                self.eqtb.dimen_par(par),
+            ));
+        }
+        for &par in GluePar::ALL {
+            snapshot.glue_pars.push((
+                String::from_utf8_lossy(par.name()).into_owned(),
+                self.eqtb.glue_par(par),
+            ));
+        }
+        for (cs, name, _) in self.lexer.interner().names() {
+            if name.is_empty() {
+                continue;
+            }
+            let name = String::from_utf8_lossy(name).into_owned();
+            let meaning = self.eqtb.get(cs);
+            snapshot.tokens.push((name.clone(), meaning));
+            snapshot.hashtokens.push(name);
+        }
+        snapshot
+    }
+
+    /// Apply the writes the Lua host libraries reported after a chunk.
+    fn apply_lua_host_changes(&mut self, changes: LuaHostChanges) {
+        for (index, value, global) in changes.counts {
+            self.eqtb.set_count(index, value, global);
+        }
+        for (index, value, global) in changes.attributes {
+            self.eqtb
+                .set_count(crate::eqtb::ATTRIBUTE_BASE + index, value, global);
+        }
+        for (index, value, global) in changes.dimens {
+            self.eqtb.set_dimen(index, value, global);
+        }
+        for (index, value, global) in changes.skips {
+            self.eqtb.set_skip(index, value, global);
+        }
+        for (index, value, global) in changes.mu_skips {
+            self.eqtb.set_mu_skip(index, value, global);
+        }
+        for (ch, value, _global) in changes.catcodes {
+            if let Some(cat) = Catcode::from_u8(value) {
+                self.lexer.catcodes_mut().set(ch, cat);
+            }
+        }
+        for (kind, ch, value, global) in changes.codes {
+            self.eqtb.set_code_at(kind, ch, value, global);
+        }
+        for (name, value, global) in changes.int_pars {
+            if let Some(&par) = IntPar::ALL
+                .iter()
+                .find(|par| par.name() == name.as_bytes())
+            {
+                self.eqtb.set_int_par(par, value, global);
+            }
+        }
+        for (name, value, global) in changes.dimen_pars {
+            if let Some(&par) = DimenPar::ALL
+                .iter()
+                .find(|par| par.name() == name.as_bytes())
+            {
+                self.eqtb.set_dimen_par(par, value, global);
+            }
+        }
+        for (name, value, global) in changes.glue_pars {
+            if let Some(&par) = GluePar::ALL
+                .iter()
+                .find(|par| par.name() == name.as_bytes())
+            {
+                self.eqtb.set_glue_par(par, value, global);
+            }
+        }
+        for (name, meaning, global) in changes.tokens {
+            let cs = self.lexer.interner_mut().intern(name.as_bytes());
+            self.eqtb.set(cs, meaning, global);
+        }
+    }
+
     fn lua_toks_snapshot(&self) -> Vec<(u16, String)> {
         (0..REGISTERS as u16)
             .filter_map(|register| {
@@ -1910,9 +3083,117 @@ impl Expander {
     }
 
     fn show_command(&mut self, cs: Cs) {
-        let text = crate::print::trace_cs(&self.lexer, &self.eqtb, cs);
+        let mut text = crate::print::trace_cs(&self.lexer, &self.eqtb, cs);
+        if self.eqtb.int_par(IntPar::TracingIfs) > 0 {
+            if let Some(suffix) = self.conditional_trace_suffix(cs) {
+                text.push_str(&suffix);
+            }
+        }
         let prefix = self.trace_prefix();
         self.trace_line(&format!("{{{prefix}{text}}}"));
+    }
+
+    /// The e-TeX `\tracingifs` suffix `show_cur_cmd_chr` appends to a
+    /// conditional (`etex.ch:6421`).
+    fn conditional_trace_suffix(&self, cs: Cs) -> Option<String> {
+        let Meaning::Primitive(p) = self.eqtb.get(cs) else {
+            return None;
+        };
+        let esc = crate::print::escape_char(&self.eqtb).unwrap_or('\\');
+        let kind_name = |kind: Primitive, unless: bool| {
+            let name = String::from_utf8_lossy(kind.name());
+            if unless {
+                format!("{esc}unless{esc}{name}")
+            } else {
+                format!("{esc}{name}")
+            }
+        };
+        if is_if_test(p) {
+            let line = self.lexer.line();
+            let line_part = if line != 0 {
+                format!(" entered on line {line}")
+            } else {
+                String::new()
+            };
+            return Some(format!(": (level {}){line_part}", self.cond.len() + 1));
+        }
+        if matches!(p, Primitive::Or | Primitive::Else | Primitive::Fi) {
+            let (kind, unless) = *self.cond_kind.last()?;
+            let line = *self.cond_line.last()?;
+            let line_part = if line != 0 {
+                format!(" entered on line {line}")
+            } else {
+                String::new()
+            };
+            return Some(format!(
+                ": {} (level {}){line_part}",
+                kind_name(kind, unless),
+                self.cond.len()
+            ));
+        }
+        None
+    }
+
+    /// Print one e-TeX `\tracingifs` line (`show_cur_cmd_chr` with
+    /// `tracing_ifs>0`): an entry for a conditional, or a delimiter naming
+    /// the conditional it belongs to.
+    fn trace_conditional(&mut self, entry: bool, kind: Primitive, unless: bool, level: usize, line: u32) {
+        let esc = crate::print::escape_char(&self.eqtb).unwrap_or('\\');
+        let name = String::from_utf8_lossy(kind.name());
+        let kind_name = if unless {
+            format!("{esc}unless{esc}{name}")
+        } else {
+            format!("{esc}{name}")
+        };
+        let line_part = if line != 0 {
+            format!(" entered on line {line}")
+        } else {
+            String::new()
+        };
+        let prefix = self.trace_prefix();
+        if entry {
+            self.trace_line(&format!(
+                "{{{prefix}{kind_name}: (level {level}){line_part}}}"
+            ));
+        } else {
+            self.trace_line(&format!(
+                "{{{prefix}{kind_name}: {kind_name} (level {level}){line_part}}}"
+            ));
+        }
+    }
+
+    /// `pass_text` calls `show_cur_cmd_chr` when it stops at a delimiter
+    /// (`etex.ch:9672`).
+    fn trace_conditional_delimiter(&mut self, delim: Delim) {
+        if self.eqtb.int_par(IntPar::TracingIfs) <= 0 {
+            return;
+        }
+        let Some((kind, unless)) = self.cond_kind.last().copied() else {
+            return;
+        };
+        let line = self.cond_line.last().copied().unwrap_or(0);
+        let level = self.cond.len();
+        let esc = crate::print::escape_char(&self.eqtb).unwrap_or('\\');
+        let name = String::from_utf8_lossy(kind.name());
+        let kind_name = if unless {
+            format!("{esc}unless{esc}{name}")
+        } else {
+            format!("{esc}{name}")
+        };
+        let cmd = match delim {
+            Delim::Or => "or",
+            Delim::Else => "else",
+            Delim::Fi => "fi",
+        };
+        let line_part = if line != 0 {
+            format!(" entered on line {line}")
+        } else {
+            String::new()
+        };
+        let prefix = self.trace_prefix();
+        self.trace_line(&format!(
+            "{{{prefix}{esc}{cmd}: {kind_name} (level {level}){line_part}}}"
+        ));
     }
 
     /// A `{...}` line with no mode prefix, like the ones `conditional`
@@ -1940,43 +3221,68 @@ impl Expander {
         // `print_cs` honours `\escapechar`, and `\newif` sets it to -1
         // around its own body, which is why pdflatex's trace shows `@if`
         // and not `\@if` there.
-        let escape = self.eqtb.int_par(crate::eqtb::IntPar::EscapeChar);
         let named = match name {
-            Some(cs) => {
-                let text = String::from_utf8_lossy(self.lexer.interner().name(cs));
-                if (0..=255).contains(&escape) {
-                    format!("{}{text}", char::from(escape as u8))
-                } else {
-                    text.into_owned()
-                }
-            }
+            Some(cs) => crate::print::print_cs(&self.lexer, &self.eqtb, cs),
             None => String::from("<macro>"),
         };
-        let params: String = param_text
-            .iter()
-            .map(|t| crate::print::show_token(&self.lexer, &self.eqtb, *t))
-            .collect();
-        let body = crate::print::show_tokens(&self.lexer, &self.eqtb, body);
-        self.trace_log.push_str(&format!("{named} {params}->{body}\n"));
-        for (n, arg) in args.iter().enumerate() {
-            let text = crate::print::show_tokens(&self.lexer, &self.eqtb, arg);
-            self.trace_log.push_str(&format!("#{}<-{text}\n", n + 1));
+        let stack_levels = self.eqtb.int_par(crate::eqtb::IntPar::TracingStackLevels);
+        let depth = self.lexer.depth() as i32;
+        if stack_levels > 0 {
+            // tracingstacklevels.ch: at or beyond the threshold the macro is
+            // shown abbreviated as `~~name`; below it the input stack depth
+            // is printed as `~` plus one dot per level.
+            if depth < stack_levels {
+                if !self.trace_log.is_empty() && self.trace_log.ends_with('\n') {
+                    // The unconditional `print_ln` that starts the trace.
+                    self.trace_log.push('\n');
+                }
+                self.trace_log.push('~');
+                for _ in 0..depth.max(0) {
+                    self.trace_log.push('.');
+                }
+                let params: String = param_text
+                    .iter()
+                    .map(|t| crate::print::show_token(&self.lexer, &self.eqtb, *t))
+                    .collect();
+                let body = crate::print::show_tokens(&self.lexer, &self.eqtb, body);
+                self.trace_log
+                    .push_str(&format!("{named}{params}->{body}\n"));
+                for (n, arg) in args.iter().enumerate() {
+                    let text = crate::print::show_tokens(&self.lexer, &self.eqtb, arg);
+                    self.trace_log.push_str(&format!("#{}<-{text}\n", n + 1));
+                }
+            } else {
+                self.trace_log.push_str(&format!("~~{named}\n"));
+            }
+        } else {
+            let params: String = param_text
+                .iter()
+                .map(|t| crate::print::show_token(&self.lexer, &self.eqtb, *t))
+                .collect();
+            let body = crate::print::show_tokens(&self.lexer, &self.eqtb, body);
+            self.trace_log.push_str(&format!("{named}{params}->{body}\n"));
+            for (n, arg) in args.iter().enumerate() {
+                let text = crate::print::show_tokens(&self.lexer, &self.eqtb, arg);
+                self.trace_log.push_str(&format!("#{}<-{text}\n", n + 1));
+            }
+            // `macro_call` ends each trace with an empty line.
+            self.trace_log.push('\n');
         }
-        // `macro_call` ends each trace with an empty line.
-        self.trace_log.push('\n');
         // `\tracingonline` sends the trace to the terminal as it happens
-        // (tex.web:4949, "show diagnostic output on terminal"), which is
-        // the only way to see one from a run that never finishes.
+        // (tex.web:4949, "show diagnostic output on terminal") in addition
+        // to the log file: the log still gets it through `take_trace`, so
+        // the buffer is not cleared here.
         if self.eqtb.int_par(crate::eqtb::IntPar::TracingOnline) > 0 {
             eprint!("{}", self.trace_log);
-            self.trace_log.clear();
         }
     }
 
     fn call(&mut self, id: MacroId, name: Option<Cs>) {
         let param_text = self.eqtb.macro_(id).param_text.clone();
         let long = self.eqtb.macro_(id).long;
+        let saved_warning = std::mem::replace(&mut self.warning_cs, name);
         let args = self.scan_arguments(&param_text, long);
+        self.warning_cs = saved_warning;
         if std::mem::take(&mut self.args_aborted) {
             return;
         }
@@ -1985,17 +3291,53 @@ impl Expander {
             self.trace_macro(name, &param_text, &body, &args);
         }
         let mut out = Vec::with_capacity(body.len());
-        for (token, span) in body {
+        let mut segments: Vec<Segment> = Vec::new();
+        let mut body_run: Option<(usize, usize)> = None;
+        for (bi, &(token, span)) in body.iter().enumerate() {
             match token {
                 Token::Param(n) => {
+                    if let Some((body_start, start)) = body_run.take() {
+                        segments.push(Segment {
+                            start,
+                            len: out.len() - start,
+                            body: SegmentBody::Body { body_start },
+                        });
+                    }
                     if let Some(arg) = args.get(usize::from(n) - 1) {
-                        out.extend(arg.iter().copied());
+                        if !arg.is_empty() {
+                            segments.push(Segment {
+                                start: out.len(),
+                                len: arg.len(),
+                                body: SegmentBody::Argument { body_after: bi + 1 },
+                            });
+                            out.extend(arg.iter().copied());
+                        }
                     }
                 }
-                _ => out.push((token, span)),
+                _ => {
+                    if body_run.is_none() {
+                        body_run = Some((bi, out.len()));
+                    }
+                    out.push((token, span));
+                }
             }
         }
-        self.lexer.push_tokens(out);
+        if let Some((body_start, start)) = body_run {
+            segments.push(Segment {
+                start,
+                len: out.len() - start,
+                body: SegmentBody::Body { body_start },
+            });
+        }
+        let meta = TokensMeta {
+            kind: TokenContextKind::Macro {
+                name,
+                param_text,
+                body,
+            },
+            segments,
+        };
+        self.push_token_level(out, meta, false);
     }
 
     /// `\expandafter A B`: expand `B` once, then read `A`, then `B`'s
@@ -2014,10 +3356,7 @@ impl Expander {
         // between `\expandafter` and its operands is one of the operands.
         let Some(a) = self.next_spanned() else {
             let span = self.lexer.span();
-            self.diags.push(Diagnostic {
-                kind: DiagnosticKind::MissingToken,
-                span,
-            });
+            self.diag_at(DiagnosticKind::MissingToken, span);
             return;
         };
         let Some((b, span)) = self.next_spanned() else {
@@ -2052,10 +3391,7 @@ impl Expander {
         let mut name = Vec::new();
         loop {
             let Some((token, span)) = self.next_expanded_spanned() else {
-                self.diags.push(Diagnostic {
-                    kind: DiagnosticKind::MissingEndCsname,
-                    span: SourceSpan::SYNTHETIC,
-                });
+                self.diag_at(DiagnosticKind::MissingEndCsname, SourceSpan::SYNTHETIC);
                 break;
             };
             match token {
@@ -2072,21 +3408,55 @@ impl Expander {
                 // then "Extra \endcsname" -- what pdftex does.
                 Token::Cs(_) => {
                     self.push_back((token, span));
-                    self.diags.push(Diagnostic {
-                        kind: DiagnosticKind::MissingEndCsname,
-                        span,
-                    });
+                    self.diag_at(DiagnosticKind::MissingEndCsname, span);
                     break;
                 }
                 Token::Char(c, _) => push_char_code(&mut name, u32::from(c)),
-                other => self.diags.push(Diagnostic {
-                    kind: DiagnosticKind::NotACharacter(other),
-                    span,
-                }),
+                other => self.diag_at(DiagnosticKind::NotACharacter(other), span),
             }
         }
         self.in_csname = outer;
         name
+    }
+
+    /// `\ifcsname` with `\suppressifcsnameerror` set (LuaTeX
+    /// `conditional.c`, `test_for_cs`): a control sequence that is not
+    /// `\endcsname` is not complained about; instead the rest of the text
+    /// is skipped to the matching `\endcsname` and the test is false.
+    fn scan_csname_suppressed(&mut self) -> Option<Vec<u8>> {
+        let outer = std::mem::replace(&mut self.in_csname, true);
+        let mut name = Vec::new();
+        let result = loop {
+            let Some((token, _span)) = self.next_expanded_spanned() else {
+                self.diag_at(DiagnosticKind::MissingEndCsname, SourceSpan::SYNTHETIC);
+                break None;
+            };
+            match token {
+                Token::Cs(cs) if self.eqtb.get(cs) == Meaning::Primitive(Primitive::Endcsname) => {
+                    break Some(name);
+                }
+                Token::Cs(_) => {
+                    // LuaTeX reads on with `get_x_token` until `\endcsname`.
+                    loop {
+                        match self.next_expanded_spanned() {
+                            Some((Token::Cs(cs), _))
+                                if self.eqtb.get(cs)
+                                    == Meaning::Primitive(Primitive::Endcsname) =>
+                            {
+                                break;
+                            }
+                            Some(_) => continue,
+                            None => break,
+                        }
+                    }
+                    break None;
+                }
+                Token::Char(c, _) => push_char_code(&mut name, u32::from(c)),
+                other => self.diag_at(DiagnosticKind::NotACharacter(other), SourceSpan::SYNTHETIC),
+            }
+        };
+        self.in_csname = outer;
+        result
     }
 
     // ------------------------------------------------------------
@@ -2249,6 +3619,21 @@ impl Expander {
         self.eqtb.release_macro(id);
     }
 
+    /// Record the control sequence `\ifcsname` tested (luatex:
+    /// `inject_last_tested_cs`).
+    pub fn set_last_named_cs(&mut self, cs: Option<Cs>) {
+        self.last_named_cs = cs;
+    }
+
+    /// `\lastnamedcs`: insert the control sequence the last `\ifcsname`
+    /// tested.
+    fn inject_last_named_cs(&mut self) {
+        if let Some(cs) = self.last_named_cs {
+            let span = self.lexer.span();
+            self.push_back((Token::Cs(cs), span));
+        }
+    }
+
     fn csname(&mut self) {
         let name = self.scan_csname();
         // A name of one character is the control symbol of that character,
@@ -2275,6 +3660,7 @@ impl Expander {
     // ------------------------------------------------------------
 
     fn scan_arguments(&mut self, param_text: &[Token], long: bool) -> Vec<Vec<Spanned>> {
+        let saved_scanner = std::mem::replace(&mut self.scanner, ScanStatus::Matching);
         let mut args = Vec::new();
         let mut i = 0;
 
@@ -2312,6 +3698,7 @@ impl Expander {
             }
             i = end;
         }
+        self.scanner = saved_scanner;
         args
     }
 
@@ -2436,9 +3823,19 @@ impl Expander {
             return self.scan_group(long);
         }
         if self.is_par(token.0) && !long {
-            self.diag_at(DiagnosticKind::ParagraphEnded, token.1);
-            self.push_back(token);
-            return Vec::new();
+            if self.eqtb.int_par(IntPar::SuppressLongError) == 0 {
+                self.push_back(token);
+                self.diag_at(
+                    DiagnosticKind::ParagraphEnded {
+                        name: self.warning_name(),
+                        runaway: String::new(),
+                    },
+                    token.1,
+                );
+                self.args_aborted = true;
+                return Vec::new();
+            }
+            return vec![token];
         }
         vec![token]
     }
@@ -2481,7 +3878,9 @@ impl Expander {
                 None => self.next_spanned(),
             };
             let Some((token, span)) = next else {
-                self.diag(DiagnosticKind::DelimiterNotFound);
+                self.diag(DiagnosticKind::DelimiterNotFound {
+                    name: self.warning_name(),
+                });
                 return arg;
             };
             if token == delim[matched.len()] {
@@ -2538,16 +3937,36 @@ impl Expander {
                     // run to the end of the file, because the brace that
                     // closed the group is gone and nothing balances the
                     // ones that follow.
-                    self.diag_at(DiagnosticKind::ExtraBrace { forgotten: "" }, span);
                     self.push_back((token, span));
-                    self.diag_at(DiagnosticKind::ParagraphEnded, span);
-                    self.args_aborted = true;
+                    self.diag_at(DiagnosticKind::ExtraBrace { forgotten: "" }, span);
+                    if self.eqtb.int_par(IntPar::SuppressLongError) == 0 {
+                        let runaway = self.runaway_text(&arg);
+                        self.diag_at(
+                            DiagnosticKind::ParagraphEnded {
+                                name: self.warning_name(),
+                                runaway,
+                            },
+                            span,
+                        );
+                        self.args_aborted = true;
+                    }
                     return arg;
                 }
-                Token::Cs(cs) if cs == self.lexer.par_cs() && !long => {
-                    self.diag_at(DiagnosticKind::ParagraphEnded, span);
-                    self.push_back((token, span));
-                    return arg;
+                Token::Cs(cs) if cs == self.partoken && !long => {
+                    if self.eqtb.int_par(IntPar::SuppressLongError) == 0 {
+                        let runaway = self.runaway_text(&arg);
+                        self.push_back((token, span));
+                        self.diag_at(
+                            DiagnosticKind::ParagraphEnded {
+                                name: self.warning_name(),
+                                runaway,
+                            },
+                            span,
+                        );
+                        self.args_aborted = true;
+                        return arg;
+                    }
+                    arg.push((token, span));
                 }
                 _ => arg.push((token, span)),
             }
@@ -2571,10 +3990,21 @@ impl Expander {
                     }
                     inner.push((token, span));
                 }
-                Token::Cs(cs) if cs == self.lexer.par_cs() && !long => {
-                    self.diag_at(DiagnosticKind::ParagraphEnded, span);
-                    self.push_back((token, span));
-                    return inner;
+                Token::Cs(cs) if cs == self.partoken && !long => {
+                    if self.eqtb.int_par(IntPar::SuppressLongError) == 0 {
+                        let runaway = self.runaway_text(&inner);
+                        self.push_back((token, span));
+                        self.diag_at(
+                            DiagnosticKind::ParagraphEnded {
+                                name: self.warning_name(),
+                                runaway,
+                            },
+                            span,
+                        );
+                        self.args_aborted = true;
+                        return inner;
+                    }
+                    inner.push((token, span));
                 }
                 _ => inner.push((token, span)),
             }
@@ -2588,11 +4018,18 @@ impl Expander {
             match self.next_spanned() {
                 Some((token, _)) if token == expected => {}
                 Some((_, span)) => {
-                    self.diag_at(DiagnosticKind::DelimiterNotFound, span);
+                    self.diag_at(
+                        DiagnosticKind::DelimiterNotFound {
+                            name: self.warning_name(),
+                        },
+                        span,
+                    );
                     return;
                 }
                 None => {
-                    self.diag(DiagnosticKind::DelimiterNotFound);
+                    self.diag(DiagnosticKind::DelimiterNotFound {
+                        name: self.warning_name(),
+                    });
                     return;
                 }
             }
@@ -2600,12 +4037,81 @@ impl Expander {
     }
 
     fn is_par(&self, token: Token) -> bool {
-        token == Token::Cs(self.lexer.par_cs())
+        token == Token::Cs(self.partoken)
     }
 
     // ------------------------------------------------------------
     // Scanning
     // ------------------------------------------------------------
+
+    /// `\input` when it is expanded (tex.web:7799): scan the file name and
+    /// push the file's tokens onto the input stack.  `start_input` makes
+    /// `\input` expandable, which is what lets `\message{\@@input file}`
+    /// print a file without executing its contents as commands.
+    fn expand_input(&mut self) {
+        let Some(name) = self.scan_input_file_name() else {
+            self.diag(DiagnosticKind::MissingFileName);
+            return;
+        };
+        let Some(bytes) = self
+            .file_source
+            .as_mut()
+            .and_then(|source| source.read(&name))
+        else {
+            self.diag(DiagnosticKind::FileNotFound { name });
+            return;
+        };
+        let display = input_display_name(&name);
+        // `input_ln` removes trailing blanks from every input line
+        // (tex.web:915); the lexer hands the bytes through unchanged.
+        let bytes = trim_trailing_blanks(&bytes);
+        self.push_source(Box::new(BytesSource::file(display, bytes)));
+    }
+
+    pub(crate) fn expand_scantokens(&mut self) {
+        let tokens = self.scan_tokens(false);
+        let mut text = crate::print::show_tokens(&self.lexer, &self.eqtb, &tokens);
+        text.push(' ');
+        let traced = self.eqtb.int_par(IntPar::TracingScanTokens) > 0;
+        let name = pseudo_file_name(traced);
+        let bytes = trim_trailing_blanks(text.as_bytes());
+        self.push_source(Box::new(BytesSource::file(name, bytes)));
+    }
+
+    /// `scan_file_name` (tex.web:10206), with TeX Live's braced and quoted
+    /// names (tex.ch:1998, 1670): the first expanded non-blank token decides
+    /// between a brace-delimited name and a run of name characters.
+    fn scan_input_file_name(&mut self) -> Option<String> {
+        let (first, span) = self.next_expanded_nonspace()?;
+        if matches!(first, Token::Char(_, Catcode::BeginGroup)) {
+            let tokens = self.scan_tokens(true);
+            let text = crate::print::show_tokens(&self.lexer, &self.eqtb, &tokens);
+            let name: String = text.chars().filter(|&c| c != '"').collect();
+            return (!name.is_empty()).then_some(name);
+        }
+        self.push_back((first, span));
+        let mut name = String::new();
+        let mut quoted = false;
+        while let Some(token) = self.next_expanded() {
+            match token {
+                Token::Char('"', _) => quoted = !quoted,
+                Token::Char(' ', _) if !quoted => {
+                    if !name.is_empty() {
+                        break;
+                    }
+                }
+                Token::Char(c, Catcode::Letter | Catcode::Other | Catcode::Space) => {
+                    name.push(c);
+                }
+                other => {
+                    let span = self.lexer.span();
+                    self.push_back((other, span));
+                    break;
+                }
+            }
+        }
+        (!name.is_empty()).then_some(name)
+    }
 
     /// The next token after expansion, spaces skipped: the
     /// `@<Get the next non-blank non-call token@>` of `tex.web:8220`, which is
@@ -2614,6 +4120,50 @@ impl Expander {
     pub fn next_expanded_nonspace(&mut self) -> Option<Spanned> {
         loop {
             let token = self.next_expanded()?;
+            if self.is_blank(&token) {
+                continue;
+            }
+            return Some((token, self.lexer.span()));
+        }
+    }
+
+    /// `get_x_or_protected` (etex.ch:4819): expand as `get_x_token` does,
+    /// except that a protected macro is returned unexpanded.
+    fn next_x_or_protected(&mut self) -> Option<Token> {
+        self.budget = EXPANSION_BUDGET;
+        loop {
+            let (token, _, frozen) = self.next_raw()?;
+            if frozen {
+                return Some(token);
+            }
+            let token = self.active_to_cs(token);
+            let Token::Cs(cs) = token else {
+                return Some(token);
+            };
+            if let Meaning::Macro(id) = self.eqtb.get(cs) {
+                if self.eqtb.macro_(id).protected {
+                    return Some(token);
+                }
+            }
+            if !self.expand_one(cs) {
+                return Some(token);
+            }
+            if self.budget == 0 {
+                let span = self.lexer.span();
+                self.report_runaway();
+                self.diag_at(DiagnosticKind::ExpansionLimit, span);
+                self.limit_hit = true;
+                return None;
+            }
+            self.budget -= 1;
+        }
+    }
+
+    /// The non-blank form used by the alignment cell scanner: TeX's
+    /// `repeat get_x_or_protected until cur_cmd<>spacer` (`etex.ch:1783`).
+    pub fn next_x_or_protected_nonspace(&mut self) -> Option<Spanned> {
+        loop {
+            let token = self.next_x_or_protected()?;
             if self.is_blank(&token) {
                 continue;
             }
@@ -2716,7 +4266,7 @@ impl Expander {
                                 self.lexer.interner_mut().name(cs),
                             )
                             .into_owned(),
-                            Token::Char(c, _) => (c as char).to_string(),
+                            Token::Char(c, _) => c.to_string(),
                             other => format!("{other:?}"),
                         };
                         let recent: Vec<String> = self
@@ -2734,7 +4284,7 @@ impl Expander {
                                                 )
                                             ),
                                             Token::Char(c, cat) => {
-                                                format!("{}/{cat:?}", char::from(*c))
+                                                format!("{}/{cat:?}", *c)
                                             }
                                             other => format!("{other:?}"),
                                         };
@@ -2927,7 +4477,7 @@ impl Expander {
                     self.diag(DiagnosticKind::IncompatibleGlueUnits);
                     cur_val = i64::from(v);
                 } else {
-                    return (apply_sign(v, negative), 0);
+                    return (self.check_dimen_range(i64::from(v), negative), 0);
                 }
             }
             Some(Value::Glue(g)) => {
@@ -2935,10 +4485,12 @@ impl Expander {
                     self.diag(DiagnosticKind::IncompatibleGlueUnits);
                     cur_val = i64::from(g.width);
                 } else {
-                    return (apply_sign(g.width, negative), 0);
+                    return (self.check_dimen_range(i64::from(g.width), negative), 0);
                 }
             }
-            Some(Value::MuGlue(g)) => return (apply_sign(g.width, negative), 0),
+            Some(Value::MuGlue(g)) => {
+                return (self.check_dimen_range(i64::from(g.width), negative), 0)
+            }
             Some(Value::Int(v)) => {
                 cur_val = i64::from(v);
                 self.skip_optional_space();
@@ -2973,7 +4525,29 @@ impl Expander {
 
         // Units.  pt needs no conversion, sp discards the fraction, and fil
         // is pt with an order.
-        let unit = self.scan_unit(infinity, mu);
+        let (unit, true_unit) = self.scan_unit(infinity, mu);
+        // `true` (tex.web:8936): a dimension given in "true" units is
+        // independent of the magnification ratio (`prepare_mag`,
+        // tex.web:6132).  The adjustment happens to the number before the
+        // unit conversion, exactly where TeX folds it into `cur_val` and
+        // `f`; an illegal `\mag` is reported and reset to 1000 just as
+        // `prepare_mag` does before converting.
+        if true_unit {
+            let mut mag = self.eqtb.int_par(IntPar::Mag);
+            if !(1..=32_768).contains(&mag) {
+                self.diag(DiagnosticKind::IllegalMagnification);
+                mag = 1000;
+                self.eqtb_mut().set_int_par(IntPar::Mag, mag, true);
+            }
+            if mag != 1000 {
+                let mag = i64::from(mag);
+                let (q, r) = xn_over_d(cur_val, 1000, mag);
+                cur_val = q;
+                f = (1000 * f + UNITY * r) / mag;
+                cur_val += f / UNITY;
+                f %= UNITY;
+            }
+        }
         let (num, denom, order) = match unit {
             Unit::Fil(o) => (1, 1, o),
             Unit::Ratio(n, d) => (n, d, 0),
@@ -3007,6 +4581,16 @@ impl Expander {
             return (apply_sign(MAX_DIMEN, negative), 0);
         }
         (apply_sign(v as i32, negative), order)
+    }
+
+    /// `attach_sign`'s range test (tex.web:8868): an absolute value at or
+    /// beyond `0x40000000` is reported and clamped to `\maxdimen`.
+    fn check_dimen_range(&mut self, value: i64, negative: bool) -> i32 {
+        if value.unsigned_abs() > MAX_DIMEN as u64 {
+            self.diag(DiagnosticKind::DimensionTooLarge);
+            return apply_sign(MAX_DIMEN, negative);
+        }
+        apply_sign(value as i32, negative)
     }
 
     /// The digits after the decimal point (`tex.web:8896`), as a fraction in
@@ -3056,7 +4640,10 @@ impl Expander {
     pub fn scan_glueexpr(&mut self) -> Glue {
         match self.scan_expression(Level::Glue) {
             Value::Glue(g) => g,
-            _ => Glue::default(),
+            _ => {
+                self.glue_id = 0;
+                Glue::default()
+            }
         }
     }
 
@@ -3064,7 +4651,10 @@ impl Expander {
     pub fn scan_muexpr(&mut self) -> Glue {
         match self.scan_expression(Level::Mu) {
             Value::MuGlue(g) => g,
-            _ => Glue::default(),
+            _ => {
+                self.glue_id = 0;
+                Glue::default()
+            }
         }
     }
 
@@ -3072,17 +4662,23 @@ impl Expander {
     /// any step overflowed, and with the result zeroed when it did.
     fn scan_expression(&mut self, level: Level) -> Value {
         let outer = std::mem::replace(&mut self.arith_error, false);
-        let mut value = self.expression(level);
+        let outer_paren = std::mem::replace(&mut self.expr_paren_depth, 0);
+        let mut result = self.expression(level);
+        self.expr_paren_depth = outer_paren;
         if std::mem::take(&mut self.arith_error) {
             self.diag(DiagnosticKind::ArithmeticOverflow);
-            value = zero_value(level);
+            result = ExprValue {
+                value: zero_value(level),
+                glue_id: 0,
+            };
         }
         self.arith_error = outer;
-        value
+        self.glue_id = result.glue_id;
+        result.value
     }
 
     /// `expr := term (('+'|'-') term)*` (etex.ch:5043).
-    fn expression(&mut self, level: Level) -> Value {
+    fn expression(&mut self, level: Level) -> ExprValue {
         let (mut e, mut op) = self.expr_term(level);
         while op != ExprOp::End {
             let (t, next) = self.expr_term(level);
@@ -3098,7 +4694,7 @@ impl Expander {
     /// `2*3/4` is 2 and not two roundings (etex.ch:5305).  The factor of a
     /// `*` waits for the next operator before it is applied, which is how the
     /// two are combined.
-    fn expr_term(&mut self, level: Level) -> (Value, ExprOp) {
+    fn expr_term(&mut self, level: Level) -> (ExprValue, ExprOp) {
         let mut t = self.expr_factor(level);
         let mut pending: Option<Value> = None;
         loop {
@@ -3107,20 +4703,20 @@ impl Expander {
                 ExprOp::Mul => {
                     let f = self.expr_factor(Level::Int);
                     if let Some(f0) = pending.take() {
-                        t = self.mul_values(t, f0);
+                        t = self.mul_values(t, ExprValue::plain(f0));
                     }
-                    pending = Some(f);
+                    pending = Some(f.value);
                 }
                 ExprOp::Div => {
                     let f = self.expr_factor(Level::Int);
                     t = match pending.take() {
-                        Some(n) => self.scale_values(t, n, f),
+                        Some(n) => self.scale_values(t, ExprValue::plain(n), f),
                         None => self.div_values(t, f),
                     };
                 }
                 ExprOp::Add | ExprOp::Sub | ExprOp::End => {
                     if let Some(f0) = pending.take() {
-                        t = self.mul_values(t, f0);
+                        t = self.mul_values(t, ExprValue::plain(f0));
                     }
                     return (t, op);
                 }
@@ -3131,38 +4727,43 @@ impl Expander {
     /// One factor: a parenthesized expression, or a value of the factor's own
     /// type.  A factor after `*` or `/` is an integer, which is what makes
     /// `1pt*2` legal and `1pt*2pt` not (etex.ch:5083).
-    fn expr_factor(&mut self, level: Level) -> Value {
+    fn expr_factor(&mut self, level: Level) -> ExprValue {
         let Some((token, span)) = self.next_expr_token() else {
             self.diag(DiagnosticKind::MissingNumber);
-            return zero_value(level);
+            return ExprValue::plain(zero_value(level));
         };
         if token == Token::Char('(', Catcode::Other) {
             if self.expr_depth >= EXPR_DEPTH {
                 self.diag_at(DiagnosticKind::ExpansionLimit, span);
-                return zero_value(level);
+                return ExprValue::plain(zero_value(level));
             }
             self.expr_depth += 1;
+            self.expr_paren_depth += 1;
             let value = self.expression(level);
+            self.expr_paren_depth -= 1;
             self.expr_depth -= 1;
-            // The `)` is still in the input: the operator scan put it back.
-            match self.next_expr_token() {
-                Some((Token::Char(')', Catcode::Other), _)) => {}
-                Some((token, span)) => {
-                    self.push_back((token, span));
-                    self.diag_at(DiagnosticKind::MissingRightParen, span);
-                }
-                None => self.diag(DiagnosticKind::MissingRightParen),
-            }
             return value;
         }
         self.push_back((token, span));
         match level {
-            Level::Int => Value::Int(self.scan_int()),
-            Level::Dimen => Value::Dimen(self.scan_dimen()),
-            Level::Glue => Value::Glue(self.scan_glue()),
-            Level::Mu => Value::MuGlue(self.scan_glue_mu()),
+            Level::Int => ExprValue::plain(Value::Int(self.scan_int())),
+            Level::Dimen => ExprValue::plain(Value::Dimen(self.scan_dimen())),
+            Level::Glue => {
+                let g = self.scan_glue();
+                ExprValue {
+                    value: Value::Glue(g),
+                    glue_id: self.glue_id,
+                }
+            }
+            Level::Mu => {
+                let g = self.scan_glue_mu();
+                ExprValue {
+                    value: Value::MuGlue(g),
+                    glue_id: self.glue_id,
+                }
+            }
             // No expression is scanned at the token level.
-            Level::Tok => Value::Int(0),
+            Level::Tok => ExprValue::plain(Value::Int(0)),
         }
     }
 
@@ -3182,9 +4783,11 @@ impl Expander {
         self.next_expanded_nonspace()
     }
 
-    /// The next operator.  `\relax` ends the expression and is consumed;
-    /// anything else is put back for the scanner that follows
-    /// (etex.ch:5065).
+    /// The next operator (`@<Scan the next op...@>`, etex.ch:5060).  At the
+    /// outermost level `\relax` ends the expression and is consumed, and any
+    /// other token is put back silently.  Inside parentheses `)` is consumed
+    /// as the terminator; anything else is TeX's "Missing ) inserted for
+    /// expression", backed up with `back_error` so it is read again.
     fn next_expr_op(&mut self) -> ExprOp {
         let Some((token, span)) = self.next_expr_token() else {
             return ExprOp::End;
@@ -3194,6 +4797,15 @@ impl Expander {
             Token::Char('-', Catcode::Other) => ExprOp::Sub,
             Token::Char('*', Catcode::Other) => ExprOp::Mul,
             Token::Char('/', Catcode::Other) => ExprOp::Div,
+            _ if self.expr_paren_depth > 0 => {
+                if token == Token::Char(')', Catcode::Other) {
+                    ExprOp::End
+                } else {
+                    self.push_back((token, span));
+                    self.diag_at(DiagnosticKind::MissingRightParen, span);
+                    ExprOp::End
+                }
+            }
             Token::Cs(cs) if self.eqtb.get(cs) == Meaning::Relax => ExprOp::End,
             _ => {
                 self.push_back((token, span));
@@ -3202,18 +4814,35 @@ impl Expander {
         }
     }
 
-    /// `+` or `-` of two values of the same level.
-    fn add_values(&mut self, e: Value, t: Value, negative: bool) -> Value {
-        match (e, t) {
-            (Value::Int(a), Value::Int(b)) => Value::Int(self.add_or_sub(a, b, i32::MAX, negative)),
-            (Value::Dimen(a), Value::Dimen(b)) => {
-                Value::Dimen(self.add_or_sub(a, b, MAX_DIMEN, negative))
+    /// `+` or `-` of two values of the same level.  A glue result is a fresh
+    /// specification, as the in-place mutation of the copied term is.
+    fn add_values(&mut self, e: ExprValue, t: ExprValue, negative: bool) -> ExprValue {
+        let ExprValue {
+            value: ev,
+            glue_id: eid,
+        } = e;
+        let tv = t.value;
+        match (ev, tv) {
+            (Value::Int(a), Value::Int(b)) => {
+                ExprValue::plain(Value::Int(self.add_or_sub(a, b, i32::MAX, negative)))
             }
-            (Value::Glue(a), Value::Glue(b)) => Value::Glue(self.glue_add(a, b, negative)),
-            (Value::MuGlue(a), Value::MuGlue(b)) => Value::MuGlue(self.glue_add(a, b, negative)),
+            (Value::Dimen(a), Value::Dimen(b)) => {
+                ExprValue::plain(Value::Dimen(self.add_or_sub(a, b, MAX_DIMEN, negative)))
+            }
+            (Value::Glue(a), Value::Glue(b)) => ExprValue {
+                value: Value::Glue(self.glue_add(a, b, negative)),
+                glue_id: self.eqtb.fresh_glue_id(),
+            },
+            (Value::MuGlue(a), Value::MuGlue(b)) => ExprValue {
+                value: Value::MuGlue(self.glue_add(a, b, negative)),
+                glue_id: self.eqtb.fresh_glue_id(),
+            },
             // The level of an expression is fixed by its first factor, so a
             // pair of different levels cannot happen.
-            (a, _) => a,
+            (a, _) => ExprValue {
+                value: a,
+                glue_id: eid,
+            },
         }
     }
 
@@ -3235,45 +4864,84 @@ impl Expander {
     }
 
     /// `t*f`, the factor being an integer (`expr_m`, etex.ch:5308).
-    fn mul_values(&mut self, t: Value, f: Value) -> Value {
-        let Value::Int(f) = f else {
+    fn mul_values(&mut self, t: ExprValue, f: ExprValue) -> ExprValue {
+        let Value::Int(f) = f.value else {
             return t;
         };
         let f = i64::from(f);
-        match t {
-            Value::Int(a) => Value::Int(self.times(a, f, i32::MAX)),
-            Value::Dimen(a) => Value::Dimen(self.times(a, f, MAX_DIMEN)),
-            Value::Glue(g) => Value::Glue(self.glue_times(g, f)),
-            Value::MuGlue(g) => Value::MuGlue(self.glue_times(g, f)),
-            other => other,
+        let ExprValue {
+            value: tv,
+            glue_id: tid,
+        } = t;
+        match tv {
+            Value::Int(a) => ExprValue::plain(Value::Int(self.times(a, f, i32::MAX))),
+            Value::Dimen(a) => ExprValue::plain(Value::Dimen(self.times(a, f, MAX_DIMEN))),
+            Value::Glue(g) => ExprValue {
+                value: Value::Glue(self.glue_times(g, f)),
+                glue_id: self.eqtb.fresh_glue_id(),
+            },
+            Value::MuGlue(g) => ExprValue {
+                value: Value::MuGlue(self.glue_times(g, f)),
+                glue_id: self.eqtb.fresh_glue_id(),
+            },
+            other => ExprValue {
+                value: other,
+                glue_id: tid,
+            },
         }
     }
 
     /// `quotient` of one component, for `expr_d` (etex.ch:5334).
-    fn div_values(&mut self, t: Value, f: Value) -> Value {
-        let Value::Int(d) = f else {
+    fn div_values(&mut self, t: ExprValue, f: ExprValue) -> ExprValue {
+        let Value::Int(d) = f.value else {
             return t;
         };
-        match t {
-            Value::Int(a) => Value::Int(self.quotient(a, d)),
-            Value::Dimen(a) => Value::Dimen(self.quotient(a, d)),
-            Value::Glue(g) => Value::Glue(self.glue_quotient(g, d)),
-            Value::MuGlue(g) => Value::MuGlue(self.glue_quotient(g, d)),
-            other => other,
+        let ExprValue {
+            value: tv,
+            glue_id: tid,
+        } = t;
+        match tv {
+            Value::Int(a) => ExprValue::plain(Value::Int(self.quotient(a, d))),
+            Value::Dimen(a) => ExprValue::plain(Value::Dimen(self.quotient(a, d))),
+            Value::Glue(g) => ExprValue {
+                value: Value::Glue(self.glue_quotient(g, d)),
+                glue_id: self.eqtb.fresh_glue_id(),
+            },
+            Value::MuGlue(g) => ExprValue {
+                value: Value::MuGlue(self.glue_quotient(g, d)),
+                glue_id: self.eqtb.fresh_glue_id(),
+            },
+            other => ExprValue {
+                value: other,
+                glue_id: tid,
+            },
         }
     }
 
     /// `t*n/d` in one step, for `expr_scale` (etex.ch:5360).
-    fn scale_values(&mut self, t: Value, n: Value, d: Value) -> Value {
-        let (Value::Int(n), Value::Int(d)) = (n, d) else {
+    fn scale_values(&mut self, t: ExprValue, n: ExprValue, d: ExprValue) -> ExprValue {
+        let (Value::Int(n), Value::Int(d)) = (n.value, d.value) else {
             return t;
         };
-        match t {
-            Value::Int(a) => Value::Int(self.fract(a, n, d, i32::MAX)),
-            Value::Dimen(a) => Value::Dimen(self.fract(a, n, d, MAX_DIMEN)),
-            Value::Glue(g) => Value::Glue(self.glue_fract(g, n, d)),
-            Value::MuGlue(g) => Value::MuGlue(self.glue_fract(g, n, d)),
-            other => other,
+        let ExprValue {
+            value: tv,
+            glue_id: tid,
+        } = t;
+        match tv {
+            Value::Int(a) => ExprValue::plain(Value::Int(self.fract(a, n, d, i32::MAX))),
+            Value::Dimen(a) => ExprValue::plain(Value::Dimen(self.fract(a, n, d, MAX_DIMEN))),
+            Value::Glue(g) => ExprValue {
+                value: Value::Glue(self.glue_fract(g, n, d)),
+                glue_id: self.eqtb.fresh_glue_id(),
+            },
+            Value::MuGlue(g) => ExprValue {
+                value: Value::MuGlue(self.glue_fract(g, n, d)),
+                glue_id: self.eqtb.fresh_glue_id(),
+            },
+            other => ExprValue {
+                value: other,
+                glue_id: tid,
+            },
         }
     }
 
@@ -3352,15 +5020,19 @@ impl Expander {
             width: self.add_or_sub(e.width, t.width, MAX_DIMEN, negative),
             ..e
         };
-        if e.stretch_order == t.stretch_order {
-            out.stretch = self.add_or_sub(e.stretch, t.stretch, MAX_DIMEN, negative);
-        } else if e.stretch_order < t.stretch_order && t.stretch != 0 {
+        // The first factor is copied and normalized before the operator is
+        // applied (`expr_none`, etex.ch:5173), so a zero component has
+        // already lost its infinite order.
+        normalize_glue(&mut out);
+        if out.stretch_order == t.stretch_order {
+            out.stretch = self.add_or_sub(out.stretch, t.stretch, MAX_DIMEN, negative);
+        } else if out.stretch_order < t.stretch_order && t.stretch != 0 {
             out.stretch = t.stretch;
             out.stretch_order = t.stretch_order;
         }
-        if e.shrink_order == t.shrink_order {
-            out.shrink = self.add_or_sub(e.shrink, t.shrink, MAX_DIMEN, negative);
-        } else if e.shrink_order < t.shrink_order && t.shrink != 0 {
+        if out.shrink_order == t.shrink_order {
+            out.shrink = self.add_or_sub(out.shrink, t.shrink, MAX_DIMEN, negative);
+        } else if out.shrink_order < t.shrink_order && t.shrink != 0 {
             out.shrink = t.shrink;
             out.shrink_order = t.shrink_order;
         }
@@ -3402,6 +5074,12 @@ impl Expander {
         self.scan_glue_level(false)
     }
 
+    /// The pointer identity of the glue specification just scanned.
+    #[must_use]
+    pub fn scanned_glue_id(&self) -> u32 {
+        self.glue_id
+    }
+
     /// `scan_glue(mu_val,...)` (tex.web:9074): the same scanner with mu units,
     /// for `\muskip` and the three mu glue parameters.
     pub fn scan_glue_mu(&mut self) -> Glue {
@@ -3414,6 +5092,7 @@ impl Expander {
         let token = loop {
             let Some((t, sp)) = self.next_expanded_nonspace() else {
                 self.diag(DiagnosticKind::MissingNumber);
+                self.glue_id = 0;
                 return Glue::default();
             };
             match t {
@@ -3441,18 +5120,51 @@ impl Expander {
                     // width (etex.ch:4981).
                     | Meaning::Primitive(Primitive::Glueexpr)
                     | Meaning::Primitive(Primitive::Muexpr)
+                    // The unit conversions preserve the specification pointer
+                    // (etex.ch:5404), which is what the identity test uses.
+                    | Meaning::Primitive(Primitive::Mutoglue)
+                    | Meaning::Primitive(Primitive::Gluetomu)
+                    // A dimension expression is a width, not a glue, but its
+                    // `mu` mismatch and following plus/minus are scanned here
+                    // (`scan_glue`, tex.web:9083).
+                    | Meaning::Primitive(Primitive::Dimexpr)
             );
             if glue_internal {
                 let level = if mu { Level::Mu } else { Level::Glue };
-                if let Some(Value::Glue(mut g) | Value::MuGlue(mut g)) =
-                    self.internal_of(token.0, token.1, level)
-                {
-                    if negative {
-                        g.width = -g.width;
-                        g.stretch = -g.stretch;
-                        g.shrink = -g.shrink;
+                match self.internal_of(token.0, token.1, level) {
+                    Some(Value::Glue(mut g) | Value::MuGlue(mut g)) => {
+                        if negative {
+                            g.width = -g.width;
+                            g.stretch = -g.stretch;
+                            g.shrink = -g.shrink;
+                            // Negating copies the specification (`new_spec`).
+                            self.glue_id = self.eqtb.fresh_glue_id();
+                        }
+                        return g;
                     }
-                    return g;
+                    Some(Value::Dimen(v)) => {
+                        if mu {
+                            self.diag(DiagnosticKind::IncompatibleGlueUnits);
+                        }
+                        let width = if negative { -v } else { v };
+                        let mut glue = Glue {
+                            width,
+                            ..Glue::default()
+                        };
+                        if self.scan_keyword(b"plus") {
+                            let (v, order) = self.scan_dimen_order(true, mu);
+                            glue.stretch = v;
+                            glue.stretch_order = order;
+                        }
+                        if self.scan_keyword(b"minus") {
+                            let (v, order) = self.scan_dimen_order(true, mu);
+                            glue.shrink = v;
+                            glue.shrink_order = order;
+                        }
+                        self.glue_id = self.eqtb.fresh_glue_id();
+                        return glue;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -3474,6 +5186,7 @@ impl Expander {
             glue.shrink = v;
             glue.shrink_order = order;
         }
+        self.glue_id = self.eqtb.fresh_glue_id();
         glue
     }
 
@@ -3489,7 +5202,7 @@ impl Expander {
     }
 
     /// The unit after a dimension (`tex.web:9013`).
-    fn scan_unit(&mut self, infinity: bool, mu: bool) -> Unit {
+    fn scan_unit(&mut self, infinity: bool, mu: bool) -> (Unit, bool) {
         // `@<Scan for fil units@>` (tex.web:8930): only glue stretch and
         // shrink may be infinite, and a fourth `l` is clamped to `filll`.
         if infinity && self.scan_keyword(b"fil") {
@@ -3501,7 +5214,7 @@ impl Expander {
                     order += 1;
                 }
             }
-            return Unit::Fil(order);
+            return (Unit::Fil(order), false);
         }
         // `@<Scan for units that are internal dimensions@>` (tex.web:8963):
         // any internal quantity is a unit, so `\vskip 2\p@` is twice the
@@ -3520,10 +5233,13 @@ impl Expander {
                         Value::Glue(g) | Value::MuGlue(g) => i64::from(g.width),
                         Value::Ident(_) | Value::Tokens(_) => 0,
                     };
-                    return Unit::Internal {
-                        size: unit,
-                        space: false,
-                    };
+                    return (
+                        Unit::Internal {
+                            size: unit,
+                            space: false,
+                        },
+                        false,
+                    );
                 }
             } else {
                 self.push_back((token, span));
@@ -3535,23 +5251,33 @@ impl Expander {
         // goto not_found`), because a mu is not a font dimension.
         if !mu {
             if self.scan_keyword(b"em") {
-                return Unit::Internal {
-                    size: self.font_quad(),
-                    space: true,
-                };
+                return (
+                    Unit::Internal {
+                        size: self.font_quad(),
+                        space: true,
+                    },
+                    false,
+                );
             }
             if self.scan_keyword(b"ex") {
-                return Unit::Internal {
-                    size: self.font_x_height(),
-                    space: true,
-                };
+                return (
+                    Unit::Internal {
+                        size: self.font_x_height(),
+                        space: true,
+                    },
+                    false,
+                );
             }
         }
         // `@<Scan for mu units@>` (tex.web:8969): only a muglue scan knows
         // the unit, and one mu is stored as one unit of 65536, which is what
         // makes 1mu print as "1.0mu".
         if mu && self.scan_keyword(b"mu") {
-            return Unit::Ratio(1, 1);
+            return (Unit::Ratio(1, 1), false);
+        }
+        let mut true_unit = false;
+        if !mu && self.scan_keyword(b"true") {
+            true_unit = true;
         }
         for (kw, ratio) in [
             (&b"pt"[..], (1, 1)),
@@ -3564,11 +5290,11 @@ impl Expander {
             (&b"cc"[..], (14856, 1157)),
         ] {
             if self.scan_keyword(kw) {
-                return Unit::Ratio(ratio.0, ratio.1);
+                return (Unit::Ratio(ratio.0, ratio.1), true_unit);
             }
         }
         if self.scan_keyword(b"sp") {
-            return Unit::Sp;
+            return (Unit::Sp, true_unit);
         }
         // The scan knows which kind of measure it is after, and names it
         // (tex.web:8973).
@@ -3577,7 +5303,7 @@ impl Expander {
         } else {
             DiagnosticKind::IllegalUnit
         });
-        Unit::Ratio(1, 1)
+        (Unit::Ratio(1, 1), true_unit)
     }
 
     /// `quad(cur_font)` (`tex.web:8977`): the em width of the current font,
@@ -3635,18 +5361,6 @@ impl Expander {
         }
         self.push_back_all(read);
         false
-    }
-
-    /// `scan_marks_class` (etex.ch:2632): the class digit of `\firstmarks<n>`
-    /// and its relatives, 0 to 32767, with class 0 after a report.
-    fn scan_marks_class(&mut self) -> i32 {
-        let n = self.scan_int();
-        if (0..=32_767).contains(&n) {
-            n
-        } else {
-            self.diag(DiagnosticKind::BadMark(n));
-            0
-        }
     }
 
     /// `scan_register_num` (pdftex.web:39416): a register number.  Out of
@@ -3901,6 +5615,7 @@ impl Expander {
                         | Primitive::Ifinner
                         | Primitive::Iftrue
                         | Primitive::Iffalse
+                        | Primitive::Ifcondition
                 )
             ),
             _ => false,
@@ -3921,10 +5636,33 @@ impl Expander {
             return;
         }
         self.unless_next = true;
+        if self.eqtb.int_par(IntPar::TracingIfs) > 0
+            && self.eqtb.int_par(IntPar::TracingCommands) > 1
+        {
+            let line = self.lexer.line();
+            self.trace_conditional(true, p, true, self.cond.len() + 1, line);
+        }
+        if self.eqtb.int_par(IntPar::TracingCommands) > 1
+            && self.eqtb.int_par(IntPar::TracingIfs) <= 0
+        {
+            let esc = crate::print::escape_char(&self.eqtb).unwrap_or('\\');
+            let name = String::from_utf8_lossy(p.name());
+            let prefix = self.trace_prefix();
+            self.trace_line(&format!("{{{prefix}{esc}unless{esc}{name}}}"));
+        }
         self.conditional(p, token, span);
     }
 
     fn conditional(&mut self, p: Primitive, token: Token, span: SourceSpan) {
+        // LuaTeX's `\ifcondition` is a no-op flagged as an if-test: the
+        // following macro expands to the real conditional.  It pushes no
+        // condition stack entry itself, but branch skipping counts it as
+        // one (`is_if`).
+        if p == Primitive::Ifcondition {
+            self.unless_next = false;
+            self.unless_at = None;
+            return;
+        }
         self.pending_if = Some(p);
         match p {
             // The condition is pushed *before* its operands are scanned, as
@@ -3971,9 +5709,22 @@ impl Expander {
             // `\relax` and does not appear in the eqtb because of the test.
             Primitive::Ifcsname => {
                 let at = self.push_cond();
-                let name = self.scan_csname();
-                let cs = self.lexer.interner_mut().intern(&name);
-                let defined = !matches!(self.eqtb.get(cs), Meaning::Undefined);
+                let suppress = self.eqtb.int_par(IntPar::SuppressIfcsnameError) != 0;
+                let name = if suppress {
+                    self.scan_csname_suppressed()
+                } else {
+                    Some(self.scan_csname())
+                };
+                let mut last_cs = None;
+                let defined = match name {
+                    Some(name) => {
+                        let cs = self.lexer.interner_mut().intern(&name);
+                        last_cs = Some(cs);
+                        !matches!(self.eqtb.get(cs), Meaning::Undefined)
+                    }
+                    None => false,
+                };
+                self.last_named_cs = last_cs;
                 self.condition(at, defined);
             }
             // `\iffontchar` (etex.ch:3444): a font identifier and a
@@ -3989,7 +5740,7 @@ impl Expander {
                         FontMetrics::Tfm(_) => u16::try_from(u32::from(ch)).ok(),
                         FontMetrics::OpenType(otf) => otf.glyph(ch),
                     };
-                    code.is_some_and(|code| metrics.metrics().char_info(code).is_some())
+                    code.is_some_and(|code| metrics.metrics().char_exists(code))
                 });
                 self.condition(at, present);
             }
@@ -4061,7 +5812,13 @@ impl Expander {
                     }
                     Primitive::Ifhmode => mode.is_horizontal(),
                     Primitive::Ifmmode => mode == Mode::Math,
-                    _ => matches!(mode, Mode::InternalVertical | Mode::RestrictedHorizontal),
+                    _ => match mode {
+                        Mode::InternalVertical | Mode::RestrictedHorizontal => true,
+                        // Inline math is `-mmode` in TeX; display math is
+                        // `+mmode` (tex.web:21691, 21772, 9762).
+                        Mode::Math => !self.display_math,
+                        _ => false,
+                    },
                 };
                 self.condition(at, taken);
             }
@@ -4280,7 +6037,14 @@ impl Expander {
         }
         match self.cond.last() {
             Some(Cond::Pending) => self.insert_relax(token, span),
-            Some(Cond::Case) => self.skip_to_fi(),
+            Some(Cond::Case) => {
+                if self.eqtb.int_par(IntPar::TracingIfs) > 0
+                    && self.eqtb.int_par(IntPar::TracingCommands) <= 1
+                {
+                    self.trace_conditional_delimiter(Delim::Or);
+                }
+                self.skip_to_fi();
+            }
             Some(Cond::True | Cond::Skipping) | None => {
                 self.diag(DiagnosticKind::UnbalancedConditional);
             }
@@ -4291,23 +6055,32 @@ impl Expander {
     /// `\fi` at this conditional's own level.  A nested conditional is
     /// skipped whole, `\fi` included.
     fn pass_text(&mut self) -> Option<Delim> {
+        let saved_scanner = std::mem::replace(&mut self.scanner, ScanStatus::Skipping);
+        self.skip_line = self.lexer.line();
         let mut depth = 0;
-        while let Some((token, _)) = self.next_spanned() {
+        let result = loop {
+            let Some((token, _)) = self.next_spanned() else {
+                break None;
+            };
             let Token::Cs(cs) = token else { continue };
             if self.is(cs, Primitive::Fi) {
                 if depth == 0 {
-                    return Some(Delim::Fi);
+                    break Some(Delim::Fi);
                 }
                 depth -= 1;
             } else if depth == 0 && self.is(cs, Primitive::Or) {
-                return Some(Delim::Or);
+                break Some(Delim::Or);
             } else if depth == 0 && self.is(cs, Primitive::Else) {
-                return Some(Delim::Else);
+                break Some(Delim::Else);
             } else if self.is_if(cs) {
                 depth += 1;
             }
+        };
+        self.scanner = saved_scanner;
+        if let Some(delim) = result {
+            self.trace_conditional_delimiter(delim);
         }
-        None
+        result
     }
     /// Push a conditional whose condition is still being scanned and return
     /// its place in the stack.
@@ -4332,11 +6105,19 @@ impl Expander {
         self.cond.push(Cond::Pending);
         self.cond_kind.push((kind, false));
         self.cond_else.push(false);
-        self.cond_line.push(self.lexer.line() as u32);
+        self.cond_line.push(self.lexer.line());
         let at = self.cond.len() - 1;
-        if std::mem::take(&mut self.unless_next) {
+        let unless = std::mem::take(&mut self.unless_next);
+        if unless {
             self.cond_kind[at].1 = true;
             self.unless_at = Some(at);
+        }
+        if self.eqtb.int_par(IntPar::TracingIfs) > 0
+            && self.eqtb.int_par(IntPar::TracingCommands) <= 1
+        {
+            let line = self.cond_line[at];
+            let level = self.cond.len();
+            self.trace_conditional(true, kind, unless, level, line);
         }
         at
     }
@@ -4382,14 +6163,52 @@ impl Expander {
         self.cond_kind.truncate(n);
         self.cond_else.truncate(n);
         self.cond_line.truncate(n);
+        for frame in &mut self.file_frames {
+            if frame.if_mark > n {
+                frame.if_mark = n;
+            }
+        }
     }
 
     /// Pop the innermost conditional and its data.
     fn pop_cond(&mut self) {
+        let before = self.cond.len();
+        if before == 0 {
+            return;
+        }
+        let (kind, unless) = self.cond_kind[before - 1];
+        let line = self.cond_line[before - 1];
         self.cond.pop();
         self.cond_kind.pop();
         self.cond_else.pop();
         self.cond_line.pop();
+        let mut changed = false;
+        for frame in &mut self.file_frames {
+            if frame.if_mark == before {
+                frame.if_mark = before - 1;
+                changed = true;
+            }
+        }
+        let nesting = self.eqtb.int_par(IntPar::TracingNesting);
+        if changed && nesting > 0 {
+            let esc = crate::print::escape_char(&self.eqtb).unwrap_or('\\');
+            let name = String::from_utf8_lossy(kind.name());
+            let mut label = if unless {
+                format!("{esc}unless{esc}{name}")
+            } else {
+                format!("{esc}{name}")
+            };
+            if line != 0 {
+                label.push_str(&format!(" entered on line {line}"));
+            }
+            let text = format!("Warning: end of {label} of a different file");
+            let context = if nesting > 1 {
+                Some(self.context_entries())
+            } else {
+                None
+            };
+            self.notices.push(Notice::Warning { text, context });
+        }
     }
 
     /// Record the value of the condition at `at`.
@@ -4486,7 +6305,14 @@ impl Expander {
             // The branch that just ended was executed, so the other one is
             // skipped; skip_to_fi closes the conditional.  An `\ifcase`
             // behaves the same way: its `\else` is the default branch.
-            Some(Cond::True | Cond::Case) => self.skip_to_fi(),
+            Some(Cond::True | Cond::Case) => {
+                if self.eqtb.int_par(IntPar::TracingIfs) > 0
+                    && self.eqtb.int_par(IntPar::TracingCommands) <= 1
+                {
+                    self.trace_conditional_delimiter(Delim::Else);
+                }
+                self.skip_to_fi();
+            }
             // Not reachable: a skipping conditional is consumed by
             // skip_branch, which stops at its else or its fi.
             Some(Cond::Skipping) => self.diag(DiagnosticKind::UnbalancedConditional),
@@ -4503,6 +6329,11 @@ impl Expander {
         match self.cond.last() {
             Some(Cond::Pending) => self.insert_relax(token, span),
             Some(_) => {
+                if self.eqtb.int_par(IntPar::TracingIfs) > 0
+                    && self.eqtb.int_par(IntPar::TracingCommands) <= 1
+                {
+                    self.trace_conditional_delimiter(Delim::Fi);
+                }
                 self.pop_cond();
             }
             None => {
@@ -4531,7 +6362,12 @@ impl Expander {
             return;
         }
         self.relax_guard = Some((token, self.cond.len()));
-        self.push_back_all(vec![(Token::Cs(self.relax), span), (token, span)]);
+        // `insert_relax` (tex.web:7816): the delimiter goes back as
+        // `backed_up`, then a `\relax` in front of it as `inserted`.  They
+        // are two input levels, which is why `show_context` prints them as
+        // two entries.
+        self.push_back((token, span));
+        self.push_tokens_as(vec![(Token::Cs(self.relax), span)], TokenListKind::Inserted);
     }
 
     /// Skip the branch that just ended, to its `\fi` (`@<Terminate the
@@ -4566,28 +6402,7 @@ impl Expander {
     fn is_if(&self, cs: Cs) -> bool {
         matches!(
             self.eqtb.get(cs),
-            Meaning::Primitive(
-                Primitive::If
-                    | Primitive::Ifcat
-                    | Primitive::Ifx
-                    | Primitive::Ifdefined
-                    | Primitive::Ifcsname
-                    | Primitive::Ifincsname
-                    | Primitive::Ifeof
-                    | Primitive::Ifnum
-                    | Primitive::Ifdim
-                    | Primitive::Ifvoid
-                    | Primitive::Ifhbox
-                    | Primitive::Ifvbox
-                    | Primitive::Ifodd
-                    | Primitive::Ifvmode
-                    | Primitive::Ifhmode
-                    | Primitive::Ifmmode
-                    | Primitive::Ifinner
-                    | Primitive::Ifcase
-                    | Primitive::Iftrue
-                    | Primitive::Iffalse
-            )
+            Meaning::Primitive(p) if is_if_test(p)
         )
     }
 
@@ -4671,6 +6486,7 @@ impl Expander {
             Meaning::Primitive(p) => matches!(
                 p,
                 Primitive::Count
+                    | Primitive::Attribute
                     | Primitive::Dimen
                     | Primitive::Skip
                     | Primitive::Muskip
@@ -4795,7 +6611,11 @@ impl Expander {
                 if let Some(meaning) = self.primitive_meaning(target) {
                     self.push_back((token, span));
                     self.primitive_override = Some(meaning);
+                    return;
                 }
+            }
+            if self.eqtb.int_par(IntPar::SuppressPrimitiveError) == 0 {
+                self.diag_at(DiagnosticKind::MissingPrimitiveName, span);
             }
         }
     }
@@ -4877,12 +6697,14 @@ impl Expander {
             // level@>`, tex.web:8586).
             Meaning::Skip(i) => {
                 let g = self.eqtb.skip(i);
+                self.glue_id = self.eqtb.skip_id(i);
                 self.glue_value(g, false, level)
             }
             // A muglue register, and a muglue parameter, carry mu numbers; the
             // conversion and the report are the same as for glue.
             Meaning::MuSkip(i) => {
                 let g = self.eqtb.mu_skip(i);
+                self.glue_id = self.eqtb.mu_skip_id(i);
                 self.glue_value(g, true, level)
             }
             // A named parameter is read at its own level and converted down,
@@ -4907,6 +6729,7 @@ impl Expander {
             }
             Meaning::GluePar(p) => {
                 let g = self.eqtb.glue_par(p);
+                self.glue_id = self.eqtb.glue_par_id(p);
                 self.glue_value(g, p.is_mu(), level)
             }
             Meaning::ToksPar(p) => {
@@ -4991,6 +6814,10 @@ impl Expander {
                 let i = self.scan_register();
                 Value::Int(self.eqtb.count(i))
             }
+            Primitive::Attribute => {
+                let i = self.scan_register();
+                Value::Int(self.eqtb.count(crate::eqtb::ATTRIBUTE_BASE + i))
+            }
             Primitive::Dimen => {
                 let i = self.scan_register();
                 let v = self.eqtb.dimen(i);
@@ -5042,11 +6869,13 @@ impl Expander {
             Primitive::Skip => {
                 let i = self.scan_register();
                 let g = self.eqtb.skip(i);
+                self.glue_id = self.eqtb.skip_id(i);
                 self.glue_value(g, false, level)
             }
             Primitive::Muskip => {
                 let i = self.scan_register();
                 let g = self.eqtb.mu_skip(i);
+                self.glue_id = self.eqtb.mu_skip_id(i);
                 self.glue_value(g, true, level)
             }
             // e-TeX's expressions (etex.ch:4969).  Each is scanned at its own
@@ -5244,10 +7073,17 @@ impl Expander {
             }
             // `last_item` (`tex.web:8431`): `\inputlineno` is the line the
             // innermost file has read, so it is 1 on the first line.
-            Primitive::Inputlineno => Value::Int(self.lexer.line() as i32),
-            // The direction of the last display; 0 is left-to-right, the
-            // only direction until the TeX-XeT nodes are implemented.
-            Primitive::Predisplaydirection => Value::Int(0),
+            Primitive::Inputlineno => {
+                let line = self.lexer.line();
+                let line = if line == 0 {
+                    self.isolated_line.unwrap_or(0)
+                } else {
+                    line
+                };
+                Value::Int(line as i32)
+            }
+            // The direction of the last display.
+            Primitive::Predisplaydirection => Value::Int(self.predisplay_direction),
             // The timer in scaled seconds (65536 per second).
             Primitive::Pdfelapsedtime | Primitive::Elapsedtime => {
                 let nanos = self.timer_start.elapsed().as_nanos();
@@ -5277,6 +7113,7 @@ impl Expander {
             // whole specification, not a width (tex.web:8543).
             Primitive::Lastskip => {
                 let g = self.eqtb.last_skip();
+                self.glue_id = self.eqtb.last_skip_id();
                 self.glue_value(g, false, level)
             }
             // `\lastpenalty` is the third: the tail's penalty, or zero when
@@ -5761,6 +7598,13 @@ impl Expander {
         let span = self.lexer.span();
         let text = match token {
             Token::Cs(cs) => crate::print::meaning_inline(&self.lexer, &self.eqtb, cs),
+            // An active character is a control sequence in disguise, and
+            // `get_token` leaves it as that character's meaning (tex.web:7395):
+            // `\meaning` reports the macro it is defined to, not `the character`.
+            Token::Char(ch, Catcode::Active) => {
+                let cs = self.lexer.interner_mut().intern_active(u32::from(ch));
+                crate::print::meaning_inline(&self.lexer, &self.eqtb, cs)
+            }
             other => crate::print::describe_token(&self.lexer, &self.eqtb, other),
         };
         self.push_string(&text, span);
@@ -5842,10 +7686,62 @@ impl Expander {
         }
         self.push_back_all(out);
     }
+    /// The brace catcode a token stands for: `{` and `}` themselves, and a
+    /// control sequence whose meaning `\let` copied from one -- TeX stores
+    /// `\bgroup` as a `begin_group` command, so every scanner that compares
+    /// `cur_cmd` with `left_brace` sees it as the brace it is.
+    fn brace_cat(&self, token: &Token) -> Option<Catcode> {
+        match token {
+            Token::Char(_, Catcode::BeginGroup) => Some(Catcode::BeginGroup),
+            Token::Char(_, Catcode::EndGroup) => Some(Catcode::EndGroup),
+            Token::Cs(cs) => match self.eqtb.get(*cs) {
+                Meaning::CharToken {
+                    ch: '{',
+                    cat: Catcode::BeginGroup,
+                } => Some(Catcode::BeginGroup),
+                Meaning::CharToken {
+                    ch: '}',
+                    cat: Catcode::EndGroup,
+                } => Some(Catcode::EndGroup),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The `\span` rule of an alignment preamble (`get_preamble_token`,
+    /// tex.web:15442): the token after `\span` is expanded once, and the
+    /// token the preamble keeps is the one read next -- the first token of
+    /// its expansion.  A protected macro takes part here: protection only
+    /// stops the expanded-list scanners, not `get_x_token`.
+    pub fn expand_once_next(&mut self, first: Token) -> Option<Token> {
+        if !self.would_expand_token(first) {
+            return Some(first);
+        }
+        let cs = match first {
+            Token::Cs(cs) => cs,
+            Token::Char(c, Catcode::Active) => {
+                self.lexer.interner_mut().intern_active(u32::from(c))
+            }
+            _ => return Some(first),
+        };
+        if !self.expand_one(cs) {
+            return Some(first);
+        }
+        self.next_token()
+    }
+
     /// `scan_toks` (`tex.web:12196`) with `macro_def=false`: one group of
     /// tokens with the braces stripped.  `\message` expands its argument,
     /// which is what the `expand` flag asks for.
     pub fn scan_tokens(&mut self, expand: bool) -> Vec<Spanned> {
+        let saved_scanner = std::mem::replace(&mut self.scanner, ScanStatus::Absorbing);
+        let result = self.scan_tokens_inner(expand);
+        self.scanner = saved_scanner;
+        result
+    }
+
+    fn scan_tokens_inner(&mut self, expand: bool) -> Vec<Spanned> {
         // `scan_left_brace` (tex.web:8194) expands, and skips spaces and
         // `\relax` on the way: `\toks0=\expandafter{\a}` stores the
         // expansion of `\a`, and `\toks1=\relax{\a}` stores `\a`
@@ -5861,7 +7757,7 @@ impl Expander {
             self.diag(DiagnosticKind::MissingBrace);
             return Vec::new();
         };
-        if !matches!(first.0, Token::Char(_, Catcode::BeginGroup)) {
+        if self.brace_cat(&first.0) != Some(Catcode::BeginGroup) {
             // `scan_toks` wants a brace; TeX reports one missing, inserts it,
             // and scans on to the matching `}`.  Scanning on swallows the rest
             // of the input after a stray `\toks0=x`, so this takes the one
@@ -5886,6 +7782,10 @@ impl Expander {
                 break;
             };
             for (token, span) in part {
+                // Only a character token counts towards the balance: a
+                // control sequence whose meaning is a brace (`\bgroup`)
+                // is stored as itself and does not close the scan
+                // (tex.web:9350 tests `cur_tok<right_brace_limit`).
                 match token {
                     Token::Char(_, Catcode::BeginGroup) => {
                         depth += 1;
@@ -5918,8 +7818,21 @@ impl Expander {
             .iter()
             .map(|&token| (token, SourceSpan::SYNTHETIC))
             .collect();
+        let outer_context = if self.lexer.has_file_source() {
+            Some(self.context_entries())
+        } else {
+            None
+        };
+        let outer_line = {
+            let line = self.lexer.line();
+            (line != 0).then_some(line)
+        };
         let saved = self.lexer.isolate_input();
-        self.lexer.push_tokens(spanned);
+        let saved_meta = std::mem::take(&mut self.context_meta);
+        let saved_isolated = self.isolated_context.replace(outer_context.unwrap_or_default());
+        let saved_line = self.isolated_line;
+        self.isolated_line = outer_line;
+        self.push_tokens(spanned);
         let mut out = Vec::new();
         while let Some(part) = self.next_part() {
             match part {
@@ -5928,6 +7841,9 @@ impl Expander {
             }
         }
         self.lexer.restore_input(saved);
+        self.context_meta = saved_meta;
+        self.isolated_context = saved_isolated;
+        self.isolated_line = saved_line;
         out
     }
 
@@ -6009,6 +7925,7 @@ impl Expander {
         let Some(cs) = self.scan_definition_target() else {
             return;
         };
+        let saved_warning = self.warning_cs.replace(cs);
         let mut param_text = Vec::new();
         let mut next_parameter = 1u8;
         // A hash followed by a left brace is not a parameter number: TeX
@@ -6021,6 +7938,7 @@ impl Expander {
         loop {
             let Some((token, span)) = self.next_spanned() else {
                 self.diag(DiagnosticKind::MissingBrace);
+                self.warning_cs = saved_warning;
                 return;
             };
             match token {
@@ -6062,11 +7980,14 @@ impl Expander {
         // `set` took its own reference; the one `add_macro` handed out is
         // dropped now, as `\def` does with `def_ref` (tex.web:22824).
         self.eqtb.release_macro(id);
+        self.warning_cs = saved_warning;
     }
 
     /// Scan a macro body.  `expand` is true for `\xdef`, whose body is
     /// expanded as it is stored.
     fn scan_body(&mut self, expand: bool) -> Vec<Spanned> {
+        let saved_scanner = std::mem::replace(&mut self.scanner, ScanStatus::Defining);
+        let saved_runaway = std::mem::take(&mut self.runaway_definition);
         let mut body = Vec::new();
         let mut depth = 1;
         loop {
@@ -6076,6 +7997,8 @@ impl Expander {
             // list grows until the host runs out of memory.
             if body.len() >= MEM_MAX {
                 self.diag(DiagnosticKind::CapacityExceeded);
+                self.scanner = saved_scanner;
+                self.runaway_definition = saved_runaway;
                 return body;
             }
             let part = if expand {
@@ -6091,6 +8014,7 @@ impl Expander {
                 // stores `##1`, not the parameter (pdftex prints
                 // `macro:#1->##1`).
                 Part::Spliced(tokens) => {
+                    self.runaway_definition.extend(tokens.iter().copied());
                     body.extend(tokens);
                     continue;
                 }
@@ -6099,24 +8023,34 @@ impl Expander {
             match token {
                 Token::Char(_, Catcode::BeginGroup) => {
                     depth += 1;
+                    self.runaway_definition.push((token, span));
                     body.push((token, span));
                 }
                 Token::Char(_, Catcode::EndGroup) => {
                     depth -= 1;
                     if depth == 0 {
+                        self.scanner = saved_scanner;
+                        self.runaway_definition = saved_runaway;
                         return body;
                     }
+                    self.runaway_definition.push((token, span));
                     body.push((token, span));
                 }
                 Token::Char(_, Catcode::Parameter) => {
                     if let Some(token) = self.hash_parameter(expand, span) {
+                        self.runaway_definition.push((token, span));
                         body.push((token, span));
                     }
                 }
-                other => body.push((other, span)),
+                other => {
+                    self.runaway_definition.push((other, span));
+                    body.push((other, span));
+                }
             }
         }
         self.diag(DiagnosticKind::MissingBrace);
+        self.scanner = saved_scanner;
+        self.runaway_definition = saved_runaway;
         body
     }
 
@@ -6287,7 +8221,17 @@ impl Expander {
         {
             eprintln!("MISSING from {}", std::panic::Location::caller());
         }
-        self.diags.push(Diagnostic { kind, span });
+        let context =
+            if self.lexer.has_file_source() || self.isolated_context.is_some() {
+                Some(self.context_entries())
+            } else {
+                None
+            };
+        self.diags.push(Diagnostic {
+            kind,
+            span,
+            context,
+        });
     }
 }
 
@@ -6372,6 +8316,20 @@ enum ExprOp {
 /// How deep parentheses may nest.  TeX's limit is `expand_depth`, 10000;
 /// this is lower because each level is a Rust stack frame.
 const EXPR_DEPTH: u32 = 500;
+
+/// A value produced by the expression evaluator together with the pointer
+/// identity of a glue specification, which TeX carries in the pointer itself.
+#[derive(Clone, Debug)]
+struct ExprValue {
+    value: Value,
+    glue_id: u32,
+}
+
+impl ExprValue {
+    fn plain(value: Value) -> Self {
+        Self { value, glue_id: 0 }
+    }
+}
 
 /// The zero of a level, which is what an expression that overflowed becomes.
 fn zero_value(level: Level) -> Value {

@@ -61,8 +61,13 @@ fn rule_success_a_non_box_tail_leaves_the_box_void() {
     assert!(it.expander().eqtb().box_register(1).is_none());
     match it.expander().eqtb().box_register(0) {
         Some(Node::VList(v)) => {
-            assert_eq!(v.list.len(), 2, "the hbox and the kern stay");
-            assert!(matches!(v.list[1], Node::Kern(_)));
+            let visible: Vec<&Node> = v
+                .list
+                .iter()
+                .filter(|n| !matches!(n, Node::Tag(_)))
+                .collect();
+            assert_eq!(visible.len(), 2, "the hbox and the kern stay");
+            assert!(matches!(visible[1], Node::Kern(_)));
         }
         other => panic!("register 0 should hold the vbox, got {other:?}"),
     }

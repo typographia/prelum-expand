@@ -79,7 +79,7 @@ fn run(src: &str) -> Run {
 fn render(ex: &Expander, token: Token) -> String {
     match token {
         Token::Char(' ', _) => SP.to_string(),
-        Token::Char(c, _) => char::from(c).to_string(),
+        Token::Char(c, _) => c.to_string(),
         Token::Cs(cs) => format!(
             "\\{}",
             String::from_utf8_lossy(ex.lexer().interner().name(cs))
@@ -766,17 +766,18 @@ fn rule_failure_expandafter_expands_the_next_token_first_1() {
 #[test]
 fn rule_success_non_long_macro_stops_at_par() {
     let r = run("\\def\\a#1{<#1>}\\a{x\\par}");
-    assert!(r.diags.contains(&DiagnosticKind::ParagraphEnded));
-    // The argument stops at the paragraph break, which is then read as the
-    // paragraph break it is — the closing brace follows it.
-    assert_eq!(&r.out[..3], ["<", "x", ">"]);
+    assert!(r.diags.iter().any(|d| matches!(d, DiagnosticKind::ParagraphEnded { .. })));
+    // The paragraph break aborts the call: `<#1>` never runs, and the `\par`
+    // is read again as the paragraph break it is -- the closing brace follows
+    // it as an unmatched token.
+    assert_eq!(r.out, ["\\par", "}", SP]);
 }
 
 #[test]
 fn rule_failure_non_long_macro_stops_at_par_1() {
     // No paragraph break in the argument, no error.
     let r = run("\\def\\a#1{<#1>}\\a{x}");
-    assert!(!r.diags.contains(&DiagnosticKind::ParagraphEnded));
+    assert!(!r.diags.iter().any(|d| matches!(d, DiagnosticKind::ParagraphEnded { .. })));
     assert_eq!(r.out, ["<", "x", ">", SP]);
 }
 
@@ -787,7 +788,7 @@ fn rule_failure_non_long_macro_stops_at_par_1() {
 #[test]
 fn rule_success_long_macro_accepts_par() {
     let r = run("\\long\\def\\a#1{<#1>}\\a{x\\par}");
-    assert!(!r.diags.contains(&DiagnosticKind::ParagraphEnded));
+    assert!(!r.diags.iter().any(|d| matches!(d, DiagnosticKind::ParagraphEnded { .. })));
     assert_eq!(r.out, ["<", "x", "\\par", ">", SP]);
 }
 
@@ -871,13 +872,9 @@ fn rule_success_an_extra_right_brace_ends_the_call() {
     // argument (tex.web:8085), so `<#1>` never runs.  The brace is left in
     // the input, where it is "Too many }'s".
     let r = run(r"\def\a#1.{<#1>}\a x}y.");
-    assert_eq!(
-        r.diags,
-        [
-            DiagnosticKind::ExtraBrace { forgotten: "" },
-            DiagnosticKind::ParagraphEnded
-        ]
-    );
+    assert_eq!(r.diags.len(), 2, "{:?}", r.diags);
+    assert!(r.diags.contains(&DiagnosticKind::ExtraBrace { forgotten: "" }));
+    assert!(r.diags.iter().any(|d| matches!(d, DiagnosticKind::ParagraphEnded { .. })));
     assert_eq!(r.out, ["}", "y", ".", SP]);
 }
 

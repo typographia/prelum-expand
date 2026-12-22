@@ -333,8 +333,8 @@ fn showgroups_lists_the_open_groups() {
         it.transcript(),
         concat!(
             "\n### bottom level\n",
-            "\n### simple group (level 1)\n### bottom level\n",
-            "\n### simple group (level 1)\n### bottom level\n",
+            "\n### simple group (level 1) entered at line 1 ({)\n### bottom level\n",
+            "\n### simple group (level 1) entered at line 1 ({)\n### bottom level\n",
         )
     );
 }
