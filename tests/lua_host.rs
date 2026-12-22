@@ -127,3 +127,33 @@ fn pdfvariable_expands_a_backend_name() {
     );
     assert!(it.transcript().contains('0'), "{}", it.transcript());
 }
+
+#[test]
+fn glet_is_a_global_let() {
+    let (it, _seen) = run_host(
+        "\\def\\a{A}\\def\\b{B}{\\let\\a\\relax \\glet\\b\\relax}\\message{\\ifx\\a\\relax L\\else NL\\fi\\ifx\\b\\relax G\\else NG\\fi}",
+        LuaHostChanges::default(),
+    );
+    assert!(it.transcript().contains("NLG"), "{}", it.transcript());
+}
+
+#[test]
+fn luatex_image_primitives_alias_pdftex_names() {
+    let (it, _seen) = run_host(
+        "\\let\\pdfximage\\saveimageresource \\let\\pdfrefximage\\useimageresource \\let\\pdflastximage\\lastsavedimageresourceindex \\pdfximage width 10pt height 10pt {x.png} \\hbox{\\pdfrefximage\\pdflastximage}\\message{[\\the\\pdflastximage]}",
+        LuaHostChanges::default(),
+    );
+    assert!(it.transcript().contains("[1]"), "{}", it.transcript());
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+}
+
+#[test]
+fn pdfvariable_reads_and_assigns_compresslevel_and_minorversion() {
+    let (it, _seen) = run_host(
+        "\\edef\\pc{\\pdfvariable compresslevel}\\edef\\pv{\\pdfvariable minorversion}\\message{[\\the\\pc][\\the\\pv]}\\pc=0 \\pv=7 \\message{[\\the\\pc][\\the\\pv]}",
+        LuaHostChanges::default(),
+    );
+    assert!(it.transcript().contains("[9][4]"), "{}", it.transcript());
+    assert!(it.transcript().contains("[0][7]"), "{}", it.transcript());
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+}

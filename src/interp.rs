@@ -1792,6 +1792,7 @@ impl Interpreter {
                     | Primitive::Edef
                     | Primitive::Xdef
                     | Primitive::Let
+                    | Primitive::Glet
                     | Primitive::Futurelet
                     | Primitive::Count
                     | Primitive::Attribute
@@ -2211,13 +2212,19 @@ impl Interpreter {
             Primitive::Pdfcatalog => self.do_pdf_catalog(),
             Primitive::Pdfinfo => self.do_pdf_info(),
             Primitive::Pdfobj => self.do_pdf_obj(),
-            Primitive::Pdfximage => self.do_pdf_ximage(),
-            Primitive::Pdfrefximage => self.do_pdf_refximage(),
+            Primitive::Pdfximage | Primitive::Saveimageresource => self.do_pdf_ximage(),
+            Primitive::Pdfrefximage | Primitive::Useimageresource => self.do_pdf_refximage(),
             Primitive::Pdffontexpand => self.do_pdf_font_expand(),
             Primitive::Pdfnoligatures => self.do_pdf_noligatures(),
             Primitive::Pdflastobj => self.cant_use_last_item("pdflastobj"),
             Primitive::Pdflastximage => self.cant_use_last_item("pdflastximage"),
             Primitive::Pdflastximagepages => self.cant_use_last_item("pdflastximagepages"),
+            Primitive::Lastsavedimageresourceindex => {
+                self.cant_use_last_item("lastsavedimageresourceindex")
+            }
+            Primitive::Lastsavedimageresourcepages => {
+                self.cant_use_last_item("lastsavedimageresourcepages")
+            }
             Primitive::Pdflastximagecolordepth => {
                 self.cant_use_last_item("pdflastximagecolordepth")
             }
@@ -2256,6 +2263,7 @@ impl Interpreter {
             Primitive::Edef => self.ex.define(DefKind::Edef),
             Primitive::Xdef => self.ex.define(DefKind::Xdef),
             Primitive::Let => self.ex.let_(),
+            Primitive::Glet => self.ex.glet(),
             Primitive::Futurelet => self.ex.future_let(),
             Primitive::Global => self.ex.set_global(true),
             Primitive::Long => self.ex.set_long(true),

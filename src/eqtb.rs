@@ -197,6 +197,8 @@ prelum_macros::named_enum! {
         Edef => b"edef",
         Xdef => b"xdef",
         Let => b"let",
+        /// LuaTeX's `\glet` (luatex: `let_cmd` cur_chr 0): a global `\let`.
+        Glet => b"glet" [luatex],
         /// `\futurelet` (tex.web:22832): a `\let` that looks one token
         /// further ahead and puts both tokens back.
         Futurelet => b"futurelet",
@@ -731,6 +733,14 @@ prelum_macros::named_enum! {
         Pdfobj => b"pdfobj" [pdftex],
         Pdfximage => b"pdfximage" [pdftex],
         Pdfrefximage => b"pdfrefximage" [pdftex],
+        /// LuaTeX's image primitives (luatex: `saveimageresource`,
+        /// `useimageresource`, `lastsavedimageresourceindex`,
+        /// `lastsavedimageresourcepages`): the same operations under the
+        /// names pdfTeX packages alias to them.
+        Saveimageresource => b"saveimageresource" [luatex],
+        Useimageresource => b"useimageresource" [luatex],
+        Lastsavedimageresourceindex => b"lastsavedimageresourceindex" [luatex],
+        Lastsavedimageresourcepages => b"lastsavedimageresourcepages" [luatex],
         Pdflastobj => b"pdflastobj" [pdftex],
         Pdflastximage => b"pdflastximage" [pdftex],
         Pdflastximagepages => b"pdflastximagepages" [pdftex],

@@ -2196,14 +2196,30 @@ impl Expander {
     /// state outside the TeX eqtb, so the value is read back as dimension or
     /// integer text and an assignment is consumed.
     fn pdf_variable(&mut self) {
-        let (keyword_int, keyword_text) = if self.scan_keyword(b"gentounicode") {
-            (true, "0")
+        let mut keyword_int = false;
+        let mut keyword_text = String::new();
+        let mut alias = None;
+        if self.scan_keyword(b"gentounicode") {
+            keyword_int = true;
+            keyword_text.push('0');
+        } else if self.scan_keyword(b"compresslevel") {
+            keyword_int = true;
+            alias = Some(self.pdf_variable_alias(
+                b"prelum@pdfvariable@compresslevel",
+                IntPar::PdfCompressLevel,
+            ));
+        } else if self.scan_keyword(b"minorversion") {
+            keyword_int = true;
+            alias = Some(self.pdf_variable_alias(
+                b"prelum@pdfvariable@minorversion",
+                IntPar::PdfMinorVersion,
+            ));
         } else if self.scan_keyword(b"horigin") || self.scan_keyword(b"vorigin") {
-            (false, "1in")
+            keyword_text.push_str("1in");
         } else {
             self.diag(DiagnosticKind::MissingNumber);
             return;
-        };
+        }
         let mut next = self.next_expanded_spanned();
         while let Some((Token::Char(' ', _), _)) = next {
             next = self.next_expanded_spanned();
@@ -2220,7 +2236,21 @@ impl Expander {
             self.push_back(token);
         }
         let span = self.lexer.span();
-        self.push_back_all(string_tokens(keyword_text, span));
+        if let Some(cs) = alias {
+            self.push_back((Token::Cs(cs), span));
+        } else {
+            self.push_back_all(string_tokens(&keyword_text, span));
+        }
+    }
+
+    /// A private integer parameter behind `\pdfvariable <name>`: the
+    /// expansion yields this control sequence, so a macro defined with
+    /// `\edef\pdfcompresslevel{\pdfvariable compresslevel}` can still be
+    /// assigned to (`luatex: variable_cmd`).
+    fn pdf_variable_alias(&mut self, name: &[u8], parameter: IntPar) -> Cs {
+        let cs = self.lexer.interner_mut().intern_multi(name);
+        self.eqtb.set(cs, Meaning::IntPar(parameter), true);
+        cs
     }
 
     /// `\directlua` (luatex: `lua_code`): a convert, so it expands -- inside
@@ -7373,8 +7403,12 @@ impl Expander {
                 Value::Int(self.eqtb.font(f).skew_char)
             }
             Primitive::Pdflastobj => Value::Int(self.eqtb.pdf().last_obj),
-            Primitive::Pdflastximage => Value::Int(self.eqtb.pdf().last_ximage),
-            Primitive::Pdflastximagepages => Value::Int(self.eqtb.pdf().last_ximage_pages),
+            Primitive::Pdflastximage | Primitive::Lastsavedimageresourceindex => {
+                Value::Int(self.eqtb.pdf().last_ximage)
+            }
+            Primitive::Pdflastximagepages | Primitive::Lastsavedimageresourcepages => {
+                Value::Int(self.eqtb.pdf().last_ximage_pages)
+            }
             Primitive::Pdflastximagecolordepth => {
                 Value::Int(self.eqtb.pdf().last_ximage_colordepth)
             }
@@ -8250,6 +8284,13 @@ impl Expander {
                 None
             }
         }
+    }
+
+    /// `\glet` (luatex: `let_cmd` cur_chr 0): `\let` with the global
+    /// prefix already set.
+    pub fn glet(&mut self) {
+        self.global = true;
+        self.let_();
     }
 
     /// `\let` (`tex.web:12435`).
