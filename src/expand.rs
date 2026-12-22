@@ -767,6 +767,8 @@ pub struct Expander {
     /// Set by the extra-right-brace recovery: the call being scanned is
     /// abandoned (tex.web:8085).
     args_aborted: bool,
+    /// Reused argument buffers for macro calls, emptied after each call.
+    arg_buffers: Vec<Vec<Spanned>>,
     /// The conditionals that are open, innermost last.
     cond: Vec<Cond>,
     /// The conditional command and whether it was `\unless`, one per entry
@@ -1108,6 +1110,7 @@ impl Expander {
             budget: EXPANSION_BUDGET,
             limit_hit: false,
             args_aborted: false,
+            arg_buffers: Vec::new(),
             cond: Vec::new(),
             cond_kind: Vec::new(),
             cond_else: Vec::new(),
@@ -3406,9 +3409,11 @@ impl Expander {
         let param_text = Rc::clone(&self.eqtb.macro_(id).param_text);
         let long = self.eqtb.macro_(id).long;
         let saved_warning = std::mem::replace(&mut self.warning_cs, name);
-        let args = self.scan_arguments(&param_text, long);
+        let mut args = std::mem::take(&mut self.arg_buffers);
+        self.scan_arguments(&param_text, long, &mut args);
         self.warning_cs = saved_warning;
         if std::mem::take(&mut self.args_aborted) {
+            self.recycle_args(args);
             return;
         }
         let body = Rc::clone(&self.eqtb.macro_(id).body);
@@ -3462,7 +3467,16 @@ impl Expander {
             },
             segments,
         };
+        self.recycle_args(args);
         self.push_token_level(out, meta, false);
+    }
+
+    fn recycle_args(&mut self, mut args: Vec<Vec<Spanned>>) {
+        for arg in &mut args {
+            arg.clear();
+        }
+        args.truncate(9);
+        self.arg_buffers = args;
     }
 
     /// `\expandafter A B`: expand `B` once, then read `A`, then `B`'s
@@ -3784,9 +3798,17 @@ impl Expander {
     // Arguments
     // ------------------------------------------------------------
 
-    fn scan_arguments(&mut self, param_text: &[Token], long: bool) -> Vec<Vec<Spanned>> {
+    fn scan_arguments(
+        &mut self,
+        param_text: &[Token],
+        long: bool,
+        args: &mut Vec<Vec<Spanned>>,
+    ) {
         let saved_scanner = std::mem::replace(&mut self.scanner, ScanStatus::Matching);
-        let mut args = Vec::new();
+        for arg in args.iter_mut() {
+            arg.clear();
+        }
+        let mut used = 0usize;
         let mut i = 0;
 
         // Text before the first parameter is a delimiter that must match.
@@ -3810,12 +3832,17 @@ impl Expander {
                 end += 1;
             }
             let delim = &param_text[i + 1..end];
-            let arg = if delim.is_empty() {
-                self.scan_undelimited(long)
+            if used == args.len() {
+                args.push(Vec::new());
+            }
+            let arg = &mut args[used];
+            debug_assert!(arg.is_empty());
+            if delim.is_empty() {
+                self.scan_undelimited(long, arg);
             } else {
-                self.scan_delimited(delim, long)
-            };
-            args.push(arg);
+                self.scan_delimited(delim, long, arg);
+            }
+            used += 1;
             // `@<Report an extra right brace@>` ends the whole call, not
             // just the parameter it was scanning (tex.web:8085).
             if self.args_aborted {
@@ -3823,8 +3850,8 @@ impl Expander {
             }
             i = end;
         }
+        args.truncate(used);
         self.scanner = saved_scanner;
-        args
     }
 
     /// Whether a token is a blank: `cur_cmd=spacer` (tex.web:4077).
@@ -3933,7 +3960,7 @@ impl Expander {
     /// \exp_stop_f: {newread}` (expl3-code.tex:11690) passes the control
     /// space as `#2`, and skipping it would hand the group to `#2` and read
     /// `#3` from beyond the call.
-    fn scan_undelimited(&mut self, long: bool) -> Vec<Spanned> {
+    fn scan_undelimited(&mut self, long: bool, out: &mut Vec<Spanned>) {
         let token = loop {
             match self.next_spanned() {
                 Some((Token::Char(' ', Catcode::Space), _)) => continue,
@@ -3942,27 +3969,28 @@ impl Expander {
         };
         let Some(token) = token else {
             self.diag(DiagnosticKind::MissingBrace);
-            return Vec::new();
+            return;
         };
         if matches!(token.0, Token::Char(_, Catcode::BeginGroup)) {
-            return self.scan_group(long);
+            self.scan_group(long, out);
+            return;
         }
-        if self.is_par(token.0) && !long {
-            if self.eqtb.int_par(IntPar::SuppressLongError) == 0 {
-                self.push_back(token);
-                self.diag_at(
-                    DiagnosticKind::ParagraphEnded {
-                        name: self.warning_name(),
-                        runaway: String::new(),
-                    },
-                    token.1,
-                );
-                self.args_aborted = true;
-                return Vec::new();
-            }
-            return vec![token];
+        if self.is_par(token.0)
+            && !long
+            && self.eqtb.int_par(IntPar::SuppressLongError) == 0
+        {
+            self.push_back(token);
+            self.diag_at(
+                DiagnosticKind::ParagraphEnded {
+                    name: self.warning_name(),
+                    runaway: String::new(),
+                },
+                token.1,
+            );
+            self.args_aborted = true;
+            return;
         }
-        vec![token]
+        out.push(token);
     }
 
     /// Everything up to the delimiter, at brace depth zero.
@@ -3972,20 +4000,25 @@ impl Expander {
     /// a prefix of the delimiter, contributing the rest to the parameter
     /// (tex.web:8109).  That is what makes a delimiter such as `01001{`
     /// find the second `01001` rather than giving up on the first.
-    fn scan_delimited(&mut self, delim: &[Token], long: bool) -> Vec<Spanned> {
-        let arg = self.scan_delimited_raw(delim, long);
+    fn scan_delimited(&mut self, delim: &[Token], long: bool, out: &mut Vec<Spanned>) {
+        self.scan_delimited_raw(delim, long, out);
         // `@<Tidy up the parameter just scanned@>` (tex.web:8162): a
         // parameter that is one group and nothing else loses its braces, so
         // `\def\a#1.{\show#1}\a{xy}.` shows `xy` and not `{xy}`.
-        tidy_group(arg)
+        tidy_group(out);
     }
 
-    fn scan_delimited_raw(&mut self, delim: &[Token], long: bool) -> Vec<Spanned> {
+    fn scan_delimited_raw(
+        &mut self,
+        delim: &[Token],
+        long: bool,
+        arg: &mut Vec<Spanned>,
+    ) {
         // `get_token` (tex.web:8028): a space token is the delimiter itself
         // when the delimiter starts with one, so it must not be skipped here.
         let Some(first) = self.next_spanned() else {
             self.diag(DiagnosticKind::MissingBrace);
-            return Vec::new();
+            return;
         };
         // A left brace is not special here: TeX reads one token at a time
         // and contributes a whole group to the parameter when it meets a
@@ -3993,7 +4026,6 @@ impl Expander {
         // on looking for the delimiter.  Requiring the delimiter right after
         // the group is what made expl3's variant loop report a runaway
         // argument for a spec that ends in a group.
-        let mut arg = Vec::new();
         // The tokens matched against the delimiter so far, oldest first.
         let mut matched: Vec<Spanned> = Vec::new();
         let mut pending = Some(first);
@@ -4006,12 +4038,12 @@ impl Expander {
                 self.diag(DiagnosticKind::DelimiterNotFound {
                     name: self.warning_name(),
                 });
-                return arg;
+                return;
             };
             if token == delim[matched.len()] {
                 matched.push((token, span));
                 if matched.len() == delim.len() {
-                    return arg;
+                    return;
                 }
                 continue;
             }
@@ -4035,7 +4067,7 @@ impl Expander {
                 }
                 if resumed {
                     if matched.len() == delim.len() {
-                        return arg;
+                        return;
                     }
                     continue;
                 }
@@ -4046,9 +4078,8 @@ impl Expander {
                 // whole group, so a delimiter never sees tokens inside one
                 // (tex.web:8054).
                 Token::Char(_, Catcode::BeginGroup) => {
-                    let group = self.scan_group(long);
                     arg.push((token, span));
-                    arg.extend(group);
+                    self.scan_group(long, arg);
                     arg.push((Token::Char('}', Catcode::EndGroup), SourceSpan::SYNTHETIC));
                 }
                 Token::Char(_, Catcode::EndGroup) => {
@@ -4065,7 +4096,7 @@ impl Expander {
                     self.push_back((token, span));
                     self.diag_at(DiagnosticKind::ExtraBrace { forgotten: "" }, span);
                     if self.eqtb.int_par(IntPar::SuppressLongError) == 0 {
-                        let runaway = self.runaway_text(&arg);
+                        let runaway = self.runaway_text(arg);
                         self.diag_at(
                             DiagnosticKind::ParagraphEnded {
                                 name: self.warning_name(),
@@ -4075,11 +4106,11 @@ impl Expander {
                         );
                         self.args_aborted = true;
                     }
-                    return arg;
+                    return;
                 }
                 Token::Cs(cs) if cs == self.partoken && !long => {
                     if self.eqtb.int_par(IntPar::SuppressLongError) == 0 {
-                        let runaway = self.runaway_text(&arg);
+                        let runaway = self.runaway_text(arg);
                         self.push_back((token, span));
                         self.diag_at(
                             DiagnosticKind::ParagraphEnded {
@@ -4089,7 +4120,7 @@ impl Expander {
                             span,
                         );
                         self.args_aborted = true;
-                        return arg;
+                        return;
                     }
                     arg.push((token, span));
                 }
@@ -4099,8 +4130,7 @@ impl Expander {
     }
 
     /// A group, braces stripped.  `open` has already been consumed.
-    fn scan_group(&mut self, long: bool) -> Vec<Spanned> {
-        let mut inner = Vec::new();
+    fn scan_group(&mut self, long: bool, inner: &mut Vec<Spanned>) {
         let mut depth = 1;
         while let Some((token, span)) = self.next_spanned() {
             match token {
@@ -4111,13 +4141,13 @@ impl Expander {
                 Token::Char(_, Catcode::EndGroup) => {
                     depth -= 1;
                     if depth == 0 {
-                        return inner;
+                        return;
                     }
                     inner.push((token, span));
                 }
                 Token::Cs(cs) if cs == self.partoken && !long => {
                     if self.eqtb.int_par(IntPar::SuppressLongError) == 0 {
-                        let runaway = self.runaway_text(&inner);
+                        let runaway = self.runaway_text(inner);
                         self.push_back((token, span));
                         self.diag_at(
                             DiagnosticKind::ParagraphEnded {
@@ -4127,7 +4157,7 @@ impl Expander {
                             span,
                         );
                         self.args_aborted = true;
-                        return inner;
+                        return;
                     }
                     inner.push((token, span));
                 }
@@ -4135,7 +4165,6 @@ impl Expander {
             }
         }
         self.diag(DiagnosticKind::MissingBrace);
-        inner
     }
 
     fn match_delimiter(&mut self, delim: &[Token]) {
@@ -8503,14 +8532,14 @@ fn string_tokens(s: &str, span: SourceSpan) -> Vec<Spanned> {
 /// shows `<y>` for `\a {y}.` but `<x{y}>` for `\a x{y}.`.  A group that merely
 /// happens to end the parameter -- `x{y}` -- leaves `x` in front of it, and
 /// stripping the first token then would swallow a token that is not a brace.
-fn tidy_group(arg: Vec<Spanned>) -> Vec<Spanned> {
+fn tidy_group(arg: &mut Vec<Spanned>) {
     // The group has to start at the first token; otherwise there is something
     // in front of it and the parameter is not a single item.
     if !matches!(
         arg.first(),
         Some((Token::Char('{', Catcode::BeginGroup), _))
     ) {
-        return arg;
+        return;
     }
     let mut depth = 0i32;
     for (at, (token, _)) in arg.iter().enumerate() {
@@ -8521,17 +8550,16 @@ fn tidy_group(arg: Vec<Spanned>) -> Vec<Spanned> {
                 if depth == 0 {
                     // A group that closes before the end leaves the rest of
                     // the parameter outside it, so the braces stay.
-                    return if at + 1 == arg.len() {
-                        arg[1..at].to_vec()
-                    } else {
-                        arg
-                    };
+                    if at + 1 == arg.len() {
+                        arg.copy_within(1..at, 0);
+                        arg.truncate(at - 1);
+                    }
+                    return;
                 }
             }
             _ => {}
         }
     }
-    arg
 }
 
 /// The operator between two terms of an expression (`o` in `scan_expr`).
