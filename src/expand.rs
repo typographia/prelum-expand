@@ -1324,6 +1324,20 @@ impl Expander {
         } else {
             self.lexer.push_tokens(list);
         }
+        self.finish_token_push(meta);
+    }
+
+    fn push_single_token_level(&mut self, token: Spanned, meta: TokensMeta, u_template: bool) {
+        self.sync_context_meta();
+        if u_template {
+            self.lexer.push_single_u_template(token);
+        } else {
+            self.lexer.push_single_token(token);
+        }
+        self.finish_token_push(meta);
+    }
+
+    fn finish_token_push(&mut self, meta: TokensMeta) {
         let depth = self.lexer.depth();
         while self.context_meta.len() >= depth {
             self.context_meta.pop();
@@ -2831,16 +2845,16 @@ impl Expander {
             Token::Char('}', Catcode::EndGroup) => self.lexer.set_align_state(state + 1),
             _ => {}
         }
-        self.push_token_level(
-            vec![token],
+        self.push_single_token_level(
+            token,
             TokensMeta::list(TokenListKind::BackedUp),
             false,
         );
     }
 
     fn push_deferred(&mut self, token: Spanned) {
-        self.push_token_level(
-            vec![token],
+        self.push_single_token_level(
+            token,
             TokensMeta::list(TokenListKind::Deferred),
             false,
         );
