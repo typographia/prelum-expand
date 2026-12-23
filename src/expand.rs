@@ -25,7 +25,7 @@ use prelum_box::{print_scaled, Node};
 use prelum_par::{margin_kern_at, margin_kern_ending_at, protrusion_skipable, MarginSide};
 use prelum_input::{
     push_char_code, BytesSource, Catcode, CatcodeTable, ContextFrame, Cs, Lexer, Personality,
-    Source, SourceId, SourceSpan, Spanned, Token,
+    Source, SourceId, SourceSpan, Spanned, Token, SYNTHETIC_EOF_LINE, SYNTHETIC_EOF_NAME,
 };
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -543,9 +543,6 @@ struct SourceTail {
     last_line: Vec<u8>,
 }
 
-const EOF_SENTINEL_NAME: &[u8] = b"prelumeofsentinelinternal";
-const EOF_SENTINEL_LINE: &[u8] = b"\\prelumeofsentinelinternal";
-
 struct TrackedSource {
     inner: Box<dyn Source>,
     tail: std::rc::Rc<std::cell::RefCell<SourceTail>>,
@@ -569,7 +566,7 @@ impl Source for TrackedSource {
                 if !self.sentinel_sent {
                     self.sentinel_sent = true;
                     out.clear();
-                    out.extend_from_slice(EOF_SENTINEL_LINE);
+                    out.extend_from_slice(SYNTHETIC_EOF_LINE);
                     return Ok(Some(0));
                 }
             }
@@ -579,6 +576,10 @@ impl Source for TrackedSource {
 
     fn name(&self) -> &str {
         self.inner.name()
+    }
+
+    fn synthetic_eof_marker(&self, line: &[u8]) -> bool {
+        line == SYNTHETIC_EOF_LINE
     }
 
     fn is_file(&self) -> bool {
@@ -1068,7 +1069,7 @@ impl Expander {
         let relax = lexer.interner_mut().intern_multi(b"relax");
         eqtb.set(relax, Meaning::Relax, true);
         let partoken = lexer.par_cs();
-        let eof_sentinel = lexer.interner_mut().intern_multi(EOF_SENTINEL_NAME);
+        let eof_sentinel = lexer.interner_mut().intern_multi(SYNTHETIC_EOF_NAME);
         Self {
             lexer,
             eqtb,

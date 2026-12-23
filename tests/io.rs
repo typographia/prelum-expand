@@ -721,3 +721,18 @@ fn rule_failure_a_read_line_takes_the_line_literally_1() {
     );
     assert_eq!(it.transcript(), "[macro:->a]");
 }
+
+#[test]
+fn rule_success_the_synthetic_eof_marker_is_hidden_after_sanitizing() {
+    // SHOWFILE sets everyeof to \noexpand and makes backslash catcode 12
+    // before expanding \message{\@@input file}.  The marker must still be
+    // the internal control sequence, never text that the message prints.
+    let it = run_with(
+        r"\def\run{\catcode`\\=12 \show}
+          \def\show{\message{\input data }}
+          \everyeof{\noexpand}
+          \run",
+        &[("data", "hello\n")],
+    );
+    assert_eq!(it.transcript(), "(./data.tex) hello ");
+}
