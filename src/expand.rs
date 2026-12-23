@@ -7830,13 +7830,20 @@ impl Expander {
         let span = self.lexer.span();
         match token {
             Token::Cs(cs) => {
-                // `sprint_cs`: the escape character and the name.  The name
-                // is copied byte for byte, so a name that is not UTF-8
-                // survives.
+                // `sprint_cs`: the escape character and the name.  An active
+                // character is a control sequence in disguise and prints as
+                // itself, with no escape: `utf8.def` builds `u8:` names with
+                // `\string` on the active UTF-8 bytes, and a leading backslash
+                // makes the character name invalid.  The name is copied byte
+                // for byte, so a name that is not UTF-8 survives.
                 let name = self.lexer.interner().name(cs);
+                let active =
+                    self.lexer.interner().kind(cs) == Some(prelum_input::NameKind::Active);
                 let mut bytes = Vec::with_capacity(name.len() + 1);
-                if let Some(e) = crate::print::escape_char(&self.eqtb) {
-                    bytes.push(u8::try_from(u32::from(e)).unwrap_or(b'\\'));
+                if !active {
+                    if let Some(e) = crate::print::escape_char(&self.eqtb) {
+                        bytes.push(u8::try_from(u32::from(e)).unwrap_or(b'\\'));
+                    }
                 }
                 bytes.extend_from_slice(name);
                 self.push_bytes(&bytes, span);
