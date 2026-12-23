@@ -3707,8 +3707,18 @@ impl Expander {
             Vec::new()
         };
         let span = SourceSpan::SYNTHETIC;
-        self.lexer
-            .tokens_of(Box::new(prelum_input::BytesSource::new("read", line)))
+        // An empty line -- including the one appended at end of file -- still
+        // gets the endline character, so `\read` stores `\par` in the macro.
+        // An empty byte source would end before `advance_line` can append it
+        // and leave the macro empty, which breaks the standard
+        // `\ifx\line\par` end-of-file check LaTeX uses when reading Unicode
+        // data.  A lone newline makes `BytesSource` return one empty line.
+        let source = if line.is_empty() {
+            BytesSource::new("read", b"\n".to_vec())
+        } else {
+            BytesSource::new("read", line)
+        };
+        self.lexer.tokens_of(Box::new(source))
             .into_iter()
             .map(|token| (token, span))
             .collect()

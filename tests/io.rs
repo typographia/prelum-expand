@@ -214,12 +214,30 @@ fn rule_success_the_line_is_trimmed_and_the_end_is_an_empty_line() {
         )],
     );
     // `\read` appends the endline character as a space token, so each
-    // nonempty line prints with a trailing space; `\readline` is what
-    // `fileread.tex` uses, and the lines themselves are the same.
+    // nonempty line prints with a trailing space; an empty line (including
+    // the one at end of file) is therefore `\par`, just as in TeX.
     assert_eq!(
         it.transcript(),
-        "[lf line ] [crlf line ] [cr line ] [trailing spaces ] [] []\n[no final newline ] []"
+        "[lf line ] [crlf line ] [cr line ] [trailing spaces ] [\\par ] [\\par ]\n[no final newline ] [\\par ]"
     );
+}
+
+#[test]
+fn rule_success_a_blank_line_and_the_end_of_file_read_as_par() {
+    // LaTeX tests `\ifx\unicodedataline\storedpar` with `\storedpar` equal to
+    // `\par` to stop at the blank line the Unicode data file ends with.
+    // Losing the endline of an empty line makes `\read` store an empty macro
+    // instead, and the caller scans the rest of the file as a macro argument.
+    let it = run_with(
+        r"\def\storedpar{\par}
+          \openin0=one
+          \read0 to\line
+          \ifx\line\storedpar\message{par}\else\message{other}\fi
+          \read0 to\line
+          \ifx\line\storedpar\message{par}\else\message{other}\fi",
+        &[("one", "\na\n")],
+    );
+    assert_eq!(it.transcript(), "par other");
 }
 
 #[test]
@@ -231,7 +249,7 @@ fn rule_success_ifeof_turns_true_only_after_the_empty_end_line() {
           \ifeof0\message{eof}\else\message{more}\fi",
         &[("one", "a\n")],
     );
-    assert_eq!(it.transcript(), "[a ] more [] eof");
+    assert_eq!(it.transcript(), "[a ] more [\\par ] eof");
 }
 
 #[test]
