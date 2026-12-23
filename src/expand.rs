@@ -25,7 +25,7 @@ use prelum_box::{print_scaled, Node};
 use prelum_par::{margin_kern_at, margin_kern_ending_at, protrusion_skipable, MarginSide};
 use prelum_input::{
     push_char_code, BytesSource, Catcode, CatcodeTable, ContextFrame, Cs, Lexer, Personality,
-    Source, SourceSpan, Spanned, Token,
+    Source, SourceId, SourceSpan, Spanned, Token,
 };
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -588,6 +588,7 @@ impl Source for TrackedSource {
 
 #[derive(Clone)]
 pub(crate) struct FileFrame {
+    pub id: Option<SourceId>,
     pub group_mark: usize,
     pub if_mark: usize,
     pub pseudo: Option<bool>,
@@ -1159,6 +1160,7 @@ impl Expander {
             }));
             self.context_meta.push(FrameMeta::File);
             self.file_frames.push(FileFrame {
+                id: None,
                 group_mark: self.group_depth,
                 if_mark: self.cond.len(),
                 pseudo,
@@ -1179,13 +1181,25 @@ impl Expander {
         self.closed_outer_context = None;
         for event in events {
             match event {
-                prelum_input::FileEvent::Open(name) => {
+                prelum_input::FileEvent::Open { id, name } => {
+                    if let Some(frame) = self.file_frames.last_mut() {
+                        frame.id = Some(id);
+                    }
                     self.notices.push(Notice::FileOpen(name));
                 }
-                prelum_input::FileEvent::Close => {
-                    closed = true;
-                    let frame = self.file_frames.pop();
-                    self.push_file_close(frame);
+                prelum_input::FileEvent::Close { id } => {
+                    let frame = if self.file_frames.last().and_then(|f| f.id) == Some(id) {
+                        self.file_frames.pop()
+                    } else {
+                        self.file_frames
+                            .iter()
+                            .rposition(|f| f.id == Some(id))
+                            .map(|at| self.file_frames.remove(at))
+                    };
+                    if let Some(frame) = frame {
+                        closed = true;
+                        self.push_file_close(Some(frame));
+                    }
                 }
             }
         }
