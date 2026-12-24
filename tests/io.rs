@@ -50,6 +50,14 @@ fn rule_success_a_write_prints_a_line() {
 // ----------------------------------------------------------------
 
 #[test]
+fn rule_success_a_log_only_write_keeps_the_terminal_offset() {
+    // A negative write stream is log-only: it ends the transcript line but
+    // leaves the terminal mid-line, so the next \message separates itself.
+    let it = run(r"\message{A}\immediate\write-1{W}\message{B}");
+    assert_eq!(it.transcript(), "A\nW\n B");
+}
+
+#[test]
 fn rule_success_a_write_expands_its_tokens() {
     let it = run(r"\def\x{world}\immediate\write16{hello \x}");
     assert_eq!(it.transcript(), "hello world\n");

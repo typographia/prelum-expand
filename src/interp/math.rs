@@ -1774,14 +1774,19 @@ impl Interpreter {
                 Lost::Char(field) => {
                     // `char_warning` names the font the character was looked
                     // for in (tex.web:11303).
+                    let id = {
+                        let eqtb = self.ex.eqtb();
+                        eqtb.math_font(math_size(field.size), field.family)
+                    };
                     let font = {
                         let eqtb = self.ex.eqtb();
-                        let id = eqtb.math_font(math_size(field.size), field.family);
                         String::from_utf8_lossy(&eqtb.font(id).name).into_owned()
                     };
+                    let suffix = self.missing_character_suffix(id, u32::from(field.ch));
                     self.diag(DiagnosticKind::MissingCharacter {
                         ch: u32::from(field.ch),
                         font,
+                        suffix,
                     });
                 }
             }

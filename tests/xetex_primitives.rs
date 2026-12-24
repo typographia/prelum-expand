@@ -261,6 +261,44 @@ fn xetex_missing_image_uses_the_xetex_diagnostic_and_help() {
     );
 }
 
+#[test]
+fn detokenize_keeps_a_unicode_scalar_whole() {
+    let it = run_for(
+        Personality::XeTeX,
+        "\\message{[\\detokenize{foo€€.eps}]}",
+    );
+    assert!(
+        it.transcript().contains("[foo\u{20AC}\u{20AC}.eps]"),
+        "{}",
+        it.transcript()
+    );
+}
+
+#[test]
+fn string_of_a_unicode_csname_keeps_scalars() {
+    let it = run_for(
+        Personality::XeTeX,
+        "\\message{[\\expandafter\\string\\csname foo€bar\\endcsname]}",
+    );
+    assert!(
+        it.transcript().contains("[\\foo\u{20AC}bar]"),
+        "{}",
+        it.transcript()
+    );
+}
+
+#[test]
+fn xetex_missing_character_appends_the_hex_annotation() {
+    let it = run_for(
+        Personality::XeTeX,
+        "\\tracinglostchars=1 \\setbox0=\\hbox{\u{20AC}}",
+    );
+    assert_eq!(
+        it.diagnostics()[0].kind.to_string(),
+        "Missing character: There is no \u{20AC} (\"20AC) in font nullfont!"
+    );
+}
+
 struct PdfFile(Vec<u8>);
 
 impl prelum_expand::FileSource for PdfFile {

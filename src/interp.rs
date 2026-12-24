@@ -965,6 +965,11 @@ pub struct Interpreter {
     /// `\message` needs for `max_print_line` (tex.web:23556).  Kept as the
     /// text is written, because counting it each time is quadratic.
     column: usize,
+    /// The terminal's line offset, separate from the transcript's.  A write
+    /// to the log-only pseudo-stream ends the transcript line but leaves the
+    /// terminal where it was, and `\message` separates its text when either
+    /// offset is non-zero (tex.web:1469, 1499, 23556).
+    term_column: usize,
     stop: Option<Stop>,
     /// Whether `main_control` has been entered.  `\everyjob` is read there
     /// (tex.web:20041), which a process reaches once; a test that feeds the
@@ -1175,6 +1180,7 @@ impl Interpreter {
             complaints: Vec::new(),
             transcript: String::new(),
             column: 0,
+            term_column: 0,
             stop: None,
             started: false,
             lr_stack: Vec::new(),
@@ -1518,6 +1524,7 @@ impl Interpreter {
 
     pub fn take_transcript(&mut self) -> String {
         self.column = 0;
+        self.term_column = 0;
         std::mem::take(&mut self.transcript)
     }
 
@@ -3245,14 +3252,33 @@ impl Interpreter {
             // `char_warning` names the font the character was looked for in
             // (tex.web:11303), which is the current one: the scan is looking
             // at a glyph of `cur_f`.
+            let font_id = self.ex.eqtb().cur_font();
             let font = {
                 let eqtb = self.ex.eqtb();
-                String::from_utf8_lossy(&eqtb.font(eqtb.cur_font()).name).into_owned()
+                String::from_utf8_lossy(&eqtb.font(font_id).name).into_owned()
             };
+            let suffix = self.missing_character_suffix(font_id, u32::from(ch));
             self.diag(DiagnosticKind::MissingCharacter {
                 ch: u32::from(ch),
                 font,
+                suffix,
             });
+        }
+    }
+
+    /// XeTeX's `char_warning` always adds `("HEX)` for a TFM font and
+    /// `(U+....)` for a native font (xetexdir/char-warning-xetex.ch:28).
+    /// pdfTeX leaves the code implicit in the printed character.
+    fn missing_character_suffix(&self, font_id: u16, code: u32) -> String {
+        if self.personality() != Personality::XeTeX {
+            return String::new();
+        }
+        let font = self.ex.eqtb().font(font_id);
+        let native = matches!(font.metrics, Some(FontMetrics::OpenType(_)));
+        if native {
+            format!(" (U+{code:04X})")
+        } else {
+            format!(" (\"{code:X})")
         }
     }
 
@@ -6457,7 +6483,7 @@ impl Interpreter {
     fn drain_trace(&mut self) {
         let trace = self.ex.take_trace();
         if !trace.is_empty() {
-            if self.column > 0 {
+            if self.column > 0 || self.term_column > 0 {
                 self.push_line_break();
             }
             self.push_text(&trace);
@@ -7624,11 +7650,11 @@ impl Interpreter {
         // first when the message would run past `max_print_line`, else a
         // space, unless the terminal is already at the start of a line.
         let max_print = max_print_line(self.ex.lexer().has_file_source());
-        if self.column + text.chars().count() > max_print - 2 {
-            if self.column > 0 {
+        if self.term_column + text.chars().count() > max_print - 2 {
+            if self.term_column > 0 || self.column > 0 {
                 self.push_line_break();
             }
-        } else if self.column > 0 {
+        } else if self.term_column > 0 || self.column > 0 {
             self.push_text(" ");
         }
         self.push_text(&text);
@@ -7638,8 +7664,16 @@ impl Interpreter {
     fn push_text(&mut self, text: &str) {
         self.transcript.push_str(text);
         match text.rsplit_once('\n') {
-            Some((_, tail)) => self.column = tail.chars().count(),
-            None => self.column += text.chars().count(),
+            Some((_, tail)) => {
+                let width = tail.chars().count();
+                self.column = width;
+                self.term_column = width;
+            }
+            None => {
+                let width = text.chars().count();
+                self.column += width;
+                self.term_column += width;
+            }
         }
     }
 
@@ -7647,12 +7681,20 @@ impl Interpreter {
         self.transcript.push(c);
         if c == '\n' {
             self.column = 0;
+            self.term_column = 0;
         } else {
             self.column += 1;
+            self.term_column += 1;
         }
     }
 
     fn push_line_break(&mut self) {
+        self.transcript.push('\n');
+        self.column = 0;
+        self.term_column = 0;
+    }
+
+    fn push_log_line_break(&mut self) {
         self.transcript.push('\n');
         self.column = 0;
     }
@@ -7874,9 +7916,9 @@ impl Interpreter {
     /// and a new line when the bracket would run past `max_print_line`.
     fn print_shipout_page(&mut self, counts: &[i32; 10]) {
         let max_print = max_print_line(self.ex.lexer().has_file_source());
-        if self.column > max_print - 9 {
+        if self.term_column > max_print - 9 {
             self.push_line_break();
-        } else if self.column > 0 {
+        } else if self.term_column > 0 || self.column > 0 {
             self.push_char(' ');
         }
         self.push_char('[');
@@ -7902,9 +7944,9 @@ impl Interpreter {
         // `print_nl(""); print_ln` before the header (tex.web:12688).
         self.write_line("");
         self.push_text("Completed box being shipped out");
-        if self.column > MAX_PRINT_LINE - 9 {
+        if self.term_column > MAX_PRINT_LINE - 9 {
             self.push_line_break();
-        } else if self.column > 0 {
+        } else if self.term_column > 0 || self.column > 0 {
             self.push_text(" ");
         }
         // The counter list runs from count0 through the last nonzero
@@ -7978,7 +8020,32 @@ impl Interpreter {
                 return;
             }
         }
-        self.write_out(text);
+        if number == 17 {
+            self.write_log_only(text);
+        } else {
+            self.write_out(text);
+        }
+    }
+
+    /// A `\write` to the log-only pseudo-stream (tex.web:24855): it ends the
+    /// transcript line but does not touch the terminal's line offset.
+    fn write_log_only(&mut self, text: &str) {
+        if self.column > 0 {
+            self.push_log_line_break();
+        }
+        let max = max_print_line(self.ex.lexer().has_file_source());
+        for c in text.chars() {
+            self.transcript.push(c);
+            if c == '\n' {
+                self.column = 0;
+            } else {
+                self.column += 1;
+                if max > 0 && self.column >= max {
+                    self.push_log_line_break();
+                }
+            }
+        }
+        self.push_log_line_break();
     }
 
     /// The stream number of `\openout` and `\openin`: `scan_four_bit_int`
@@ -8178,11 +8245,11 @@ impl Interpreter {
                     if let Some(traced) = crate::expand::pseudo_file_traced(&name) {
                         if traced {
                             let max_print = max_print_line(self.ex.lexer().has_file_source());
-                            if self.column > max_print.saturating_sub(3) {
-                                if self.column > 0 {
+                            if self.term_column > max_print.saturating_sub(3) {
+                                if self.column > 0 || self.term_column > 0 {
                                     self.push_line_break();
                                 }
-                            } else if self.column > 0 {
+                            } else if self.term_column > 0 || self.column > 0 {
                                 self.push_char(' ');
                             }
                             self.push_text("( ");
@@ -8190,9 +8257,9 @@ impl Interpreter {
                         continue;
                     }
                     let max_print = max_print_line(self.ex.lexer().has_file_source());
-                    if self.column + name.chars().count() > max_print - 2 {
+                    if self.term_column + name.chars().count() > max_print - 2 {
                         self.push_line_break();
-                    } else if self.column > 0 {
+                    } else if self.term_column > 0 || self.column > 0 {
                         self.push_char(' ');
                     }
                     self.push_char('(');
@@ -8496,7 +8563,7 @@ impl Interpreter {
     /// is printed through `print_char`, so it breaks at `max_print_line`
     /// wherever the boundary falls.
     fn write_out(&mut self, text: &str) {
-        if self.column > 0 {
+        if self.column > 0 || self.term_column > 0 {
             self.push_line_break();
         }
         let max = max_print_line(self.ex.lexer().has_file_source());
@@ -8577,7 +8644,7 @@ impl Interpreter {
     /// that text is a name character, spaces included.
     fn scan_braced_file_name(&mut self) -> Option<String> {
         let tokens = self.ex.scan_tokens(true);
-        let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens);
+        let text = print::tokens_to_string(self.ex.lexer(), self.ex.eqtb(), &tokens);
         // `stop_at_space` is false and a quote is a delimiter, so the name is
         // the text with the quotes removed.
         let name: String = text.chars().filter(|&c| c != '"').collect();
@@ -9141,7 +9208,7 @@ impl Interpreter {
     /// `print_nl` plus `print_ln` (tex.web:1464): a diagnostic starts on a
     /// fresh line and ends with one.
     fn write_line(&mut self, line: &str) {
-        if self.column > 0 {
+        if self.column > 0 || self.term_column > 0 {
             self.push_line_break();
         }
         // `print_char` breaks a line after `max_print_line` characters

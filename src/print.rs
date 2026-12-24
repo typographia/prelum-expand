@@ -155,8 +155,19 @@ pub fn sprint_cs(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
     // and a hashed name go through `print_esc`.
     let active = lexer.interner().kind(cs) == Some(prelum_input::NameKind::Active);
     let mut out = if active { String::new() } else { esc(eqtb) };
-    out.push_str(&String::from_utf8_lossy(lexer.interner().name(cs)));
+    out.push_str(&cs_name_text(lexer, lexer.interner().name(cs)));
     out
+}
+
+/// A control-sequence name as text.  Under a UTF-8 engine a multibyte name
+/// is a scalar; under pdftex every name byte is a character of its own, and
+/// a name built from bytes (such as `u8:`) must not be UTF-8 decoded.
+fn cs_name_text(lexer: &Lexer, name: &[u8]) -> String {
+    if lexer.personality().is_unicode() {
+        String::from_utf8_lossy(name).into_owned()
+    } else {
+        name.iter().map(|&b| char::from(b)).collect()
+    }
 }
 
 /// The text `\meaning` inserts: `print_meaning` (`tex.web:6323`) without the
@@ -186,8 +197,22 @@ pub fn meaning_value_inline(
 /// name of two or more characters, or a one-character name whose character is
 /// a letter.  The space is what makes `\message{\count0}` print `\count 0`
 /// rather than `\count0`.
+///
+/// The transcript spelling applies to the name characters too: a pdftex
+/// control-sequence name may hold bytes outside ASCII, which `print_char`
+/// writes as `^^xx`, while XeTeX prints a scalar above 255 as itself.
 #[must_use]
 pub fn print_cs(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
+    print_cs_raw(lexer, eqtb, cs)
+        .chars()
+        .map(|c| print_char_with(eqtb, c as u32))
+        .collect()
+}
+
+/// `print_cs` without the transcript's character escaping, for building a
+/// TeX string (`selector = new_string`).
+#[must_use]
+pub fn print_cs_raw(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
     let name = lexer.interner().name(cs);
     let mut out = sprint_cs(lexer, eqtb, cs);
     let spaced = match name {
@@ -264,6 +289,71 @@ pub fn show_tokens(lexer: &Lexer, eqtb: &Eqtb, tokens: &[Spanned]) -> String {
     let mut out = String::new();
     for (token, _) in tokens {
         out.push_str(&show_token(lexer, eqtb, *token));
+    }
+    out
+}
+
+/// A token list as TeX's internal `show_token_list` builds a string
+/// (`selector = new_string`, tex.web:15777): like `show_tokens`, but a byte
+/// is kept as its character instead of the transcript's `^^xx` spelling.
+#[must_use]
+pub fn tokens_to_string(lexer: &Lexer, eqtb: &Eqtb, tokens: &[Spanned]) -> String {
+    let mut out = String::new();
+    for (token, _) in tokens {
+        out.push_str(&token_to_string_raw(lexer, eqtb, *token));
+    }
+    out
+}
+
+fn token_to_string_raw(lexer: &Lexer, eqtb: &Eqtb, token: Token) -> String {
+    match token {
+        Token::Cs(cs) => print_cs_raw(lexer, eqtb, cs),
+        Token::DontExpand => format!("{}notexpanded: ", esc(eqtb)),
+        Token::Param(n) => format!("#{n}"),
+        Token::Char(c, Catcode::Parameter) => {
+            let mut out = String::new();
+            out.push(c);
+            out.push(c);
+            out
+        }
+        Token::Char(c, _) => c.to_string(),
+    }
+}
+
+/// The text `\meaning` inserts, with characters kept as themselves rather
+/// than in the transcript's `^^xx` spelling (`selector = new_string`).
+#[must_use]
+pub fn meaning_inline_raw(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
+    let meaning = eqtb.get(cs);
+    let Meaning::Macro(id) = meaning else {
+        let mut text = meaning_value(lexer, eqtb, meaning, None);
+        if let Some(i) = text.find('\n') {
+            text.remove(i);
+        }
+        return text;
+    };
+    let m = eqtb.macro_(id);
+    let e = esc(eqtb);
+    let mut out = String::new();
+    if m.protected {
+        out.push_str(&format!("{e}protected"));
+    }
+    if m.long {
+        out.push_str(&format!("{e}long"));
+    }
+    if m.outer {
+        out.push_str(&format!("{e}outer"));
+    }
+    if !out.is_empty() {
+        out.push(' ');
+    }
+    out.push_str("macro:");
+    for token in m.param_text.iter() {
+        out.push_str(&token_to_string_raw(lexer, eqtb, *token));
+    }
+    out.push_str("->");
+    for (token, _) in m.body.iter() {
+        out.push_str(&token_to_string_raw(lexer, eqtb, *token));
     }
     out
 }

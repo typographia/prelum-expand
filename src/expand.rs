@@ -1443,10 +1443,47 @@ impl Expander {
                 ContextFrame::File { line, text, loc } => {
                     let byte = (*loc).min(text.len());
                     let render = |bytes: &[u8]| -> String {
-                        bytes
-                            .iter()
-                            .map(|&b| crate::print::print_char_with(&self.eqtb, u32::from(b)))
-                            .collect()
+                        if !self.lexer.personality().is_unicode() {
+                            return bytes
+                                .iter()
+                                .map(|&b| {
+                                    crate::print::print_char_with(&self.eqtb, u32::from(b))
+                                })
+                                .collect();
+                        }
+                        let mut out = String::new();
+                        let mut at = 0;
+                        while at < bytes.len() {
+                            let rest = &bytes[at..];
+                            let lead = rest[0];
+                            let len = match lead {
+                                0xC2..=0xDF => 2,
+                                0xE0..=0xEF => 3,
+                                0xF0..=0xF4 => 4,
+                                _ => 1,
+                            };
+                            let decoded = rest
+                                .get(..len)
+                                .and_then(|slice| std::str::from_utf8(slice).ok())
+                                .and_then(|text| text.chars().next());
+                            match decoded {
+                                Some(c) => {
+                                    out.push_str(&crate::print::print_char_with(
+                                        &self.eqtb,
+                                        c as u32,
+                                    ));
+                                    at += len;
+                                }
+                                None => {
+                                    out.push_str(&crate::print::print_char_with(
+                                        &self.eqtb,
+                                        u32::from(lead),
+                                    ));
+                                    at += 1;
+                                }
+                            }
+                        }
+                        out
                     };
                     let before = render(&text[..byte]);
                     let after = render(&text[byte..]);
@@ -7559,7 +7596,7 @@ impl Expander {
     /// shows it.
     fn detokenize(&mut self) -> Vec<Spanned> {
         let tokens = self.scan_tokens(false);
-        let text = crate::print::show_tokens(self.lexer(), self.eqtb(), &tokens);
+        let text = crate::print::tokens_to_string(self.lexer(), self.eqtb(), &tokens);
         let span = self.lexer.span();
         string_tokens(&text, span)
     }
@@ -7568,7 +7605,7 @@ impl Expander {
     /// (`tokens_to_string`, pdftex.web:34173).
     pub(crate) fn general_text_string(&mut self) -> String {
         let tokens = self.scan_tokens(true);
-        crate::print::show_tokens(self.lexer(), self.eqtb(), &tokens)
+        crate::print::tokens_to_string(self.lexer(), self.eqtb(), &tokens)
     }
 
     /// `\pdfcolorstackinit` (pdftex.web:11295): optional `page`, the
@@ -7846,7 +7883,14 @@ impl Expander {
                     }
                 }
                 bytes.extend_from_slice(name);
-                self.push_bytes(&bytes, span);
+                if self.lexer.personality().is_unicode() {
+                    match std::str::from_utf8(&bytes) {
+                        Ok(text) => self.push_string(text, span),
+                        Err(_) => self.push_bytes(&bytes, span),
+                    }
+                } else {
+                    self.push_bytes(&bytes, span);
+                }
             }
             Token::Char(c, _) => {
                 let cat = if c == ' ' {
@@ -7886,13 +7930,13 @@ impl Expander {
         };
         let span = self.lexer.span();
         let text = match token {
-            Token::Cs(cs) => crate::print::meaning_inline(&self.lexer, &self.eqtb, cs),
+            Token::Cs(cs) => crate::print::meaning_inline_raw(&self.lexer, &self.eqtb, cs),
             // An active character is a control sequence in disguise, and
             // `get_token` leaves it as that character's meaning (tex.web:7395):
             // `\meaning` reports the macro it is defined to, not `the character`.
             Token::Char(ch, Catcode::Active) => {
                 let cs = self.lexer.interner_mut().intern_active(u32::from(ch));
-                crate::print::meaning_inline(&self.lexer, &self.eqtb, cs)
+                crate::print::meaning_inline_raw(&self.lexer, &self.eqtb, cs)
             }
             other => crate::print::describe_token(&self.lexer, &self.eqtb, other),
         };
@@ -7928,9 +7972,10 @@ impl Expander {
         self.push_bytes(&bytes, span);
     }
 
-    /// Push a string as tokens; `push_bytes` does the work.
+    /// Push a string as tokens, keeping a Unicode scalar one character.
     fn push_string(&mut self, s: &str, span: SourceSpan) {
-        self.push_bytes(s.as_bytes(), span);
+        let tokens = string_tokens(s, span);
+        self.push_back_all(tokens);
     }
 
     /// Push bytes as tokens, the way `str_toks` does (`tex.web:9150`): every
@@ -8542,20 +8587,26 @@ const MAX_DIMEN: i32 = (1 << 30) - 1;
 /// The largest number TeX knows (`infinity`, `@'17777777777`).
 const INFINITY: i32 = i32::MAX;
 
-/// One byte as a token, the way `str_toks` does (`tex.web:9150`): a space
-/// stays a space, everything else is catcode 12.
-fn string_token(b: u8, span: SourceSpan) -> Spanned {
-    let cat = if b == b' ' {
+/// One character as a token, the way `str_toks` does (`tex.web:9150`): a
+/// space stays a space, everything else is catcode 12.  A Unicode engine
+/// keeps a scalar whole; `pdftex` strings only hold byte-valued characters.
+fn char_token(c: char, span: SourceSpan) -> Spanned {
+    let cat = if c == ' ' {
         Catcode::Space
     } else {
         Catcode::Other
     };
-    (Token::Char(char::from(b), cat), span)
+    (Token::Char(c, cat), span)
+}
+
+/// One byte as a token.
+fn string_token(b: u8, span: SourceSpan) -> Spanned {
+    char_token(char::from(b), span)
 }
 
 /// A string as tokens, the printed form that `\the` inserts.
 fn string_tokens(s: &str, span: SourceSpan) -> Vec<Spanned> {
-    s.bytes().map(|b| string_token(b, span)).collect()
+    s.chars().map(|c| char_token(c, span)).collect()
 }
 
 /// A delimited parameter that is one group and nothing else, with its braces

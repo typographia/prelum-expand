@@ -357,6 +357,8 @@ pub enum DiagnosticKind {
         ch: u32,
         /// The font's file name, as `\font` was given it.
         font: String,
+        /// XeTeX's `("HEX)` or `(U+....)` annotation; empty under pdfTeX.
+        suffix: String,
     },
     /// "Bad \patterns": a token that is neither a letter nor a digit
     /// (tex.web:18773).
@@ -669,9 +671,9 @@ impl std::fmt::Display for DiagnosticKind {
                 size_name(*size),
                 print_ascii(u32::from(*ch))
             ),
-            Self::MissingCharacter { ch, font } => write!(
+            Self::MissingCharacter { ch, font, suffix } => write!(
                 f,
-                "Missing character: There is no {} in font {font}!",
+                "Missing character: There is no {}{suffix} in font {font}!",
                 print_ascii(*ch)
             ),
             Self::BadPatterns => write!(f, "Bad \\patterns"),
