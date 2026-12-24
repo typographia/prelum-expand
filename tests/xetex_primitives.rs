@@ -245,6 +245,22 @@ fn xetex_picfile_places_a_scaled_image_box() {
     assert_eq!(height, 20 * 65_536);
 }
 
+#[test]
+fn xetex_missing_image_uses_the_xetex_diagnostic_and_help() {
+    let mut it = Interpreter::plain_with_personality(Personality::XeTeX, CatcodeTable::plain());
+    it.set_file_source(Box::new(PicFile(Vec::new())));
+    it.push_source(Box::new(BytesSource::new(
+        "test",
+        br#"\XeTeXpicfile "missing.png" width 1pt height 1pt"#.to_vec(),
+    )));
+    let _ = it.run();
+    assert_eq!(it.diagnostics().len(), 1, "{:?}", it.diagnostics());
+    assert_eq!(
+        it.diagnostics()[0].kind.to_string(),
+        "Unable to load picture or PDF file 'missing.png'."
+    );
+}
+
 struct PdfFile(Vec<u8>);
 
 impl prelum_expand::FileSource for PdfFile {

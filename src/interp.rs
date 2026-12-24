@@ -5297,10 +5297,7 @@ impl Interpreter {
             Some(source) => match source.read(&name) {
                 Some(bytes) => bytes,
                 None => {
-                    self.pdf_error(
-                        if is_pdf { "XeTeXpdffile" } else { "XeTeXpicfile" },
-                        format!("cannot open image {name}"),
-                    );
+                    self.diag(DiagnosticKind::XeTeXImageError { name });
                     return;
                 }
             },
@@ -8382,6 +8379,10 @@ impl Interpreter {
         // the help lines follow the context, and in batch mode they go to the
         // transcript without the terminal.
         let help = match kind {
+            DiagnosticKind::XeTeXImageError { .. } => Some(
+                "The requested image couldn't be read because\n\
+                 it was not a recognized image format.",
+            ),
             DiagnosticKind::UndefinedControlSequence { .. } => Some(
                 "The control sequence at the end of the top line\n\
                  of your error message was never \\def'ed. If you have\n\

@@ -331,6 +331,9 @@ pub enum DiagnosticKind {
         primitive: &'static str,
         message: String,
     },
+    /// XeTeX's `\XeTeXpicfile`/`\XeTeXpdffile` could not read the picture
+    /// (`xetex.web:30725`).  The message and help are XeTeX's, not pdfTeX's.
+    XeTeXImageError { name: String },
     /// without inserting the value.
     PdfMarginKern,
     /// The host could not write a file a stream closed.
@@ -615,6 +618,9 @@ impl std::fmt::Display for DiagnosticKind {
             Self::BadSpaceFactor(n) => write!(f, "Bad space factor ({n})"),
             Self::PdfBackend { primitive, message } => {
                 write!(f, "pdfTeX error ({primitive}): {message}")
+            }
+            Self::XeTeXImageError { name } => {
+                write!(f, "Unable to load picture or PDF file '{name}'.")
             }
             Self::PdfMarginKern => {
                 write!(f, "pdfTeX error (marginkern): a non-empty hbox expected")
