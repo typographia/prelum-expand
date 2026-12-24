@@ -282,6 +282,35 @@ fn rule_failure_a_tab_mark_ends_a_column_1() {
 // ----------------------------------------------------------------
 
 #[test]
+fn rule_success_a_leading_tab_starts_the_periodic_part_1() {
+    // Scanning a template records the tabskip in force after its \tabskip
+    // assignments as the glue following that column (tex.web:15382, 15422).
+    // Repeating the periodic preamble therefore repeats each column's own
+    // after-skip, not one trailing skip shared by every extra column.
+    let Some(it) = par(
+        r"\setbox0=\vbox{\halign{&A#\tabskip=2pt&B#\tabskip=5pt\cr a&b&c&d&e\cr}}",
+    ) else {
+        return;
+    };
+    let rows = boxes_of(alignment(&it));
+    assert_eq!(rows.len(), 1, "{}", dump(&it, 0));
+    let widths = glue_widths(rows[0]);
+    assert_eq!(
+        widths,
+        vec![
+            0,
+            2 * 65_536,
+            5 * 65_536,
+            2 * 65_536,
+            5 * 65_536,
+            2 * 65_536,
+        ],
+        "{}",
+        dump(&it, 0)
+    );
+}
+
+#[test]
 fn rule_success_the_periodic_part_repeats_column_by_column() {
     // The empty template in the middle marks where the loop starts.  The
     // columns after the last repeat the tail C, D in turn -- not C forever,

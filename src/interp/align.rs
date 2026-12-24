@@ -27,11 +27,11 @@ enum ColumnEnd {
 }
 
 /// One column of the preamble: the template before `#`, the template after it,
-/// and the tabskip glue that precedes it.
+/// and the tabskip glue that follows it.
 struct AlignRecord {
     u: Vec<Token>,
     v: Vec<Token>,
-    tab_skip: BoxGlue,
+    after_skip: BoxGlue,
     /// The natural width of the widest entry in this column, or `None` for
     /// TeX's `-infinity`.
     width: Option<i32>,
@@ -75,8 +75,8 @@ pub(super) struct Alignment {
     /// The `to` or `spread` of the whole alignment.
     spec: Target,
     preamble: Vec<AlignRecord>,
-    /// The tabskip after the last column; the preamble list ends with it.
-    trailing: BoxGlue,
+    /// The tabskip before the first column (the preamble's leading glue).
+    leading: BoxGlue,
     cur_align: usize,
     cur_span: usize,
     /// The periodic part of the preamble: where it starts, and how many
@@ -157,14 +157,13 @@ impl Interpreter {
             },
         );
         self.ex.set_align_state(-1_000_000);
-        let (preamble, loop_at) = self.scan_preamble();
+        let (leading, preamble, loop_at) = self.scan_preamble();
         let cur_loop = loop_at.map(|start| (start, preamble.len() - start));
-        let trailing = box_glue(self.ex.eqtb().glue_par(GluePar::TabSkip)).named(b"tabskip");
         self.aligns.push(Alignment {
             mode,
             spec,
             preamble,
-            trailing,
+            leading,
             cur_align: 0,
             cur_span: 0,
             cur_loop,
@@ -237,25 +236,28 @@ impl Interpreter {
     }
 
     /// `Scan the preamble and record it in the preamble list` (tex.web:15361).
-    fn scan_preamble(&mut self) -> (Vec<AlignRecord>, Option<usize>) {
+    fn scan_preamble(&mut self) -> (BoxGlue, Vec<AlignRecord>, Option<usize>) {
+        let leading = box_glue(self.ex.eqtb().glue_par(GluePar::TabSkip)).named(b"tabskip");
         let mut preamble: Vec<AlignRecord> = Vec::new();
         let mut loop_at: Option<usize> = None;
         let Some(mut token) = self.get_preamble_token() else {
-            return (preamble, loop_at);
+            return (leading, preamble, loop_at);
         };
         loop {
             if self.is_cr(&token) {
                 break;
             }
-            // The tabskip in force when the column starts.
-            let tab_skip = box_glue(self.ex.eqtb().glue_par(GluePar::TabSkip)).named(b"tabskip");
             let column = preamble.len();
             let (u, _after_u) = self.scan_template_u(token, column, &mut loop_at);
             let (v, after_v) = self.scan_template_v();
+            // The tabskip in force after the templates ran is the glue that
+            // follows this column in the preamble list (tex.web:15382).
+            let after_skip =
+                box_glue(self.ex.eqtb().glue_par(GluePar::TabSkip)).named(b"tabskip");
             preamble.push(AlignRecord {
                 u,
                 v,
-                tab_skip,
+                after_skip,
                 width: None,
                 spans: Vec::new(),
             });
@@ -269,7 +271,7 @@ impl Interpreter {
                 None => break,
             }
         }
-        (preamble, loop_at)
+        (leading, preamble, loop_at)
     }
 
     /// The `u` template: everything before `#` (tex.web:15461).
@@ -434,7 +436,7 @@ impl Interpreter {
             return;
         };
         align.row = Row {
-            tab_skips: vec![align.preamble.first().map_or(BoxGlue::ZERO, |r| r.tab_skip)],
+            tab_skips: vec![align.leading],
             entries: Vec::new(),
             interline: None,
             depth: 0,
@@ -505,7 +507,7 @@ impl Interpreter {
                 let record = AlignRecord {
                     u: align.preamble[at].u.clone(),
                     v: align.preamble[at].v.clone(),
-                    tab_skip: align.preamble[at].tab_skip,
+                    after_skip: align.preamble[at].after_skip,
                     width: None,
                     spans: Vec::new(),
                 };
@@ -577,10 +579,7 @@ impl Interpreter {
                 }
             }
             align.row.entries.push(entry);
-            let after = align
-                .preamble
-                .get(align.cur_align + 1)
-                .map_or(align.trailing, |r| r.tab_skip);
+            let after = align.preamble[align.cur_align].after_skip;
             align.row.tab_skips.push(after);
             if end == ColumnEnd::Cr {
                 self.fin_row();
@@ -835,13 +834,10 @@ impl Interpreter {
     /// separated by the tabskip glue (tex.web:15814).
     fn prototype(&self, align: &Alignment, widths: &[i32]) -> Dimensions {
         let mut list = Vec::new();
-        // The tabskip before the first column is part of the preamble list
-        // too (it is what `init_row` puts before the first entry), so the
-        // prototype includes it: a `\valign`'s column height is measured
-        // with all three skips.
-        list.push(Node::glue(
-            align.preamble.first().map_or(BoxGlue::ZERO, |r| r.tab_skip),
-        ));
+        // The preamble list alternates tabskip glue and an unset box per
+        // column: the leading glue, then each column followed by the glue its
+        // template leaves in force (tex.web:15382, 15814).
+        list.push(Node::glue(align.leading));
         for (i, w) in widths.iter().enumerate() {
             let mut b = HList::default();
             if align.vertical() {
@@ -850,11 +846,12 @@ impl Interpreter {
                 b.dims.height = *w;
             }
             list.push(Node::HList(b));
-            if i + 1 < widths.len() {
-                list.push(Node::glue(align.preamble[i + 1].tab_skip));
-            }
+            let after = align
+                .preamble
+                .get(i)
+                .map_or(BoxGlue::ZERO, |r| r.after_skip);
+            list.push(Node::glue(after));
         }
-        list.push(Node::glue(align.trailing));
         if align.vertical() {
             HList::packed(list, align.spec).dims
         } else {
@@ -884,7 +881,7 @@ impl Interpreter {
             let first = widths[column];
             let mut target = first;
             for k in 1..span {
-                target += align.preamble[column + k].tab_skip.width + widths[column + k];
+                target += align.preamble[column + k - 1].after_skip.width + widths[column + k];
             }
             if align.vertical() {
                 // A `\halign` entry is an hbox as wide as its column.
@@ -900,7 +897,7 @@ impl Interpreter {
             }
             // Blank boxes keep the columns that the entry spans in step.
             for k in 1..span {
-                list.push(Node::glue(align.preamble[column + k].tab_skip));
+                list.push(Node::glue(align.preamble[column + k - 1].after_skip));
                 let mut b = HList::default();
                 if align.vertical() {
                     b.dims.width = widths[column + k];
@@ -912,7 +909,7 @@ impl Interpreter {
             column += span;
         }
         list.push(Node::glue(
-            row.tab_skips.last().copied().unwrap_or(align.trailing),
+            row.tab_skips.last().copied().unwrap_or(align.leading),
         ));
         if align.vertical() {
             // `height(r):=height(q); depth(r):=depth(q)`: every entry takes
@@ -1117,7 +1114,7 @@ fn column_widths(preamble: &[AlignRecord]) -> Vec<i32> {
             let Some(w) = w else { continue };
             let mut value = w;
             for k in i..j {
-                value -= preamble[k + 1].tab_skip.width + widths[k];
+                value -= preamble[k].after_skip.width + widths[k];
             }
             best = Some(best.map_or(value, |old: i32| old.max(value)));
         }
