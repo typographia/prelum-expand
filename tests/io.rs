@@ -50,6 +50,13 @@ fn rule_success_a_write_prints_a_line() {
 // ----------------------------------------------------------------
 
 #[test]
+fn rule_success_scan_box_skips_relax() {
+    let it = run(r"\setbox0=\relax\relax\hbox{}\showboxdepth=10 \showbox0");
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    assert!(it.transcript().contains("> \\box0="), "{}", it.transcript());
+}
+
+#[test]
 fn rule_success_lastskip_is_a_complete_glue_specification() {
     let it = run(
         r"\setbox0=\vbox{\hbox{}\vskip 5pt plus 1fil}\setbox1=\vbox{\unvbox0 \showthe\gluestretchorder\lastskip \unskip}\showboxdepth=10 \showboxbreadth=10 \showbox1",

@@ -4041,11 +4041,22 @@ impl Interpreter {
         );
     }
 
-    /// `scan_box` (tex.web:21035): the next thing must make a box.
+    /// `scan_box` (tex.web:21035): the next thing must make a box.  The
+    /// scanner skips `\relax` first: `\setbox` after a rollback can see a
+    /// `\color@vbox` that the rollback turned into `\relax`, followed by the
+    /// real `\vbox`.
     fn scan_box(&mut self, target: BoxTarget) {
-        let Some((token, span)) = self.ex.next_expanded_nonspace() else {
-            self.diag(DiagnosticKind::BoxExpected);
-            return;
+        let (token, span) = loop {
+            let Some((token, span)) = self.ex.next_expanded_nonspace() else {
+                self.diag(DiagnosticKind::BoxExpected);
+                return;
+            };
+            if let Token::Cs(cs) = token {
+                if matches!(self.ex.eqtb().get(cs), Meaning::Relax) {
+                    continue;
+                }
+            }
+            break (token, span);
         };
         let Token::Cs(cs) = token else {
             self.ex.push_back((token, span));
