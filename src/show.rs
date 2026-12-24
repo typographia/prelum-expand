@@ -364,6 +364,11 @@ impl<'a> Printer<'a> {
                 self.out.push_str("kern");
                 self.out.push_str(&print_scaled(*width));
             }
+            Item::ExplicitKern(width) => {
+                self.out.push_str(&print::escape(self.eqtb));
+                self.out.push_str("kern ");
+                self.out.push_str(&print_scaled(*width));
+            }
             Item::MuKern(width) => {
                 self.out.push_str(&print::escape(self.eqtb));
                 self.out.push_str("mkern");

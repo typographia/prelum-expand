@@ -5336,6 +5336,7 @@ impl Expander {
                     // width (etex.ch:4981).
                     | Meaning::Primitive(Primitive::Glueexpr)
                     | Meaning::Primitive(Primitive::Muexpr)
+                    | Meaning::Primitive(Primitive::Lastskip)
                     // The unit conversions preserve the specification pointer
                     // (etex.ch:5404), which is what the identity test uses.
                     | Meaning::Primitive(Primitive::Mutoglue)

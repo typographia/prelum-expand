@@ -78,7 +78,9 @@ fn math_tail_measure(item: Option<&Item>) -> (i32, crate::eqtb::Glue, i32, i32) 
     let zero = crate::eqtb::Glue::default();
     match item {
         None => (0, zero, 0, -1),
-        Some(Item::Kern(w)) | Some(Item::MuKern(w)) => (*w, zero, 0, 12),
+        Some(Item::Kern(w)) | Some(Item::ExplicitKern(w)) | Some(Item::MuKern(w)) => {
+            (*w, zero, 0, 12)
+        }
         Some(Item::Penalty(p)) => (0, zero, *p, 13),
         Some(Item::Glue(g)) | Some(Item::MuGlue(g)) => (0, eqtb_glue(g), 0, 11),
         Some(Item::Leaders(l)) => (0, eqtb_glue(&l.glue), 0, 11),
@@ -1007,7 +1009,7 @@ impl Interpreter {
             }
             Primitive::Kern => {
                 let width = self.ex.scan_dimen();
-                self.math_push(Item::Kern(width));
+                self.math_push(Item::ExplicitKern(width));
             }
             Primitive::Penalty => {
                 let value = self.ex.scan_int();

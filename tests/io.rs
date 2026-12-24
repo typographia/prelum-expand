@@ -50,6 +50,16 @@ fn rule_success_a_write_prints_a_line() {
 // ----------------------------------------------------------------
 
 #[test]
+fn rule_success_lastskip_is_a_complete_glue_specification() {
+    let it = run(
+        r"\setbox0=\vbox{\hbox{}\vskip 5pt plus 1fil}\setbox1=\vbox{\unvbox0 \showthe\gluestretchorder\lastskip \unskip}\showboxdepth=10 \showboxbreadth=10 \showbox1",
+    );
+    let text = it.transcript();
+    assert!(text.contains("> 1."), "{text}");
+    assert!(!text.contains("\\glue 5.0"), "{text}");
+}
+
+#[test]
 fn rule_success_a_log_only_write_keeps_the_terminal_offset() {
     // A negative write stream is log-only: it ends the transcript line but
     // leaves the terminal mid-line, so the next \message separates itself.
