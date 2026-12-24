@@ -50,6 +50,13 @@ fn rule_success_a_write_prints_a_line() {
 // ----------------------------------------------------------------
 
 #[test]
+fn rule_success_indent_in_an_hbox_adds_the_parindent_box() {
+    let it = run(r"\parindent=10pt \setbox0=\hbox{\indent\global\setbox1=\lastbox}\showthe\wd1");
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    assert!(it.transcript().contains("> 10.0pt."), "{}", it.transcript());
+}
+
+#[test]
 fn rule_success_scan_box_skips_relax() {
     let it = run(r"\setbox0=\relax\relax\hbox{}\showboxdepth=10 \showbox0");
     assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());

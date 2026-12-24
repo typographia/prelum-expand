@@ -3207,11 +3207,34 @@ impl Interpreter {
         }
     }
 
-    /// \indent and \noindent: start a paragraph, unless there is one.
+    /// `\indent` and `\noindent`: start a paragraph, unless there is one.
+    /// In horizontal mode `\indent` is `indent_in_hmode` (`tex.web:21135`):
+    /// it appends a null box of width `\parindent` even inside an hbox, and
+    /// resets the space factor.
     fn start_par(&mut self, indented: bool) {
-        if !self.mode().is_horizontal() {
-            self.new_graf(indented);
+        if self.mode().is_horizontal() {
+            if indented {
+                let width = self.ex.eqtb().dimen_par(DimenPar::ParIndent);
+                let mut b = HList::default();
+                b.dims.width = width;
+                self.push_node(Node::HList(b));
+                self.set_space_factor(1000);
+            }
+            return;
         }
+        if self.math().is_some() {
+            if indented {
+                let width = self.ex.eqtb().dimen_par(DimenPar::ParIndent);
+                let mut b = HList::default();
+                b.dims.width = width;
+                self.math_push(Item::Atom(Atom::new(
+                    Class::Ord,
+                    Nucleus::Node(Node::HList(b)),
+                )));
+            }
+            return;
+        }
+        self.new_graf(indented);
     }
 
     /// A character in a horizontal list.  The ligature loop owns the run of
