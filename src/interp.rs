@@ -1430,6 +1430,12 @@ impl Interpreter {
         &self.ex
     }
 
+    /// Map lines loaded by `\pdfmapfile`/`\pdfmapline` during the run.
+    #[must_use]
+    pub fn pdf_map_lines(&self) -> &[String] {
+        &self.ex.eqtb().pdf().map_lines
+    }
+
     /// Which engine this run is, as chosen when it was built.
     #[must_use]
     pub fn personality(&self) -> Personality {
@@ -2218,6 +2224,8 @@ impl Interpreter {
             Primitive::Pdfoutline => self.do_pdf_outline(),
             Primitive::Pdfcatalog => self.do_pdf_catalog(),
             Primitive::Pdfinfo => self.do_pdf_info(),
+            Primitive::Pdfmapfile => self.do_pdf_map(false),
+            Primitive::Pdfmapline => self.do_pdf_map(true),
             Primitive::Pdfobj => self.do_pdf_obj(),
             Primitive::Pdftrailerid => self.do_pdf_trailer_id(),
             Primitive::Pdfximage | Primitive::Saveimageresource => self.do_pdf_ximage(),
@@ -5014,6 +5022,66 @@ impl Interpreter {
     fn do_pdf_info(&mut self) {
         let data = self.scan_pdf_tokens(true);
         self.ex.eqtb_mut().pdf_mut().info.extend_from_slice(&data);
+    }
+
+    /// `\pdfmapfile` and `\pdfmapline` (`pdftex.web:35386`): add the lines of
+    /// one map file or one map line to the runtime font map.  The host merges
+    /// them after the run, as later entries replace earlier ones.  Leading
+    /// `+`/`=` select the add/replace form `pdftexdir/mapfile.c` documents;
+    /// `-` removes a `\pdfmapline` entry by its TeX font name.
+    fn do_pdf_map(&mut self, line: bool) {
+        if self.ex.eqtb().int_par(IntPar::Pdfoutput) <= 0 {
+            let primitive = if line { "pdfmapline" } else { "pdfmapfile" };
+            self.pdf_error(primitive, "not allowed in DVI mode (\\pdfoutput <= 0)");
+            return;
+        }
+        let data = self.scan_pdf_tokens(true);
+        let text = String::from_utf8_lossy(&data).into_owned();
+        let text = text.strip_prefix(' ').unwrap_or(&text);
+        let (mode, rest) = if let Some(rest) = text.strip_prefix(['+', '=', '-']) {
+            (text.as_bytes()[0], rest)
+        } else {
+            (b' ', text)
+        };
+        let rest = rest.strip_prefix(' ').unwrap_or(rest);
+        if rest.is_empty() {
+            return;
+        }
+        if line {
+            if mode == b'-' {
+                let name = rest.split_whitespace().next().unwrap_or("");
+                if !name.is_empty() {
+                    self.ex
+                        .eqtb_mut()
+                        .pdf_mut()
+                        .map_lines
+                        .retain(|entry| entry.split_whitespace().next() != Some(name));
+                }
+            } else {
+                self.ex.eqtb_mut().pdf_mut().map_lines.push(rest.to_string());
+            }
+            return;
+        }
+        if mode == b'-' {
+            return;
+        }
+        let name = rest.split(' ').next().unwrap_or("");
+        if name.is_empty() {
+            return;
+        }
+        let bytes = self
+            .ex
+            .file_source_mut()
+            .and_then(|source| source.read(name));
+        let Some(bytes) = bytes else {
+            return;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        self.ex
+            .eqtb_mut()
+            .pdf_mut()
+            .map_lines
+            .extend(text.lines().map(str::to_string));
     }
 
     fn do_pdf_trailer_id(&mut self) {

@@ -731,6 +731,12 @@ prelum_macros::named_enum! {
         Pdfoutline => b"pdfoutline" [pdftex],
         Pdfcatalog => b"pdfcatalog" [pdftex],
         Pdfinfo => b"pdfinfo" [pdftex],
+        /// pdfTeX's font-map loading commands (`pdftex.web:35386`):
+        /// `\pdfmapfile` adds a map file's entries and `\pdfmapline` one
+        /// line of map data.  The entries are kept in order in `PdfState` and
+        /// merged into the host's font map after the run.
+        Pdfmapfile => b"pdfmapfile" [pdftex],
+        Pdfmapline => b"pdfmapline" [pdftex],
         Pdfobj => b"pdfobj" [pdftex],
         Pdfximage => b"pdfximage" [pdftex],
         Pdfrefximage => b"pdfrefximage" [pdftex],
@@ -2395,6 +2401,8 @@ pub struct PdfState {
     pub stream_objects: BTreeMap<i32, Vec<u8>>,
     pub catalog: Vec<u8>,
     pub info: Vec<u8>,
+    /// Map lines added by `\pdfmapfile`/`\pdfmapline`, in run order.
+    pub map_lines: Vec<String>,
     pub trailer_id: Vec<u8>,
     pub font_expansion: BTreeMap<u16, FontExpansion>,
     pub no_ligatures: BTreeMap<u16, bool>,
@@ -2442,6 +2450,7 @@ impl Default for PdfState {
             stream_objects: BTreeMap::new(),
             catalog: Vec::new(),
             info: Vec::new(),
+            map_lines: Vec::new(),
             trailer_id: Vec::new(),
             font_expansion: BTreeMap::new(),
             no_ligatures: BTreeMap::new(),

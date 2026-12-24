@@ -312,3 +312,24 @@ fn pdf_backend_date_and_trailer_values_are_stored() {
     assert_eq!(eqtb.int_par(IntPar::PdfSuppressPtexInfo), -1);
     assert_eq!(eqtb.pdf().trailer_id, b"tag");
 }
+
+
+#[test]
+fn pdf_map_commands_record_file_and_line_entries() {
+    let it = run_with_files(
+        "\\pdfoutput=1 \\pdfmapfile{fonts.map}\
+         \\pdfmapline{+ecrm1000 SFRM1000 <8r.enc <sfrm1000.pfb} \\message{[ok]}",
+        &[("fonts.map", b"cmr10 CMR10 <cmr10.pfb\n% comment\n".to_vec())],
+    );
+    assert!(it.transcript().contains("[ok]"), "{}", it.transcript());
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    let lines = it.pdf_map_lines();
+    assert!(
+        lines.iter().any(|line| line.contains("cmr10 CMR10")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.contains("ecrm1000 SFRM1000")),
+        "{lines:?}"
+    );
+}
