@@ -1454,6 +1454,16 @@ fn rule_success_an_italic_correction_follows_its_character() {
         "the correction follows the glyph: {:?}",
         h.list
     );
+    // TeX appends the kern even when the correction is zero: \@@italiccorr
+    // in the equation tag form puts one after an upright digit.
+    let Some(it) = run_with_trip_fonts(r"\font\r=cmr10 \setbox0=\hbox{\r a\/}") else {
+        return;
+    };
+    let box0 = it.expander().eqtb().box_register(0).expect("box 0");
+    let Node::HList(h) = box0 else {
+        panic!("box 0 should be an hbox, got {box0:?}");
+    };
+    assert_eq!(h.list.last(), Some(&Node::Kern(0)), "{:?}", h.list);
 }
 
 #[test]

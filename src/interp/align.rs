@@ -698,6 +698,14 @@ impl Interpreter {
                 AlignItem::Node(_) => None,
             })
             .unwrap_or_else(|| self.ex.eqtb().dimen_par(DimenPar::Prevdepth));
+        // `nest[nest_ptr-1].mode_field=mmode`: an alignment inside a display
+        // marks each row box as a dlist (etex.ch:1792), which show_box
+        // prints as `, display`.
+        let display = self.levels.len() >= 2
+            && self.levels[self.levels.len() - 2]
+                .math
+                .as_ref()
+                .is_some_and(|state| state.display);
         // The rows go back onto the alignment's own level.  A `\halign`'s
         // rows are hboxes on a vertical list, so they carry the interline
         // glue that `fin_row` measured for them (tex.web:15723); a
@@ -706,7 +714,7 @@ impl Interpreter {
             match item {
                 AlignItem::Node(node) => self.push_node(node),
                 AlignItem::Row(row) => {
-                    let node = self.set_row(&align, &row, &widths, &prototype);
+                    let node = self.set_row(&align, &row, &widths, &prototype, display);
                     if vertical {
                         // The glue was measured at `fin_row`; append it the
                         // way `append_to_vlist` does, without measuring
@@ -763,8 +771,6 @@ impl Interpreter {
         // alignment is the display, so the `$$` is read here, and the
         // skips and penalties of a display go around the alignment
         // itself rather than around a formula that holds it.
-        let display = in_math && self.math().is_some_and(|state| state.display);
-
         if display {
             // `\endeqnarray` puts `\global\advance...` between the
             // alignment's `\egroup` and the `$$`; `fin_align` runs those
@@ -867,8 +873,12 @@ impl Interpreter {
         row: &Row,
         widths: &[i32],
         prototype: &Dimensions,
+        display: bool,
     ) -> Node {
         let mut list: Vec<Node> = Vec::new();
+        if display {
+            list.push(Node::Tag(crate::show::DISPLAY_TAG));
+        }
         // Where each real entry's box sits in `list`.  TeX gives every entry
         // the row's height and depth (or the column's width for \valign) when
         // it turns the unset boxes into hlists (tex.web:15937, 15958).  The

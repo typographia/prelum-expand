@@ -4783,11 +4783,16 @@ impl Interpreter {
         self.ex.eqtb_mut().set_par_shape(lines, global);
     }
 
-    /// `\/` (it_shift, tex.web:13474): a kern as wide as the italic
-    /// correction of the character before it, when the font gives it one.
-    /// TeX reads the correction from the character most recently set, which
-    /// is the tail of the list here.
+    /// `\/` (`ital_corr`, tex.web:21357): in horizontal mode, a kern as
+    /// wide as the italic correction of the character before it, even when
+    /// that correction is zero; in math mode, a zero kern whose correction
+    /// is supplied later by the math list.  TeX reads the correction from
+    /// the character most recently set, which is the tail of the list here.
     fn do_italic_correction(&mut self) {
+        if self.mode() == Mode::Math {
+            self.math_push(Item::Kern(0));
+            return;
+        }
         let Some(level) = self.levels.last() else {
             return;
         };
@@ -4808,9 +4813,7 @@ impl Interpreter {
                     .char_info(u16::try_from(ch).ok()?)
             })
             .map_or(0, |info| info.italic);
-        if italic > 0 {
-            self.push_kern_node(italic, Some(crate::show::KERN_TAG_EXPLICIT));
-        }
+        self.push_kern_node(italic, Some(crate::show::KERN_TAG_EXPLICIT));
     }
 
     /// `\special{...}` (tex.web:13500): a whatsit for whatever reads the

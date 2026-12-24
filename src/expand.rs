@@ -6979,13 +6979,18 @@ impl Expander {
                 }
             }
             // `\the\font` is ident_val: the identifier of the current font.
+            // TeX backs `\font` up and scans a font identifier
+            // (tex.web:8374, 11230), which leaves the one-token backed-up
+            // frame visible as `<recently read> \font` in `show_context`.
             Meaning::Primitive(Primitive::Font) => {
                 if level != Level::Tok {
                     self.push_back((token, span));
                     self.diag_at(DiagnosticKind::MissingNumber, span);
                     return Some(Value::Int(0));
                 }
-                Value::Ident(self.font_identifier(self.eqtb.cur_font()))
+                self.push_back((token, span));
+                let f = self.scan_font_ident();
+                Value::Ident(self.font_identifier(f))
             }
             // A math font slot is a font identifier when read at the token
             // level; below that it is not a number, like any other font.

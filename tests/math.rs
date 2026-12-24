@@ -1091,6 +1091,20 @@ fn rule_success_a_display_alignment_is_the_display() {
         nodes[post..].iter().any(|n| matches!(n, Node::Glue(_))),
         "the below skip follows the post penalty: {nodes:?}"
     );
+    let rows: Vec<_> = nodes[pre + 2..post]
+        .iter()
+        .filter_map(|node| match node {
+            Node::HList(row) => Some(row),
+            _ => None,
+        })
+        .collect();
+    assert!(!rows.is_empty(), "the alignment has rows: {nodes:?}");
+    for row in rows {
+        assert!(
+            matches!(row.list.first(), Some(Node::Tag(0x4b45_0003))),
+            "a display alignment row is marked dlist: {row:?}"
+        );
+    }
     let mut found = Vec::new();
     glyphs(&nodes[pre + 2..post], &mut found);
     assert_eq!(found.len(), 2, "the template and the entry");
