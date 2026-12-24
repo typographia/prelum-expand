@@ -2022,12 +2022,11 @@ impl Interpreter {
             body
         };
         let pre_dir = self.ex.predisplay_direction();
-        let text_direction = self.ex.eqtb().int_par(IntPar::TeXXeTstate) > 0;
-        // e-TeX's `app_display` (etex.ch:4475): with a direction before the
-        // display the formula is wrapped between `\beginM` and `\endM`
-        // with kerns taking up the left/right space, so the formula is a
-        // unit that is never mirrored.  The display's own hlist is marked
-        // `dlist` so show_box prints `, display`.
+        // e-TeX marks every display formula's hlist as `dlist`
+        // (etex.ch:2663,2693), independently of TeX-XeT; show_box then
+        // prints `, display`.  The marker also keeps a display from being
+        // mirrored when the direction on the surrounding vertical list
+        // changes.
         if pre_dir != 0 {
             let inner_width = line.dims.width;
             let (d_kern, e_kern) = if pre_dir > 0 {
@@ -2036,9 +2035,7 @@ impl Interpreter {
                 (width - d - inner_width, d)
             };
             line.shift = 0;
-            if text_direction {
-                line.list.insert(0, Node::Tag(crate::show::DISPLAY_TAG));
-            }
+            line.list.insert(0, Node::Tag(crate::show::DISPLAY_TAG));
             let list = vec![
                 Node::Dir(DirKind::BeginM),
                 Node::Kern(d_kern),
@@ -2050,9 +2047,7 @@ impl Interpreter {
             outer.shift = indent;
             self.append_to_vlist(Node::HList(outer));
         } else {
-            if text_direction {
-                line.list.insert(0, Node::Tag(crate::show::DISPLAY_TAG));
-            }
+            line.list.insert(0, Node::Tag(crate::show::DISPLAY_TAG));
             line.shift = indent + if left && e > 0 { 0 } else { d };
             // The display is a box on a vertical list like any other, so the
             // interline glue in front of it is `append_to_vlist`'s (tex.web:22592).

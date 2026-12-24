@@ -40,6 +40,20 @@ enum KernSpelling {
     RightMargin,
 }
 
+/// The language/hyphenmin triple packed into a paragraph language tag by
+/// `prelum-par::language_tag`.  TeX prints this node as
+/// `\\setlanguage<lang> (hyphenmin <left>,<right>)`.
+fn language_tag_parts(id: u32) -> Option<(u8, u8, u8)> {
+    if id & 0xff00_0000 != 0x4c00_0000 {
+        return None;
+    }
+    Some((
+        ((id >> 16) & 0xff) as u8,
+        ((id >> 10) & 0x3f) as u8,
+        ((id >> 4) & 0x3f) as u8,
+    ))
+}
+
 fn kern_tag_kind(id: u32) -> Option<KernSpelling> {
     match id {
         KERN_TAG_EXPLICIT => Some(KernSpelling::Explicit),
@@ -729,12 +743,19 @@ impl<'a> Printer<'a> {
                 self.out.push_str(&print::escape(self.eqtb));
                 self.out.push_str("pdfsavepos");
             }
-            // A host's tag is not a TeX node; the printer names it so a
-            // host debugging its own list can see it.
             Node::Tag(id) => {
-                self.out.push_str(&print::escape(self.eqtb));
-                self.out.push_str("tag");
-                self.out.push_str(&id.to_string());
+                if let Some((language, left, right)) = language_tag_parts(*id) {
+                    self.out.push_str(&print::escape(self.eqtb));
+                    self.out.push_str(&format!(
+                        "setlanguage{language} (hyphenmin {left},{right})"
+                    ));
+                } else {
+                    // A host's tag is not a TeX node; the printer names it so
+                    // a host debugging its own list can see it.
+                    self.out.push_str(&print::escape(self.eqtb));
+                    self.out.push_str("tag");
+                    self.out.push_str(&id.to_string());
+                }
             }
             // `\mathon` and `\mathoff` print as their names, and say what
             // `\mathsurround` put between them (tex.web:3831).
@@ -975,7 +996,10 @@ fn short_display_into(
             | Node::SavePos
             | Node::Dir(_) => out.push_str("[]"),
             Node::Tag(id) => {
-                if kern_tag_kind(*id).is_none() && *id != DISPLAY_TAG {
+                if language_tag_parts(*id).is_none()
+                    && kern_tag_kind(*id).is_none()
+                    && *id != DISPLAY_TAG
+                {
                     out.push_str("[]");
                 }
             }

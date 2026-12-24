@@ -60,6 +60,25 @@ fn rule_success_a_box_is_printed_with_its_dimensions() {
 }
 
 #[test]
+fn rule_success_a_display_hlist_is_marked_display() {
+    let Some(text) = show(r"$$x$$\showlists") else {
+        return;
+    };
+    assert!(text.contains(", display"), "{text}");
+}
+
+#[test]
+fn rule_success_a_language_node_prints_its_hyphenmins() {
+    let Some(text) = show(
+        r"\setbox0=\vbox{A\language=1 \lefthyphenmin=2 \righthyphenmin=3
+          B\par}\showbox0",
+    ) else {
+        return;
+    };
+    assert!(text.contains(r"\setlanguage1 (hyphenmin 2,3)"), "{text}");
+}
+
+#[test]
 fn rule_success_a_void_register_prints_void() {
     let Some(text) = show(r"\showbox5") else {
         return;

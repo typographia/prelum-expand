@@ -198,6 +198,14 @@ fn rule_success_a_group_is_one_atom() {
 /// The display box in a `\vbox`: the pre-display penalty, the above skip and
 /// the interline glue `append_to_vlist` puts in front of the box
 /// (tex.web:20889), then the box itself.
+fn display_items(display: &prelum_box::HList) -> &[Node] {
+    if matches!(display.list.first(), Some(Node::Tag(_))) {
+        &display.list[1..]
+    } else {
+        &display.list
+    }
+}
+
 fn display_box(nodes: &[Node]) -> &prelum_box::HList {
     for window in nodes.windows(4) {
         let [Node::Penalty(_), Node::Glue(above), Node::Glue(interline), Node::HList(boxed)] =
@@ -233,7 +241,7 @@ fn rule_success_an_empty_formula_is_an_empty_box() {
     let Some(nodes) = vbox(r"$$$$") else {
         return;
     };
-    assert!(display_box(&nodes).list.is_empty());
+    assert!(display_items(display_box(&nodes)).is_empty());
 }
 
 #[test]
@@ -590,7 +598,7 @@ fn rule_success_an_eq_no_numbers_the_display() {
         100 * 65_536,
         "the right edge is the margin"
     );
-    let [Node::HList(body), Node::Kern(_), Node::HList(number)] = display.list.as_slice() else {
+    let [Node::HList(body), Node::Kern(_), Node::HList(number)] = display_items(display) else {
         panic!("the formula, a kern and the number: {:?}", display.list);
     };
     assert_eq!(glyph_of(body), u32::from(b'A'), "the formula comes first");
@@ -603,7 +611,7 @@ fn rule_success_an_eq_no_numbers_the_display() {
     let display = display_box(&nodes);
     assert_eq!(display.shift, 0, "no displacement");
     assert_eq!(display.dims.width, 100 * 65_536, "the whole line");
-    let [Node::HList(number), Node::Kern(_), Node::HList(body)] = display.list.as_slice() else {
+    let [Node::HList(number), Node::Kern(_), Node::HList(body)] = display_items(display) else {
         panic!("the number, a kern and the formula: {:?}", display.list);
     };
     assert_eq!(glyph_of(number), u32::from(b'C'));
