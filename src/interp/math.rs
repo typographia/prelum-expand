@@ -2012,6 +2012,13 @@ impl Interpreter {
             self.push_display_glue(above);
         }
 
+        // e-TeX marks the formula box and the equation-number box as
+        // `dlist` (etex.ch:2666,2693); a combined line around them is not
+        // itself a display box.
+        body.list.insert(0, Node::Tag(crate::show::DISPLAY_TAG));
+        if let Some((_, boxed)) = number.as_mut() {
+            boxed.list.insert(0, Node::Tag(crate::show::DISPLAY_TAG));
+        }
         let mut line = if e > 0 {
             let (left, boxed) = number.take().expect("the number was measured");
             let mut list = Vec::new();
@@ -2042,7 +2049,6 @@ impl Interpreter {
                 (width - d - inner_width, d)
             };
             line.shift = 0;
-            line.list.insert(0, Node::Tag(crate::show::DISPLAY_TAG));
             let list = vec![
                 Node::Dir(DirKind::BeginM),
                 Node::Kern(d_kern),
@@ -2054,7 +2060,6 @@ impl Interpreter {
             outer.shift = indent;
             self.append_to_vlist(Node::HList(outer));
         } else {
-            line.list.insert(0, Node::Tag(crate::show::DISPLAY_TAG));
             line.shift = indent + if left && e > 0 { 0 } else { d };
             // The display is a box on a vertical list like any other, so the
             // interline glue in front of it is `append_to_vlist`'s (tex.web:22592).

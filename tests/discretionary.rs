@@ -314,6 +314,15 @@ fn rule_success_the_last_skip_is_the_tail_glue() {
 }
 
 #[test]
+fn rule_success_the_last_skip_is_the_tail_glue_1() {
+    // A nested box pushes and pops a level; the enclosing top-level list's
+    // tail is still the page contribution waiting in the pending list, so
+    // \lastskip must describe it when the level returns.
+    let it = run(r"\vskip 9pt plus 2pt \setbox0=\hbox{x}\showthe\lastskip");
+    assert_eq!(shown(&it), "> 9.0pt plus 2.0pt.");
+}
+
+#[test]
 fn rule_failure_the_last_skip_is_the_tail_glue_1() {
     // A tail that is not glue leaves the value at zero glue (tex.web:8529).
     let it = run(r"\setbox0=\hbox{\kern2pt\showthe\lastskip}");

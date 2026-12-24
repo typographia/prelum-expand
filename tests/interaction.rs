@@ -62,6 +62,7 @@ fn rule_success_the_mode_number_is_the_mode() {
         "\n> 0.\n"
     );
     assert_eq!(mode(&run("\\interactionmode=2")), Interaction::Scroll);
+    assert_eq!(run("\\interactionmode=2").transcript(), "");
 }
 
 #[test]

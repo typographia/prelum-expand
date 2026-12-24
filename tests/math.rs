@@ -603,6 +603,20 @@ fn rule_success_an_eq_no_numbers_the_display() {
     };
     assert_eq!(glyph_of(body), u32::from(b'A'), "the formula comes first");
     assert_eq!(glyph_of(number), u32::from(b'C'), "the number follows it");
+    assert!(
+        !matches!(display.list.first(), Some(Node::Tag(_))),
+        "the combined line is not itself a dlist"
+    );
+    assert!(
+        matches!(body.list.first(), Some(Node::Tag(0x4b45_0003))),
+        "the formula box is marked display: {:?}",
+        body.list
+    );
+    assert!(
+        matches!(number.list.first(), Some(Node::Tag(0x4b45_0003))),
+        "the number box is marked display: {:?}",
+        number.list
+    );
 
     // `\leqno` puts the same line at the left edge instead.
     let Some(nodes) = vbox(r"ab$$\A\leqno C$$") else {

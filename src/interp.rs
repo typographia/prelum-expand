@@ -3628,6 +3628,16 @@ impl Interpreter {
                 .as_ref()
                 .expect("checked")
                 .tail,
+            Some(level) if self.levels.len() == 1 => {
+                // At the outermost level some contributions are still waiting
+                // in `pending_contrib` before `build_page` moves them onto
+                // the page list; the tail is the last of those.
+                tail_measure(
+                    self.pending_contrib
+                        .back()
+                        .or_else(|| level.list.last()),
+                )
+            }
             Some(level) => tail_measure(level.list.last()),
             None => tail_measure(None),
         };
@@ -7662,7 +7672,9 @@ impl Interpreter {
         self.maybe_equals();
         let n = self.ex.scan_int();
         match Interaction::from_index(n) {
-            Some(mode) => self.do_interaction(mode),
+            // `\interactionmode` is an integer assignment, not
+            // `new_interaction`; it prints no line break (pdftex.web:37739).
+            Some(mode) => self.ex.eqtb_mut().set_interaction(mode),
             None => self.diag(DiagnosticKind::BadInteractionMode(n)),
         }
     }
