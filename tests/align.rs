@@ -311,6 +311,41 @@ fn rule_success_a_leading_tab_starts_the_periodic_part_1() {
 }
 
 #[test]
+fn rule_success_an_unused_column_zeroes_its_following_tabskip() {
+    // A one-cell row in a periodic two-column preamble (amsmath's aligned)
+    // leaves the second column empty; its trailing \tabskip must not widen
+    // the alignment (tex.web:15804).
+    let Some(it) = par(
+        r"\setbox1=\hbox{\a a}%
+          \setbox0=\vbox{\halign{&#\tabskip=0pt&#\tabskip=10pt\cr a\cr}}",
+    ) else {
+        return;
+    };
+    assert_eq!(
+        dims_of_box(alignment(&it), 0),
+        dims_of(&it, 1).width,
+        "{}",
+        dump(&it, 0)
+    );
+}
+
+#[test]
+fn rule_success_an_overfull_alignment_prints_its_unset_preamble() {
+    let Some(it) = par(
+        r"\showboxdepth=3 \showboxbreadth=99\
+          \setbox0=\vbox{\halign to 10pt{\kern20pt#\cr x\cr}}",
+    ) else {
+        return;
+    };
+    let text = it.transcript();
+    assert!(
+        text.contains("Overfull \\hbox (15.2778pt too wide) in alignment at lines"),
+        "{text}"
+    );
+    assert!(text.contains("\\unsetbox(0.0+0.0)x25.2778"), "{text}");
+}
+
+#[test]
 fn rule_success_the_periodic_part_repeats_column_by_column() {
     // The empty template in the middle marks where the loop starts.  The
     // columns after the last repeat the tail C, D in turn -- not C forever,
@@ -367,7 +402,9 @@ fn rule_failure_a_carriage_return_ends_a_row_1() {
         return;
     };
     assert!(
-        has_diag(&it, |d| matches!(d, DiagnosticKind::MisplacedAlignCommand)),
+        has_diag(&it, |d| {
+            matches!(d, DiagnosticKind::MisplacedAlignCommand { .. })
+        }),
         "no diagnostic: {}",
         dump(&it, 0)
     );
@@ -569,7 +606,7 @@ fn rule_failure_the_alignment_ends_at_the_closing_brace_1() {
         return;
     };
     assert!(
-        has_diag(&it, |d| matches!(d, DiagnosticKind::ExtraBrace { .. })),
+        has_diag(&it, |d| matches!(d, DiagnosticKind::TooManyRightBraces)),
         "no diagnostic: {}",
         dump(&it, 0)
     );
@@ -860,4 +897,27 @@ fn rule_success_prevdepth_is_the_last_rows_depth() {
     )
     .expect("cmr10");
     assert_eq!(it.transcript(), "> 3.0pt.\n");
+}
+
+#[test]
+fn rule_success_a_let_tab_mark_starts_a_column_in_a_cell() {
+    // `\let\amp=&` stores the character token as a control sequence.  TeX's
+    // `get_next` reads its `eq_type` as `tab_mark` and fires the `v` template
+    // at `align_state` zero (tex.web:7264); amscd's CD cells use exactly this
+    // through `\ampersand@` inside a formula and must not report a misplaced
+    // alignment tab.
+    let Some(it) = par(
+        r"\let\amp=& \setbox0=\vbox{\halign{&#\cr a\amp b\cr}}",
+    ) else {
+        return;
+    };
+    assert!(
+        !it.diagnostics()
+            .iter()
+            .any(|d| matches!(d.kind, DiagnosticKind::MisplacedAlignmentTab)),
+        "{}",
+        dump(&it, 0)
+    );
+    let cells = hboxes(boxes_of(alignment(&it))[0]);
+    assert_eq!(cells.len(), 2);
 }

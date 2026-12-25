@@ -33,7 +33,7 @@ pub use diag::{Diagnostic, DiagnosticKind};
 pub use eqtb::{
     Code, Eqtb, Font, FontMetrics, Interaction, Macro, MacroId, MathSize, Meaning, Primitive, Undo,
 };
-pub use expand::{DefKind, Expander, Value};
+pub use expand::{has_file_extension, tex_file_name, DefKind, Expander, Value};
 pub use interp::{
     BoxMove, ChunkDestination, FileSink, FileSource, FontSource, Interpreter, LuaChunk,
     LuaHostChanges, LuaHostSnapshot, LuaInput, LuaOutput, LuaSource, Mode, Stop,

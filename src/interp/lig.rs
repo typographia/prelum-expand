@@ -12,7 +12,7 @@
 
 use prelum_box::{Dimensions, Node};
 use prelum_font_tfm::Piece;
-use prelum_input::{Catcode, Cs, Personality, SourceSpan, Token};
+use prelum_input::{Catcode, Cs, Personality, Token};
 
 use crate::eqtb::{FontMetrics, Meaning, Primitive};
 
@@ -54,12 +54,14 @@ impl Interpreter {
             self.missing_character(first);
             return;
         }
-        let boundary = tfm.boundary().map(|(_, ch)| ch);
+        let boundary = tfm.boundary_char();
         let cancel = std::mem::take(&mut self.cancel_boundary);
 
         // A word starts either with its first character, or with the left
         // boundary when the font has a program for it (tex.web:20138).
-        let start_at_boundary = boundary.is_some() && !cancel;
+        // The boundary character alone is the right lookahead; only
+        // `boundary_label` starts a left-boundary program.
+        let start_at_boundary = tfm.boundary_label().is_some() && !cancel;
 
         // Collect the word: the first character, then the lookahead, which
         // expands macros and puts back the token that ends the word.
@@ -173,23 +175,26 @@ impl Interpreter {
                 None => self.missing_character('\u{FFFD}'),
             }
         }
+        // A native word in a different language from the previous character
+        // gets its `\setlanguage` node before the glyphs, like the TFM path
+        // (xetex.web:16677 and `fix_language`).
+        self.fix_language();
         self.push_node(native_word(font, otf, &chars));
     }
 
     fn next_lig_char(&mut self, bchar: &mut Option<u32>) -> (Option<u32>, bool) {
-        let Some(token) = self.ex.next_token() else {
+        let Some((raw, raw_span)) = self.ex.next_spanned() else {
             return (*bchar, true);
         };
-        let token = match token {
-            Token::Char(c, Catcode::Letter | Catcode::Other) => return (Some(c as u32), false),
-            Token::Cs(cs) if self.is_character(cs) => token,
-            other => {
-                self.ex.push_back((other, SourceSpan::SYNTHETIC));
-                match self.ex.next_expanded() {
-                    Some(token) => token,
-                    None => return (*bchar, true),
-                }
+        let (token, span) = match raw {
+            Token::Char(c, Catcode::Letter | Catcode::Other) => {
+                return (Some(c as u32), false)
             }
+            Token::Cs(cs) if self.is_character(cs) => (raw, raw_span),
+            _ => match self.ex.expand_held_spanned(raw, raw_span) {
+                Some(pair) => pair,
+                None => return (*bchar, true),
+            },
         };
         match token {
             Token::Char(c, Catcode::Letter | Catcode::Other) => (Some(c as u32), false),
@@ -206,12 +211,16 @@ impl Interpreter {
                     (None, true)
                 }
                 _ => {
-                    self.ex.push_back((Token::Cs(cs), SourceSpan::SYNTHETIC));
+                    // The word ended at a token that is not a character:
+                    // `main_control` goes to `reswitch` with it as the
+                    // current token (tex.web:20222), so it stays pending
+                    // instead of being backed up.
+                    self.pending_token = Some((Token::Cs(cs), span));
                     (*bchar, true)
                 }
             },
             other => {
-                self.ex.push_back((other, SourceSpan::SYNTHETIC));
+                self.pending_token = Some((other, span));
                 (*bchar, true)
             }
         }
@@ -238,22 +247,11 @@ pub(super) fn native_word(
     chars: &[u32],
 ) -> Node {
     let shaped = prelum_shape::shape(otf, chars);
-    let mut width = 0i64;
-    let mut height: i32 = 0;
-    let mut depth: i32 = 0;
-    for glyph in &shaped.glyphs {
-        width += i64::from(glyph.advance);
-        if let Some(info) = otf.glyph_info(glyph.glyph) {
-            height = height.max(info.height.saturating_add(glyph.y_offset));
-            depth = depth.max(info.depth.saturating_sub(glyph.y_offset));
-        }
-    }
-    let dims = Dimensions::new(prelum_box::clamp(width), height.max(0), depth.max(0));
     Node::word(
         font,
         chars.to_vec(),
         shaped.glyphs,
-        dims,
+        shaped.dims,
         shaped.right_to_left,
     )
 }

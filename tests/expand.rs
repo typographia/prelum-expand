@@ -102,7 +102,12 @@ fn enum_comparable_meaning_kind() {
     let r = run("\\relax");
     assert_eq!(r.out, ["\\relax"]);
     let r = run("\\nosuchmacro");
-    assert_eq!(r.out, ["\\nosuchmacro"]);
+    assert!(r.out.is_empty());
+    assert!(
+        r.diags
+            .iter()
+            .any(|d| matches!(d, DiagnosticKind::UndefinedControlSequence { .. }))
+    );
 }
 
 // ----------------------------------------------------------------
@@ -206,7 +211,16 @@ fn rule_success_macro_call_expands() {
 #[test]
 fn rule_failure_macro_call_expands_1() {
     // A control sequence that is not a macro is returned unchanged.
-    assert_eq!(run("\\def\\a{x}\\b").out, ["\\b"]);
+    assert_eq!(run("\\def\\a{x}\\relax").out, ["\\relax"]);
+    // An undefined one is what `expand` complains about and drops
+    // (tex.web:7693).
+    let r = run("\\def\\a{x}\\b");
+    assert!(r.out.is_empty());
+    assert!(
+        r.diags
+            .iter()
+            .any(|d| matches!(d, DiagnosticKind::UndefinedControlSequence { .. }))
+    );
 }
 
 // ----------------------------------------------------------------
@@ -418,10 +432,15 @@ fn rule_failure_edef_expands_its_body_1() {
 
 #[test]
 fn rule_success_definition_is_local_to_its_group() {
-    assert_eq!(
-        run("\\begingroup\\def\\a{x}\\endgroup\\a").out,
-        ["\\a"],
-        "the definition is gone, so the control sequence is just a token"
+    let r = run("\\begingroup\\def\\a{x}\\endgroup\\a");
+    assert!(
+        r.out.is_empty(),
+        "the definition is gone, so the control sequence reports undefined"
+    );
+    assert!(
+        r.diags
+            .iter()
+            .any(|d| matches!(d, DiagnosticKind::UndefinedControlSequence { .. }))
     );
 }
 
@@ -532,8 +551,15 @@ fn rule_success_global_definition_survives_the_group_4() {
 
 #[test]
 fn rule_failure_global_definition_survives_the_group_1() {
-    // The same definition without `\global` does not survive.
-    assert_eq!(run("\\begingroup\\def\\a{x}\\endgroup\\a").out, ["\\a"]);
+    // The same definition without `\global` does not survive: the name is
+    // undefined again, so `expand` reports and drops it.
+    let r = run("\\begingroup\\def\\a{x}\\endgroup\\a");
+    assert!(r.out.is_empty());
+    assert!(
+        r.diags
+            .iter()
+            .any(|d| matches!(d, DiagnosticKind::UndefinedControlSequence { .. }))
+    );
 }
 
 // ----------------------------------------------------------------
@@ -568,7 +594,10 @@ fn rule_success_let_copies_the_meaning() {
 #[test]
 fn rule_failure_let_copies_the_meaning_1() {
     // `\let` of an undefined control sequence leaves the target undefined.
-    assert_eq!(run("\\let\\b=\\a\\b").out, ["\\b"]);
+    let mut r = run("\\let\\b=\\a");
+    assert!(r.out.is_empty());
+    let cs_b = r.ex.lexer_mut().interner_mut().intern_single(u32::from(b'b'));
+    assert_eq!(r.ex.eqtb().get(cs_b), Meaning::Undefined);
 }
 
 // ----------------------------------------------------------------
@@ -578,8 +607,8 @@ fn rule_failure_let_copies_the_meaning_1() {
 
 #[test]
 fn rule_success_let_of_undefined_stays_undefined() {
-    let mut r = run("\\let\\b=\\a\\b");
-    assert_eq!(r.out, ["\\b"]);
+    let mut r = run("\\let\\b=\\a");
+    assert!(r.out.is_empty());
     let cs_b = r.ex.lexer_mut().interner_mut().intern_single(u32::from(b'b'));
     assert_eq!(r.ex.eqtb().get(cs_b), Meaning::Undefined);
 }
@@ -868,14 +897,19 @@ fn rule_failure_a_space_can_be_the_delimiter_1() {
 #[test]
 fn rule_success_an_extra_right_brace_ends_the_call() {
     // `@<Report an extra right brace@>` (tex.web:8069): the brace is
-    // reported, put back, and the inserted `\par` ends the call as a runaway
-    // argument (tex.web:8085), so `<#1>` never runs.  The brace is left in
-    // the input, where it is "Too many }'s".
+    // reported on the call, put back, and the inserted `\par` ends the call
+    // as a runaway argument (tex.web:8085), so `<#1>` never runs.
     let r = run(r"\def\a#1.{<#1>}\a x}y.");
     assert_eq!(r.diags.len(), 2, "{:?}", r.diags);
-    assert!(r.diags.contains(&DiagnosticKind::ExtraBrace { forgotten: "" }));
+    assert!(
+        r.diags
+            .iter()
+            .any(|d| matches!(d, DiagnosticKind::ArgumentExtraBrace { .. })),
+        "{:?}",
+        r.diags
+    );
     assert!(r.diags.iter().any(|d| matches!(d, DiagnosticKind::ParagraphEnded { .. })));
-    assert_eq!(r.out, ["}", "y", ".", SP]);
+    assert_eq!(r.out, ["\\par", "}", "y", ".", SP]);
 }
 
 #[test]

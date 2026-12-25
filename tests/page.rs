@@ -502,6 +502,27 @@ fn rule_success_a_fired_page_goes_to_box255() {
 }
 
 // ----------------------------------------------------------------
+// rule-success.TheOutputRoutineSeesTheTotalsThatFiredIt
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_the_output_routine_sees_the_totals_that_fired_it() {
+    // set_page_dimen (tex.web:8497): while an \output routine runs, the page
+    // is empty (start_new_page) but its totals stay readable.  Once the routine
+    // ends and no new box has frozen the page, the empty-page values return.
+    let it = run(&page(
+        r"\output={\showthe\pagetotal \showthe\pagegoal \showthe\pageshrink
+                    \shipout\box255}
+          \setbox0=\hbox{\vrule height 6pt width 1pt}\box0 \penalty-10000
+          \showthe\pagetotal \showthe\pagegoal \showthe\pageshrink",
+    ));
+    assert_eq!(
+        it.transcript(),
+        "> 10.0pt.\n> 100.0pt.\n> 0.0pt.\n> 0.0pt.\n> 16383.99998pt.\n> 0.0pt.\n"
+    );
+}
+
+// ----------------------------------------------------------------
 // rule-success.TheOutputPenaltySaysWhyThePageFired
 // ----------------------------------------------------------------
 

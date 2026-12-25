@@ -139,7 +139,7 @@ impl Interpreter {
                     self.flush_page_pending();
                     self.page_pending.push(node);
                     self.break_at(at, 0);
-                    if !self.output_active {
+                    if !self.ex.eqtb().page().output_active {
                         // `update_heights` runs after the breakpoint check
                         // (tex.web:19451, 19485).
                         self.flush_page_pending();
@@ -188,7 +188,7 @@ impl Interpreter {
                     // after that glue, ahead of the older remainder.
                     debug_assert!(matches!(self.resume.front(), Some(Node::Glue(_))));
                     self.resume.insert(1, node);
-                    if !self.output_active {
+                    if !self.ex.eqtb().page().output_active {
                         self.resume_page_builder();
                     }
                     return;
@@ -699,7 +699,7 @@ impl Interpreter {
     fn fire_up(&mut self) -> bool {
         // A page cannot fire while the routine that handles the last one is
         // still running (tex.web:1009).
-        if self.output_active {
+        if self.ex.eqtb().page().output_active {
             return false;
         }
         let page = self.ex.eqtb().page().clone();
@@ -752,7 +752,7 @@ impl Interpreter {
         // the routine runs; a page without a class's mark keeps the last
         // fire's (etex.ch:5859, 5867, 5878).
         self.ex.eqtb_mut().apply_fire_up_marks(&page_marks);
-        *self.ex.eqtb_mut().page_mut() = crate::eqtb::PageSoFar::default();
+        self.ex.eqtb_mut().page_mut().start_new_page();
         self.page_pending.clear();
         // \prevdepth is *not* reset here.  The first box on the new page takes
         // \topskip because the page is empty, not because prevdepth is
@@ -802,7 +802,7 @@ impl Interpreter {
         self.ex
             .eqtb_mut()
             .set_int_par(IntPar::DeadCycles, cycles + 1, true);
-        self.output_active = true;
+        self.ex.eqtb_mut().page_mut().output_active = true;
         // The routine runs in its own nest, in internal vertical mode, with a
         // group around it: what it builds and does not ship is thrown away
         // when it ends (tex.web:19926).  Its line is negative, which is how
@@ -840,11 +840,11 @@ impl Interpreter {
         }
         while let Some(node) = self.resume.pop_front() {
             self.contribute(node);
-            if self.output_active {
+            if self.ex.eqtb().page().output_active {
                 break;
             }
         }
-        if !self.output_active {
+        if !self.ex.eqtb().page().output_active {
             self.build_page();
         }
     }
@@ -861,7 +861,7 @@ impl Interpreter {
                 }
             }
             self.contribute(node);
-            if self.output_active {
+            if self.ex.eqtb().page().output_active {
                 break;
             }
         }

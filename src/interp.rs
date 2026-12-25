@@ -30,13 +30,14 @@ use crate::print;
 use crate::show;
 use prelum_box::pdf_whatsit::{self, ColorStackCommand, LiteralMode};
 use prelum_box::{
-    badness, hlist_totals, print_scaled, visit_positions, Dimensions, DirKind, Glue as BoxGlue,
+    badness, hlist_totals, print_scaled, visit_positions, vlist_totals, Dimensions, DirKind,
+    Glue as BoxGlue,
     GlueSetting, HList, LeaderKind, Node, Order, Sign, Target, VList, MAX_DIMEN, NULL_DIMEN,
 };
 use prelum_hyphen::{Hyphenation, MAX_PATTERN};
 use prelum_input::{
-    BytesSource, Catcode, CatcodeTable, ContextFrame, Cs, NameKind, Personality,
-    Source, SourceSpan, Spanned, Token,
+    BytesSource, Catcode, CatcodeTable, ContextFrame, Cs, LexerNotice, NameKind,
+    Personality, Source, SourceSpan, Spanned, Token,
 };
 use prelum_math::{Atom, Class, Item, Nucleus};
 
@@ -63,6 +64,21 @@ pub trait FontSource {
 pub trait FileSource {
     /// The bytes of `name`, or `None` when there is no such file.
     fn read(&mut self, name: &str) -> Option<Vec<u8>>;
+    /// The bytes of `name` and the name the file was found under, for a host
+    /// that searches alternative spellings (kpathsea tries a name with and
+    /// without `.tex`).  The transcript prints the resolved name
+    /// (tex.web:10392).  A source with exact names keeps the name TeX asked
+    /// for, with `.tex` added for display when it has no extension.
+    fn read_resolved(&mut self, name: &str) -> Option<(String, Vec<u8>)> {
+        let bytes = self.read(name)?;
+        Some((crate::expand::tex_file_name(name), bytes))
+    }
+    /// Read the standard output of a shell command for `\input{|command}`
+    /// (web2c's `open_in` pipe).  The engine does no I/O or process work
+    /// itself; a host that does not offer pipes returns `None`.
+    fn pipe(&mut self, _command: &str) -> Option<Vec<u8>> {
+        None
+    }
     /// The modification time of `name`, when the source can supply it.
     /// `\pdffilemoddate` and `\filemoddate` use it; a virtual source that
     /// only holds bytes leaves it `None`.
@@ -440,68 +456,22 @@ fn norm_min(h: i32) -> u8 {
 /// A name with no extension gets `.tex`, as TeX's `open_write_file` does
 /// (tex.web:24930); the whatsit prints the name as written.
 fn open_name(name: String) -> String {
-    if name.contains('.') {
+    if crate::expand::has_file_extension(&name) {
         name
     } else {
         format!("{name}.tex")
     }
 }
 
-/// What a whatsits node does when its page ships: a deferred `\write`,
-/// and the `\openout`/`\closeout` commands the output routine may also
-/// have left in the box.
+/// One step of the page-output walk, in node order: a deferred `\write` or
+/// the `\pdfsavepos` marker that updates `\pdflastxpos` before later writes
+/// are expanded.
 enum ShipWrite {
     OpenOut { number: i32, name: Vec<Token> },
     Write { stream: i32, tokens: Vec<Token> },
     CloseOut { number: i32 },
-}
-
-/// Every deferred write-kind whatsit inside a shipped node, in the order the
-/// page would draw them (tex.web:12640).  The material of an insertion is
-/// drawn from \box<n>, which is a different tree, so it is not visited here.
-fn collect_writes(node: &Node, out: &mut Vec<ShipWrite>) {
-    match node {
-        Node::Write(w) => {
-            if w.stream >= show::CLOSEOUT_STREAM_BASE {
-                out.push(ShipWrite::CloseOut {
-                    number: w.stream - show::CLOSEOUT_STREAM_BASE,
-                });
-            } else if w.stream >= show::OPENOUT_STREAM_BASE {
-                out.push(ShipWrite::OpenOut {
-                    number: w.stream - show::OPENOUT_STREAM_BASE,
-                    name: w.tokens.clone(),
-                });
-            } else {
-                out.push(ShipWrite::Write {
-                    stream: w.stream,
-                    tokens: w.tokens.clone(),
-                });
-            }
-        }
-        Node::HList(h) => h.list.iter().for_each(|n| collect_writes(n, out)),
-        Node::VList(v) => v.list.iter().for_each(|n| collect_writes(n, out)),
-        Node::Leaders(l) => collect_writes(&l.leader, out),
-        Node::Discretionary(d) => {
-            d.pre.iter().for_each(|n| collect_writes(n, out));
-            d.post.iter().for_each(|n| collect_writes(n, out));
-            d.replace.iter().for_each(|n| collect_writes(n, out));
-        }
-        Node::Adjust(list) => list.iter().for_each(|n| collect_writes(n, out)),
-        Node::Rule(_)
-        | Node::Glyph(_)
-        | Node::Ligature(_)
-        | Node::Word(_)
-        | Node::Glue(_)
-        | Node::Kern(_)
-        | Node::Penalty(_)
-        | Node::Ins(_)
-        | Node::Mark(_)
-        | Node::Special(_)
-        | Node::SavePos
-        | Node::Tag(_)
-        | Node::Dir(_)
-        | Node::Math(_) => {}
-    }
+    SavePos { x: i32, y: i32 },
+    Special { text: Vec<u8> },
 }
 
 /// Whether a node may stand in a discretionary list (tex.web:21465): boxes,
@@ -664,6 +634,13 @@ struct Level {
     /// a row.  `\spacefactor` itself is a global assignment, so a group does
     /// not restore it.
     space_factor: i32,
+    /// Paragraph language state, saved with the level like TeX's `prev_graf`
+    /// and `clang` (`cur_list.aux`, tex.web:4336): a box inside a paragraph
+    /// has its own paragraph and must not disturb the outer one.
+    para_lang: u8,
+    para_lhm: u8,
+    para_rhm: u8,
+    clang: u8,
 }
 
 /// One open group, in step with the eqtb's save stack.
@@ -946,10 +923,25 @@ enum FontInt {
 }
 
 /// The engine, as far as it exists.
+fn fatal_input_context(name: &str) -> Vec<crate::expand::ContextEntry> {
+    vec![crate::expand::ContextEntry {
+        description: "<*> ".to_string(),
+        before: format!("\\input {name}^^M"),
+        after: String::new(),
+        bottom: true,
+        top: true,
+    }]
+}
+
 pub struct Interpreter {
     ex: Expander,
     tokens: Vec<Token>,
     capture_tokens: bool,
+    /// A token the expander has already read and that the main loop must
+    /// execute next without reading it again: `\ignorespaces` stops on it
+    /// with `get_x_token`, so putting it back would turn a macro-body token
+    /// into `<recently read>` (tex.web:20384).
+    pending_token: Option<Spanned>,
     diags: Vec<Diagnostic>,
     /// The `!` lines of the run, in order, with TeX's trailing period left
     /// off.  Besides the diagnostics this includes the "OK" that `\showbox`
@@ -975,6 +967,12 @@ pub struct Interpreter {
     /// (tex.web:20041), which a process reaches once; a test that feeds the
     /// engine a second source does not start a second job.
     started: bool,
+    /// `long_help_seen` (tex.web:23570): the long `\errmessage` help is
+    /// printed only once outside `\errorstopmode`.
+    long_help_seen: bool,
+    /// The name of the document source pushed first, for the `<*>` context
+    /// line TeX shows when the terminal input runs out.
+    main_input: Option<String>,
     /// e-TeX's LR stack: the direction runs still open, outermost first.  A
     /// display interrupts a paragraph and resumes it (etex.ch:3916-3952), so
     /// the stack crosses the display; `new_graf` clears it.
@@ -990,8 +988,6 @@ pub struct Interpreter {
     /// The ten counters each page recorded when it was shipped, in step with
     /// `pages` (tex.web:12650).
     page_counts: Vec<[i32; 10]>,
-    /// An `\output` routine is running: the page builder waits (tex.web:1009).
-    output_active: bool,
     /// `set_box_allowed` (tex.web:1798): a `\setbox` is refused while
     /// `do_assignments` is executing another prefixed command.
     set_box_allowed: bool,
@@ -1073,14 +1069,6 @@ pub struct Interpreter {
     pending_leader: Option<(LeaderKind, Node)>,
     /// The open alignments, innermost last (tex.web:15306).
     aligns: Vec<align::Alignment>,
-    /// The language and hyphenation minima frozen when the paragraph began
-    /// (`clang` and the `\prevgraf` encoding, tex.web:21121).
-    para_lang: u8,
-    para_lhm: u8,
-    para_rhm: u8,
-    /// `clang` (tex.web:4337): the language of the last character appended
-    /// to the current paragraph.
-    clang: u8,
     /// `\endtemplate`, interned once.
     end_template_cs: Cs,
     /// Where the last shipped `\pdfsavepos` sat, in scaled points from the
@@ -1176,6 +1164,7 @@ impl Interpreter {
             ex,
             tokens: Vec::new(),
             capture_tokens: false,
+            pending_token: None,
             diags: Vec::new(),
             complaints: Vec::new(),
             transcript: String::new(),
@@ -1183,12 +1172,13 @@ impl Interpreter {
             term_column: 0,
             stop: None,
             started: false,
+            long_help_seen: false,
+            main_input: None,
             lr_stack: Vec::new(),
             cancel_boundary: false,
             page_pending: Vec::new(),
             pages: Vec::new(),
             page_counts: Vec::new(),
-            output_active: false,
             set_box_allowed: true,
             resume: VecDeque::new(),
             pending_contrib: VecDeque::new(),
@@ -1215,6 +1205,10 @@ impl Interpreter {
                 saved_prevdepth: IGNORE_DEPTH,
                 saved_prev_graf: 0,
                 space_factor: 1000,
+                para_lang: 0,
+                para_lhm: 2,
+                para_rhm: 2,
+                clang: 0,
             }],
             groups: Vec::new(),
             group_infos: Vec::new(),
@@ -1223,10 +1217,6 @@ impl Interpreter {
             trie_not_ready: true,
             ini_build: true,
             aligns: Vec::new(),
-            para_lang: 0,
-            para_lhm: 2,
-            para_rhm: 2,
-            clang: 0,
             end_template_cs: ex_end_template,
             last_x_pos: 0,
             last_y_pos: 0,
@@ -1274,6 +1264,8 @@ impl Interpreter {
                 // 72.27pt, so 469.755pt -- 30,785,863 scaled points, which is
                 // what tex prints as 469.75499pt.
                 (DimenPar::HSize, 30_785_863),
+                // plain.tex:340: \vsize=8.9in, which tex prints as 643.20255pt.
+                (DimenPar::VSize, 42_152_922),
                 (DimenPar::ParIndent, 20 * UNITY),
                 (DimenPar::MaxDepth, 4 * UNITY),
                 (DimenPar::SplitMaxDepth, prelum_box::MAX_DIMEN),
@@ -1397,6 +1389,9 @@ impl Interpreter {
     }
 
     pub fn push_source(&mut self, source: Box<dyn Source>) {
+        if self.main_input.is_none() {
+            self.main_input = Some(source.name().to_string());
+        }
         self.ex.push_source(source);
     }
 
@@ -1572,7 +1567,11 @@ impl Interpreter {
         let mut steps = 0u64;
         let mut mark = timing.then(std::time::Instant::now);
         loop {
-            let token = self.ex.next_expanded();
+            let token = if let Some((token, _span)) = self.pending_token.take() {
+                Some(token)
+            } else {
+                self.ex.next_expanded()
+            };
             if let Some(since) = &mut mark {
                 spent += since.elapsed();
                 *since = std::time::Instant::now();
@@ -1590,6 +1589,19 @@ impl Interpreter {
                     self.diag(DiagnosticKind::CapacityExceeded);
                 }
                 let stop = if overflow || self.ex.hit_expansion_limit() {
+                    Stop::Fatal
+                } else if matches!(
+                    self.ex.eqtb().interaction(),
+                    Interaction::Batch | Interaction::Nonstop
+                ) {
+                    let entries = self
+                        .main_input
+                        .clone()
+                        .map(|name| fatal_input_context(&name));
+                    self.fatal_error(
+                        "*** (job aborted, no legal \\end found)",
+                        entries,
+                    );
                     Stop::Fatal
                 } else {
                     Stop::EndOfInput
@@ -1739,6 +1751,16 @@ impl Interpreter {
             let Some((token, span)) = self.ex.next_expanded_nonspace() else {
                 return;
             };
+            // `@<Get the next non-blank non-relax non-call token@>`
+            // (tex.web:8208): TeX's loop also eats `\relax` tokens, which is
+            // how the `\protect` of a LaTeX robust command (defined as
+            // `\relax` while typesetting) disappears before `\accent` looks
+            // at the character it accents.
+            if let Token::Cs(cs) = token {
+                if matches!(self.ex.eqtb().get(cs), Meaning::Relax) {
+                    continue;
+                }
+            }
             let assignment = match token {
                 Token::Cs(cs) => {
                     self.is_assignment(cs)
@@ -2040,28 +2062,33 @@ impl Interpreter {
 
     fn primitive(&mut self, p: Primitive, immediate: bool, cs: Cs) -> bool {
         // A \leaders must be followed by the glue that says how much room
-        // there is to fill (tex.web:20915).  Any other command drops the
-        // pattern that was just scanned.
-        if self.pending_leader.is_some()
-            && !matches!(
-                p,
+        // there is to fill, in the mode that glue belongs to
+        // (tex.web:20922): \hskip in horizontal/math modes, \vskip in the
+        // two vertical ones.  Anything else, including a \vskip inside an
+        // \hbox, drops the pattern that was just scanned and leaves the
+        // command for the mode's normal recovery.
+        if self.pending_leader.is_some() {
+            let vertical = self.mode().is_vertical();
+            let proper = match p {
                 Primitive::Hskip
-                    | Primitive::Vskip
-                    | Primitive::Hfil
-                    | Primitive::Hfill
-                    | Primitive::Hss
-                    | Primitive::Hfilneg
-                    | Primitive::Vfil
-                    | Primitive::Vfill
-                    | Primitive::Vss
-                    | Primitive::Vfilneg
-            )
-        {
-            self.diag(DiagnosticKind::LeadersNeedGlue);
-            self.pending_leader = None;
+                | Primitive::Hfil
+                | Primitive::Hfill
+                | Primitive::Hss
+                | Primitive::Hfilneg => !vertical,
+                Primitive::Vskip
+                | Primitive::Vfil
+                | Primitive::Vfill
+                | Primitive::Vss
+                | Primitive::Vfilneg => vertical,
+                _ => false,
+            };
+            if !proper {
+                self.diag(DiagnosticKind::LeadersNeedGlue);
+                self.pending_leader = None;
+            }
         }
-        // `mmode+un_vbox` (tex.web:20407): TeX's `main_control` treats an
-        // unboxing command (\unvbox, \unvcopy, \pagediscards, \splitdiscards)
+        // `mmode+un_vbox`, `mmode+vskip`, `mmode+hrule`, `mmode+valign`
+        // (tex.web:20407): TeX's `main_control` treats a forbidden command
         // in math mode like a math-only command outside it: insert `$`,
         // report, and read the command again after the formula.
         if self.math().is_some()
@@ -2071,6 +2098,9 @@ impl Interpreter {
                     | Primitive::Unvcopy
                     | Primitive::Pagediscards
                     | Primitive::Splitdiscards
+                    | Primitive::Vskip
+                    | Primitive::Hrule
+                    | Primitive::Valign
             )
         {
             let span = self.ex.lexer().span();
@@ -2473,9 +2503,30 @@ impl Interpreter {
             | Primitive::Vss
             | Primitive::Vfilneg => self.append_infinite_glue(p, cs),
             Primitive::Vskip => {
-                // A \vskip in a paragraph ends it first (tex.web:21157).
+                // `hmode+vskip` is `head_for_vmode` (tex.web:21160): in a
+                // paragraph the command ends it first, and inside an \hbox
+                // it cannot be used, so TeX inserts the `}` that closes the
+                // current group and reads the command again.
+                if self.mode() == Mode::RestrictedHorizontal {
+                    let span = self.ex.lexer().span();
+                    self.off_save(Token::Cs(cs), span);
+                    self.pending_leader = None;
+                    return true;
+                }
                 if self.mode() == Mode::Horizontal {
-                    self.end_graf();
+                    // `hmode+vskip` is `head_for_vmode` (tex.web:21160): TeX
+                    // inserts the current `\par` token and reads the command
+                    // again after the paragraph ends, so a redefined `\par`
+                    // (LaTeX's list hook, which keeps `\parshape` alive in a
+                    // group) runs first.
+                    let span = self.ex.lexer().span();
+                    self.ex.push_back((Token::Cs(cs), span));
+                    let par = Token::Cs(self.ex.partoken());
+                    self.ex.push_tokens_as(
+                        vec![(par, SourceSpan::SYNTHETIC)],
+                        crate::expand::TokenListKind::Inserted,
+                    );
+                    return true;
                 }
                 self.append_skip(true, cs);
             }
@@ -2509,6 +2560,10 @@ impl Interpreter {
                     let par = Token::Cs(self.ex.partoken());
                     self.ex.push_back_all(vec![(par, span), (Token::Cs(cs), span)]);
                     return true;
+                } else if self.mode() == Mode::RestrictedHorizontal {
+                    let span = self.ex.lexer().span();
+                    self.off_save(Token::Cs(cs), span);
+                    return true;
                 }
             }
             Primitive::Setlanguage => self.do_int_par_assign(IntPar::Language),
@@ -2532,10 +2587,23 @@ impl Interpreter {
             }
             // These are intercepted by the scanner while an alignment is
             // open (tex.web:15460); anywhere else they are misplaced.
-            Primitive::Cr | Primitive::Crcr | Primitive::Span | Primitive::Omit => {
-                self.diag(DiagnosticKind::MisplacedAlignCommand);
+            Primitive::Cr => {
+                self.diag(DiagnosticKind::MisplacedAlignCommand { command: "\\cr" });
             }
-            Primitive::Noalign => self.diag(DiagnosticKind::MisplacedAlignCommand),
+            Primitive::Crcr => {
+                self.diag(DiagnosticKind::MisplacedAlignCommand { command: "\\crcr" });
+            }
+            Primitive::Span => {
+                self.diag(DiagnosticKind::MisplacedAlignCommand { command: "\\span" });
+            }
+            Primitive::Omit => {
+                self.diag(DiagnosticKind::MisplacedAlignCommand { command: "\\omit" });
+            }
+            Primitive::Noalign => {
+                self.diag(DiagnosticKind::MisplacedAlignCommand {
+                    command: "\\noalign",
+                });
+            }
             Primitive::EndTemplate => {}
             Primitive::Patterns => self.do_patterns(),
             Primitive::Hyphenation => self.do_hyphenation(),
@@ -2837,6 +2905,20 @@ impl Interpreter {
             self.end_output_routine();
             return;
         }
+        // `handle_right_brace` for an `align_group` (tex.web:21655): the
+        // alignment has no `\cr`, so TeX reports that it inserted one,
+        // backs the brace up and reads the `\cr` first.
+        if matches!(self.groups.last(), Some(Group::Align)) {
+            let span = self.ex.lexer().span();
+            self.ex.push_back((Token::Char('}', Catcode::EndGroup), span));
+            let cr = self.ex.lexer_mut().interner_mut().intern_multi(b"cr");
+            self.ex.push_tokens_as(
+                vec![(Token::Cs(cr), SourceSpan::SYNTHETIC)],
+                crate::expand::TokenListKind::Inserted,
+            );
+            self.diag(DiagnosticKind::MissingCrInserted);
+            return;
+        }
         // `extra_right_brace` (tex.web:20737): a `}` cannot close the `$`
         // level, a `\left` body or a `\begingroup`, and TeX names what the
         // writer may have forgotten.
@@ -2864,7 +2946,7 @@ impl Interpreter {
             _ => {}
         }
         match self.pop_group() {
-            None => self.diag(DiagnosticKind::ExtraBrace { forgotten: "" }),
+            None => self.diag(DiagnosticKind::TooManyRightBraces),
             // The output group is closed above, before the pop.
             Some(Group::Output) => unreachable!("the output group closes early"),
             // A `}` never reaches a `\begingroup`: the check above returns.
@@ -2997,23 +3079,50 @@ impl Interpreter {
                 let adjusted = kind == BoxKind::Hbox
                     && matches!(target, BoxTarget::Append { .. })
                     && self.mode().is_vertical();
+                let vertical = level.mode == Mode::InternalVertical;
+                let spec = target.spec();
+                let has_list = !level.list.is_empty();
+                let (excess, stretch, shrink) = if vertical {
+                    let t = vlist_totals(&level.list);
+                    let depth = t.depth.min(i64::from(max_depth));
+                    let natural = t.height + t.depth - depth;
+                    let height = match spec {
+                        Target::Natural => natural,
+                        Target::To(h) => i64::from(h),
+                        Target::Spread(h) => natural + i64::from(h),
+                    };
+                    (height - natural, t.stretch, t.shrink)
+                } else {
+                    let t = hlist_totals(&level.list);
+                    let width = match spec {
+                        Target::Natural => t.width,
+                        Target::To(w) => i64::from(w),
+                        Target::Spread(w) => t.width + i64::from(w),
+                    };
+                    (width - t.width, t.stretch, t.shrink)
+                };
                 let mut hoisted = Vec::new();
                 let mut node = match level.mode {
                     Mode::InternalVertical => {
-                        Node::VList(VList::packed(level.list, target.spec(), max_depth))
+                        Node::VList(VList::packed(level.list, spec, max_depth))
                     }
                     _ if adjusted => {
                         let (h, out) =
-                            HList::packed_detaching(level.list, target.spec(), self.overfull());
+                            HList::packed_detaching(level.list, spec, self.overfull());
                         hoisted = out;
                         Node::HList(h)
                     }
                     _ => Node::HList(HList::packed_with(
                         level.list,
-                        target.spec(),
+                        spec,
                         self.overfull(),
                     )),
                 };
+                if let Some(message) =
+                    self.pack_warning_message(vertical, excess, &stretch, &shrink, 0, has_list)
+                {
+                    self.report_pack_node(message, vertical, &node);
+                }
                 if kind == BoxKind::Vtop {
                     if let Node::VList(v) = &mut node {
                         // The height comes from the first item, and the rest
@@ -3259,8 +3368,11 @@ impl Interpreter {
             return;
         }
         let language = self.normalized_language();
-        if language != self.clang {
-            self.clang = language;
+        let Some(level) = self.levels.last_mut() else {
+            return;
+        };
+        if language != level.clang {
+            level.clang = language;
             let left = norm_min(self.ex.eqtb().int_par(IntPar::LeftHyphenMin));
             let right = norm_min(self.ex.eqtb().int_par(IntPar::RightHyphenMin));
             self.push_node(Node::Tag(prelum_par::language_tag(language, left, right)));
@@ -3293,8 +3405,15 @@ impl Interpreter {
     /// `(U+....)` for a native font (xetexdir/char-warning-xetex.ch:28).
     /// pdfTeX leaves the code implicit in the printed character.
     fn missing_character_suffix(&self, font_id: u16, code: u32) -> String {
+        let level = self.ex.eqtb().int_par(IntPar::TracingLostChars);
         if self.personality() != Personality::XeTeX {
-            return String::new();
+            // pdfTeX only reports the hex code when the missing character is
+            // promoted to an error (char-warning-pdftex.ch:39).
+            return if level > 2 {
+                format!(" (\"{code:X})")
+            } else {
+                String::new()
+            };
         }
         let font = self.ex.eqtb().font(font_id);
         let native = matches!(font.metrics, Some(FontMetrics::OpenType(_)));
@@ -3428,6 +3547,30 @@ impl Interpreter {
         Some((info.width, info.height, info.depth))
     }
 
+    /// `append_normal_space` (tex.web:20330): glue as wide as the font's
+    /// space, with the font's stretch and shrink, or `\spaceskip` when it
+    /// is nonzero.  Both an ordinary space whose space factor is 1000 and
+    /// the control space `\ ` insert this glue without scaling it.
+    fn append_normal_space(&mut self) {
+        self.push_node(Node::glue(self.normal_space_glue()));
+    }
+
+    /// The glue `append_normal_space` adds: `\spaceskip` when it is nonzero,
+    /// otherwise the current font's space and its stretch and shrink.
+    fn normal_space_glue(&self) -> BoxGlue {
+        let spaceskip = self.ex.eqtb().glue_par(GluePar::SpaceSkip);
+        if spaceskip != Glue::default() {
+            return box_glue(spaceskip).named(b"spaceskip");
+        }
+        // fontdimen 2, 3 and 4 are the space, its stretch and its shrink.
+        let font = self.ex.eqtb().cur_font();
+        let f = self.ex.eqtb().font(font);
+        let width = f.params.get(1).copied().unwrap_or(0);
+        let stretch = f.params.get(2).copied().unwrap_or(0);
+        let shrink = f.params.get(3).copied().unwrap_or(0);
+        BoxGlue::new(width, stretch, shrink)
+    }
+
     /// A space in a horizontal list: glue as wide as the font's space, with
     /// the font's space stretch and shrink (tex.web:20330).
     ///
@@ -3443,17 +3586,7 @@ impl Interpreter {
             _ => 1000,
         };
         if factor == 1000 {
-            if spaceskip != Glue::default() {
-                self.push_node(Node::glue(box_glue(spaceskip).named(b"spaceskip")));
-                return;
-            }
-            // fontdimen 2, 3 and 4 are the space, its stretch and its shrink.
-            let font = self.ex.eqtb().cur_font();
-            let f = self.ex.eqtb().font(font);
-            let width = f.params.get(1).copied().unwrap_or(0);
-            let stretch = f.params.get(2).copied().unwrap_or(0);
-            let shrink = f.params.get(3).copied().unwrap_or(0);
-            self.push_node(Node::glue(BoxGlue::new(width, stretch, shrink)));
+            self.append_normal_space();
             return;
         }
         // `app_space` (tex.web:20359): a space factor of 2000 or more takes
@@ -3500,6 +3633,10 @@ impl Interpreter {
         // level starts with the enclosing level's space factor; each caller
         // that means something else sets it (tex.web:4378).
         let space_factor = self.levels.last().map_or(1000, |level| level.space_factor);
+        let (para_lang, para_lhm, para_rhm, clang) = self.levels.last().map_or(
+            (0, 2, 2, 0),
+            |level| (level.para_lang, level.para_lhm, level.para_rhm, level.clang),
+        );
         self.levels.push(Level {
             mode,
             list: Vec::new(),
@@ -3508,6 +3645,10 @@ impl Interpreter {
             saved_prevdepth: saved,
             saved_prev_graf,
             space_factor,
+            para_lang,
+            para_lhm,
+            para_rhm,
+            clang,
         });
         // The mode tests and `\the\spacefactor` are expandable, so the
         // expander has to see the change (`tex.web:9885`).
@@ -3821,6 +3962,10 @@ impl Interpreter {
             BoxTarget::Append { shift, .. } => {
                 self.apply_shift(&mut node, shift);
                 self.push_node(node);
+                // `box_end` in horizontal mode: `space_factor:=1000`
+                // (tex.web:20897).  A box is not a character, so the space
+                // after it is an ordinary one whatever came before.
+                self.set_space_factor(1000);
             }
             BoxTarget::Register { index, global, .. } => {
                 self.ex
@@ -4163,6 +4308,14 @@ impl Interpreter {
         };
         let split = prelum_box::vert_break(&v.list, height, split_depth);
         let mut list = v.list;
+        for &index in &split.infinite_shrink {
+            if let Some(Node::Glue(glue)) = list.get_mut(index) {
+                glue.shrink_order = Order::Normal;
+            }
+        }
+        for _ in &split.infinite_shrink {
+            self.report_split_infinite_shrink();
+        }
         let at = split.at.min(list.len());
         // The marks of the head become \splitfirstmark and \splitbotmark
         // (tex.web:19090).
@@ -4204,6 +4357,17 @@ impl Interpreter {
             Target::To(height),
             split_depth,
         )))
+    }
+
+    /// `Infinite glue shrinkage found in box being split` (tex.web:19020):
+    /// an error normally, or a log-only note when `\ignoreprimitiveerror`
+    /// has its first bit set (suppresserrors.ch).
+    fn report_split_infinite_shrink(&mut self) {
+        if self.ex.eqtb().int_par(IntPar::IgnorePrimitiveError) & 1 != 0 {
+            self.write_log_only("ignored: Infinite glue shrinkage found in box being split");
+        } else {
+            self.diag(DiagnosticKind::InfiniteGlueShrinkageInSplit);
+        }
     }
 
     /// \splitfirstmark and \splitbotmark, per class: the first and last
@@ -4278,16 +4442,23 @@ impl Interpreter {
     /// Remove the last box from the current list, with its shift cleared
     /// (tex.web:20984).
     fn take_last_box(&mut self) -> Option<Node> {
-        let level = self.levels.last_mut()?;
-        let mut node = match level.list.last() {
-            Some(Node::HList(_) | Node::VList(_)) => level.list.pop()?,
-            _ => return None,
+        let mut node = {
+            let level = self.levels.last_mut()?;
+            let mut node = match level.list.last() {
+                Some(Node::HList(_) | Node::VList(_)) => level.list.pop()?,
+                _ => return None,
+            };
+            match &mut node {
+                Node::HList(b) => b.shift = 0,
+                Node::VList(b) => b.shift = 0,
+                _ => {}
+            }
+            node
         };
-        match &mut node {
-            Node::HList(b) => b.shift = 0,
-            Node::VList(b) => b.shift = 0,
-            _ => {}
-        }
+        let _ = &mut node;
+        let tail = self.levels.last().and_then(|level| level.list.last());
+        let measure = tail_measure(tail);
+        self.remember(measure);
         Some(node)
     }
 
@@ -4342,13 +4513,18 @@ impl Interpreter {
                 self.ex.push_back_all(vec![(par, span), (Token::Cs(cs), span)]);
                 return;
             }
+            // `head_for_vmode` in restricted horizontal mode (tex.web:21160,
+            // 21164): `off_save` inserts the `}` that closes the \hbox and
+            // reads \unvbox again in the enclosing mode, before the register
+            // number is scanned (tex.web:21330).
+            (BoxKind::Vbox, Mode::RestrictedHorizontal) => {
+                let span = self.ex.lexer().span();
+                self.off_save(Token::Cs(cs), span);
+                return;
+            }
             _ => {}
         }
         let n = self.ex.scan_register();
-        if kind == BoxKind::Vbox && self.mode() == Mode::RestrictedHorizontal {
-            self.cant_use_here("unvbox");
-            return;
-        }
         let Some(boxed) = self.ex.eqtb().box_register(n) else {
             // A void register: the number is scanned and nothing else happens
             // (tex.web:21336).
@@ -4648,8 +4824,18 @@ impl Interpreter {
             self.new_graf(true);
             return;
         }
+        // `hmode+ex_space,mmode+ex_space: goto append_normal_space`
+        // (tex.web:20054): in a formula the control space is a scaled-point
+        // glue node in the math list, not ignored like a plain space token.
+        if self.math().is_some() {
+            let glue = self.normal_space_glue();
+            self.math_push(Item::Glue(glue));
+            return;
+        }
         if self.mode().is_horizontal() {
-            self.append_space();
+            // `hmode+ex_space` goes straight to `append_normal_space`
+            // (tex.web:20054), ignoring the space factor.
+            self.append_normal_space();
         }
     }
 
@@ -4664,7 +4850,10 @@ impl Interpreter {
     fn do_ignorespaces(&mut self) {
         while let Some((token, span)) = self.ex.next_expanded_spanned() {
             if !matches!(token, Token::Char(' ', Catcode::Space)) {
-                self.ex.push_back((token, span));
+                // TeX stops on the token with `get_x_token` and executes it
+                // without backing it up, so its macro context stays in the
+                // input stack (tex.web:20384).
+                self.pending_token = Some((token, span));
                 return;
             }
         }
@@ -5477,11 +5666,18 @@ impl Interpreter {
         let (vskip, glue) = infinite_glue(p);
         // The mode rules are \vskip's and \hskip's.
         if vskip && self.mode() == Mode::Horizontal {
-            self.end_graf();
+            let span = self.ex.lexer().span();
+            self.ex.push_back((Token::Cs(cs), span));
+            let par = Token::Cs(self.ex.partoken());
+            self.ex.push_tokens_as(
+                vec![(par, SourceSpan::SYNTHETIC)],
+                crate::expand::TokenListKind::Inserted,
+            );
+            return;
         }
         if vskip && self.mode() == Mode::RestrictedHorizontal {
-            let name = std::str::from_utf8(p.name()).unwrap_or("vskip");
-            self.cant_use_here(name);
+            let span = self.ex.lexer().span();
+            self.off_save(Token::Cs(cs), span);
             self.pending_leader = None;
             return;
         }
@@ -5613,10 +5809,15 @@ impl Interpreter {
         // the language and hyphenation minima for the whole paragraph
         // (tex.web:21121).
         self.set_space_factor(1000);
-        self.para_lang = self.normalized_language();
-        self.clang = self.para_lang;
-        self.para_lhm = norm_min(self.ex.eqtb().int_par(IntPar::LeftHyphenMin));
-        self.para_rhm = norm_min(self.ex.eqtb().int_par(IntPar::RightHyphenMin));
+        let para_lang = self.normalized_language();
+        let para_lhm = norm_min(self.ex.eqtb().int_par(IntPar::LeftHyphenMin));
+        let para_rhm = norm_min(self.ex.eqtb().int_par(IntPar::RightHyphenMin));
+        if let Some(level) = self.levels.last_mut() {
+            level.para_lang = para_lang;
+            level.para_lhm = para_lhm;
+            level.para_rhm = para_rhm;
+            level.clang = para_lang;
+        }
         // TeX packs the hyphenation minima and the language into this
         // level's \prevgraf for line_break to read back (tex.web:21122).
         // This engine reads them from the parameters directly, so the value
@@ -5715,7 +5916,7 @@ impl Interpreter {
         // The closing brace of the routine has already resumed the page
         // builder; the synthetic terminator after it arrives when there is
         // no `output_group` left and has nothing to do.
-        if !self.output_active && !matches!(self.groups.last(), Some(Group::Output)) {
+        if !self.ex.eqtb().page().output_active && !matches!(self.groups.last(), Some(Group::Output)) {
             return;
         }
         if self.mode() == Mode::Horizontal
@@ -5727,7 +5928,7 @@ impl Interpreter {
             self.ex.push_back_all(vec![(par, span), (closing, span)]);
             return;
         }
-        self.output_active = false;
+        self.ex.eqtb_mut().page_mut().output_active = false;
         self.end_graf();
         // Whatever the routine left open inside its group is dropped.  Only
         // groups that own a nest level pop one: `{`/`\begingroup` are group
@@ -5892,63 +6093,140 @@ impl Interpreter {
         problems
     }
 
+    /// The overfull/underfull message hpack and vpackage print, including
+    /// where the box came from (tex.web:13065-13320).  Every call also sets
+    /// TeX's global `last_badness` (`\badness`), even when the box is
+    /// within tolerance and nothing is printed.
+    fn pack_warning_message(
+        &mut self,
+        vertical: bool,
+        excess: i64,
+        stretch: &[i64; 4],
+        shrink: &[i64; 4],
+        pack_begin_line: i32,
+        has_list: bool,
+    ) -> Option<String> {
+        let kind = if vertical { "vbox" } else { "hbox" };
+        let limit = self.ex.eqtb().int_par(if vertical {
+            IntPar::VBadness
+        } else {
+            IntPar::HBadness
+        });
+        let fuzz = i64::from(self.ex.eqtb().dimen_par(if vertical {
+            DimenPar::VFuzz
+        } else {
+            DimenPar::HFuzz
+        }));
+        // The highest order of infinity present, as hpack/vpackage choose it.
+        let order = |totals: &[i64; 4]| (1..4).rev().find(|&i| totals[i] != 0).unwrap_or(0);
+        let mut last_badness = 0i32;
+        let mut base = None;
+        if excess != 0 && has_list {
+            if excess > 0 {
+                if order(stretch) == 0 {
+                    let b = badness(excess, stretch[0]);
+                    last_badness = b;
+                    if b > limit {
+                        let word = if b > 100 { "Underfull" } else { "Loose" };
+                        base = Some(format!("{word} \\{kind} (badness {b})"));
+                    }
+                }
+            } else if order(shrink) == 0 {
+                let need = -excess;
+                let total = shrink[0];
+                if total < need {
+                    last_badness = 1_000_000;
+                    let amount = need - total;
+                    if amount > fuzz || limit < 100 {
+                        let amount = i32::try_from(amount).unwrap_or(i32::MAX);
+                        let what = if vertical { "too high" } else { "too wide" };
+                        base = Some(format!(
+                            "Overfull \\{kind} ({}pt {what})",
+                            print_scaled(amount)
+                        ));
+                    }
+                } else {
+                    let b = badness(need, total);
+                    last_badness = b;
+                    if b > limit {
+                        base = Some(format!("Tight \\{kind} (badness {b})"));
+                    }
+                }
+            }
+        }
+        self.ex
+            .eqtb_mut()
+            .set_int_par(IntPar::Badness, last_badness, true);
+        let base = base?;
+        let line = self.ex.lexer().line() as i32;
+        let context = if self.ex.eqtb().page().output_active {
+            " has occurred while \\output is active".to_string()
+        } else if pack_begin_line != 0 {
+            let begin = pack_begin_line.abs();
+            if vertical || pack_begin_line < 0 {
+                format!(" in alignment at lines {begin}--{line}")
+            } else {
+                format!(" in paragraph at lines {begin}--{line}")
+            }
+        } else {
+            format!(" detected at line {line}")
+        };
+        Some(format!("{base}{context}"))
+    }
+
     /// The overfull/underfull report `hpack` prints as it packs a paragraph
     /// line (tex.web:13065-13150).  `pack_begin_line` is the line the
     /// paragraph began on, and `line` the one it ended on; TeX prints both.
     fn report_pack(&mut self, width: i32, line_box: &HList, pack_begin_line: i32) {
-        if line_box.list.is_empty() {
-            return;
-        }
         let totals = hlist_totals(&line_box.list);
         let x = i64::from(width) - totals.width;
-        let normal = Order::Normal.index();
-        // The order hpack chooses: filll, fill, fil, then normal.  An
-        // infinite order never gets a badness report, and a line that only
-        // stretched with fil (\parfillskip) is not underfull
-        // (tex.web:13045-13057, 13124-13128).
-        let order = |totals: &[i64; 4]| {
-            (1..4).rev().find(|&i| totals[i] != 0).unwrap_or(0)
-        };
-        let shrink = totals.shrink[normal];
-        let stretch = totals.stretch[normal];
-        let hbadness = self.ex.eqtb().int_par(IntPar::HBadness);
-        let hfuzz = i64::from(self.ex.eqtb().dimen_par(DimenPar::HFuzz));
-        let line = self.ex.lexer().line() as i32;
-        let context = if pack_begin_line > 0 {
-            format!("in paragraph at lines {pack_begin_line}--{line}")
+        if let Some(message) = self.pack_warning_message(
+            false,
+            x,
+            &totals.stretch,
+            &totals.shrink,
+            pack_begin_line,
+            !line_box.list.is_empty(),
+        ) {
+            self.report_box(message, line_box);
+        }
+    }
+
+    /// Report a warning for a packed box: hpack prints its `short_display`
+    /// before the dump, vpackage goes straight to the box dump.
+    fn report_pack_node(&mut self, message: String, vertical: bool, node: &Node) {
+        if vertical {
+            self.write_line(&message);
+            let dump = show::Printer::new(self.ex.lexer(), self.ex.eqtb()).box_dump(node);
+            self.push_text(&dump);
+            self.push_line_break();
+        } else if let Node::HList(h) = node {
+            self.report_box(message, h);
         } else {
-            format!("detected at line {line}")
-        };
-        if x < 0 {
-            if order(&totals.shrink) != normal {
-                return;
-            }
-            // The normal shrink is used up and there is still an excess
-            // (tex.web:13112-13141).
-            if -x > shrink {
-                let excess = -x - shrink;
-                if excess > hfuzz || hbadness < 100 {
-                    let amount = i32::try_from(excess).unwrap_or(i32::MAX);
-                    let message =
-                        format!("Overfull \\hbox ({}pt too wide) {context}", print_scaled(amount));
-                    self.report_box(message, line_box);
-                }
-            } else {
-                let b = badness(-x, shrink);
-                if b > hbadness {
-                    self.report_box(format!("Tight \\hbox (badness {b}) {context}"), line_box);
-                }
-            }
-            return;
+            self.write_line(&message);
+            let dump = show::Printer::new(self.ex.lexer(), self.ex.eqtb()).box_dump(node);
+            self.push_text(&dump);
+            self.push_line_break();
         }
-        if order(&totals.stretch) != normal {
-            return;
+    }
+
+    /// The overfull/underfull `\halign` preamble warning: its box is the
+    /// prototype list of `unset_node`s rather than a set of rows.
+    fn report_alignment_preamble(
+        &mut self,
+        message: String,
+        dims: Dimensions,
+        list: &[Node],
+    ) {
+        self.write_line(&message);
+        let short = show::short_display(self.ex.lexer(), self.ex.eqtb(), list);
+        if !short.is_empty() {
+            self.write_line(&short);
         }
-        let b = badness(x, stretch);
-        if b > hbadness {
-            let word = if b > 100 { "Underfull" } else { "Loose" };
-            self.report_box(format!("{word} \\hbox (badness {b}) {context}"), line_box);
-        }
+        let dump =
+            show::Printer::new(self.ex.lexer(), self.ex.eqtb()).alignment_dump(dims, list);
+        self.push_text(&dump);
+        self.push_line_break();
     }
 
     /// A packing warning: the message, `short_display` of the line, then the
@@ -6011,14 +6289,15 @@ impl Interpreter {
         // e-TeX's `\savinghyphcodes`: `\patterns` may have kept the codes
         // that were in force when it ran, and they replace the current ones
         // (etex.ch:6289).
-        let language = self.para_lang;
+        let (language, left_min, right_min) =
+            (level.para_lang, level.para_lhm, level.para_rhm);
         let metrics = ParagraphMetrics(self.ex.eqtb());
         let hyphenator = self.hyphen_glyph().map(|hyphen| prelum_par::Hyphenator {
             table: &self.hyphen,
             lccode: &lccode,
             language,
-            left: self.para_lhm,
-            right: self.para_rhm,
+            left: left_min,
+            right: right_min,
             hyphen,
             metrics: Some(&metrics),
             reshape: Some(&metrics),
@@ -6288,9 +6567,9 @@ impl Interpreter {
             self.ex
                 .eqtb_mut()
                 .set_dimen_par(DimenPar::Prevdepth, depth, true);
-            let active = self.output_active;
+            let active = self.ex.eqtb().page().output_active;
             self.push_node(Node::glue(glue));
-            if !active && self.output_active {
+            if !active && self.ex.eqtb().page().output_active {
                 self.resume.push_back(node);
                 return;
             }
@@ -6513,6 +6792,7 @@ impl Interpreter {
     fn absorb(&mut self) {
         self.drain_trace();
         self.trace_files();
+        self.report_lexer_notices();
         // An error raised while scanning an assignment's operand is printed
         // before the assignment it belongs to is carried out, so the
         // `{changing ...}`/`{into ...}` lines that follow it come after.
@@ -6534,6 +6814,43 @@ impl Interpreter {
                 self.push_line_break();
             }
             self.push_text(&trace);
+        }
+    }
+
+    /// Report the warnings and errors the lexer queued while decoding input
+    /// bytes: XeTeX's invalid-UTF-8 warning and TeX's invalid-character error.
+    fn report_lexer_notices(&mut self) {
+        let notices = self.ex.lexer_mut().take_notices();
+        for notice in notices {
+            match notice {
+                LexerNotice::InvalidUtf8 { line } => {
+                    self.write_line(&format!(
+                        "Invalid UTF-8 byte or sequence at line {line} replaced by U+FFFD."
+                    ));
+                }
+                LexerNotice::InvalidCharacter { line, text, loc } => {
+                    let at = loc.min(text.len());
+                    let before =
+                        crate::expand::render_context_bytes(self.ex.lexer(), self.ex.eqtb(), &text[..at]);
+                    let after =
+                        crate::expand::render_context_bytes(self.ex.lexer(), self.ex.eqtb(), &text[at..]);
+                    let entries = vec![crate::expand::ContextEntry {
+                        description: format!("l.{line} "),
+                        before,
+                        after,
+                        bottom: true,
+                        top: true,
+                    }];
+                    let diagnostic = Diagnostic {
+                        kind: DiagnosticKind::InvalidCharacter,
+                        span: SourceSpan::SYNTHETIC,
+                        context: Some(entries),
+                    };
+                    self.complaints.push(diagnostic.kind.to_string());
+                    self.report_diagnostic(&diagnostic);
+                    self.diags.push(diagnostic);
+                }
+            }
         }
     }
 
@@ -7411,33 +7728,8 @@ impl Interpreter {
             return;
         };
         if native {
-            // A native font has no design size of its own; XeTeX reports 10pt
-            // and lets `scaled n` multiply it (`load_native_font`,
-            // xetex.web:16766-16774).
-            let design = prelum_font::DESIGN_SIZE;
-            let at = match spec {
-                SizeSpec::Design => design,
-                SizeSpec::At(v) => v,
-                SizeSpec::Scaled(n) if n > 0 && n <= 32_768 => {
-                    ((i64::from(design) * i64::from(n)) / 1000) as i32
-                }
-                SizeSpec::Scaled(_) => {
-                    self.diag(DiagnosticKind::IllegalMagnification);
-                    design
-                }
-            };
-            let name = file.to_vec().into_boxed_slice();
-            if let Some(existing) = self.ex.eqtb().font_loaded(&name, at) {
-                self.ex.eqtb_mut().font_mut(existing).id = Some(target);
-                self.ex
-                    .eqtb_mut()
-                    .set(target, Meaning::Font(existing), global);
-                return;
-            }
-            let metrics = match prelum_font_otf::OtfFont::parse(&bytes, at) {
-                Ok(font) => {
-                    FontMetrics::OpenType(std::sync::Arc::new(font))
-                }
+            let parsed = match prelum_font_otf::Font::parse(&bytes) {
+                Ok(font) => font,
                 Err(_) => {
                     self.font_not_loadable(DiagnosticKind::FontNotLoadable {
                         target: target_name,
@@ -7450,10 +7742,44 @@ impl Interpreter {
                     return;
                 }
             };
+            // XeTeX's design size is the OpenType `size` feature converted
+            // from decipoints (10bp for Latin Modern, i.e. 10.0375pt), with
+            // 10pt as the fallback (`getDesignSize`, XeTeXFontMgr.cpp:482).
+            // `scaled n` multiplies it and an `at` size replaces it
+            // (`load_native_font`, xetex.web:16766-16774).
+            let design = parsed
+                .native_design_size()
+                .unwrap_or(prelum_font::DESIGN_SIZE);
+            let at = match spec {
+                SizeSpec::Design => design,
+                SizeSpec::At(v) => v,
+                SizeSpec::Scaled(n) if n > 0 && n <= 32_768 => {
+                    ((i64::from(design) * i64::from(n)) / 1000) as i32
+                }
+                SizeSpec::Scaled(_) => {
+                    self.diag(DiagnosticKind::IllegalMagnification);
+                    design
+                }
+            };
+            // XeTeX keeps the whole packed name as `font_name` -- features
+            // after the colon included -- and resolves the file from the
+            // bracketed part only (xetex.web:16805).
+            let full_name = name.clone().into_boxed_slice();
+            let file_name = file.to_vec().into_boxed_slice();
+            if let Some(existing) = self.ex.eqtb().font_loaded(&full_name, at) {
+                self.ex.eqtb_mut().font_mut(existing).id = Some(target);
+                self.ex
+                    .eqtb_mut()
+                    .set(target, Meaning::Font(existing), global);
+                return;
+            }
+            let metrics = FontMetrics::OpenType(std::sync::Arc::new(
+                prelum_font_otf::OtfFont::new(std::sync::Arc::new(parsed), at),
+            ));
             let font = Font {
                 id: Some(target),
-                base_name: name.clone(),
-                name,
+                base_name: file_name,
+                name: full_name,
                 params: metrics.params(),
                 hyphen_char: self.ex.eqtb().int_par(IntPar::DefaultHyphenchar),
                 skew_char: self.ex.eqtb().int_par(IntPar::DefaultSkewchar),
@@ -7800,6 +8126,26 @@ impl Interpreter {
     /// `\readline` is the same command with `chr_code=1`
     /// (pdftex.web:31850): the line is taken literally, character by
     /// character, which is how expl3 reads a data file.
+    fn terminal_read_context(&self) -> Vec<crate::expand::ContextEntry> {
+        let mut entries = vec![crate::expand::ContextEntry {
+            description: "<read *> ".to_string(),
+            before: String::new(),
+            after: String::new(),
+            bottom: false,
+            top: true,
+        }];
+        if let Some(mut bottom) = self
+            .ex
+            .context_entries()
+            .into_iter()
+            .find(|entry| entry.bottom)
+        {
+            bottom.top = false;
+            entries.push(bottom);
+        }
+        entries
+    }
+
     fn do_read(&mut self, raw: bool) {
         // \read takes any integer (tex.web:22937): a number that is not a
         // stream reads the terminal, which this engine does not have, and TeX
@@ -7807,12 +8153,6 @@ impl Interpreter {
         // \read -1 in its "LaTeX requires expl3" branch is there to stop the
         // run.
         let number = self.ex.scan_int();
-        if !(0..=15).contains(&number) {
-            self.diag(DiagnosticKind::CannotReadFromTerminal);
-            self.stop = Some(Stop::Fatal);
-            return;
-        }
-        let at = stream_index(number).expect("a stream number is 0 to 15");
         // `to` is a keyword, not a command: it is letters, scanned and
         // dropped, and a missing one is reported and skipped over
         // (tex.web:22928).
@@ -7827,6 +8167,20 @@ impl Interpreter {
             self.diag(DiagnosticKind::NotACommand);
             return;
         };
+        // `\read` with a number outside the streams reads the terminal
+        // (tex.web:9455): `read_toks` begins a file-reading level named
+        // `*`, then `get_next` makes that fatal in the nonstop modes
+        // (tex.web:9495).  This engine has no terminal, so it is fatal in
+        // every mode.
+        if !(0..=15).contains(&number) {
+            let entries = self.terminal_read_context();
+            self.fatal_error(
+                "*** (cannot \\read from terminal in nonstop modes)",
+                Some(entries),
+            );
+            return;
+        }
+        let at = stream_index(number).expect("a stream number is 0 to 15");
         let body = if raw {
             self.ex.read_line_raw(at)
         } else {
@@ -7844,11 +8198,25 @@ impl Interpreter {
         let tokens = self.ex.scan_tokens(true);
         self.report_pending_diagnostics();
         let text = print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &tokens);
-        let help = self.ex.eqtb().toks_par(ToksPar::ErrHelp).to_vec();
-        let help = if help.is_empty() {
-            None
+        let err_help = self.ex.eqtb().toks_par(ToksPar::ErrHelp).to_vec();
+        let help = if !err_help.is_empty() {
+            Some(print::show_tokens(
+                self.ex.lexer(),
+                self.ex.eqtb(),
+                &err_help,
+            ))
+        } else if self.long_help_seen {
+            Some(String::from("(That was another \\errmessage.)"))
         } else {
-            Some(print::show_tokens(self.ex.lexer(), self.ex.eqtb(), &help))
+            if self.ex.eqtb().interaction() != Interaction::ErrorStop {
+                self.long_help_seen = true;
+            }
+            Some(String::from(
+                "This error message was generated by an \\errmessage\n\
+                 command, so I can't give any explicit help.\n\
+                 Pretend that you're Hercule Poirot: Examine all clues,\n\
+                 and deduce the truth by order and method.",
+            ))
         };
         // `error` prints a period after the message before the context
         // (tex.web:1884).
@@ -7925,9 +8293,51 @@ impl Interpreter {
         } else if self.ex.lexer().has_file_source() {
             self.print_shipout_page(&counts);
         }
-        let mut writes = Vec::new();
-        collect_writes(&node, &mut writes);
-        for action in writes {
+        let mut actions = Vec::new();
+        {
+            /// `4736286 = 1in, the funny DVI origin offset` (pdftex.web:36175).
+            const INCH: i32 = 4_736_286;
+            let dims = node.dims();
+            let eqtb = self.ex.eqtb();
+            let h_offset = eqtb.dimen_par(DimenPar::HOffset);
+            let v_offset = eqtb.dimen_par(DimenPar::VOffset);
+            let page_height = match eqtb.dimen_par(DimenPar::PdfPageHeight) {
+                0 => dims
+                    .height
+                    .saturating_add(dims.depth)
+                    .saturating_add(v_offset.saturating_mul(2))
+                    .saturating_add(INCH.saturating_mul(2)),
+                height => height,
+            };
+            visit_positions(&node, &mut |node, h, v| match node {
+                Node::Write(w) => {
+                    if w.stream >= show::CLOSEOUT_STREAM_BASE {
+                        actions.push(ShipWrite::CloseOut {
+                            number: w.stream - show::CLOSEOUT_STREAM_BASE,
+                        });
+                    } else if w.stream >= show::OPENOUT_STREAM_BASE {
+                        actions.push(ShipWrite::OpenOut {
+                            number: w.stream - show::OPENOUT_STREAM_BASE,
+                            name: w.tokens.clone(),
+                        });
+                    } else {
+                        actions.push(ShipWrite::Write {
+                            stream: w.stream,
+                            tokens: w.tokens.clone(),
+                        });
+                    }
+                }
+                Node::SavePos => actions.push(ShipWrite::SavePos {
+                    x: h.saturating_add(h_offset).saturating_add(INCH),
+                    y: page_height.saturating_sub(v).saturating_sub(INCH),
+                }),
+                Node::Special(special) => actions.push(ShipWrite::Special {
+                    text: special.text.clone(),
+                }),
+                _ => {}
+            });
+        }
+        for action in actions {
             match action {
                 ShipWrite::OpenOut { number, name } => {
                     let name: String = name
@@ -7943,6 +8353,12 @@ impl Interpreter {
                     self.write_token_list(stream, &tokens);
                 }
                 ShipWrite::CloseOut { number } => self.close_write_stream(number),
+                ShipWrite::SavePos { x, y } => {
+                    self.last_x_pos = x;
+                    self.last_y_pos = y;
+                    self.ex.set_last_position(x, y);
+                }
+                ShipWrite::Special { text } => self.warn_non_pdf_special(&text),
             }
         }
         if !tracing && self.ex.lexer().has_file_source() {
@@ -7955,9 +8371,36 @@ impl Interpreter {
                 self.push_line_break();
             }
         }
-        self.record_save_positions(&node);
         self.page_counts.push(counts);
         self.pages.push(node);
+    }
+
+    /// pdfTeX's `pdf_special` with a non-PDF special in PDF mode
+    /// (`pdftex.web:16436, 18723`): the page writer ignores it and writes the
+    /// warning, with the first 65 characters of its text after `<special>`.
+    fn warn_non_pdf_special(&mut self, text: &[u8]) {
+        if self.ex.lexer().personality() != Personality::PdfTeX
+            || self.ex.eqtb().int_par(IntPar::Pdfoutput) <= 0
+        {
+            return;
+        }
+        let starts = |prefix: &[u8]| text.starts_with(prefix);
+        if text.is_empty()
+            || starts(pdf_whatsit::PREFIX)
+            || starts(b"PDF:")
+            || starts(b"pdf:")
+            || starts(b"SRC:")
+            || starts(b"src:")
+        {
+            return;
+        }
+        self.write_line("Non-PDF special ignored!");
+        let shown = String::from_utf8_lossy(&text[..text.len().min(65)]).into_owned();
+        if text.len() > 65 {
+            self.write_line(&format!("<special> {shown}..."));
+        } else {
+            self.write_line(&format!("<special> {shown}"));
+        }
     }
 
     /// The `[count0.count1...` progress line `ship_out` always writes
@@ -8021,37 +8464,6 @@ impl Interpreter {
         self.push_line_break();
     }
 
-    /// `\pdfsavepos` in DVI mode (pdftex.web:36161): the position is read
-    /// while the page is shipped, in scaled points from the page's top-left
-    /// corner.  The DVI origin puts that corner one inch inside, so `x`
-    /// counts from there and `y` counts up from the bottom of the page.
-    fn record_save_positions(&mut self, page: &Node) {
-        /// `4736286 = 1in, the funny DVI origin offset` (pdftex.web:36175).
-        const INCH: i32 = 4_736_286;
-        let dims = page.dims();
-        let eqtb = self.ex.eqtb();
-        let h_offset = eqtb.dimen_par(DimenPar::HOffset);
-        let v_offset = eqtb.dimen_par(DimenPar::VOffset);
-        let page_height = match eqtb.dimen_par(DimenPar::PdfPageHeight) {
-            0 => dims
-                .height
-                .saturating_add(dims.depth)
-                .saturating_add(v_offset.saturating_mul(2))
-                .saturating_add(INCH.saturating_mul(2)),
-            height => height,
-        };
-        let (mut x, mut y) = (self.last_x_pos, self.last_y_pos);
-        visit_positions(page, &mut |node, h, v| {
-            if matches!(node, Node::SavePos) {
-                x = h.saturating_add(h_offset).saturating_add(INCH);
-                y = page_height.saturating_sub(v).saturating_sub(INCH);
-            }
-        });
-        self.last_x_pos = x;
-        self.last_y_pos = y;
-        self.ex.set_last_position(x, y);
-    }
-
     /// One line to stream `number`.
     ///
     /// Streams 0 to 15 are files; a number below zero, and 16 and up, are the
@@ -8062,6 +8474,16 @@ impl Interpreter {
     /// that -- its `\immediate\write` to a stream it never opened is meant to
     /// be a message, not an error.
     fn write_to(&mut self, number: i32, text: &str) {
+        // web2c's `\write18` runs (or refuses) a shell command and logs it
+        // (tex.ch:4501).  Prelum runs no shell; in TeX Live's default
+        // restricted mode a command that is not on the allowed list reports
+        // `disabled (restricted)`.
+        if number == 18 {
+            let line = format!("runsystem({text})...disabled (restricted).");
+            self.write_log_only(&line);
+            self.push_log_line_break();
+            return;
+        }
         if let Some(at) = stream_index(number) {
             if let Some(stream) = &mut self.streams[at] {
                 stream.text.push_str(text);
@@ -8120,7 +8542,7 @@ impl Interpreter {
         let number = self.ex.scan_int();
         if number < 0 {
             17
-        } else if number > 15 {
+        } else if number > 15 && number != 18 {
             16
         } else {
             number
@@ -8159,6 +8581,11 @@ impl Interpreter {
             self.diag(DiagnosticKind::StreamAlreadyOpen { number });
             return;
         }
+        // web2c logs the opened output stream (tex.ch:4572): the line is
+        // written to the transcript only, and l3build's normalizer drops it.
+        let line = format!("\\openout{number} = `{name}'.");
+        self.write_log_only(&line);
+        self.push_log_line_break();
         self.streams[at] = Some(Stream {
             name,
             text: String::new(),
@@ -8401,6 +8828,13 @@ impl Interpreter {
                 break;
             }
         }
+        // `show_context` leaves the second line of the last entry without a
+        // newline; TeX's `error` and `end_diagnostic` always follow it with
+        // `print_nl`/`print_ln`, so the next file open or message starts on a
+        // fresh line.
+        if self.column > 0 || self.term_column > 0 {
+            self.push_line_break();
+        }
     }
 
     fn show_context_entry(&mut self, entry: &crate::expand::ContextEntry) {
@@ -8443,6 +8877,19 @@ impl Interpreter {
         }
     }
 
+    /// `fatal_error` (tex.web:2062): `! Emergency stop.`, the context, and
+    /// the one-line help, then the run ends.
+    fn fatal_error(
+        &mut self,
+        help: &str,
+        context: Option<Vec<crate::expand::ContextEntry>>,
+    ) {
+        self.write_line("! Emergency stop.");
+        self.show_context_with(context.as_deref());
+        self.write_line(help);
+        self.stop = Some(Stop::Fatal);
+    }
+
     /// Print one diagnostic in TeX's error shape, then the context.
     ///
     /// `\errmessage` has already printed its own text, so its
@@ -8463,11 +8910,26 @@ impl Interpreter {
         if matches!(kind, DiagnosticKind::ErrorMessage(_)) {
             return;
         }
-        // `char_warning` is a diagnostic, not an error: it prints the message
-        // between `begin_diagnostic` and `end_diagnostic(false)` (tex.web:11299),
-        // which means no `!` prefix and no context lines.
-        if let DiagnosticKind::MissingCharacter { .. } = kind {
-            self.write_line(&kind.to_string());
+        // `char_warning` is a diagnostic, not an error while
+        // `\tracinglostchars` is 1 or 2: it prints the message between
+        // `begin_diagnostic` and `end_diagnostic(false)` (tex.web:11299),
+        // with no `!` prefix and no context lines.  At 3 and above the
+        // TeX Live change promotes it to a full error with the character
+        // code in hex (char-warning-pdftex.ch:33).
+        if let DiagnosticKind::MissingCharacter { ch, font, suffix } = kind {
+            let level = self.ex.eqtb().int_par(IntPar::TracingLostChars);
+            if level > 2 {
+                let text = format!(
+                    "! Missing character: There is no {}{} in font {}.",
+                    crate::diag::print_ascii(*ch),
+                    suffix,
+                    font
+                );
+                self.write_line(&text);
+                self.show_context_with(context);
+            } else {
+                self.write_line(&kind.to_string());
+            }
             return;
         }
         if !self.ex.lexer().has_file_source() && context.is_none() {
@@ -8517,6 +8979,38 @@ impl Interpreter {
                 "A register number must be between 0 and 32767.\n\
                  I changed this one to zero.",
             ),
+            DiagnosticKind::ExtraConditionalDelimiter { .. } => {
+                Some("I'm ignoring this; it doesn't match any \\if.")
+            }
+            DiagnosticKind::MisplacedAlignCommand { command } => match *command {
+                "\\noalign" => Some(
+                    "I expect to see \\noalign only after the \\cr of\n\
+                     an alignment. Proceed, and I'll ignore this case.",
+                ),
+                "\\omit" => Some(
+                    "I expect to see \\omit only after tab marks or the \\cr of\n\
+                     an alignment. Proceed, and I'll ignore this case.",
+                ),
+                _ => Some(
+                    "I can't figure out why you would want to use a tab mark\n\
+                     or \\cr or \\span just now. If something like a right brace\n\
+                     up above has ended a previous alignment prematurely,\n\
+                     you're probably due for more error messages, and you\n\
+                     might try typing `S' now just to see what is salvageable.",
+                ),
+            },
+            DiagnosticKind::InvalidCharacter => Some(
+                "A funny symbol that I can't read has just been input.\n\
+                 Continue, and I'll forget that it ever happened.",
+            ),
+            DiagnosticKind::ArgumentExtraBrace { .. } => Some(
+                "I've run across a `}' that doesn't seem to match anything.\n\
+                 For example, `\\def\\a#1{...}' and `\\a}' would produce\n\
+                 this error. If you simply proceed now, the `\\par' that\n\
+                 I've just inserted will cause me to report a runaway\n\
+                 argument that might be the root of the problem. But if\n\
+                 your `}' was spurious, just type `2' and it will go away.",
+            ),
             DiagnosticKind::BadInteractionMode(_) => Some(
                 "Modes are 0=batch, 1=nonstop, 2=scroll, and\n\
                  3=errorstop. Proceed, and I'll ignore this case.",
@@ -8525,6 +9019,42 @@ impl Interpreter {
                 "I've inserted a begin-math/end-math symbol since I think\n\
                  you left one out. Proceed, with fingers crossed.",
             ),
+            DiagnosticKind::MissingRightBrace => Some(
+                "I've inserted something that you may have forgotten.\n\
+                 (See the <inserted text> above.)\n\
+                 With luck, this will get me unwedged. But if you\n\
+                 really didn't forget anything, try typing `2' now; then\n\
+                 my insertion and my current dilemma will both disappear.",
+            ),
+            DiagnosticKind::MissingCrInserted => {
+                Some("I'm guessing that you meant to end an alignment here.")
+            }
+            DiagnosticKind::InfiniteGlueShrinkageInSplit => Some(
+                "The box you are \\vsplitting contains some infinitely\n\
+                 shrinkable glue, e.g., `\\vss' or `\\vskip 0pt minus 1fil'.\n\
+                 Such glue doesn't belong there; but you can safely proceed,\n\
+                 since the offensive shrinkability has been made finite.",
+            ),
+            DiagnosticKind::OutputLoop { .. } => Some(
+                "I've concluded that your \\output is awry; it never does a\n\
+                 \\shipout, so I'm shipping \\box255 out myself. Next time\n\
+                 increase \\maxdeadcycles if you want me to be more patient!",
+            ),
+            DiagnosticKind::AccentInMath => Some(
+                "I'm changing \\accent to \\mathaccent here; wish me luck.\n\
+                 (Accents are not the same in formulas as they are in text.)",
+            ),
+            DiagnosticKind::TooManyRightBraces => Some(
+                "You've closed more groups than you opened.\n\
+                 Such booboos are generally harmless, so keep going.",
+            ),
+            DiagnosticKind::ExtraBrace { .. } => Some(
+                "I've deleted a group-closing symbol because it seems to be\n\
+                 spurious, as in `$x}$'. But perhaps the } is legitimate and\n\
+                 you forgot something else, as in `\\hbox{$x}'. In such cases\n\
+                 the way to recover is to insert both the forgotten and the\n\
+                 deleted material, e.g., by typing `I$}'.",
+            ),
             DiagnosticKind::MissingDelimiter => Some(
                 "I was expecting to see something like `(' or `\\{' or\n\
                  `\\}' here. If you typed, e.g., `{' instead of `\\{', you\n\
@@ -8532,6 +9062,11 @@ impl Interpreter {
                  braces don't get unbalanced. Otherwise just proceed.\n\
                  Acceptable delimiters are characters whose \\delcode is\n\
                  nonnegative, or you can use `\\delimiter <delimiter code>'.",
+            ),
+            DiagnosticKind::IllegalParameter { .. } => Some(
+                "You meant to type ## instead of #, right?\n\
+                 Or maybe a } was forgotten somewhere earlier, and things\n\
+                 are all screwed up? I'm going to assume that you meant ##.",
             ),
             DiagnosticKind::ExtraMiddle => {
                 Some("I'm ignoring a \\middle that had no matching \\left.")
@@ -8631,13 +9166,17 @@ impl Interpreter {
             self.diag(DiagnosticKind::MissingFileName);
             return;
         };
-        let Some(bytes) = self.ex.file_source_mut().and_then(|s| s.read(&name)) else {
+        let Some((resolved, bytes)) = self
+            .ex
+            .file_source_mut()
+            .and_then(|s| s.read_resolved(&name))
+        else {
             self.diag(DiagnosticKind::FileNotFound { name });
             return;
         };
         // TeX appends `.tex` to a name with no extension (tex.web:10260), and
         // the transcript prints the name the file was found under.
-        let display = crate::expand::input_display_name(&name);
+        let display = crate::expand::file_display_name(&resolved);
         let bytes = crate::expand::trim_trailing_blanks(&bytes);
         self.push_source(Box::new(BytesSource::file(display, bytes)));
     }
@@ -8657,6 +9196,9 @@ impl Interpreter {
         // rest is scanned.
         let (first, span) = self.ex.next_expanded_nonspace()?;
         if matches!(first, Token::Char(_, Catcode::BeginGroup)) {
+            // `scan_file_name_braced` scans the group itself (tex.ch:1998),
+            // so the opening brace goes back before it looks for one.
+            self.ex.push_back((first, span));
             return self.scan_braced_file_name();
         }
         self.ex.push_back((first, span));
@@ -9052,7 +9594,7 @@ impl Interpreter {
                 None
             } else {
                 Some(show::PageView {
-                    held_over: self.output_active,
+                    held_over: self.ex.eqtb().page().output_active,
                     measured: !page.contents.is_empty(),
                     total: page.total,
                     stretch: page.stretch,
@@ -9098,6 +9640,7 @@ impl Interpreter {
                 contributions: if i == 0 { &contributions } else { &[] },
                 page: if i == 0 { page.clone() } else { None },
                 math: level.math.as_ref().map(|state| show::MathView {
+                    display: state.display,
                     items: &state.items,
                     numerator: state.numerator.as_deref(),
                     bar: state.bar,

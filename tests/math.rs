@@ -1827,3 +1827,22 @@ fn rule_failure_a_formula_needs_its_math_fonts_1() {
         it.diagnostics()
     );
 }
+
+#[test]
+fn rule_success_a_control_space_in_math_is_glue() {
+    // `mmode+ex_space: goto append_normal_space` (tex.web:20054): the
+    // control space is the font's inter-word space as a scaled-point glue
+    // node, unlike a plain space token in math mode which is ignored.
+    let Some(nodes) = set(r"$\ $") else {
+        return;
+    };
+    let body = formula(&nodes);
+    let glue = body
+        .iter()
+        .find_map(|node| match node {
+            Node::Glue(glue) => Some(*glue),
+            _ => None,
+        })
+        .expect("the control space appends a glue node");
+    assert!(glue.width > 0, "the glue has the font's space width");
+}

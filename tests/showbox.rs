@@ -65,6 +65,13 @@ fn rule_success_a_display_hlist_is_marked_display() {
         return;
     };
     assert!(text.contains(", display"), "{text}");
+    let Some(inside) = show(r"$$\showlists x$$") else {
+        return;
+    };
+    assert!(
+        inside.contains("### display math mode entered at line 1"),
+        "{inside}"
+    );
 }
 
 #[test]
@@ -176,7 +183,23 @@ fn rule_success_a_shrunk_box_prints_its_glue_set() {
         return;
     };
     let printed = lines(&text);
-    assert_eq!(printed[1], r"\hbox(6.83331+0.0)x2.0, glue set - 1.0");
+    let at = printed
+        .iter()
+        .position(|line| *line == r"> \box0=")
+        .expect(r"the \showbox output");
+    assert_eq!(printed[at + 1], r"\hbox(6.83331+0.0)x2.0, glue set - 1.0");
+}
+
+#[test]
+fn rule_success_a_huge_glue_set_prints_the_20000_bucket() {
+    // Above 20000 TeX prints a ">" and the 20000 bucket instead of the ratio
+    // itself (tex.web:3769).
+    let Some(text) = show(r"\setbox0=\vbox to 10pt{\vskip 0pt plus 0.0001fil}\showbox0")
+    else {
+        return;
+    };
+    let printed = lines(&text);
+    assert_eq!(printed[1], r"\vbox(10.0+0.0)x0.0, glue set >20000.0fil");
 }
 
 #[test]

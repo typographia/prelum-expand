@@ -20,6 +20,7 @@ prelum-par = { git = "https://github.com/typographia/prelum-par.git", rev = "e85
 prelum-math = { git = "https://github.com/typographia/prelum-math.git", rev = "bd09b3ae719ae6be12acc8a14e247481f7196760"  }
 md-5 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 
 [features]
 default = []

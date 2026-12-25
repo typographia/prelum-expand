@@ -51,9 +51,9 @@ pub(super) struct MathState {
     pub(super) numerator: Option<Vec<Item>>,
     /// Its bar.
     pub(super) bar: Option<Bar>,
-    /// The body of a display formula, set aside when `\eqno` or `\leqno`
-    /// starts the number (tex.web:21745).
-    body: Option<Vec<Item>>,
+    /// This level is the equation number of a display, opened by
+    /// `\eqno`/`\leqno` (tex.web:21745).
+    pub(super) eqno: bool,
     /// Whether the number goes on the left (`\leqno`).
     number_left: bool,
     /// The delimiter pair a `\overwithdelims` and its relatives put around
@@ -97,7 +97,7 @@ impl MathState {
             items: Vec::new(),
             numerator: None,
             bar: None,
-            body: None,
+            eqno: false,
             number_left: false,
             delims: (Delimiter::NULL, Delimiter::NULL),
             left: None,
@@ -491,7 +491,16 @@ impl Interpreter {
                     dest: MathDest::Formula
                 })
             ) {
-                self.close_math();
+                let eqno = self
+                    .levels
+                    .last()
+                    .and_then(|level| level.math.as_ref())
+                    .is_some_and(|state| state.eqno);
+                if eqno {
+                    self.close_eqno_math();
+                } else {
+                    self.close_math();
+                }
             } else if self.groups.is_empty() {
                 // `off_save` at the bottom level: there is no group left to
                 // insert a match for, so TeX drops the token instead
@@ -750,11 +759,14 @@ impl Interpreter {
                 }
                 Token::Char(' ', Catcode::Space) => {}
                 Token::Char(ch, Catcode::Letter | Catcode::Other) => {
-                    let code = self
-                        .ex
-                        .eqtb()
-                        .code(Code::Math, u8::try_from(ch).unwrap_or(0));
-                    if code >= 0x8000 {
+                    let code = self.math_code_of(ch);
+                    let xetex = self.personality() == Personality::XeTeX;
+                    let active = if xetex {
+                        code == ACTIVE_MATH_CHAR
+                    } else {
+                        code >= 0x8000
+                    };
+                    if active {
                         let cs = self
                             .ex
                             .lexer_mut()
@@ -768,7 +780,7 @@ impl Interpreter {
                         }
                         continue;
                     }
-                    let item = self.math_item(code as u32);
+                    let item = self.math_item(code);
                     self.place_math_item(dest, item);
                     return;
                 }
@@ -786,11 +798,8 @@ impl Interpreter {
                         return;
                     }
                     Meaning::Char(ch) => {
-                        let code = self
-                            .ex
-                            .eqtb()
-                            .code(Code::Math, u8::try_from(ch).unwrap_or(0));
-                        let item = self.math_item(code as u32);
+                        let code = self.math_code_of(ch);
+                        let item = self.math_item(code);
                         self.place_math_item(dest, item);
                         return;
                     }
@@ -1357,7 +1366,7 @@ impl Interpreter {
     /// that closes it.
     fn math_eqno(&mut self, left: bool) {
         let misplaced = {
-            let Some(state) = self.math_mut() else {
+            let Some(state) = self.math() else {
                 // Outside a formula the command exists in no mode at all:
                 // TeX's `mmode+eq_no` case is the only one that handles it, so
                 // anywhere else `you_cant` names the mode (tex.web:21730).
@@ -1369,39 +1378,49 @@ impl Interpreter {
                 return;
             };
             // Only a display formula at its own level has a line to number
-            // (tex.web:21730); a second one would take the first away.
-            if !state.display || state.body.is_some() {
-                true
-            } else {
-                state.body = Some(finish_math(
-                    std::mem::take(&mut state.items),
-                    state.numerator.take(),
-                    state.bar.take(),
-                    state.delims,
-                ));
-                state.number_left = left;
-                false
-            }
+            // (tex.web:21730); the number itself is an ordinary math level,
+            // so a second `\eqno` is misplaced too.
+            !state.display || state.eqno
         };
         if misplaced {
             self.diag(DiagnosticKind::MisplacedEqNo);
             return;
         }
-        // The number starts a fresh mlist (`push_math`, tex.web:21721), so
-        // its tail reads as empty.
-        let measure = {
-            let Some(state) = self.math_mut() else {
-                return;
-            };
-            state.tail = math_tail_measure(None);
-            state.tail
-        };
-        self.remember(measure);
-        // `start_eq_no` goes into *ordinary* math mode for the number
-        // (`push_math`, tex.web:21721): the trace says `math mode` from
-        // here, and `close_math` turns the display back on when it converts
-        // the body.
+        // `start_eq_no` stores the left flag on the save stack and enters
+        // ordinary math mode in a nested `math_shift_group`
+        // (tex.web:21745, 21720): `push_math`, fam = -1, then the
+        // `\everymath` list.
+        let line = self.ex.lexer().line();
+        self.ex.begin_group();
+        self.push_group_with(
+            Group::Math {
+                dest: MathDest::Formula,
+            },
+            GroupInfo {
+                code: 15,
+                line,
+                show: GroupShow::MathShift(MathShiftKind::Inline),
+            },
+        );
+        self.push_math_level(MathState::new(false));
+        if let Some(state) = self.math_mut() {
+            state.eqno = true;
+            state.number_left = left;
+        }
+        self.remember(math_tail_measure(None));
+        self.ex.eqtb_mut().set_int_par(IntPar::Fam, -1, false);
         self.ex.set_display_math(false);
+        let tokens = self
+            .ex
+            .eqtb()
+            .toks_par(crate::eqtb::ToksPar::EveryMath)
+            .to_vec();
+        if !tokens.is_empty() {
+            self.ex.push_tokens_as(
+                tokens,
+                crate::expand::TokenListKind::EveryMath,
+            );
+        }
     }
 
     /// `\limits` and `\nolimits`: where the operator at the tail puts its
@@ -1588,10 +1607,11 @@ impl Interpreter {
             (code >> 21) & 0x07 == 7
         };
         if var {
-            family = match self.ex.eqtb().int_par(IntPar::Fam) {
-                0..=15 => self.ex.eqtb().int_par(IntPar::Fam) as u8,
-                _ => family,
-            };
+            let fam = self.ex.eqtb().int_par(IntPar::Fam);
+            let top = if self.personality().is_unicode() { 255 } else { 15 };
+            if (0..=top).contains(&fam) {
+                family = fam as u8;
+            }
         }
         // A native math font's code is a scalar, and its metrics are keyed by
         // glyph id (docs/08 F13), so the cmap runs here.  All three sizes use
@@ -1706,8 +1726,12 @@ impl Interpreter {
                 self.close_group();
             }
             _ => {
+                let brace = Token::Char('}', Catcode::EndGroup);
+                self.ex.push_tokens_as(
+                    vec![(brace, SourceSpan::SYNTHETIC)],
+                    crate::expand::TokenListKind::Inserted,
+                );
                 self.diag(DiagnosticKind::MissingRightBrace);
-                self.end_group();
             }
         }
     }
@@ -1780,16 +1804,18 @@ impl Interpreter {
                         let eqtb = self.ex.eqtb();
                         eqtb.math_font(math_size(field.size), field.family)
                     };
-                    let font = {
-                        let eqtb = self.ex.eqtb();
-                        String::from_utf8_lossy(&eqtb.font(id).name).into_owned()
-                    };
-                    let suffix = self.missing_character_suffix(id, u32::from(field.ch));
-                    self.diag(DiagnosticKind::MissingCharacter {
-                        ch: u32::from(field.ch),
-                        font,
-                        suffix,
-                    });
+                    if self.ex.eqtb().int_par(IntPar::TracingLostChars) > 0 {
+                        let font = {
+                            let eqtb = self.ex.eqtb();
+                            String::from_utf8_lossy(&eqtb.font(id).name).into_owned()
+                        };
+                        let suffix = self.missing_character_suffix(id, u32::from(field.ch));
+                        self.diag(DiagnosticKind::MissingCharacter {
+                            ch: u32::from(field.ch),
+                            font,
+                            suffix,
+                        });
+                    }
                 }
             }
         }
@@ -1833,8 +1859,6 @@ impl Interpreter {
             items,
             numerator,
             bar,
-            body,
-            number_left,
             delims,
             ..
         } = state;
@@ -1849,39 +1873,14 @@ impl Interpreter {
         if display {
             self.close_display_shift();
         }
-        // With a number, the list read after `\eqno` is the number and the
-        // list set aside is the body; without one the list is the formula.
-        let (formula, number) = match body {
-            Some(body) => (
-                body,
-                Some((number_left, finish_math(items, numerator, bar, delims))),
-            ),
-            None => (finish_math(items, numerator, bar, delims), None),
-        };
+        let formula = finish_math(items, numerator, bar, delims);
         let style = if display { Style::Display } else { Style::Text };
         // `flush_math`: the list is gone, so `mlist_to_hlist` sets nothing
         // and the formula comes out as an empty box.
         let formula: &[Item] = if missing.is_some() { &[] } else { &formula };
-        // The number is set before the formula.  `after_math` converts the
-        // list read after `\eqno`, packs it and unsaves that group before
-        // it returns to the formula (tex.web:22418), so a complaint from the
-        // number precedes every complaint from the body -- which is the
-        // order trip.tex's hairy display shows.
-        let number = number.map(|(left, items)| {
-            let items: &[Item] = if missing.is_some() { &[] } else { &items };
-            (left, self.make_hlist(items, Style::Text, false))
-        });
         // The number's group is off the nest, so the body is converted in
         // display math again (`unsave` returns to -mmode, tex.web:22418).
         self.ex.set_display_math(display);
-        // `after_math` checks the fonts again once the number is off the
-        // nest (tex.web:22422): a display with `\eqno` reports the
-        // deletion twice.
-        if number.is_some() {
-            if let Some(extension) = missing {
-                self.diag(DiagnosticKind::MathFormulaDeleted { extension });
-            }
-        }
         // Only a paragraph gets the penalties: `mlist_penalties` is
         // `mode>0` in `Finish math in text` (tex.web:22463), so a formula in
         // an \hbox has none.
@@ -1916,7 +1915,62 @@ impl Interpreter {
             self.end_formula_group();
             return;
         }
-        self.finish_display(boxed, number);
+        self.finish_display(boxed, None);
+    }
+
+    /// `after_math` for the `$$` that closes an equation number
+    /// (tex.web:22404): the number's own math level and group come off
+    /// first, then the display's body level, and the display is set with
+    /// the packed number beside it.
+    fn close_eqno_math(&mut self) {
+        let Some(number_state) = self.pop_math_level() else {
+            return;
+        };
+        let MathState {
+            number_left,
+            items,
+            numerator,
+            bar,
+            delims,
+            ..
+        } = number_state;
+        let missing = self.math_fonts_missing();
+        if let Some(extension) = missing {
+            self.diag(DiagnosticKind::MathFormulaDeleted { extension });
+        }
+        self.close_display_shift();
+        let number = finish_math(items, numerator, bar, delims);
+        let number: &[Item] = if missing.is_some() { &[] } else { &number };
+        let number = self.make_hlist(number, Style::Text, false);
+        // `unsave` the number's `math_shift_group` (tex.web:22418).
+        self.end_formula_group();
+        // Back in the display's math level.
+        self.ex.set_display_math(true);
+        if missing.is_some() {
+            // `after_math` checks the fonts again once the number is off the
+            // nest (tex.web:22422): a display with `\eqno` reports the
+            // deletion twice.
+            if let Some(extension) = missing {
+                self.diag(DiagnosticKind::MathFormulaDeleted { extension });
+            }
+        }
+        let Some(display_state) = self.pop_math_level() else {
+            return;
+        };
+        let MathState {
+            display,
+            items,
+            numerator,
+            bar,
+            delims,
+            ..
+        } = display_state;
+        let formula = finish_math(items, numerator, bar, delims);
+        let style = if display { Style::Display } else { Style::Text };
+        let formula: &[Item] = if missing.is_some() { &[] } else { &formula };
+        let penalties = self.mode() == Mode::Horizontal;
+        let boxed = self.make_hlist(formula, style, penalties);
+        self.finish_display(boxed, Some((number_left, number)));
     }
 
     /// Pop the `$` group and restore its eqtb entries.  `resume_after_display`
@@ -2082,10 +2136,10 @@ impl Interpreter {
         if below {
             self.push_display_glue(below_par);
         }
-        self.resume_after_display();
         if hold {
             self.hold_page = false;
         }
+        self.resume_after_display();
     }
 
     /// Append a box to the current vertical list, moved right by `shift`.
@@ -2121,6 +2175,13 @@ impl Interpreter {
             .int_par(IntPar::PrevGraf)
             .saturating_add(3);
         self.push_level(Mode::Horizontal, self.ex.lexer().line() as i32);
+        // TeX writes `prev_graf` on the enclosing (parent) level before
+        // `push_nest` (tex.web:22529); the new level starts with it copied
+        // here so the parent keeps the raised count and `\the\prevgraf`
+        // reads it back.
+        if let Some(level) = self.levels.last_mut() {
+            level.saved_prev_graf = prev_graf;
+        }
         self.ex
             .eqtb_mut()
             .set_int_par(IntPar::PrevGraf, prev_graf, true);
@@ -2129,6 +2190,12 @@ impl Interpreter {
             Some(Token::Char(' ', Catcode::Space)) => {}
             Some(token) => self.ex.push_back((token, SourceSpan::SYNTHETIC)),
             None => {}
+        }
+        // `if nest_ptr=1 then build_page` (tex.web:22535): the top-level
+        // level has the paragraph shell just pushed, so the display's
+        // contributions move onto the page now.
+        if self.levels.len() == 2 {
+            self.build_page();
         }
     }
 }

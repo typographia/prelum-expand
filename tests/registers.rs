@@ -276,9 +276,10 @@ fn rule_success_a_dimension_unit_may_be_an_internal() {
     // A dimension internal is the unit, so 2\dimen0 with \dimen0=2pt is 4pt.
     let it = run("\\dimen0=2pt \\setbox0=\\vbox{\\vskip 2\\dimen0}");
     assert_eq!(glue_width(&it, 0), 4 * 65_536);
-    // An integer internal is that many points: 2\count0 with \count0=3 is 6pt.
+    // An integer internal is its value in scaled points: 2\count0 with
+    // \count0=3 is 6sp, which prints as 0.00009pt (tex.web:8982).
     let it = run("\\count0=3 \\setbox0=\\vbox{\\vskip 2\\count0}");
-    assert_eq!(glue_width(&it, 0), 6 * 65_536);
+    assert_eq!(glue_width(&it, 0), 6);
 }
 
 // ----------------------------------------------------------------

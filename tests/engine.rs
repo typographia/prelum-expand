@@ -139,9 +139,10 @@ fn rule_failure_the_size_of_a_file_is_its_length_1() {
 }
 
 #[test]
-fn rule_success_the_shell_is_never_available() {
-    // The engine does no I/O of its own, so \pdfshellescape is 0: there is
-    // no shell to run (pdftex.web:9889).
+fn rule_success_the_engine_reports_restricted_shell_escape() {
+    // TeX Live's reference default is restricted shell escape: 2
+    // (pdftex.web:9889).  The engine never runs a shell itself; pipe input
+    // is a declared host input source and \write18 stays disabled.
     let it = run(r"\showthe\pdfshellescape");
-    assert_eq!(it.transcript(), "> 0.\n");
+    assert_eq!(it.transcript(), "> 2.\n");
 }

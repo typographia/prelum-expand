@@ -226,42 +226,49 @@ fn pdf_info(data: &[u8]) -> Option<Info> {
     if !window.windows(5).any(|bytes| bytes == b"%PDF-") {
         return None;
     }
-    let media = media_box(data).unwrap_or([0.0, 0.0, 612.0, 792.0]);
+    let decompressed = pdf_object_streams(data);
+    let media = media_box(data)
+        .or_else(|| decompressed.iter().find_map(|stream| media_box(stream)))
+        .unwrap_or([0.0, 0.0, 612.0, 792.0]);
     let width = (media[2] - media[0]).abs();
     let height = (media[3] - media[1]).abs();
     let width = if width > 0.0 { bp_to_sp(width) } else { bp_to_sp(612.0) };
     let height = if height > 0.0 { bp_to_sp(height) } else { bp_to_sp(792.0) };
     let mut pages = 0i32;
     let mut count = 0i32;
-    let mut at = 0;
-    while at + 5 < data.len() {
-        let rest = &data[at..];
-        if rest.starts_with(b"/Count") {
-            let mut cursor = at + 6;
-            skip_pdf_space(data, &mut cursor);
-            if let Some((value, end)) = parse_pdf_int(data, cursor) {
-                if value > 0 && value <= 1_000_000 {
-                    count = count.max(value as i32);
+    for source in std::iter::once(data).chain(decompressed.iter().map(Vec::as_slice)) {
+        let mut at = 0;
+        while at + 5 < source.len() {
+            let rest = &source[at..];
+            if rest.starts_with(b"/Count") {
+                let mut cursor = at + 6;
+                skip_pdf_space(source, &mut cursor);
+                if let Some((value, end)) = parse_pdf_int(source, cursor) {
+                    if value > 0 && value <= 1_000_000 {
+                        count = count.max(value as i32);
+                    }
+                    cursor = end;
                 }
-                cursor = end;
-            }
-            at = cursor.max(at + 6);
-        } else if rest.starts_with(b"/Type") {
-            let mut cursor = at + 5;
-            skip_pdf_space(data, &mut cursor);
-            if data.get(cursor) == Some(&b'/') {
-                cursor += 1;
-                if data[cursor..].starts_with(b"Page")
-                    && data.get(cursor + 4).map_or(true, |byte| !byte.is_ascii_alphanumeric())
-                {
-                    pages = pages.saturating_add(1);
+                at = cursor.max(at + 6);
+            } else if rest.starts_with(b"/Type") {
+                let mut cursor = at + 5;
+                skip_pdf_space(source, &mut cursor);
+                if source.get(cursor) == Some(&b'/') {
+                    cursor += 1;
+                    if source[cursor..].starts_with(b"Page")
+                        && source
+                            .get(cursor + 4)
+                            .map_or(true, |byte| !byte.is_ascii_alphanumeric())
+                    {
+                        pages = pages.saturating_add(1);
+                    }
+                    at = cursor + 4;
+                } else {
+                    at += 5;
                 }
-                at = cursor + 4;
             } else {
-                at += 5;
+                at += 1;
             }
-        } else {
-            at += 1;
         }
     }
     Some(Info {
@@ -270,6 +277,46 @@ fn pdf_info(data: &[u8]) -> Option<Info> {
         pages: pages.max(count).max(1),
         colordepth: 0,
     })
+}
+
+/// Decompress PDF 1.5 object streams (`/Type /ObjStm`): page dictionaries
+/// and their `/MediaBox` live inside these Flate streams.
+fn pdf_object_streams(data: &[u8]) -> Vec<Vec<u8>> {
+    use std::io::Read;
+
+    let mut streams = Vec::new();
+    let mut search = 0usize;
+    while let Some(offset) = data[search..].windows(6).position(|window| window == b"stream") {
+        let at = search + offset;
+        if at > 0 && data[at - 1].is_ascii_alphabetic() {
+            search = at + 6;
+            continue;
+        }
+        let dictionary = &data[at.saturating_sub(1024)..at];
+        let body = if data[at + 6..].starts_with(b"\r\n") {
+            at + 8
+        } else if matches!(data.get(at + 6), Some(b'\r' | b'\n')) {
+            at + 7
+        } else {
+            at + 6
+        };
+        let Some(end_offset) =
+            data[body..].windows(9).position(|window| window == b"endstream")
+        else {
+            break;
+        };
+        let end = body + end_offset;
+        if dictionary.windows(6).any(|window| window == b"ObjStm") {
+            let mut out = Vec::new();
+            let decoder = flate2::read::ZlibDecoder::new(&data[body..end]);
+            let mut limited = decoder.take(8 * 1024 * 1024);
+            if limited.read_to_end(&mut out).is_ok() && !out.is_empty() {
+                streams.push(out);
+            }
+        }
+        search = end.saturating_add(9);
+    }
+    streams
 }
 
 fn skip_pdf_space(data: &[u8], at: &mut usize) {

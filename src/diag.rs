@@ -22,7 +22,7 @@ pub enum DiagnosticKind {
     },
     /// `#` not followed by `1`..`9` where a parameter was expected, or
     /// parameters out of order.
-    IllegalParameter,
+    IllegalParameter { name: String },
     /// A definition or group ended at end of input.
     MissingBrace,
     /// A token list was expected and the next token was not `{`.
@@ -36,8 +36,15 @@ pub enum DiagnosticKind {
     /// says the writer may have forgotten, empty for a plain brace group
     /// (`extra_right_brace`, tex.web:20737).
     ExtraBrace { forgotten: &'static str },
+    /// `Argument of \cs has an extra }` while a macro's parameter is being
+    /// scanned (`macro_call`, tex.web:8066).
+    ArgumentExtraBrace { name: String },
+    /// `Text line contains an invalid character` (tex.web:7318): a character
+    /// whose catcode is 15 reached the scanner.
+    InvalidCharacter,
     /// `\endgroup` with no `\begingroup` open.
     ExtraEndgroup,
+    TooManyRightBraces,
     /// `\setbox` while another prefixed command is being executed, which is
     /// what `do_assignments` does (tex.web:23190).
     ImproperSetbox,
@@ -56,6 +63,9 @@ pub enum DiagnosticKind {
     /// A `$` inside a subformula: TeX inserts the `}` the formula was
     /// missing (`off_save`, tex.web:20960).
     MissingRightBrace,
+    /// A `}` closing an alignment group: TeX inserts `\cr` before it
+    /// (tex.web:21655).
+    MissingCrInserted,
     /// A `$` with no group left to close: `off_save` at the bottom level
     /// drops the token instead of inserting one (tex.web:20661).
     ExtraMathShift,
@@ -110,6 +120,8 @@ pub enum DiagnosticKind {
     /// `\else` or `\fi` with no conditional open, or a conditional that
     /// ran to the end of the input.
     UnbalancedConditional,
+    /// `\fi`, `\else` or `\or` with no conditional to close (tex.web:9902).
+    ExtraConditionalDelimiter { delimiter: &'static str },
     /// A file ended while its tokens were being skipped for a conditional
     /// (`check_outer_validity`, tex.web:7157).
     IncompleteConditional { name: String, line: u32 },
@@ -200,7 +212,7 @@ pub enum DiagnosticKind {
     /// "Misplaced \cr", "Misplaced \span", "Misplaced \omit" or
     /// "Misplaced \noalign": an alignment command with no alignment to act
     /// on (tex.web:21604).
-    MisplacedAlignCommand,
+    MisplacedAlignCommand { command: &'static str },
     /// "Misplaced alignment tab character &": a tab mark with no alignment
     /// open (tex.web:21600).
     MisplacedAlignmentTab,
@@ -310,6 +322,8 @@ pub enum DiagnosticKind {
     /// order, which would make the page's shrink unbounded; TeX makes it
     /// finite and complains (tex.web:19643).
     InfiniteGlueShrinkage { class: u8 },
+    /// `\vsplit` met infinitely shrinkable glue (tex.web:19020).
+    InfiniteGlueShrinkageInSplit,
     /// A formula was dropped because the fonts math needs are not there:
     /// family 2 must have `total_mathsy_params` (22) `\fontdimen` values
     /// and family 3 `total_mathex_params` (13), in all three sizes
@@ -434,11 +448,19 @@ impl std::fmt::Display for DiagnosticKind {
             Self::ParagraphEnded { name, .. } => {
                 write!(f, "Paragraph ended before {name} was complete")
             }
-            Self::IllegalParameter => write!(f, "Illegal parameter number in definition"),
+            Self::IllegalParameter { name } => {
+                write!(f, "Illegal parameter number in definition of {name}")
+            }
             Self::MissingBrace => write!(f, "File ended while scanning a definition"),
             Self::MissingLeftBrace => write!(f, "Missing {{ inserted"),
             Self::MissingEndCsname => write!(f, "Missing \\endcsname inserted"),
             Self::NotACommand => write!(f, "Missing control sequence inserted"),
+            Self::ArgumentExtraBrace { name } => {
+                write!(f, "Argument of {name} has an extra }}")
+            }
+            Self::InvalidCharacter => {
+                write!(f, "Text line contains an invalid character")
+            }
             Self::ExtraBrace { forgotten } => {
                 if forgotten.is_empty() {
                     write!(f, "Extra }}")
@@ -447,12 +469,14 @@ impl std::fmt::Display for DiagnosticKind {
                 }
             }
             Self::ExtraEndgroup => write!(f, "Extra \\endgroup"),
+            Self::TooManyRightBraces => write!(f, "Too many }}'s"),
             Self::ImproperSetbox => write!(f, "Improper \\setbox"),
             Self::ExtraToken { what } => write!(f, "Extra {what}"),
             Self::MissingMathShiftInserted => write!(f, "Missing $ inserted"),
             Self::MissingRightInserted => write!(f, "Missing \\right. inserted"),
             Self::MissingEndgroupInserted => write!(f, "Missing \\endgroup inserted"),
             Self::MissingRightBrace => write!(f, "Missing }} inserted"),
+            Self::MissingCrInserted => write!(f, "Missing \\cr inserted"),
             Self::ExtraMathShift => write!(f, "Extra $"),
             Self::ExtraMiddle => write!(f, "Extra \\middle"),
             Self::ExtraRight => write!(f, "Extra \\right"),
@@ -485,6 +509,9 @@ impl std::fmt::Display for DiagnosticKind {
             Self::ExpansionLimit => write!(f, "Expansion limit exceeded"),
             Self::MissingNumber => write!(f, "Missing number, treated as zero"),
             Self::UnbalancedConditional => write!(f, "Unbalanced conditional"),
+            Self::ExtraConditionalDelimiter { delimiter } => {
+                write!(f, "Extra {delimiter}")
+            }
             Self::IncompleteConditional { name, line } => {
                 write!(f, "Incomplete {name}; all text was ignored after line {line}")
             }
@@ -553,7 +580,7 @@ impl std::fmt::Display for DiagnosticKind {
             Self::ExtraAlignmentTab => {
                 write!(f, "Extra alignment tab has been changed to \\cr")
             }
-            Self::MisplacedAlignCommand => write!(f, "Misplaced alignment command"),
+            Self::MisplacedAlignCommand { command } => write!(f, "Misplaced {command}"),
             Self::MisplacedAlignmentTab => {
                 write!(f, "Misplaced alignment tab character &")
             }
@@ -647,6 +674,9 @@ impl std::fmt::Display for DiagnosticKind {
             Self::Insert255 => write!(f, "You can't \\insert255"),
             Self::InsertionNotVbox => {
                 write!(f, "Insertions can only be added to a vbox")
+            }
+            Self::InfiniteGlueShrinkageInSplit => {
+                write!(f, "Infinite glue shrinkage found in box being split")
             }
             Self::InfiniteGlueShrinkage { class } => {
                 write!(f, "Infinite glue shrinkage inserted from \\skip{class}")

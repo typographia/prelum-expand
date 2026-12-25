@@ -60,6 +60,10 @@ struct Row {
     /// The row's depth, which `fin_align` hands to the enclosing list as
     /// TeX's `aux_save` (tex.web:22620).
     depth: i32,
+    /// Adjustment material detached from the entries when they were packed
+    /// with `adjust_tail` set (tex.web:15667): it joins the enclosing
+    /// vertical list right after this row's box.
+    hoisted: Vec<Node>,
 }
 
 /// One item of the alignment: a row, or material `\noalign` contributed.
@@ -70,6 +74,9 @@ enum AlignItem {
 
 /// The state of one open alignment.
 pub(super) struct Alignment {
+    /// The source line the alignment opened on, for the negative
+    /// `pack_begin_line` alignment diagnostics use (tex.web:15780).
+    line: i32,
     /// `InternalVertical` for `\halign`, `RestrictedHorizontal` for `\valign`.
     mode: Mode,
     /// The `to` or `spread` of the whole alignment.
@@ -160,6 +167,7 @@ impl Interpreter {
         let (leading, preamble, loop_at) = self.scan_preamble();
         let cur_loop = loop_at.map(|start| (start, preamble.len() - start));
         self.aligns.push(Alignment {
+            line: outer_line as i32,
             mode,
             spec,
             preamble,
@@ -173,6 +181,7 @@ impl Interpreter {
                 entries: Vec::new(),
                 interline: None,
                 depth: 0,
+                hoisted: Vec::new(),
             },
             end: ColumnEnd::Cr,
             omit: false,
@@ -440,6 +449,7 @@ impl Interpreter {
             entries: Vec::new(),
             interline: None,
             depth: 0,
+            hoisted: Vec::new(),
         };
         align.cur_align = 0;
         align.cur_span = 0;
@@ -545,17 +555,27 @@ impl Interpreter {
             }
             // Package the entry into an unset box.
             let level = self.pop_level().expect("an entry level is open");
-            let dims = if vertical {
-                HList::natural(&level.list)
+            let (entry_list, dims, hoisted) = if vertical {
+                // `mode=-hmode`: package the entry with `adjust_tail` set
+                // (tex.web:15667), moving its insertion, mark and
+                // adjustment nodes to the alignment's vertical list.
+                let (packed, hoisted) = HList::packed_detaching(
+                    level.list,
+                    Target::Natural,
+                    prelum_box::Overfull::default(),
+                );
+                (packed.list, packed.dims, hoisted)
             } else {
-                VList::natural(&level.list, 0)
+                let dims = VList::natural(&level.list, 0);
+                (level.list, dims, Vec::new())
             };
             let Some(align) = self.aligns.last_mut() else {
                 return;
             };
             let span = align.cur_align + 1 - align.cur_span;
+            align.row.hoisted.extend(hoisted);
             let entry = Entry {
-                list: level.list,
+                list: entry_list,
                 span,
             };
             let w = align.measure(dims);
@@ -628,6 +648,7 @@ impl Interpreter {
                 entries: Vec::new(),
                 interline: None,
                 depth: 0,
+                hoisted: Vec::new(),
             },
         );
         // TeX appends the row to the enclosing vertical list right here,
@@ -683,7 +704,25 @@ impl Interpreter {
         // outer one's tabs and \cr unseen, as "Misplaced alignment tab".
         self.ex.set_align_state(align.saved_align_state);
         let widths = column_widths(&align.preamble);
-        let prototype = self.prototype(&align, &widths);
+        let preamble_list = self.prototype_list(&align, &widths);
+        let prototype = if align.vertical() {
+            let boxed = HList::packed(preamble_list.clone(), align.spec);
+            let totals = prelum_box::hlist_totals(&preamble_list);
+            let excess = i64::from(boxed.dims.width) - totals.width;
+            if let Some(message) = self.pack_warning_message(
+                false,
+                excess,
+                &totals.stretch,
+                &totals.shrink,
+                -align.line,
+                !preamble_list.is_empty(),
+            ) {
+                self.report_alignment_preamble(message, boxed.dims, &preamble_list);
+            }
+            boxed.dims
+        } else {
+            VList::packed(preamble_list, align.spec, 0).dims
+        };
         let vertical = align.vertical();
         let items = std::mem::take(&mut align.items);
         // `aux_save` in TeX's fin_align is the `\prevdepth` after the last
@@ -720,14 +759,17 @@ impl Interpreter {
                         // way `append_to_vlist` does, without measuring
                         // again (tex.web:20896).
                         if let Some(glue) = row.interline {
-                            let active = self.output_active;
+                            let active = self.ex.eqtb().page().output_active;
                             self.push_node(Node::glue(glue));
-                            if !active && self.output_active {
+                            if !active && self.ex.eqtb().page().output_active {
                                 self.resume.push_back(node);
                                 continue;
                             }
                         }
                         self.push_node(node);
+                        for hoisted in row.hoisted {
+                            self.push_node(hoisted);
+                        }
                     } else {
                         self.push_node(node);
                     }
@@ -794,10 +836,10 @@ impl Interpreter {
             self.ex
                 .eqtb_mut()
                 .set_dimen_par(DimenPar::Prevdepth, row_depth, true);
-            self.resume_after_display();
             if hold {
                 self.hold_page = false;
             }
+            self.resume_after_display();
         } else if in_math {
             // A formula cannot hold a `\halign` outside a display, but the
             // atom path still needs one box.
@@ -836,9 +878,11 @@ impl Interpreter {
         }
     }
 
-    /// The prototype box: one empty box per column, at its final width,
-    /// separated by the tabskip glue (tex.web:15814).
-    fn prototype(&self, align: &Alignment, widths: &[i32]) -> Dimensions {
+    /// The prototype list: one empty box per column, at its final width,
+    /// separated by the tabskip glue (tex.web:15814).  Packing it yields the
+    /// alignment's dimensions and, for an overfull `\halign`, the warning
+    /// box whose entries print as `\unsetbox`.
+    fn prototype_list(&self, align: &Alignment, widths: &[i32]) -> Vec<Node> {
         let mut list = Vec::new();
         // The preamble list alternates tabskip glue and an unset box per
         // column: the leading glue, then each column followed by the glue its
@@ -852,17 +896,9 @@ impl Interpreter {
                 b.dims.height = *w;
             }
             list.push(Node::HList(b));
-            let after = align
-                .preamble
-                .get(i)
-                .map_or(BoxGlue::ZERO, |r| r.after_skip);
-            list.push(Node::glue(after));
+            list.push(Node::glue(effective_after_skip(align, i)));
         }
-        if align.vertical() {
-            HList::packed(list, align.spec).dims
-        } else {
-            VList::packed(list, align.spec, 0).dims
-        }
+        list
     }
 
     /// Set one row: every entry to its column's width, the tabskips as the
@@ -891,7 +927,8 @@ impl Interpreter {
             let first = widths[column];
             let mut target = first;
             for k in 1..span {
-                target += align.preamble[column + k - 1].after_skip.width + widths[column + k];
+                target += effective_after_skip(align, column + k - 1).width
+                    + widths[column + k];
             }
             if align.vertical() {
                 // A `\halign` entry is an hbox as wide as its column.
@@ -907,7 +944,7 @@ impl Interpreter {
             }
             // Blank boxes keep the columns that the entry spans in step.
             for k in 1..span {
-                list.push(Node::glue(align.preamble[column + k - 1].after_skip));
+                list.push(Node::glue(effective_after_skip(align, column + k - 1)));
                 let mut b = HList::default();
                 if align.vertical() {
                     b.dims.width = widths[column + k];
@@ -992,7 +1029,11 @@ impl Interpreter {
     }
 
     fn is_tab(&self, token: &Token) -> bool {
-        matches!(token, Token::Char(_, Catcode::AlignTab))
+        // A control sequence `\let` to a tab mark is a tab mark too: TeX's
+        // scanner reads through the copied character, so `\ampersand@` in
+        // amscd's CD cells must fire the column template at `align_state`
+        // zero instead of reaching the math-mode diagnostic (tex.web:7264).
+        matches!(self.char_token(*token), Token::Char(_, Catcode::AlignTab))
     }
 
     fn is_param(&self, token: &Token) -> bool {
@@ -1035,6 +1076,16 @@ impl Interpreter {
         };
         match self.meaning(token) {
             Some(Primitive::EndTemplate) => {
+                // `mmode+endv` is a forbidden case (tex.web:20407): TeX
+                // inserts `$` to close the formula and reads the token
+                // again, which is how an alignment template that was left
+                // open in math mode recovers.
+                if self.math().is_some() {
+                    if let Token::Cs(cs) = token {
+                        self.insert_dollar_sign(Token::Cs(*cs), SourceSpan::SYNTHETIC);
+                        return true;
+                    }
+                }
                 if let Some(end) = self.ex.align_hook_end() {
                     if let Some(align) = self.aligns.last_mut() {
                         align.end = match end {
@@ -1104,6 +1155,17 @@ impl Interpreter {
     }
 }
 
+/// The effective tabskip after column `i`: TeX zeroes the tabskip glue
+/// following a column that never received an entry (`width(q)=null_flag`,
+/// tex.web:15804), which is what keeps an unused periodic column's
+/// trailing `\tabskip` out of the alignment width.
+fn effective_after_skip(align: &Alignment, i: usize) -> BoxGlue {
+    match align.preamble.get(i) {
+        Some(record) if record.width.is_some() => record.after_skip,
+        _ => BoxGlue::ZERO,
+    }
+}
+
 /// `Compute the width of column j` (tex.web:15789): the widest entry that
 /// starts at or before `j`, less the columns and tabskips in between.
 fn column_widths(preamble: &[AlignRecord]) -> Vec<i32> {
@@ -1124,7 +1186,12 @@ fn column_widths(preamble: &[AlignRecord]) -> Vec<i32> {
             let Some(w) = w else { continue };
             let mut value = w;
             for k in i..j {
-                value -= preamble[k].after_skip.width + widths[k];
+                let after = if preamble[k].width.is_some() {
+                    preamble[k].after_skip.width
+                } else {
+                    0
+                };
+                value -= after + widths[k];
             }
             best = Some(best.map_or(value, |old: i32| old.max(value)));
         }

@@ -5,7 +5,9 @@
 //! numbers are \print_scaled, so 6.83331 is a scaled point count divided by
 //! 65536; glue prints its parameter name when the node remembers one.
 
-use prelum_box::{is_running, print_scaled, Glue, GlueSetting, Node, Order, Scaled, Sign};
+use prelum_box::{
+    is_running, print_scaled, Dimensions, Glue, GlueSetting, Node, Order, Scaled, Sign,
+};
 
 /// Sentinel stream numbers for the `\openout` and `\closeout` whatsits,
 /// which share the `Node::Write` shape with deferred `\write`s but print
@@ -96,6 +98,8 @@ pub struct LevelView<'a> {
 /// pending fraction fields in its math level, so the view hands them to the
 /// printer directly.
 pub struct MathView<'a> {
+    /// `$$` rather than `$`: `showlists` names the level display math.
+    pub display: bool,
     /// The list the level has built so far (the denominator after `\over`).
     pub items: &'a [Item],
     /// The numerator taken by `\over`, `\atop` or `\above`, if any.
@@ -140,6 +144,7 @@ pub struct Printer<'a> {
     breadth: i32,
     out: String,
     kern_kind: Option<KernSpelling>,
+    unset_boxes: bool,
 }
 
 impl<'a> Printer<'a> {
@@ -159,6 +164,7 @@ impl<'a> Printer<'a> {
             breadth,
             out: String::new(),
             kern_kind: None,
+            unset_boxes: false,
         }
     }
 
@@ -188,6 +194,17 @@ impl<'a> Printer<'a> {
         self.out
     }
 
+    /// The overfull `\halign` prototype box: an hbox whose entries are the
+    /// alignment's `unset_node`s (tex.web:3741 prints them as `\unsetbox`).
+    #[must_use]
+    pub fn alignment_dump(mut self, dims: Dimensions, list: &[Node]) -> String {
+        self.out.push('\n');
+        self.box_line("h", dims, 0, GlueSetting::NORMAL);
+        self.unset_boxes = true;
+        self.list(list, 1);
+        self.out
+    }
+
     /// The value `show_eqtb` prints after a box register's `=`
     /// (tex.web:4866): `void`, or the node at depth zero and breadth one.
     /// The node list starts with a newline, as `show_node_list` does.
@@ -213,7 +230,12 @@ impl<'a> Printer<'a> {
         self.out.push('\n');
         for level in levels {
             self.out.push_str("### ");
-            self.out.push_str(mode_name(level.mode));
+            if level.mode == Mode::Math {
+                let display = level.math.as_ref().is_some_and(|math| math.display);
+                self.out.push_str(if display { "display math mode" } else { "math mode" });
+            } else {
+                self.out.push_str(mode_name(level.mode));
+            }
             self.out.push_str(" entered at line ");
             // The output routine's nest is entered at a negative line
             // (tex.web:19927), which is how show_activities marks it.
@@ -437,6 +459,12 @@ impl<'a> Printer<'a> {
                 self.out.push_str(&h);
                 self.math_fam_char(ch.family, ch.ch);
             }
+            Nucleus::Node(node) => {
+                let h = format!("{history}.");
+                self.out.push('\n');
+                self.out.push_str(&h);
+                self.node(node, h.len() as i32);
+            }
             Nucleus::List(items) => {
                 let h = format!("{history}.");
                 if items.is_empty() {
@@ -654,7 +682,8 @@ impl<'a> Printer<'a> {
                 }
             }
             Node::HList(b) => {
-                self.box_line("h", b.dims, b.shift, b.setting);
+                let kind = if self.unset_boxes { "unset" } else { "h" };
+                self.box_line(kind, b.dims, b.shift, b.setting);
                 if matches!(b.list.first(), Some(Node::Tag(DISPLAY_TAG))) {
                     self.out.push_str(", display");
                 }
@@ -737,11 +766,73 @@ impl<'a> Printer<'a> {
                 }
             }
             // print_spec (tex.web:13520): the bytes the driver will read.
+            // Internal PDF whatsits print as the primitive that produced
+            // them, the way pdfTeX's show_box names its extension nodes
+            // (pdftex.web:35562-35633).
             Node::Special(s) => {
-                self.out.push_str(&print::escape(self.eqtb));
-                self.out.push_str("special{");
-                self.out.push_str(&String::from_utf8_lossy(&s.text));
-                self.out.push('}');
+                let esc = print::escape(self.eqtb);
+                match prelum_box::pdf_whatsit::decode(&s.text) {
+                    Some(prelum_box::pdf_whatsit::PdfWhat::Save) => {
+                        self.out.push_str(&esc);
+                        self.out.push_str("pdfsave");
+                    }
+                    Some(prelum_box::pdf_whatsit::PdfWhat::Restore) => {
+                        self.out.push_str(&esc);
+                        self.out.push_str("pdfrestore");
+                    }
+                    Some(prelum_box::pdf_whatsit::PdfWhat::SetMatrix(data)) => {
+                        self.out.push_str(&esc);
+                        self.out.push_str("pdfsetmatrix{");
+                        self.out.push_str(&String::from_utf8_lossy(data));
+                        self.out.push('}');
+                    }
+                    Some(prelum_box::pdf_whatsit::PdfWhat::Literal { mode, data }) => {
+                        self.out.push_str(&esc);
+                        self.out.push_str("pdfliteral");
+                        match mode {
+                            prelum_box::pdf_whatsit::LiteralMode::SetOrigin => {}
+                            prelum_box::pdf_whatsit::LiteralMode::DirectPage => {
+                                self.out.push_str(" page");
+                            }
+                            prelum_box::pdf_whatsit::LiteralMode::DirectAlways => {
+                                self.out.push_str(" direct");
+                            }
+                        }
+                        self.out.push('{');
+                        self.out.push_str(&String::from_utf8_lossy(data));
+                        self.out.push('}');
+                    }
+                    Some(prelum_box::pdf_whatsit::PdfWhat::ColorStack {
+                        stack,
+                        command,
+                        data,
+                    }) => {
+                        use prelum_box::pdf_whatsit::ColorStackCommand;
+                        self.out.push_str(&esc);
+                        self.out.push_str("pdfcolorstack ");
+                        self.out.push_str(&stack.to_string());
+                        match command {
+                            ColorStackCommand::Set => {
+                                self.out.push_str(" set {");
+                                self.out.push_str(&String::from_utf8_lossy(data));
+                                self.out.push('}');
+                            }
+                            ColorStackCommand::Push => {
+                                self.out.push_str(" push {");
+                                self.out.push_str(&String::from_utf8_lossy(data));
+                                self.out.push('}');
+                            }
+                            ColorStackCommand::Pop => self.out.push_str(" pop"),
+                            ColorStackCommand::Current => self.out.push_str(" current"),
+                        }
+                    }
+                    None => {
+                        self.out.push_str(&esc);
+                        self.out.push_str("special{");
+                        self.out.push_str(&String::from_utf8_lossy(&s.text));
+                        self.out.push('}');
+                    }
+                }
             }
             // The whatsit itself says nothing; pdfTeX lists its name.
             Node::SavePos => {
@@ -819,9 +910,9 @@ impl<'a> Printer<'a> {
             Node::Discretionary(d) => {
                 self.out.push_str(&print::escape(self.eqtb));
                 self.out.push_str("discretionary");
-                if !d.replace.is_empty() {
+                if d.replace_count > 0 {
                     self.out.push_str(" replacing ");
-                    self.out.push_str(&d.replace.len().to_string());
+                    self.out.push_str(&d.replace_count.to_string());
                 }
                 if !d.pre.is_empty() {
                     self.list(&d.pre, level + 1);
@@ -845,7 +936,7 @@ impl<'a> Printer<'a> {
             Node::Adjust(list) => {
                 self.out.push_str(&print::escape(self.eqtb));
                 self.out.push_str("vadjust");
-                self.list(list, level);
+                self.list(list, level + 1);
             }
             Node::Ins(ins) => {
                 self.out.push_str(&print::escape(self.eqtb));
@@ -885,8 +976,25 @@ impl<'a> Printer<'a> {
             if setting.sign == Sign::Shrinking {
                 self.out.push_str("- ");
             }
-            let value = setting.ratio.apply(UNITY);
-            self.out.push_str(&print_scaled(value));
+            let num = setting.ratio.num().unsigned_abs();
+            let den = setting.ratio.den().unsigned_abs();
+            if num > 20_000u64 * den {
+                if setting.ratio.num() >= 0 {
+                    self.out.push('>');
+                } else {
+                    self.out.push_str("< -");
+                }
+                self.out.push_str(&print_scaled(20_000 * UNITY));
+            } else {
+                let product =
+                    (setting.ratio.num() as f64 / setting.ratio.den() as f64) * f64::from(UNITY);
+                let value = if product >= 0.0 {
+                    (product + 0.5) as i64
+                } else {
+                    (product - 0.5) as i64
+                };
+                self.out.push_str(&print_scaled(value as Scaled));
+            }
             match setting.order {
                 Order::Normal => {}
                 Order::Fil => self.out.push_str("fil"),
@@ -957,7 +1065,10 @@ fn short_display_into(
     font: &mut Option<u16>,
     out: &mut String,
 ) {
-    for node in nodes {
+    let mut index = 0;
+    while index < nodes.len() {
+        let node = &nodes[index];
+        index += 1;
         match node {
             Node::Glyph(glyph) => {
                 if *font != Some(glyph.font) {
@@ -1001,10 +1112,9 @@ fn short_display_into(
             | Node::SavePos
             | Node::Dir(_) => out.push_str("[]"),
             Node::Tag(id) => {
-                if language_tag_parts(*id).is_none()
-                    && kern_tag_kind(*id).is_none()
-                    && *id != DISPLAY_TAG
-                {
+                // A language node is a whatsit in pdfTeX, and `short_display`
+                // prints every whatsit as `[]` (pdftex.web:4150).
+                if language_tag_parts(*id).is_some() {
                     out.push_str("[]");
                 }
             }
@@ -1018,6 +1128,11 @@ fn short_display_into(
             Node::Discretionary(d) => {
                 short_display_into(lexer, eqtb, &d.pre, font, out);
                 short_display_into(lexer, eqtb, &d.post, font, out);
+                // A built line moved the replacement material to following
+                // siblings (tex.web:3569 skips them here).
+                if d.replace.is_empty() && d.replace_count > 0 {
+                    index = index.saturating_add(d.replace_count as usize);
+                }
             }
             // Kerns, penalties, leaders and anything else print nothing.
             _ => {}

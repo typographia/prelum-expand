@@ -57,7 +57,7 @@ fn paragraph_ended_carries_the_runaway_text_and_backs_the_par_up() {
         unreachable!()
     };
     assert_eq!(name.trim(), r"\a");
-    assert_eq!(runaway, "xy");
+    assert_eq!(runaway, "{xy");
     // The `\par` is put back before the snapshot: it is the token to be read
     // again in the context TeX prints.
     let context = diag
@@ -150,7 +150,7 @@ fn halign_in_horizontal_mode_ends_the_paragraph_before_aligning() {
     assert!(
         !it.diagnostics()
             .iter()
-            .any(|d| matches!(d.kind, DiagnosticKind::MisplacedAlignCommand)),
+            .any(|d| matches!(d.kind, DiagnosticKind::MisplacedAlignCommand { .. })),
         "{:?}",
         it.diagnostics()
     );

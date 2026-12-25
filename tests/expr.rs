@@ -204,14 +204,15 @@ fn rule_failure_an_expression_is_only_a_value_1() {
 fn rule_success_an_expression_is_a_unit_of_measurement() {
     // `scan_dimen` looks for a unit in the internal quantities as well, so
     // the number multiplies the whole expression (tex.web:8965): two of
-    // `4pt` are 8pt.  `\numexpr` and `\glueexpr` are internals too.
+    // `4pt` are 8pt.  An internal integer is a unit of raw sp
+    // (tex.web:8982), so three of `2+2` sp are 12sp = 0.00018pt.
     let it = run(
         concat!(
             r"\message{[\the\dimexpr 2\dimexpr 4pt\relax\relax]",
             r"[\the\dimexpr 3\numexpr 2+2\relax\relax]}"
         ),
     );
-    assert_eq!(it.transcript(), "[8.0pt][12.0pt]");
+    assert_eq!(it.transcript(), "[8.0pt][0.00018pt]");
 }
 
 #[test]

@@ -1494,6 +1494,70 @@ fn rule_success_scantokens_reads_the_text_again() {
 }
 
 #[test]
+fn an_undefined_macro_expanded_in_an_edef_is_reported_and_dropped() {
+    // expand() complains and destroys the token (tex.web:7693, 7723), so
+    // the edef body does not keep the undefined name.
+    let it = run(r"\edef\x{\A}\show\x");
+    assert!(
+        it.diagnostics()
+            .iter()
+            .any(|d| matches!(d.kind, DiagnosticKind::UndefinedControlSequence { .. })),
+        "{:?}",
+        it.diagnostics()
+    );
+    assert!(
+        it.transcript().contains("> \\x=macro:\n->."),
+        "{}",
+        it.transcript()
+    );
+}
+
+#[test]
+fn a_packed_hbox_reports_underfull_and_overfull_boxes() {
+    let it = run(r"\setbox0=\hbox to 10pt{\hskip 0pt plus 1pt}");
+    assert!(
+        it.transcript()
+            .contains("Underfull \\hbox (badness 10000) detected at line 1"),
+        "{}",
+        it.transcript()
+    );
+    let it = run(r"\setbox0=\hbox to 1pt{\kern 10pt}");
+    assert!(
+        it.transcript()
+            .contains("Overfull \\hbox (9.0pt too wide) detected at line 1"),
+        "{}",
+        it.transcript()
+    );
+}
+
+#[test]
+fn badness_reads_the_last_packed_box_badness() {
+    // hpack/vpackage set TeX's last_badness even when no warning is printed
+    // (tex.web:13065, 13258); multicol's balancing loop reads it.
+    let it = run(
+        r"\setbox0=\vbox to 10pt{\hbox{A}\vskip 20pt}\message{[o\the\badness]}",
+    );
+    assert!(it.transcript().contains("[o1000000]"), "{}", it.transcript());
+    let it = run(
+        r"\setbox0=\vbox to 20pt{\hbox{A}\vskip 0pt plus 1pt}\message{[u\the\badness]}",
+    );
+    assert!(it.transcript().contains("[u10000]"), "{}", it.transcript());
+    let it = run(r"\setbox0=\vbox{\hbox{A}}\message{[n\the\badness]}");
+    assert!(it.transcript().contains("[n0]"), "{}", it.transcript());
+}
+
+#[test]
+fn a_packed_vbox_reports_underfull_boxes() {
+    let it = run(r"\setbox0=\vbox to 10pt{\vskip 0pt plus 1pt}");
+    assert!(
+        it.transcript()
+            .contains("Underfull \\vbox (badness 10000) detected at line 1"),
+        "{}",
+        it.transcript()
+    );
+}
+
+#[test]
 fn rule_failure_scantokens_reads_the_text_again_1() {
     // A definition made inside the text is in force afterwards: the text
     // really was read, not just scanned and discarded.

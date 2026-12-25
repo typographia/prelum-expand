@@ -482,13 +482,19 @@ fn rule_success_a_skip_becomes_glue_in_its_mode() {
 
 #[test]
 fn rule_failure_a_skip_becomes_glue_in_its_mode_1() {
-    // A \vskip inside an \hbox has no vertical list to join: it is reported
-    // and not scanned.  In a paragraph, \vskip ends the paragraph instead.
+    // A \vskip inside an \hbox has no vertical list to join: head_for_vmode
+    // calls off_save, which inserts the closing brace and reads \vskip again
+    // in the surrounding vertical mode (tex.web:21165).
     let it = run("\\setbox0=\\hbox{\\vskip}");
     assert!(list_of(&it, 0).is_empty());
     assert_eq!(
         diagnostics(&it),
-        [format!("You can't use {ESC}\\vskip' in restricted horizontal mode")]
+        [
+            "Missing } inserted",
+            "Missing number, treated as zero",
+            "Illegal unit of measure (pt inserted)",
+            "Too many }'s",
+        ]
     );
 }
 
@@ -722,12 +728,12 @@ fn rule_success_an_infinite_shorthand_is_a_fil_glue() {
 #[test]
 fn rule_failure_an_infinite_shorthand_is_a_fil_glue_1() {
     // The vertical four follow \vskip's mode rules: inside an \hbox there is
-    // no vertical list, so \vfil is refused and nothing is appended.
+    // no vertical list, so off_save closes the brace and nothing is appended.
     let it = run("\\setbox0=\\hbox{\\vfil}");
     assert!(list_of(&it, 0).is_empty());
     assert_eq!(
         diagnostics(&it),
-        [format!("You can't use {ESC}\\vfil' in restricted horizontal mode")]
+        ["Missing } inserted", "Too many }'s"]
     );
 }
 

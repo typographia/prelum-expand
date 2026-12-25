@@ -151,8 +151,10 @@ fn pdf_save_restore_matrix_literal_and_colorstack_build_whatsits() {
            \\pdfsave\\pdfsetmatrix{2 0 0 2}\
            \\pdfliteral{1 0 0 rg}\
            \\pdfcolorstack 0 push {0 1 0 rg}\
+           \\pdfcolorstack 0 pop\
            \\pdfrestore\
          }\
+         \\showboxdepth=5 \\showboxbreadth=99 \\showbox0\
          \\message{[\\the\\wd0]}",
     );
     assert!(it.transcript().contains("[0.0pt]"), "{}", it.transcript());
@@ -161,6 +163,20 @@ fn pdf_save_restore_matrix_literal_and_colorstack_build_whatsits() {
         "{}",
         it.transcript()
     );
+    for expected in [
+        r"\pdfsave",
+        r"\pdfsetmatrix{2 0 0 2}",
+        r"\pdfliteral{1 0 0 rg}",
+        r"\pdfcolorstack 0 push {0 1 0 rg}",
+        r"\pdfcolorstack 0 pop",
+        r"\pdfrestore",
+    ] {
+        assert!(
+            it.transcript().contains(expected),
+            "missing {expected:?}: {}",
+            it.transcript()
+        );
+    }
 }
 
 use std::collections::HashMap;

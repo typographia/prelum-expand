@@ -76,7 +76,7 @@ fn showstream_redirects_show_showthe_and_showtokens_to_the_open_stream() {
         files.get("out.tex").map(String::as_str),
         Some("\n> \\relax=\\relax\n\n> 1\n\n> abc\n")
     );
-    assert_eq!(it.transcript(), "");
+    assert_eq!(it.transcript(), "\\openout0 = `out.tex'.\n\n");
 }
 
 #[test]
@@ -91,7 +91,7 @@ fn showstream_redirects_showbox_and_prints_ok_without_error_context() {
     assert!(out.contains("\\hbox("), "{out:?}");
     assert!(out.ends_with("\n\n\n! OK\n"), "{out:?}");
     // The redirected `! OK` is not an error on the transcript.
-    assert_eq!(it.transcript(), "");
+    assert_eq!(it.transcript(), "\\openout0 = `out.tex'.\n\n");
 }
 
 #[test]
@@ -140,7 +140,7 @@ fn showstream_does_not_change_the_iow_stream_for_write() {
           \show\relax
           \immediate\closeout0",
     );
-    assert_eq!(it.transcript(), "");
+    assert_eq!(it.transcript(), "\\openout0 = `out.tex'.\n\n");
     assert_eq!(
         files.get("out.tex").map(String::as_str),
         Some("line\n\n> \\relax=\\relax\n")

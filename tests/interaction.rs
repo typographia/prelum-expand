@@ -58,7 +58,7 @@ fn rule_success_the_mode_number_is_the_mode() {
     assert_eq!(run("\\showthe\\interactionmode").transcript(), "> 3.\n");
     // The mode primitives print a newline first (new_interaction).
     assert_eq!(
-        run("\\batchmode\\showthe\\interactionmode").transcript(),
+        run("\\batchmode\\showthe\\interactionmode\\end").transcript(),
         "\n> 0.\n"
     );
     assert_eq!(mode(&run("\\interactionmode=2")), Interaction::Scroll);
@@ -103,9 +103,9 @@ fn rule_failure_a_bad_mode_number_is_reported_1() {
 #[test]
 fn a_mode_primitive_starts_a_new_line() {
     // new_interaction calls print_ln before it stores the mode.
-    assert_eq!(run("\\nonstopmode").transcript(), "\n");
+    assert_eq!(run("\\nonstopmode\\end").transcript(), "\n");
     assert_eq!(
-        run("\\message{a}\\nonstopmode\\message{b}").transcript(),
+        run("\\message{a}\\nonstopmode\\message{b}\\end").transcript(),
         "a\nb"
     );
 }
@@ -114,7 +114,7 @@ fn a_mode_primitive_starts_a_new_line() {
 fn a_mode_primitive_is_an_assignment() {
     // set_interaction is in the Assignments section, so the hook fires.
     assert_eq!(
-        run("\\def\\x{\\message{after}}\\afterassignment\\x\\nonstopmode").transcript(),
+        run("\\def\\x{\\message{after}}\\afterassignment\\x\\nonstopmode\\end").transcript(),
         "\nafter"
     );
 }

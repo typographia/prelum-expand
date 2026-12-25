@@ -86,6 +86,50 @@ fn rule_success_a_character_takes_its_sfcode_as_space_factor() {
     assert_eq!(it.transcript(), "> 3000.\n", "sentence punctuation");
 }
 
+#[test]
+fn a_control_space_uses_normal_glue_whatever_the_space_factor() {
+    // A capital sets the space factor to 999, but `\ ` is `ex_space` and
+    // goes straight to append_normal_space (tex.web:20054).
+    let Some(it) = run(r"\setbox0=\hbox{A\ B}") else {
+        return;
+    };
+    let list = match it.expander().eqtb().box_register(0).expect("a box") {
+        Node::HList(b) => &b.list,
+        other => panic!("register 0 does not hold an hbox: {other:?}"),
+    };
+    let glue = list
+        .iter()
+        .find_map(|n| match n {
+            Node::Glue(g) => Some(g),
+            _ => None,
+        })
+        .expect("a space glue");
+    assert_eq!(glue.width, fontdimen(2));
+    assert_eq!(glue.stretch, fontdimen(3));
+    assert_eq!(glue.shrink, fontdimen(4));
+}
+
+#[test]
+fn a_box_resets_the_space_factor_for_the_space_after_it() {
+    // box_end in horizontal mode sets space_factor:=1000 (tex.web:20897).
+    let Some(it) = run(r"\setbox0=\hbox{A\hbox{B} C}") else {
+        return;
+    };
+    let list = match it.expander().eqtb().box_register(0).expect("a box") {
+        Node::HList(b) => &b.list,
+        other => panic!("register 0 does not hold an hbox: {other:?}"),
+    };
+    let glue = list
+        .iter()
+        .find_map(|n| match n {
+            Node::Glue(g) => Some(g),
+            _ => None,
+        })
+        .expect("a space glue");
+    assert_eq!(glue.stretch, fontdimen(3));
+    assert_eq!(glue.shrink, fontdimen(4));
+}
+
 // TheSpaceFactorWidensTheSpace
 // ----------------------------------------------------------------
 

@@ -7,9 +7,6 @@ use prelum_expand::{FontSource, Interpreter, Mode};
 use prelum_font_tfm::Tfm;
 use prelum_input::{BytesSource, CatcodeTable};
 
-/// The opening quote of TeX's "You can't use ... in horizontal mode" message.
-const ESC: char = '\u{60}';
-
 /// cmr10, read from the reference tree, as a font source.
 struct Cmr10;
 
@@ -198,9 +195,11 @@ fn rule_success_an_unvbox_ends_the_paragraph() {
 }
 
 #[test]
-fn rule_success_an_unvbox_is_refused_in_an_hbox() {
-    // Inside an \hbox there is no paragraph to end and no vertical list for
-    // the \vbox to join.
+fn rule_success_an_unvbox_in_an_hbox_closes_the_box() {
+    // `head_for_vmode` in restricted horizontal mode is `off_save`
+    // (tex.web:21160): TeX inserts the `}` that closes the \hbox, re-reads
+    // \unvbox in the enclosing vertical mode, unboxes the \vbox there, and
+    // then reports the document's own closing brace as extra (tex.web:21330).
     let Some(it) = run_with_cmr10(
         r"\font\a=cmr10 \a \setbox0=\vbox{\hrule width 3pt height 2pt}\setbox1=\hbox{A\unvbox0}",
     ) else {
@@ -208,13 +207,10 @@ fn rule_success_an_unvbox_is_refused_in_an_hbox() {
     };
     assert_eq!(
         diagnostics(&it),
-        [format!("You can't use {ESC}\\unvbox' in restricted horizontal mode")]
+        ["Missing } inserted", "Too many }'s"]
     );
     assert_eq!(glyphs_of(&it, 1), [u32::from(b'A')]);
-    assert!(matches!(
-        it.expander().eqtb().box_register(0),
-        Some(Node::VList(_))
-    ));
+    assert!(it.expander().eqtb().box_register(0).is_none());
 }
 
 #[test]

@@ -1713,7 +1713,9 @@ pub(crate) type PageMarkMap = BTreeMap<u16, (Option<Vec<Spanned>>, Option<Vec<Sp
 pub(crate) type SplitMarkMap = BTreeMap<u16, (Vec<Spanned>, Vec<Spanned>)>;
 
 /// How many math families each of the three tables holds (`tex.web:4745`).
-pub const MATH_FAMILIES: usize = 16;
+/// XeTeX (and LuaTeX) keep 256 math families (`number_math_families`,
+/// xetex.web:631); pdfTeX has TeX82's 16.
+pub const MATH_FAMILIES: usize = 256;
 
 /// The three math sizes.  Each is a table of sixteen families; a family is
 /// looked up at the size the formula is being set in.
@@ -2297,6 +2299,10 @@ pub struct PageSoFar {
     pub shrink: i32,
     /// `page_contents`: how far the page has been built.
     pub contents: PageContents,
+    /// `output_active`: an \output routine is running on the last fired page
+    /// (tex.web:1009).  While it runs, reading the page totals still returns
+    /// the values the fired page had (tex.web:8497).
+    pub output_active: bool,
     /// `page_max_depth`: \maxdepth, frozen when the page started.
     pub max_depth: i32,
     /// `least_page_cost`: the cheapest break cost seen on this page.
@@ -2318,6 +2324,7 @@ impl Default for PageSoFar {
             stretch: [0; 4],
             shrink: 0,
             contents: PageContents::Empty,
+            output_active: false,
             max_depth: 0,
             least_cost: 1_073_741_823,
             best_break: None,
@@ -2331,7 +2338,10 @@ impl PageSoFar {
     /// gives it (tex.web:19258).
     #[must_use]
     pub fn value(&self, which: usize) -> i32 {
-        if self.contents.is_empty() {
+        // set_page_dimen (tex.web:8497): an empty page reads as goal
+        // max_dimen and zero totals, except inside an \output routine,
+        // which must still see the totals that fired it.
+        if self.contents.is_empty() && !self.output_active {
             return if which == 0 { MAX_DIMEN } else { 0 };
         }
         match which {
@@ -2344,6 +2354,16 @@ impl PageSoFar {
             6 => self.shrink,
             _ => self.depth,
         }
+    }
+
+    /// `<Start a new current page>` (tex.web:19373): start \page_contents on
+    /// an empty page.  The totals and goal stay readable until the next box
+    /// or insertion freezes them again, because an \output routine reads
+    /// them while it runs.
+    pub fn start_new_page(&mut self) {
+        self.contents = PageContents::Empty;
+        self.depth = 0;
+        self.max_depth = 0;
     }
 
     /// Store one of the eight quantities, by the same index (alter_page_so_far,
@@ -3456,8 +3476,13 @@ impl Eqtb {
         // `\deadcycles` and `\insertpenalties` are page quantities, not
         // eqtb words with a saved value: `alter_integer` (tex.web:23255)
         // assigns the global directly, so a group neither saves nor
-        // restores them.
-        if matches!(p, IntPar::DeadCycles | IntPar::InsertPenalties) {
+        // restores them.  `\badness` is TeX's `last_badness` global
+        // (`tex.web:13044`), written by hpack/vpackage and never restored
+        // by a group either.
+        if matches!(
+            p,
+            IntPar::DeadCycles | IntPar::InsertPenalties | IntPar::Badness
+        ) {
             self.int_pars[slot] = value;
             return;
         }
@@ -4714,10 +4739,6 @@ impl Eqtb {
     /// font, so an untouched slot reads as the null font.
     #[must_use]
     pub fn math_font(&self, size: MathSize, family: u8) -> u16 {
-        // XeTeX has 256 families; this table has the sixteen TeX82 kept, so a
-        // family above that is the null font rather than an out-of-bounds
-        // index.  A wide math code can name one, and prelum-math then reports
-        // the family as lost instead of the engine panicking.
         self.math_fonts
             .get(size.index())
             .and_then(|slots| slots.get(usize::from(family)))

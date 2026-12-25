@@ -108,6 +108,29 @@ fn rule_success_the_position_is_measured_from_the_page_corner() {
 }
 
 #[test]
+fn rule_success_a_deferred_write_reads_the_position_before_it_in_the_page() {
+    // The page walk updates \pdflastxpos at each \pdfsavepos in node order,
+    // so a deferred \write expanded later in the same page sees it.
+    let Some(it) = run(
+        "\\font\\a=cmr10 \\pdfpageheight=100pt\
+         \\setbox0=\\vbox{\
+           \\hbox{\\a A\\pdfsavepos\\write16{[a=\\the\\pdflastxpos]}}\
+           \\hbox{\\a AA\\write16{[b=\\the\\pdflastxpos]}\\pdfsavepos\
+             \\write16{[c=\\the\\pdflastxpos]}}}\
+         \\shipout\\box0",
+    ) else {
+        return;
+    };
+    let text = it.transcript();
+    assert!(text.contains(&format!("[a={}]", INCH + 491_521)), "{text}");
+    assert!(text.contains(&format!("[b={}]", INCH + 491_521)), "{text}");
+    assert!(
+        text.contains(&format!("[c={}]", INCH + 2 * 491_521)),
+        "{text}"
+    );
+}
+
+#[test]
 fn rule_failure_the_position_is_measured_from_the_page_corner_1() {
     // Nothing has shipped, so there is no position to measure.
     let Some(it) =

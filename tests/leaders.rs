@@ -85,15 +85,22 @@ fn rule_success_a_leader_needs_glue_after_it() {
 
 #[test]
 fn rule_success_a_leader_in_the_wrong_mode_is_reported() {
-    // The glue after the pattern obeys \vskip's mode rules.
+    // A \vskip cannot be the glue of a leader inside an \hbox: the pattern
+    // is dropped as "Leaders not followed by proper glue" (tex.web:20922),
+    // and the misplaced \vskip takes its usual restricted-horizontal
+    // recovery (`head_for_vmode` calls `off_save`, tex.web:21165).
     let it = run(r"\setbox0=\hbox{\leaders\hbox{}\vskip 3pt}");
     assert!(
-        it.diagnostics().iter().any(|d| matches!(
-            d.kind,
-            // The list is a `\\hbox`, which `print_mode` calls a restricted
-            // horizontal one.
-            DiagnosticKind::CantUseInRestrictedHorizontalMode { name: "vskip" }
-        )),
+        it.diagnostics()
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::LeadersNeedGlue),
+        "{:?}",
+        it.diagnostics()
+    );
+    assert!(
+        it.diagnostics()
+            .iter()
+            .any(|d| matches!(d.kind, DiagnosticKind::MissingRightBrace)),
         "{:?}",
         it.diagnostics()
     );
