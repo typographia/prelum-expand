@@ -684,6 +684,14 @@ fn rule_success_the_last_page_is_shipped_at_end() {
     // A page with nothing on it is not shipped at all.
     let it = run(&page(r"\end"));
     assert!(it.pages().is_empty());
+
+    // A whatsit is page content even when no box is: it waits on the
+    // contribution list, and \end still ships the page so the deferred
+    // \write runs (tex.web:20486).  Missing this drops the last \write of a
+    // document that ends without a box (the pdfTeX cnfline test).
+    let it = run(&page(r"\write-1{whatsit}\end"));
+    assert_eq!(it.pages().len(), 1);
+    assert!(it.transcript().contains("whatsit"), "{}", it.transcript());
 }
 
 #[test]

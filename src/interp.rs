@@ -1709,8 +1709,13 @@ impl Interpreter {
         if self.levels.len() != 1 {
             return false;
         }
-        let all_over =
-            self.levels[0].list.is_empty() && self.ex.eqtb().int_par(IntPar::DeadCycles) == 0;
+        // The outermost list is the page in TeX, but this engine leaves nodes
+        // appended to it on the contribution list until `build_page` runs.
+        // A whatsit alone (`\write-1{...}`) is page content even though no
+        // box has been measured, so it must still be ejected and shipped.
+        let all_over = self.levels[0].list.is_empty()
+            && self.pending_contrib.is_empty()
+            && self.ex.eqtb().int_par(IntPar::DeadCycles) == 0;
         if all_over {
             return false;
         }
