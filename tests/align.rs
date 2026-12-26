@@ -921,3 +921,25 @@ fn rule_success_a_let_tab_mark_starts_a_column_in_a_cell() {
     let cells = hboxes(boxes_of(alignment(&it))[0]);
     assert_eq!(cells.len(), 2);
 }
+
+#[test]
+fn a_tab_or_cr_inside_a_braced_preamble_group_does_not_end_the_template() {
+    // A template keeps a `\crcr` that sits inside a group: only a tab or
+    // `\cr` at the alignment's own brace level ends the template
+    // (tex.web:15461, 15481).  The nested `\halign` here is ordinary
+    // template text until the cell runs.
+    let Some(it) = par(r"\setbox0=\vbox{\halign{#\vbox{\hbox{&}}\cr\cr}}")
+    else {
+        return;
+    };
+    // The `&` inside the group is template text; it is misplaced when the
+    // cell runs, but the preamble must not have ended there.
+    assert!(
+        !it.diagnostics()
+            .iter()
+            .any(|d| matches!(d.kind, DiagnosticKind::MissingCrInserted | DiagnosticKind::TooManyRightBraces)),
+        "{:?}",
+        it.diagnostics()
+    );
+    assert!(it.expander().eqtb().box_register(0).is_some());
+}

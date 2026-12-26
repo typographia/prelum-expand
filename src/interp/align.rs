@@ -296,7 +296,12 @@ impl Interpreter {
             if self.is_param(&token) {
                 return (out, token);
             }
-            if self.is_tab(&token) || self.is_cr(&token) {
+            // A tab or \cr ends a template only at the alignment's own
+            // brace level (`align_state=-1000000`); inside a group in the
+            // preamble (tex.web:15461, 15481) it is an ordinary token.
+            if (self.is_tab(&token) || self.is_cr(&token))
+                && self.ex.align_state() == -1_000_000
+            {
                 // A tab at the very start of the first template opens the
                 // periodic part of the preamble, and scanning continues
                 // after it: TeX sets `cur_loop` and falls through
@@ -335,7 +340,9 @@ impl Interpreter {
             let Some(token) = self.get_preamble_token() else {
                 return (out, Token::Char('}', Catcode::EndGroup));
             };
-            if self.is_tab(&token) || self.is_cr(&token) {
+            if (self.is_tab(&token) || self.is_cr(&token))
+                && self.ex.align_state() == -1_000_000
+            {
                 out.push(self.end_template());
                 return (out, token);
             }
