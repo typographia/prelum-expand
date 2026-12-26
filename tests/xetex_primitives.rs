@@ -355,3 +355,30 @@ fn xetex_pdffile_records_the_selected_page_and_places_the_image() {
     assert_eq!(height, 15 * 65_536);
     assert_eq!(page, 2);
 }
+
+struct BadBmp(Vec<u8>);
+
+impl prelum_expand::FileSource for BadBmp {
+    fn read(&mut self, name: &str) -> Option<Vec<u8>> {
+        (name == "badbmp.bmp").then(|| self.0.clone())
+    }
+}
+
+#[test]
+fn xetex_badbmp_uses_the_xetex_diagnostic() {
+    // A malformed BMP header is a picture XeTeX cannot decode; the reference
+    // test only asks for "Unable to load picture or PDF file 'badbmp.bmp'"
+    // (xetexdir/tests/badbmp.tex).
+    let mut it = Interpreter::plain_with_personality(Personality::XeTeX, CatcodeTable::plain());
+    it.set_file_source(Box::new(BadBmp(b"BM not a bitmap".to_vec())));
+    it.push_source(Box::new(BytesSource::new(
+        "test",
+        br#"\XeTeXpicfile "badbmp.bmp""#.to_vec(),
+    )));
+    let _ = it.run();
+    assert_eq!(it.diagnostics().len(), 1, "{:?}", it.diagnostics());
+    assert_eq!(
+        it.diagnostics()[0].kind.to_string(),
+        "Unable to load picture or PDF file 'badbmp.bmp'."
+    );
+}

@@ -794,3 +794,22 @@ fn rule_success_a_group_does_not_save_page_quantities() {
         it.transcript()
     );
 }
+
+#[test]
+fn an_everyvbox_is_expanded_inside_the_box() {
+    // `begin_box` reads \everyvbox or \everyhbox as the box's first tokens
+    // (tex.web:21026-21029), and \tracingmacros>1 shows the parameter's token
+    // list as `\everyvbox->...` with no space after the name.
+    let Some(it) = run_with_cmr10(
+        r"\font\a=cmr10 \a \tracingmacros=2 \showboxdepth=9 \showboxbreadth=99
+          \everyvbox{X}\everyhbox{Y}
+          \setbox0=\vbox{\global\setbox1=\hbox{}}\showbox0\showbox1",
+    ) else {
+        return;
+    };
+    let text = it.transcript();
+    assert!(text.contains("\\everyvbox->X"), "{text}");
+    assert!(text.contains("\\everyhbox->Y"), "{text}");
+    assert!(text.contains("\\a X"), "{text}");
+    assert!(text.contains("\\a Y"), "{text}");
+}

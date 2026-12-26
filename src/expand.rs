@@ -424,6 +424,8 @@ pub(crate) enum TokenListKind {
     EveryPar,
     EveryMath,
     EveryDisplay,
+    EveryHbox,
+    EveryVbox,
     EveryJob,
     EveryCr,
     EveryEof,
@@ -442,9 +444,31 @@ impl TokenListKind {
             Self::EveryPar => "<everypar> ",
             Self::EveryMath => "<everymath> ",
             Self::EveryDisplay => "<everydisplay> ",
+            Self::EveryHbox => "<everyhbox> ",
+            Self::EveryVbox => "<everyvbox> ",
             Self::EveryJob => "<everyjob> ",
             Self::EveryCr => "<everycr> ",
             Self::EveryEof => "<everyeof> ",
+        }
+    }
+
+    /// The parameter name `begin_token_list` prints before `->` when
+    /// `\tracingmacros>1` shows this token list (tex.web:1990, 6832-6840).
+    /// Macro bodies are traced by `macro_call`, not here.
+    fn trace_name(self) -> Option<&'static str> {
+        match self {
+            Self::Mark => Some("mark"),
+            Self::Write => Some("write"),
+            Self::Output => Some("output"),
+            Self::EveryPar => Some("everypar"),
+            Self::EveryMath => Some("everymath"),
+            Self::EveryDisplay => Some("everydisplay"),
+            Self::EveryHbox => Some("everyhbox"),
+            Self::EveryVbox => Some("everyvbox"),
+            Self::EveryJob => Some("everyjob"),
+            Self::EveryCr => Some("everycr"),
+            Self::EveryEof => Some("everyeof"),
+            Self::Inserted | Self::BackedUp | Self::Deferred | Self::Template => None,
         }
     }
 }
@@ -1705,6 +1729,14 @@ impl Expander {
 
     /// Push a token list with the context marker `show_context` gives it.
     pub(crate) fn push_tokens_as(&mut self, list: Vec<Spanned>, kind: TokenListKind) {
+        // `begin_token_list` shows a token-list parameter's body when
+        // `\tracingmacros>1` (tex.web:1990): `\everyvbox->\relax `.  Macro
+        // bodies are shown by `macro_call` at `\tracingmacros>0` instead.
+        if self.eqtb.int_par(crate::eqtb::IntPar::TracingMacros) > 1 {
+            if let Some(name) = kind.trace_name() {
+                self.trace_token_list(name, &list);
+            }
+        }
         self.push_token_level(list, TokensMeta::list(kind), false);
     }
 
@@ -3424,6 +3456,22 @@ impl Expander {
         self.trace_log.push('\n');
     }
 
+    /// The `\tracingmacros>1` line for a token-list parameter
+    /// (tex.web:1985-1995): a new line, the parameter name with no space
+    /// after it, `->`, then the body.  `print_cmd_chr` prints the name with
+    /// `print_esc`, which never adds the space `print_cs` would.
+    fn trace_token_list(&mut self, name: &str, body: &[Spanned]) {
+        self.trace_log.push('\n');
+        self.trace_log.push_str(&crate::print::escape(&self.eqtb));
+        self.trace_log.push_str(name);
+        self.trace_log.push_str("->");
+        self.trace_log.push_str(&crate::print::show_tokens(&self.lexer, &self.eqtb, body));
+        self.trace_log.push('\n');
+        if self.eqtb.int_par(crate::eqtb::IntPar::TracingOnline) > 0 {
+            eprint!("{}", self.trace_log);
+        }
+    }
+
     /// The trace `\tracingmacros` asks for: the macro, its parameter text,
     /// its body, and each argument (tex.web:7970, "Show the text of the
     /// macro being expanded").
@@ -3869,8 +3917,10 @@ impl Expander {
         let name = self.scan_csname();
         // A name of one character is the control symbol of that character,
         // not a hashed entry: `\csname x\endcsname` is `\x`
-        // (tex.web:7783).
-        let cs = self.lexer.interner_mut().intern(&name);
+        // (tex.web:7783).  XeTeX still hashes a non-BMP scalar, which needs
+        // two UTF-16 units (xetex.web:9155-9160).
+        let unicode = self.lexer.personality().is_unicode();
+        let cs = self.lexer.interner_mut().intern_text(&name, unicode);
         if self.eqtb.get(cs) == Meaning::Undefined {
             // `eq_define(cur_cs,relax,256)` (tex.web:7754) is the *local*
             // definition: `256` is the `equiv` a `\relax` carries, not a
@@ -5832,10 +5882,24 @@ impl Expander {
     }
 
     /// The character code of a single-character control sequence: what
-    /// `\catcode`\@` and `\catcode`\^^@` ask for.
-    fn single_char(&self, cs: Cs) -> Option<u8> {
-        match self.lexer.interner().name(cs) {
-            [c] => Some(*c),
+    /// `` `\cs `` asks for (tex.web:8732, xetex.web:8746).
+    ///
+    /// A control symbol is one BMP scalar.  XeTeX also accepts a hashed name
+    /// that is exactly one non-BMP scalar: its string is one surrogate pair,
+    /// which `scan_alphabetic` turns back into the scalar.  Any other hashed
+    /// name is not a character.
+    fn single_char(&self, cs: Cs) -> Option<u32> {
+        let name = self.lexer.interner().name(cs);
+        let code = prelum_input::name_code(name)?;
+        if !self.lexer.personality().is_unicode() {
+            return u8::try_from(code).ok().map(u32::from);
+        }
+        match self.lexer.interner().kind(cs) {
+            // A control symbol or an active character: TeX's
+            // `cur_tok<cs_token_flag+single_base` branch, which subtracts
+            // `active_base` for an active character (tex.web:8736).
+            Some(prelum_input::NameKind::Single | prelum_input::NameKind::Active) => Some(code),
+            Some(prelum_input::NameKind::Multi) if code > 0xFFFF => Some(code),
             _ => None,
         }
     }
@@ -6024,7 +6088,8 @@ impl Expander {
                 let mut last_cs = None;
                 let defined = match name {
                     Some(name) => {
-                        let cs = self.lexer.interner_mut().intern(&name);
+                        let unicode = self.lexer.personality().is_unicode();
+                        let cs = self.lexer.interner_mut().intern_text(&name, unicode);
                         last_cs = Some(cs);
                         !matches!(self.eqtb.get(cs), Meaning::Undefined)
                     }

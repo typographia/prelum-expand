@@ -198,6 +198,11 @@ pub fn meaning_value_inline(
 /// a letter.  The space is what makes `\message{\count0}` print `\count 0`
 /// rather than `\count0`.
 ///
+/// XeTeX keeps one "single character" equivalent per BMP scalar, so a BMP
+/// scalar is still a one-character name even when its UTF-8 spelling is
+/// several bytes; a non-BMP scalar needs a surrogate pair (two units) and is
+/// printed like a control word, with the space (`xetex.web:5403`, 6660).
+///
 /// The transcript spelling applies to the name characters too: a pdftex
 /// control-sequence name may hold bytes outside ASCII, which `print_char`
 /// writes as `^^xx`, while XeTeX prints a scalar above 255 as itself.
@@ -215,9 +220,29 @@ pub fn print_cs(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
 pub fn print_cs_raw(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
     let name = lexer.interner().name(cs);
     let mut out = sprint_cs(lexer, eqtb, cs);
-    let spaced = match name {
-        [c] => lexer.catcodes().get(u32::from(*c)) == Catcode::Letter,
-        _ => true,
+    let spaced = if lexer.personality().is_unicode() {
+        match std::str::from_utf8(name) {
+            Ok(text) => {
+                let mut chars = text.chars();
+                match (chars.next(), chars.next()) {
+                    // One UTF-16 code unit: {\tt print\_cs}'s
+                    // `p<single_base` branch, with the catcode test.
+                    (Some(c), None) if (c as u32) <= 0xFFFF => {
+                        lexer.catcodes().get(c as u32) == Catcode::Letter
+                    }
+                    // A non-BMP scalar is a two-unit name, and any longer
+                    // name is a control word.
+                    _ => true,
+                }
+            }
+            // A name that is not UTF-8 is not a scalar of this engine.
+            Err(_) => true,
+        }
+    } else {
+        match name {
+            [c] => lexer.catcodes().get(u32::from(*c)) == Catcode::Letter,
+            _ => true,
+        }
     };
     if spaced {
         out.push(' ');

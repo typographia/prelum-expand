@@ -9,11 +9,18 @@
 
 use prelum_box::{is_running, Node};
 use prelum_expand::{DiagnosticKind, FontSource, Interpreter, MathSize, Meaning, Stop};
-use prelum_input::{BytesSource, Catcode, CatcodeTable, Token};
+use prelum_input::{BytesSource, Catcode, CatcodeTable, Personality, Token};
 
 fn run(src: &str) -> Interpreter {
     let mut it = Interpreter::plain(CatcodeTable::plain());
     it.capture_tokens();
+    it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    it.run();
+    it
+}
+
+fn run_xetex(src: &str) -> Interpreter {
+    let mut it = Interpreter::plain_with_personality(Personality::XeTeX, CatcodeTable::plain());
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     it.run();
     it
@@ -824,6 +831,39 @@ fn rule_success_ifcsname_builds_the_name_and_only_tests_it() {
                     \def\zz{1}\ifcsname zz\endcsname\message{e}\fi
                     \ifdefined\nosuch\message{f}\else\message{g}\fi");
     assert_eq!(it.transcript(), "a d e g");
+}
+
+#[test]
+fn csname_and_a_single_character_control_sequence_are_the_same() {
+    // A one-character name becomes the control symbol, not a hashed entry:
+    // \expandafter\ifx\csname a\endcsname\a is true (tex.web:7783).
+    let it = run(
+        "\\def\\a{x}\\expandafter\\ifx\\csname a\\endcsname\\a\\message{same}\\else\\message{diff}\\fi",
+    );
+    assert_eq!(it.transcript(), "same");
+
+    // XeTeX keeps one single-character slot per BMP scalar, so the same rule
+    // covers \雪.  A non-BMP scalar needs two UTF-16 units and is hashed by
+    // both \csname and \def (xetex.web:8683-8689, 9155-9160).
+    let it = run_xetex(
+        "\\def\\雪{snow}\\def\\🍌{banana}\\
+         \\expandafter\\ifx\\csname 雪\\endcsname\\雪\\message{A}\\else\\message{B}\\fi\\
+         \\expandafter\\ifx\\csname 🍌\\endcsname\\🍌\\message{C}\\else\\message{D}\\fi",
+    );
+    assert_eq!(it.transcript(), "A C");
+}
+
+#[test]
+fn an_alphabetic_constant_reads_a_xetex_character_constant() {
+    // `` `\雪 `` is the BMP scalar 38634.  `` `\🍌 `` is the non-BMP scalar
+    // 127820: XeTeX stores it as a surrogate pair and
+    // `scan_alphabetic` turns the pair back into the scalar
+    // (xetex.web:8746).
+    let it = run_xetex(
+        "\\count255=`\\雪 \\relax \\count4095=`\\🍌 \\relax
+         \\message{[\\the\\count255][\\the\\count4095]}",
+    );
+    assert_eq!(it.transcript(), "[38634][127820]");
 }
 
 #[test]

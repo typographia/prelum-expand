@@ -4175,6 +4175,19 @@ impl Interpreter {
             // box's group (tex.web:21021).
             self.normal_paragraph();
         }
+        // `begin_box` reads `\everyhbox`/`\everyvbox` as the box's first
+        // tokens (tex.web:21026-21029): they run inside the box group, after
+        // the paragraph shape for a vertical box and the space factor for a
+        // horizontal one.
+        let every = if matches!(kind, BoxKind::Hbox) {
+            (ToksPar::EveryHbox, crate::expand::TokenListKind::EveryHbox)
+        } else {
+            (ToksPar::EveryVbox, crate::expand::TokenListKind::EveryVbox)
+        };
+        let tokens = self.ex.eqtb().toks_par(every.0).to_vec();
+        if !tokens.is_empty() {
+            self.ex.push_tokens_as(tokens, every.1);
+        }
         let target = target.with_spec(spec);
         // `begin_box`: an \hbox appended (or moved) in a vertical mode is an
         // adjusted hbox group; one inside `\setbox` or in a formula is a
@@ -5573,7 +5586,14 @@ impl Interpreter {
         let kind = if is_pdf {
             Kind::PDF
         } else {
-            image::detect(&name, &data).unwrap_or(Kind::PNG)
+            // XeTeX reads the file's header: a picture it cannot decode is
+            // "Unable to load picture or PDF file" (xetex.web:30725), not an
+            // empty box.  `detect` returns None for a malformed BMP.
+            let Some(kind) = image::detect(&name, &data) else {
+                self.diag(DiagnosticKind::XeTeXImageError { name });
+                return;
+            };
+            kind
         };
         let info = image::info(kind, &data);
         let natural_w = info.map_or(0, |info| info.width).max(1);
