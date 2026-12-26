@@ -885,6 +885,31 @@ prelum_macros::named_enum! {
         /// conditional can supply the test while branch skipping still
         /// counts this token as an opener.
         Ifcondition => b"ifcondition",
+        /// LuaTeX's `\toksapp` family (commands.c, combine_toks_cmd):
+        /// append or prepend a braced token list to a token register, with
+        /// the `e` form expanding the source and the `g`/`x` forms assigning
+        /// globally.
+        Toksapp => b"toksapp" [luatex],
+        Etoksapp => b"etoksapp" [luatex],
+        Tokspre => b"tokspre" [luatex],
+        Etokspre => b"etokspre" [luatex],
+        Gtoksapp => b"gtoksapp" [luatex],
+        Xtoksapp => b"xtoksapp" [luatex],
+        Gtokspre => b"gtokspre" [luatex],
+        Xtokspre => b"xtokspre" [luatex],
+        /// LuaTeX's `\scantextokens` (input_cmd chr 3): like
+        /// `\scantokens` but the last line has no `\newlinechar` and an
+        /// incomplete conditional at its end is not an EOF error.
+        Scantextokens => b"scantextokens" [luatex],
+        /// LuaTeX's `\begincsname` (cs_name_cmd chr 2): build the name and
+        /// leave an undefined control sequence undefined.
+        Begincsname => b"begincsname" [luatex],
+        /// LuaTeX's `\csstring` (convert_cmd): the name of a control
+        /// sequence without the escape character.
+        Csstring => b"csstring" [luatex],
+        /// LuaTeX's `\letcharcode` (let_cmd chr 3): give an active
+        /// character the meaning of a token without changing its catcode.
+        Letcharcode => b"letcharcode" [luatex],
     }
 }
 

@@ -2226,6 +2226,28 @@ impl Interpreter {
             | Primitive::Mathchoice => {}
             Primitive::Toks => self.do_toks(),
             Primitive::Toksdef => self.do_toksdef(),
+            Primitive::Letcharcode => self.ex.let_charcode(),
+            Primitive::Toksapp
+            | Primitive::Etoksapp
+            | Primitive::Tokspre
+            | Primitive::Etokspre
+            | Primitive::Gtoksapp
+            | Primitive::Xtoksapp
+            | Primitive::Gtokspre
+            | Primitive::Xtokspre => {
+                let how = match p {
+                    Primitive::Toksapp => 0,
+                    Primitive::Etoksapp => 1,
+                    Primitive::Tokspre => 2,
+                    Primitive::Etokspre => 3,
+                    Primitive::Gtoksapp => 4,
+                    Primitive::Xtoksapp => 5,
+                    Primitive::Gtokspre => 6,
+                    Primitive::Xtokspre => 7,
+                    _ => unreachable!("matched the combine-toks family"),
+                };
+                self.do_combine_tokens(how);
+            }
             Primitive::Skip => self.do_skip(),
             Primitive::Skipdef => self.do_skipdef(),
             Primitive::Muskip => self.do_muskip(),
@@ -2332,6 +2354,9 @@ impl Interpreter {
             Primitive::Afterassignment => self.do_afterassignment(),
             Primitive::Endgroup => self.do_endgroup(),
             Primitive::Scantokens => self.ex.expand_scantokens(),
+            Primitive::Scantextokens => self.ex.expand_scantextokens(),
+            Primitive::Begincsname => self.ex.begin_csname(),
+            Primitive::Csstring => self.ex.cs_string(),
             Primitive::Message => self.do_message(),
             Primitive::Errmessage => self.do_errmessage(),
             Primitive::Dump => self.do_dump(),
@@ -7479,6 +7504,65 @@ impl Interpreter {
         self.maybe_equals();
         let i = self.ex.scan_register();
         self.ex.eqtb_mut().set(cs, Meaning::Skip(i), global);
+    }
+
+    /// LuaTeX's `combine_the_toks` (textoken.c): append or prepend the
+    /// braced source to a token register.  The `e` forms expand the source,
+    /// and the `g`/`x` forms assign globally.
+    fn do_combine_tokens(&mut self, how: u8) {
+        let append = matches!(how, 0 | 1 | 4 | 5);
+        let expand = how % 2 == 1;
+        let global = how > 3;
+        // The target is a token register primitive, or a number.
+        let target = match self.ex.next_expanded_spanned() {
+            Some((Token::Cs(cs), _)) => match self.ex.eqtb().get(cs) {
+                Meaning::Toks(i) => Some(i),
+                _ => {
+                    let span = self.ex.lexer().span();
+                    self.ex.push_back((Token::Cs(cs), span));
+                    None
+                }
+            },
+            Some((token, span)) => {
+                self.ex.push_back((token, span));
+                None
+            }
+            None => None,
+        };
+        let i = target.unwrap_or_else(|| self.ex.scan_register());
+        // The source: a braced token list, optionally expanded.
+        let Some((token, span)) = self.ex.next_expanded_nonspace() else {
+            return;
+        };
+        let begins_group = match token {
+            Token::Char(_, cat) => cat == Catcode::BeginGroup,
+            Token::Cs(cs) => matches!(
+                self.ex.eqtb().get(cs),
+                Meaning::CharToken {
+                    cat: Catcode::BeginGroup,
+                    ..
+                }
+            ),
+            _ => false,
+        };
+        if !begins_group {
+            self.ex.push_back((token, span));
+            return;
+        }
+        self.ex.push_back((token, span));
+        let source = self.ex.scan_tokens(expand);
+        if source.is_empty() {
+            return;
+        }
+        let mut value = self.ex.eqtb().toks(i).to_vec();
+        if append {
+            value.extend(source);
+        } else {
+            let mut combined = source;
+            combined.extend(value);
+            value = combined;
+        }
+        self.ex.eqtb_mut().set_toks(i, value, global);
     }
 
     /// The primitive \toks<n>: assign a token register.

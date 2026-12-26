@@ -2025,6 +2025,9 @@ impl Expander {
             // in LaTeX's `\SHOWFILE` relies on it.
             Meaning::Primitive(Primitive::Input) => self.expand_input(),
             Meaning::Primitive(Primitive::Scantokens) => self.expand_scantokens(),
+            Meaning::Primitive(Primitive::Scantextokens) => self.expand_scantextokens(),
+            Meaning::Primitive(Primitive::Begincsname) => self.begin_csname(),
+            Meaning::Primitive(Primitive::Csstring) => self.cs_string(),
             Meaning::Primitive(Primitive::Endinput) => self.lexer.end_input(),
             // `top_bot_mark` (tex.web:7907): the mark's text is read as if it
             // stood in the input, so `\botmark` expands to the tokens of the
@@ -2700,6 +2703,9 @@ impl Expander {
                 | Primitive::Luatexrevision
                 | Primitive::Number
                 | Primitive::String
+                | Primitive::Scantextokens
+                | Primitive::Begincsname
+                | Primitive::Csstring
                 | Primitive::Meaning
                 | Primitive::Romannumeral
                 | Primitive::Jobname
@@ -4402,6 +4408,93 @@ impl Expander {
         let name = pseudo_file_name(traced);
         let bytes = trim_trailing_blanks(text.as_bytes());
         self.push_source(Box::new(BytesSource::file(name, bytes)));
+    }
+
+    /// LuaTeX's `\scantextokens`: the characters of a balanced text are
+    /// read back as input, without the trailing space `\scantokens` adds
+    /// and without treating an incomplete conditional at the end as an
+    /// input-file EOF.
+    pub(crate) fn expand_scantextokens(&mut self) {
+        let tokens = self.scan_tokens(false);
+        let text = crate::print::show_tokens(&self.lexer, &self.eqtb, &tokens);
+        let traced = self.eqtb.int_par(IntPar::TracingScanTokens) > 0;
+        let name = pseudo_file_name(traced);
+        self.push_source(Box::new(BytesSource::file(name, text.as_bytes())));
+    }
+
+    /// LuaTeX's `\begincsname`: build a control-sequence name, but do not
+    /// give an undefined name the `\relax` meaning that `\csname` does.
+    pub(crate) fn begin_csname(&mut self) {
+        let name = self.scan_csname();
+        let unicode = self.lexer.personality().is_unicode();
+        let cs = self.lexer.interner_mut().intern_text(&name, unicode);
+        let span = self.lexer.span();
+        self.push_back((Token::Cs(cs), span));
+    }
+
+    /// LuaTeX's `\csstring`: a control sequence's name without the escape
+    /// character, or a character as itself.
+    pub(crate) fn cs_string(&mut self) {
+        let Some(token) = self.next_token() else {
+            return;
+        };
+        let span = self.lexer.span();
+        match token {
+            Token::Cs(cs) => {
+                let name = self.lexer.interner().name(cs).to_vec();
+                if self.lexer.personality().is_unicode() {
+                    match std::str::from_utf8(&name) {
+                        Ok(text) => {
+                            let text = text.to_string();
+                            self.push_string(&text, span);
+                        }
+                        Err(_) => self.push_bytes(&name, span),
+                    }
+                } else {
+                    self.push_bytes(&name, span);
+                }
+            }
+            Token::Char(c, _) => {
+                let cat = if c == ' ' {
+                    Catcode::Space
+                } else {
+                    Catcode::Other
+                };
+                self.push_back((Token::Char(c, cat), span));
+            }
+            other => self.push_back((other, span)),
+        }
+    }
+
+    /// LuaTeX's `\letcharcode`: give the active character with this code
+    /// the meaning of the next token, without changing its catcode.
+    pub fn let_charcode(&mut self) {
+        let global = self.take_global();
+        let code = self.scan_int();
+        if code <= 0 {
+            self.diag(DiagnosticKind::BadNumber(code));
+            return;
+        }
+        let cs = self
+            .lexer
+            .interner_mut()
+            .intern_active(u32::try_from(code).unwrap_or(u32::MAX));
+        let mut source = self.next_nonspace();
+        if matches!(source, Some((Token::Char('=', Catcode::Other), _))) {
+            source = self.next_spanned();
+            if source
+                .as_ref()
+                .is_some_and(|(token, _)| self.is_blank(token))
+            {
+                source = self.next_spanned();
+            }
+        }
+        let Some((token, span)) = source else {
+            self.diag(DiagnosticKind::MissingToken);
+            return;
+        };
+        let meaning = self.meaning_of(token, span);
+        self.eqtb.set(cs, meaning, global);
     }
 
     /// `scan_file_name` (tex.web:10206), with TeX Live's braced and quoted
