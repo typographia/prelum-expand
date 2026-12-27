@@ -14,6 +14,9 @@ use prelum_box::{
 /// and run differently when the page ships.  Real streams are 0 to 17.
 pub const OPENOUT_STREAM_BASE: i32 = 0x4000_0000;
 pub const CLOSEOUT_STREAM_BASE: i32 = 0x5000_0000;
+/// Sentinel streams for `\latelua` and `\lateluafunction` whatsits.
+pub const LATE_LUA_CODE_STREAM: i32 = 0x6000_0000;
+pub const LATE_LUA_FUNCTION_STREAM: i32 = 0x6100_0000;
 
 /// One point, in scaled points.
 const UNITY: i32 = 65_536;
@@ -728,7 +731,21 @@ impl<'a> Printer<'a> {
             // text in braces.
             Node::Write(w) => {
                 let esc = print::escape(self.eqtb);
-                if w.stream >= CLOSEOUT_STREAM_BASE {
+                if w.stream == LATE_LUA_CODE_STREAM || w.stream == LATE_LUA_FUNCTION_STREAM {
+                    self.out.push_str(&esc);
+                    self.out.push_str(if w.stream == LATE_LUA_CODE_STREAM {
+                        "late_lua "
+                    } else {
+                        "lateluafunction "
+                    });
+                    let spanned: Vec<prelum_input::Spanned> = w
+                        .tokens
+                        .iter()
+                        .map(|token| (*token, prelum_input::SourceSpan::SYNTHETIC))
+                        .collect();
+                    self.out
+                        .push_str(&print::show_tokens(self.lexer, self.eqtb, &spanned));
+                } else if w.stream >= CLOSEOUT_STREAM_BASE {
                     self.out.push_str(&esc);
                     self.out.push_str("closeout");
                     self.out

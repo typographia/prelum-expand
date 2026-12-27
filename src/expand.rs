@@ -2488,10 +2488,425 @@ impl Expander {
     /// LuaTeX's `\immediateassignment`: put the next assignment command
     /// back for the interpreter to execute before continuing expansion.
     fn immediate_assignment(&mut self) {
-        let Some(token) = self.next_assignment_token() else {
+        loop {
+            let Some((token, span)) = self.next_assignment_token() else {
+                return;
+            };
+            if self.immediate_prefix(&token) {
+                continue;
+            }
+            self.execute_immediate_assignment(token, span);
+            return;
+        }
+    }
+
+    /// Consume one prefix command of an immediate assignment.
+    fn immediate_prefix(&mut self, token: &Token) -> bool {
+        let Token::Cs(cs) = token else {
+            return false;
+        };
+        match self.eqtb.get(*cs) {
+            Meaning::Primitive(Primitive::Global) => self.set_global(true),
+            Meaning::Primitive(Primitive::Long) => self.set_long(true),
+            Meaning::Primitive(Primitive::Outer) => self.set_outer(true),
+            Meaning::Primitive(Primitive::Protected) => self.set_protected(true),
+            _ => return false,
+        }
+        true
+    }
+
+    fn maybe_equals(&mut self) {
+        if let Some((token, span)) = self.next_nonspace() {
+            if token != Token::Char('=', Catcode::Other) {
+                self.push_back((token, span));
+            }
+        }
+    }
+
+    fn execute_immediate_assignment(&mut self, token: Token, span: SourceSpan) {
+        let Token::Cs(cs) = token else {
+            let _ = self.take_global();
             return;
         };
-        self.push_back(token);
+        let meaning = self.eqtb.get(cs);
+        match meaning {
+            Meaning::Primitive(Primitive::Def) => {
+                self.define(DefKind::Def);
+            }
+            Meaning::Primitive(Primitive::Gdef) => {
+                self.define(DefKind::Gdef);
+            }
+            Meaning::Primitive(Primitive::Edef) => {
+                self.define(DefKind::Edef);
+            }
+            Meaning::Primitive(Primitive::Xdef) => {
+                self.define(DefKind::Xdef);
+            }
+            Meaning::Primitive(Primitive::Let | Primitive::Glet) => {
+                self.immediate_let(matches!(meaning, Meaning::Primitive(Primitive::Glet)));
+            }
+            Meaning::Primitive(Primitive::Advance) => {
+                self.immediate_arithmetic(0);
+            }
+            Meaning::Primitive(Primitive::Multiply) => {
+                self.immediate_arithmetic(1);
+            }
+            Meaning::Primitive(Primitive::Divide) => {
+                self.immediate_arithmetic(2);
+            }
+            Meaning::Count(i) => {
+                self.maybe_equals();
+                let value = self.scan_int();
+                let global = self.take_global();
+                self.eqtb.set_count(i, value, global);
+            }
+            Meaning::Primitive(Primitive::Count) => {
+                let i = self.scan_register();
+                self.maybe_equals();
+                let value = self.scan_int();
+                let global = self.take_global();
+                self.eqtb.set_count(i, value, global);
+            }
+            Meaning::Dimen(i) => {
+                self.maybe_equals();
+                let value = self.scan_dimen();
+                let global = self.take_global();
+                self.eqtb.set_dimen(i, value, global);
+            }
+            Meaning::Primitive(Primitive::Dimen) => {
+                let i = self.scan_register();
+                self.maybe_equals();
+                let value = self.scan_dimen();
+                let global = self.take_global();
+                self.eqtb.set_dimen(i, value, global);
+            }
+            Meaning::IntPar(p) => {
+                self.maybe_equals();
+                let value = self.scan_int();
+                let global = self.take_global();
+                self.eqtb.set_int_par(p, value, global);
+            }
+            Meaning::DimenPar(p) => {
+                self.maybe_equals();
+                let value = self.scan_dimen();
+                let global = self.take_global();
+                self.eqtb.set_dimen_par(p, value, global);
+            }
+            Meaning::Skip(i) => {
+                self.maybe_equals();
+                let glue = self.scan_glue();
+                let id = self.scanned_glue_id();
+                let global = self.take_global();
+                self.eqtb.set_skip_with_id(i, glue, id, global);
+            }
+            Meaning::Primitive(Primitive::Skip) => {
+                let i = self.scan_register();
+                self.maybe_equals();
+                let glue = self.scan_glue();
+                let id = self.scanned_glue_id();
+                let global = self.take_global();
+                self.eqtb.set_skip_with_id(i, glue, id, global);
+            }
+            Meaning::MuSkip(i) => {
+                self.maybe_equals();
+                let glue = self.scan_glue_mu();
+                let id = self.scanned_glue_id();
+                let global = self.take_global();
+                self.eqtb.set_mu_skip_with_id(i, glue, id, global);
+            }
+            Meaning::Primitive(Primitive::Muskip) => {
+                let i = self.scan_register();
+                self.maybe_equals();
+                let glue = self.scan_glue_mu();
+                let id = self.scanned_glue_id();
+                let global = self.take_global();
+                self.eqtb.set_mu_skip_with_id(i, glue, id, global);
+            }
+            Meaning::GluePar(p) => {
+                self.maybe_equals();
+                let glue = self.scan_glue();
+                let id = self.scanned_glue_id();
+                let global = self.take_global();
+                self.eqtb.set_glue_par_with_id(p, glue, id, global);
+            }
+            Meaning::Toks(i) => {
+                self.maybe_equals();
+                let value = self.scan_tokens(false);
+                let global = self.take_global();
+                let id = if value.is_empty() {
+                    0
+                } else {
+                    self.eqtb.fresh_toks_id()
+                };
+                self.eqtb.set_toks_with_id(i, value, id, global);
+            }
+            Meaning::ToksPar(p) => {
+                self.maybe_equals();
+                let value = self.scan_tokens(false);
+                let global = self.take_global();
+                self.eqtb.set_toks_par(p, value, global);
+            }
+            Meaning::Primitive(
+                Primitive::Lccode
+                | Primitive::Uccode
+                | Primitive::Sfcode
+                | Primitive::Mathcode
+                | Primitive::Delcode,
+            ) => {
+                let kind = match meaning {
+                    Meaning::Primitive(Primitive::Lccode) => Code::Lower,
+                    Meaning::Primitive(Primitive::Uccode) => Code::Upper,
+                    Meaning::Primitive(Primitive::Sfcode) => Code::SpaceFactor,
+                    Meaning::Primitive(Primitive::Mathcode) => Code::Math,
+                    _ => Code::Delimiter,
+                };
+                let ch = self.scan_int();
+                self.maybe_equals();
+                let value = self.scan_int();
+                let global = self.take_global();
+                if (0..=255).contains(&ch) {
+                    self.eqtb.set_code(kind, ch as u8, value, global);
+                }
+            }
+            _ => {
+                let _ = self.take_global();
+                let _ = span;
+            }
+        }
+    }
+
+    fn immediate_let(&mut self, forced_global: bool) {
+        let Some(target) = self.scan_definition_target() else {
+            let _ = self.take_global();
+            return;
+        };
+        let global = forced_global || self.take_global();
+        let mut source = self.next_nonspace();
+        if matches!(source, Some((Token::Char('=', Catcode::Other), _))) {
+            source = self.next_spanned();
+            if source.as_ref().is_some_and(|(token, _)| self.is_blank(token)) {
+                source = self.next_spanned();
+            }
+        }
+        let meaning = match source {
+            Some((token, span)) => self.meaning_of(token, span),
+            None => {
+                self.diag(DiagnosticKind::MissingToken);
+                Meaning::Undefined
+            }
+        };
+        self.eqtb.set(target, meaning, global);
+    }
+
+    fn immediate_arithmetic(&mut self, op: u8) {
+        let Some((target, span)) = self.next_assignment_token() else {
+            let _ = self.take_global();
+            return;
+        };
+        enum Place {
+            Count(u16),
+            Dimen(u16),
+            Skip(u16),
+            MuSkip(u16),
+            IntPar(IntPar),
+            DimenPar(DimenPar),
+            GluePar(GluePar),
+        }
+        let place = match &target {
+            Token::Cs(cs) => match self.eqtb.get(*cs) {
+                Meaning::Count(i) => Some(Place::Count(i)),
+                Meaning::Dimen(i) => Some(Place::Dimen(i)),
+                Meaning::Skip(i) => Some(Place::Skip(i)),
+                Meaning::MuSkip(i) => Some(Place::MuSkip(i)),
+                Meaning::IntPar(p) => Some(Place::IntPar(p)),
+                Meaning::DimenPar(p) => Some(Place::DimenPar(p)),
+                Meaning::GluePar(p) => Some(Place::GluePar(p)),
+                Meaning::Primitive(Primitive::Count) => {
+                    let i = self.scan_register();
+                    Some(Place::Count(i))
+                }
+                Meaning::Primitive(Primitive::Dimen) => {
+                    let i = self.scan_register();
+                    Some(Place::Dimen(i))
+                }
+                Meaning::Primitive(Primitive::Skip) => {
+                    let i = self.scan_register();
+                    Some(Place::Skip(i))
+                }
+                Meaning::Primitive(Primitive::Muskip) => {
+                    let i = self.scan_register();
+                    Some(Place::MuSkip(i))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(place) = place else {
+            let _ = span;
+            let _ = self.take_global();
+            return;
+        };
+        let _ = self.scan_keyword(b"by");
+        let global = self.take_global();
+        let int_op = |old: i32, v: i32, op: u8, this: &mut Self| -> Option<i32> {
+            let (a, b) = (i64::from(old), i64::from(v));
+            let result = match op {
+                0 => a + b,
+                1 => a * b,
+                _ => {
+                    if v == 0 {
+                        this.diag(DiagnosticKind::ArithmeticOverflow);
+                        return None;
+                    }
+                    a / b
+                }
+            };
+            if i32::try_from(result).is_ok() {
+                Some(result as i32)
+            } else {
+                this.diag(DiagnosticKind::ArithmeticOverflow);
+                None
+            }
+        };
+        match place {
+            Place::Count(i) => {
+                let v = self.scan_int();
+                if let Some(new) = int_op(self.eqtb.count(i), v, op, self) {
+                    self.eqtb.set_count(i, new, global);
+                }
+            }
+            Place::IntPar(p) => {
+                let v = self.scan_int();
+                if let Some(new) = int_op(self.eqtb.int_par(p), v, op, self) {
+                    self.eqtb.set_int_par(p, new, global);
+                }
+            }
+            Place::Dimen(i) => {
+                let new = if op == 0 {
+                    let v = i64::from(self.scan_dimen());
+                    let old = i64::from(self.eqtb.dimen(i));
+                    match i32::try_from(old + v) {
+                        Ok(n) => Some(n),
+                        Err(_) => {
+                            self.diag(DiagnosticKind::ArithmeticOverflow);
+                            None
+                        }
+                    }
+                } else {
+                    let f = self.scan_int();
+                    let old = self.eqtb.dimen(i);
+                    match op {
+                        1 => i32::try_from(i64::from(old) * i64::from(f)).ok().or_else(|| {
+                            self.diag(DiagnosticKind::ArithmeticOverflow);
+                            None
+                        }),
+                        _ if f == 0 => {
+                            self.diag(DiagnosticKind::ArithmeticOverflow);
+                            None
+                        }
+                        _ => Some(old / f),
+                    }
+                };
+                if let Some(new) = new {
+                    self.eqtb.set_dimen(i, new, global);
+                }
+            }
+            Place::DimenPar(p) => {
+                let new = if op == 0 {
+                    let v = i64::from(self.scan_dimen());
+                    let old = i64::from(self.eqtb.dimen_par(p));
+                    match i32::try_from(old + v) {
+                        Ok(n) => Some(n),
+                        Err(_) => {
+                            self.diag(DiagnosticKind::ArithmeticOverflow);
+                            None
+                        }
+                    }
+                } else {
+                    let f = self.scan_int();
+                    let old = self.eqtb.dimen_par(p);
+                    match op {
+                        1 => i32::try_from(i64::from(old) * i64::from(f)).ok().or_else(|| {
+                            self.diag(DiagnosticKind::ArithmeticOverflow);
+                            None
+                        }),
+                        _ if f == 0 => {
+                            self.diag(DiagnosticKind::ArithmeticOverflow);
+                            None
+                        }
+                        _ => Some(old / f),
+                    }
+                };
+                if let Some(new) = new {
+                    self.eqtb.set_dimen_par(p, new, global);
+                }
+            }
+            Place::Skip(i) | Place::MuSkip(i) => {
+                let is_mu = matches!(place, Place::MuSkip(_));
+                let old = if is_mu {
+                    self.eqtb.mu_skip(i)
+                } else {
+                    self.eqtb.skip(i)
+                };
+                let new = match op {
+                    0 => {
+                        let delta = if is_mu {
+                            self.scan_glue_mu()
+                        } else {
+                            self.scan_glue()
+                        };
+                        Some(self.glue_add(old, delta, false))
+                    }
+                    1 => {
+                        let f = self.scan_int();
+                        Some(self.glue_times(old, i64::from(f)))
+                    }
+                    _ => {
+                        let d = self.scan_int();
+                        if d == 0 {
+                            self.diag(DiagnosticKind::ArithmeticOverflow);
+                            None
+                        } else {
+                            Some(self.glue_quotient(old, d))
+                        }
+                    }
+                };
+                if let Some(new) = new {
+                    let id = self.scanned_glue_id();
+                    if is_mu {
+                        self.eqtb.set_mu_skip_with_id(i, new, id, global);
+                    } else {
+                        self.eqtb.set_skip_with_id(i, new, id, global);
+                    }
+                }
+            }
+            Place::GluePar(p) => {
+                let old = self.eqtb.glue_par(p);
+                let new = match op {
+                    0 => {
+                        let delta = self.scan_glue();
+                        Some(self.glue_add(old, delta, false))
+                    }
+                    1 => {
+                        let f = self.scan_int();
+                        Some(self.glue_times(old, i64::from(f)))
+                    }
+                    _ => {
+                        let d = self.scan_int();
+                        if d == 0 {
+                            self.diag(DiagnosticKind::ArithmeticOverflow);
+                            None
+                        } else {
+                            Some(self.glue_quotient(old, d))
+                        }
+                    }
+                };
+                if let Some(new) = new {
+                    let id = self.scanned_glue_id();
+                    self.eqtb.set_glue_par_with_id(p, new, id, global);
+                }
+            }
+        }
     }
 
     /// LuaTeX's `\immediateassigned`: re-queue the contents of the braced
@@ -2504,27 +2919,25 @@ impl Expander {
             self.push_back((token, span));
             return;
         }
-        let mut depth = 1usize;
-        let mut tokens: Vec<Spanned> = Vec::new();
-        while depth > 0 {
-            let Some((next, next_span)) = self.next_spanned() else {
-                break;
+        loop {
+            let Some((token, span)) = self.next_assignment_token() else {
+                return;
             };
-            match next {
+            match token {
+                Token::Char('}', Catcode::EndGroup) => break,
                 Token::Char('{', Catcode::BeginGroup) => {
-                    depth += 1;
-                    tokens.push((next, next_span));
+                    self.diag_at(DiagnosticKind::MissingToken, span);
+                    break;
                 }
-                Token::Char('}', Catcode::EndGroup) => {
-                    depth -= 1;
-                    if depth > 0 {
-                        tokens.push((next, next_span));
+                other => {
+                    if self.immediate_prefix(&other) {
+                        continue;
                     }
+                    let _ = span;
+                    self.execute_immediate_assignment(other, SourceSpan::SYNTHETIC);
                 }
-                _ => tokens.push((next, next_span)),
             }
         }
-        self.push_tokens_as(tokens, crate::expand::TokenListKind::Inserted);
     }
 
     /// LuaTeX's `\pdffeedback`: a convert querying the PDF backend state
@@ -2545,15 +2958,49 @@ impl Expander {
         } else if self.scan_keyword(b"creationdate") {
             Some(PDFTEX_CREATION_DATE.to_string())
         } else if self.scan_keyword(b"fontname") || self.scan_keyword(b"fontobjnum") {
-            let _ = self.scan_font_ident();
-            Some("0".to_string())
+            let font = self.scan_font_ident();
+            if font == 0 {
+                self.diag(DiagnosticKind::PdfBackend {
+                    primitive: "pdffeedback",
+                    message: "invalid font identifier".to_string(),
+                });
+                Some("0".to_string())
+            } else {
+                let pdf = self.eqtb.pdf_mut();
+                let number = match pdf.font_objects.get(&font) {
+                    Some(&number) => number,
+                    None => {
+                        let number = pdf.new_obj();
+                        pdf.font_objects.insert(font, number);
+                        number
+                    }
+                };
+                Some(number.to_string())
+            }
         } else if self.scan_keyword(b"fontsize") {
             let font = self.scan_font_ident();
             let size = self.eqtb.font(font).size;
             Some(format!("{}pt", print_scaled(size)))
         } else if self.scan_keyword(b"pageref") {
-            let _ = self.scan_int();
-            Some("0".to_string())
+            let page = self.scan_int();
+            if page <= 0 {
+                self.diag(DiagnosticKind::PdfBackend {
+                    primitive: "pdffeedback",
+                    message: "invalid page number".to_string(),
+                });
+                Some("0".to_string())
+            } else {
+                let pdf = self.eqtb.pdf_mut();
+                let number = match pdf.page_objects.get(&page) {
+                    Some(&number) => number,
+                    None => {
+                        let number = pdf.new_obj();
+                        pdf.page_objects.insert(page, number);
+                        number
+                    }
+                };
+                Some(number.to_string())
+            }
         } else if self.scan_keyword(b"colorstackinit") {
             self.pdf_colorstack_init();
             return;
@@ -8198,6 +8645,9 @@ impl Expander {
         } else if self.scan_keyword(b"page") {
             1
         } else {
+            let _ = self.scan_keyword(b"text")
+                || self.scan_keyword(b"raw")
+                || self.scan_keyword(b"origin");
             0
         };
         let tokens = self.scan_tokens(true);

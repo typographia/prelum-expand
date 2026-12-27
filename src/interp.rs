@@ -490,6 +490,8 @@ enum ShipWrite {
     CloseOut { number: i32 },
     SavePos { x: i32, y: i32 },
     Special { text: Vec<u8> },
+    LateLua { tokens: Vec<Token> },
+    LateLuaFunction { id: i32 },
 }
 
 /// Whether a node may stand in a discretionary list (tex.web:21465): boxes,
@@ -1089,6 +1091,9 @@ pub struct Interpreter {
     /// LuaTeX's current paragraph local boxes.
     local_left_box: Option<Node>,
     local_right_box: Option<Node>,
+    /// Group saves for the local boxes, oldest first: `(depth, old value)`.
+    local_left_box_saves: Vec<(usize, Option<Node>)>,
+    local_right_box_saves: Vec<(usize, Option<Node>)>,
     /// The box a `\leaders` repeats, waiting for the skip that follows it
     /// (tex.web:20915).
     pending_leader: Option<(LeaderKind, Node)>,
@@ -1225,6 +1230,8 @@ impl Interpreter {
             local_control_level: 0,
             local_left_box: None,
             local_right_box: None,
+            local_left_box_saves: Vec::new(),
+            local_right_box_saves: Vec::new(),
             levels: vec![Level {
                 mode: Mode::Vertical,
                 list: Vec::new(),
@@ -2342,7 +2349,8 @@ impl Interpreter {
             Primitive::Luabytecodecall => self.do_lua_function_call(true),
             Primitive::Latelua => self.do_late_lua(),
             Primitive::Lateluafunction => self.do_late_lua_function(),
-            Primitive::Leftghost | Primitive::Rightghost => self.do_char_ghost(cs),
+            Primitive::Leftghost => self.do_char_ghost(cs, true),
+            Primitive::Rightghost => self.do_char_ghost(cs, false),
             Primitive::Localleftbox => self.do_local_box(false),
             Primitive::Localrightbox => self.do_local_box(true),
             Primitive::Dviextension => self.do_dvi_extension(),
@@ -3160,17 +3168,15 @@ impl Interpreter {
                     .pop_level()
                     .expect("a local box level is always pushed");
                 self.close_group();
-                let packed = if level.list.is_empty() {
+                let mut list = level.list;
+                strip_ghost_tags(&mut list);
+                let packed = if list.is_empty() {
                     None
                 } else {
-                    let h = HList::packed(level.list, Target::Natural);
+                    let h = HList::packed(list, Target::Natural);
                     Some(Node::HList(h))
                 };
-                if right {
-                    self.local_right_box = packed;
-                } else {
-                    self.local_left_box = packed;
-                }
+                self.set_local_box(right, packed);
             }
             Some(Group::AlignNoAlign) => {
                 // `pop_nest`, not a bare pop: the alignment's `\prevdepth`
@@ -3213,8 +3219,9 @@ impl Interpreter {
                     *split_depth = self.ex.eqtb().dimen_par(DimenPar::SplitMaxDepth);
                     *float_cost = self.ex.eqtb().int_par(IntPar::FloatingPenalty);
                 }
-                let level = self.pop_level().expect("a box level is always pushed");
+                let mut level = self.pop_level().expect("a box level is always pushed");
                 self.close_group();
+                strip_ghost_tags(&mut level.list);
                 // An \hbox scanned in vertical mode is an adjusted hbox
                 // group: the adjust nodes inside it are moved out to the
                 // vertical list after the box (tex.web:21016, 20897).
@@ -3317,6 +3324,7 @@ impl Interpreter {
     }
 
     fn close_group(&mut self) {
+        self.restore_local_boxes();
         let info = self.closing_info.take();
         match self.ex.end_group_with_restores() {
             Some((undos, events)) => {
@@ -5784,13 +5792,18 @@ impl Interpreter {
         self.ex.run_lua_function(id, bytecode);
     }
 
-    /// `\latelua`: scan the optional state and chunk now.  The engine has no
-    /// page whatsit for late Lua, so the chunk runs where it is read; its
-    /// input effects still reach the current list.
+    /// `\latelua`: scan the optional state name/register and the
+    /// unexpanded code tokens; the code is expanded and run when the page is
+    /// shipped out (maincontrol.c:684, luastuff.c:613).
     fn do_late_lua(&mut self) {
         self.ex.scan_lua_state();
-        let code = self.ex.general_text_string();
-        self.ex.run_lua_code(code.as_bytes());
+        let tokens: Vec<Token> = self
+            .ex
+            .scan_tokens(false)
+            .into_iter()
+            .map(|(token, _)| token)
+            .collect();
+        self.append_whatsit(Node::write(show::LATE_LUA_CODE_STREAM, tokens));
     }
 
     fn do_late_lua_function(&mut self) {
@@ -5801,22 +5814,130 @@ impl Interpreter {
             });
             return;
         }
-        self.ex.run_lua_function(id, false);
+        let tokens: Vec<Token> = id
+            .to_string()
+            .chars()
+            .map(|ch| Token::Char(ch, Catcode::Other))
+            .collect();
+        self.append_whatsit(Node::write(show::LATE_LUA_FUNCTION_STREAM, tokens));
     }
 
     /// LuaTeX's `\leftghost`/`\rightghost` (maincontrol.c:run_char_ghost):
-    /// read the next expanded character.  A ghost is a kerning-only glyph
-    /// that LuaTeX removes in `new_ligkern`; this engine has no separate
-    /// ghost subtype yet, so the character is consumed without entering the
-    /// output list.
-    fn do_char_ghost(&mut self, cs: Cs) {
+    /// read the next expanded character.  A ghost only takes part in
+    /// inter-glyph kerning as the right member of a pair (for `\leftghost`),
+    /// is never ligated or typeset, and is removed at the end of the kerning
+    /// pass (font/luafont.c:do_handle_kerning).
+    fn do_char_ghost(&mut self, cs: Cs, left: bool) {
         if matches!(self.mode(), Mode::Vertical | Mode::InternalVertical) {
             let span = self.ex.lexer().span();
             self.ex.push_back((Token::Cs(cs), span));
             self.new_graf(true);
             return;
         }
-        let _ = self.ex.next_expanded_spanned();
+        let Some((token, _span)) = self.ex.next_expanded_spanned() else {
+            return;
+        };
+        let code = match token {
+            Token::Char(c, Catcode::Letter | Catcode::Other) => Some(c as u32),
+            Token::Cs(other) => match self.ex.eqtb().get(other) {
+                Meaning::Char(c) => Some(c as u32),
+                Meaning::CharToken { ch, cat: Catcode::Letter | Catcode::Other } => {
+                    Some(ch as u32)
+                }
+                Meaning::Primitive(Primitive::Char) => Some(0),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(code) = code else {
+            return;
+        };
+        let font = self.ex.eqtb().cur_font();
+        let metrics = self.ex.eqtb().font(font).metrics.clone();
+        let exists = match &metrics {
+            Some(FontMetrics::Tfm(tfm)) => u16::try_from(code)
+                .ok()
+                .is_some_and(|code| tfm.char_exists(code)),
+            Some(FontMetrics::OpenType(_)) => true,
+            None => font == 0,
+        };
+        if !exists {
+            return;
+        }
+        if left {
+            let previous = self
+                .levels
+                .last()
+                .and_then(|level| level.list.last())
+                .and_then(|node| match node {
+                    Node::Glyph(glyph) => Some((glyph.font, glyph.ch)),
+                    Node::Ligature(ligature) => Some((ligature.font, ligature.ch)),
+                    _ => None,
+                });
+            if let (Some((prev_font, prev_ch)), Some(FontMetrics::Tfm(tfm))) =
+                (previous, &metrics)
+            {
+                if prev_font == font {
+                    if let (Ok(lc), Ok(rc)) =
+                        (u16::try_from(prev_ch), u16::try_from(code))
+                    {
+                        if let Some(width) =
+                            prelum_font_tfm::word::kern_pair(tfm, lc, rc)
+                        {
+                            if width != 0 {
+                                self.push_node(Node::Kern(width));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.push_node(Node::Tag(prelum_box::GHOST_TAG));
+    }
+
+    /// Assign a local box, saving its old value for the enclosing group.
+    fn set_local_box(&mut self, right: bool, value: Option<Node>) {
+        let depth = self.groups.len();
+        if right {
+            if depth > 0
+                && !self.local_right_box_saves.iter().any(|(d, _)| *d == depth)
+            {
+                let old = self.local_right_box.clone();
+                self.local_right_box_saves.push((depth, old));
+            }
+            self.local_right_box = value;
+        } else {
+            if depth > 0
+                && !self.local_left_box_saves.iter().any(|(d, _)| *d == depth)
+            {
+                let old = self.local_left_box.clone();
+                self.local_left_box_saves.push((depth, old));
+            }
+            self.local_left_box = value;
+        }
+    }
+
+    /// Restore local boxes saved by groups that have just closed.
+    fn restore_local_boxes(&mut self) {
+        let depth = self.groups.len();
+        while self
+            .local_left_box_saves
+            .last()
+            .is_some_and(|(d, _)| *d > depth)
+        {
+            if let Some((_, old)) = self.local_left_box_saves.pop() {
+                self.local_left_box = old;
+            }
+        }
+        while self
+            .local_right_box_saves
+            .last()
+            .is_some_and(|(d, _)| *d > depth)
+        {
+            if let Some((_, old)) = self.local_right_box_saves.pop() {
+                self.local_right_box = old;
+            }
+        }
     }
 
     /// LuaTeX's `\localleftbox`/`\localrightbox`: scan a braced box body
@@ -5906,6 +6027,20 @@ impl Interpreter {
             self.do_pdf_map(false);
         } else if self.ex.scan_keyword(b"mapline") {
             self.do_pdf_map(true);
+        } else if self.ex.scan_keyword(b"refobj") {
+            let _ = self.ex.scan_int();
+        } else if self.ex.scan_keyword(b"fontattr") {
+            let font = self.ex.scan_font_ident();
+            let data = self.scan_pdf_tokens(true);
+            if font != 0 {
+                self.ex.eqtb_mut().pdf_mut().font_attrs.insert(font, data);
+            }
+        } else if self.ex.scan_keyword(b"names") {
+            let data = self.scan_pdf_tokens(true);
+            self.ex.eqtb_mut().pdf_mut().names.extend_from_slice(&data);
+        } else if self.ex.scan_keyword(b"trailer") {
+            let data = self.scan_pdf_tokens(true);
+            self.ex.eqtb_mut().pdf_mut().trailer.extend_from_slice(&data);
         } else if self.ex.scan_keyword(b"linkstate")
             || self.ex.scan_keyword(b"startthread")
             || self.ex.scan_keyword(b"thread")
@@ -5974,6 +6109,7 @@ impl Interpreter {
         };
         let mut placed = node;
         placed.set_box_dims(Dimensions::new(width, height, depth));
+        self.push_node(Node::Tag(prelum_box::BOX_RESOURCE_TAG));
         self.push_node(placed);
     }
 
@@ -6824,6 +6960,7 @@ impl Interpreter {
             left: left_min,
             right: right_min,
             hyphen,
+            use_lua_hyphen_data: self.personality() == Personality::LuaTeX,
             metrics: Some(&metrics),
             reshape: Some(&metrics),
         });
@@ -6835,6 +6972,30 @@ impl Interpreter {
             lines: &shape_lines,
             hang_after: self.ex.eqtb().int_par(IntPar::HangAfter),
             hang_indent: self.ex.eqtb().dimen_par(DimenPar::HangIndent),
+        };
+        // LuaTeX prepends/appends the local boxes to every line; the line
+        // breaker sees their width, so it must narrow each line's measure.
+        let local_margins = self
+            .local_left_box
+            .as_ref()
+            .map_or(0, |node| node.dims().width)
+            .saturating_add(
+                self.local_right_box
+                    .as_ref()
+                    .map_or(0, |node| node.dims().width),
+            );
+        let mut break_params = params;
+        let mut break_shape_lines = shape_lines.clone();
+        if local_margins != 0 {
+            break_params.width = break_params.width.saturating_sub(local_margins);
+            for (_, width) in &mut break_shape_lines {
+                *width = width.saturating_sub(local_margins);
+            }
+        }
+        let break_shape = prelum_par::Shape {
+            lines: &break_shape_lines,
+            hang_after: shape.hang_after,
+            hang_indent: shape.hang_indent,
         };
         let looseness = self.ex.eqtb().int_par(IntPar::Looseness);
         let tracing_paragraphs =
@@ -6854,8 +7015,8 @@ impl Interpreter {
             let (lines, lr_stack, trace) =
                 prelum_par::break_lines_with_lr_looseness_from_traced_protrusion(
                     &list,
-                    &params,
-                    shape,
+                    &break_params,
+                    break_shape,
                     hyphenator.as_ref(),
                     &self.lr_stack,
                     looseness,
@@ -6867,8 +7028,8 @@ impl Interpreter {
             let (lines, lr_stack) =
                 prelum_par::break_lines_with_lr_looseness_from_protrusion(
                     &list,
-                    &params,
-                    shape,
+                    &break_params,
+                    break_shape,
                     hyphenator.as_ref(),
                     &self.lr_stack,
                     looseness,
@@ -6911,6 +7072,7 @@ impl Interpreter {
             // \hsize and zero.
             let (indent, width) = shape.at(i as i32 + 1, params.width);
             let mut line_nodes = line.nodes;
+            strip_ghost_tags(&mut line_nodes);
             if let Some(left) = &self.local_left_box {
                 line_nodes.insert(0, left.clone());
             }
@@ -8958,7 +9120,23 @@ impl Interpreter {
             };
             visit_positions(&node, &mut |node, h, v| match node {
                 Node::Write(w) => {
-                    if w.stream >= show::CLOSEOUT_STREAM_BASE {
+                    if w.stream == show::LATE_LUA_CODE_STREAM {
+                        actions.push(ShipWrite::LateLua {
+                            tokens: w.tokens.clone(),
+                        });
+                    } else if w.stream == show::LATE_LUA_FUNCTION_STREAM {
+                        let digits: String = w
+                            .tokens
+                            .iter()
+                            .filter_map(|token| match token {
+                                Token::Char(ch, _) => Some(*ch),
+                                _ => None,
+                            })
+                            .collect();
+                        if let Ok(id) = digits.parse::<i32>() {
+                            actions.push(ShipWrite::LateLuaFunction { id });
+                        }
+                    } else if w.stream >= show::CLOSEOUT_STREAM_BASE {
                         actions.push(ShipWrite::CloseOut {
                             number: w.stream - show::CLOSEOUT_STREAM_BASE,
                         });
@@ -9006,6 +9184,12 @@ impl Interpreter {
                     self.ex.set_last_position(x, y);
                 }
                 ShipWrite::Special { text } => self.warn_non_pdf_special(&text),
+                ShipWrite::LateLua { tokens } => {
+                    let expanded = self.ex.expand_token_list(&tokens);
+                    let code = print::tokens_to_string(self.ex.lexer(), self.ex.eqtb(), &expanded);
+                    self.ex.run_lua_code(code.as_bytes());
+                }
+                ShipWrite::LateLuaFunction { id } => self.ex.run_lua_function(id, false),
             }
         }
         if !tracing && self.ex.lexer().has_file_source() {
@@ -10634,4 +10818,10 @@ fn scale_ximage(
     } else {
         (natural_w.max(1), natural_h.max(1).saturating_sub(depth).max(0), depth)
     }
+}
+
+/// Remove the temporary markers LuaTeX's ghost glyphs leave behind after the
+/// ligature and kerning stages have run.
+fn strip_ghost_tags(nodes: &mut Vec<Node>) {
+    nodes.retain(|node| !matches!(node, Node::Tag(prelum_box::GHOST_TAG)));
 }

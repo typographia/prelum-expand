@@ -314,3 +314,135 @@ fn lua_ghost_commands_consume_a_character_without_output() {
     assert_eq!(n[0], n[1], "ghosts take no room");
     assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
 }
+
+#[test]
+fn lua_local_boxes_narrow_lines_and_are_group_saved() {
+    use prelum_box::Node;
+    let it = run_font(r"\font\a=cmr10 \a \hsize=100pt \parindent=0pt \setbox0=\hbox to 45pt{} \setbox1=\vbox{\localleftbox{\hbox to 30pt{}}\localrightbox{\hbox to 30pt{}}\noindent\copy0\ \copy0\par}\setbox2=\vbox{\noindent\copy0\ \copy0\par}");
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    let lines = |which: u16| -> Vec<prelum_box::HList> {
+        let Some(Node::VList(v)) = it.expander().eqtb().box_register(which) else {
+            panic!("vbox {which}");
+        };
+        v.list
+            .iter()
+            .filter_map(|n| match n {
+                Node::HList(h) => Some(h.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let one = lines(1);
+    let two = lines(2);
+    assert_eq!(one.len(), 2, "the local boxes take 60pt of the 100pt measure");
+    assert_eq!(two.len(), 1, "without local boxes the two words fit one line");
+    assert!(matches!(one[0].list.first(), Some(Node::HList(_))));
+    assert!(matches!(one[0].list.last(), Some(Node::HList(_))));
+    let thirty_pt = 30 * 65_536;
+    assert!(
+        !two[0]
+            .list
+            .iter()
+            .any(|n| matches!(n, Node::HList(h) if h.dims.width == thirty_pt)),
+        "the box group restores the local boxes: {:?}",
+        two[0].list
+    );
+}
+
+#[test]
+fn lua_leftghost_keeps_the_left_pair_kern_and_rightghost_does_not() {
+    use prelum_box::Node;
+    let it = run_font(r"\font\a=cmr10 \a \setbox0=\hbox{\a V\leftghost A}\setbox1=\hbox{\a V}\setbox2=\hbox{\a V\rightghost A}");
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    let list = |which: u16| -> Vec<Node> {
+        let Some(Node::HList(h)) = it.expander().eqtb().box_register(which) else {
+            panic!("hbox {which}");
+        };
+        h.list.clone()
+    };
+    let left = list(0);
+    assert!(matches!(left.as_slice(), [Node::Glyph(v), Node::Kern(k)] if v.ch == u32::from(b'V') && *k < 0),
+        "{left:?}");
+    let right = list(2);
+    assert!(matches!(right.as_slice(), [Node::Glyph(v)] if v.ch == u32::from(b'V')),
+        "{right:?}");
+    assert_eq!(left[0], list(1)[0]);
+}
+
+#[test]
+fn lua_late_lua_runs_at_shipout_not_where_it_is_read() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use prelum_expand::{ChunkDestination, LuaChunk, LuaOutput, LuaSource};
+    struct Rec(Rc<RefCell<Vec<String>>>);
+    impl LuaSource for Rec {
+        fn run(&mut self, code: &[u8]) -> Result<LuaOutput, String> {
+            self.0
+                .borrow_mut()
+                .push(String::from_utf8_lossy(code).into_owned());
+            Ok(LuaOutput {
+                chunks: vec![LuaChunk {
+                    text: b"[RUN]".to_vec(),
+                    other: false,
+                    destination: ChunkDestination::Transcript,
+                }],
+                ..LuaOutput::default()
+            })
+        }
+    }
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut it = Interpreter::plain_with_personality(Personality::LuaTeX, CatcodeTable::plain());
+    it.set_lua_source(Box::new(Rec(Rc::clone(&seen))));
+    it.push_source(Box::new(BytesSource::new(
+        "test",
+        br"\setbox0=\hbox{\latelua{one}\lateluafunction 7}\message{[scan]}\shipout\box0\message{[after]}".to_vec(),
+    )));
+    it.run();
+    let code = seen.borrow();
+    assert_eq!(code.len(), 2, "{code:?}");
+    assert!(code.iter().any(|c| c.contains("one")), "{code:?}");
+    assert!(code.iter().any(|c| c.contains("get_functions_table") && c.contains("7")), "{code:?}");
+    let text = it.transcript();
+    let scan = text.find("[scan]").expect("scan message");
+    let after = text.find("[after]").expect("after message");
+    let run = text.find("[RUN]").expect("late Lua output");
+    assert!(scan < run && run < after, "{text}");
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+}
+
+#[test]
+fn lua_immediate_assignment_and_assigned_run_during_edef() {
+    let it = run(
+        r"\count0=0 \def\TestMe{\immediateassignment\advance\count0 1 }\edef\Tested{\TestMe foo:\the\count0}\message{[\Tested][\the\count0]}",
+    );
+    let text = it.transcript();
+    assert!(text.contains("[foo:1][1]"), "{text}");
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+
+    let it = run(
+        r"\def\expandeddoifelse#1#2#3#4{\immediateassignment\edef\tempa{#1}\immediateassignment\edef\tempb{#2}\ifx\tempa\tempb\immediateassignment\def\next{#3}\else\immediateassignment\def\next{#4}\fi\next}\edef\Tested{(\expandeddoifelse{abc}{def}{yes}{nop}/\expandeddoifelse{abc}{abc}{yes}{nop})}\message{[\Tested]}",
+    );
+    let text = it.transcript();
+    assert!(text.contains("[(nop/yes)]"), "{text}");
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+
+    let it = run(
+        r"\def\cmp#1#2{\immediateassigned{\edef\tempa{#1}\edef\tempb{#2}}\ifx\tempa\tempb\immediateassignment\def\next{same}\else\immediateassignment\def\next{other}\fi\next}\edef\Tested{\cmp{xy}{xy}/\cmp{xy}{xz}}\message{[\Tested]}",
+    );
+    let text = it.transcript();
+    assert!(text.contains("[same/other]"), "{text}");
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+}
+
+#[test]
+fn lua_pdffeedback_reports_font_and_page_object_numbers() {
+    let it = run_font(
+        r"\font\a=cmr10 \a \message{[\pdffeedback fontobjnum\a][\pdffeedback fontname\a][\pdffeedback pageref 1][\pdffeedback pageref 1][\pdffeedback colorstackinit raw{0 g 0 G}]}\pdfextension refobj 1 \pdfextension fontattr\a{ABC}\pdfextension names{/X 1}\pdfextension trailer{/T 1}",
+    );
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    let n = numbers(&it);
+    assert_eq!(n.len(), 5, "{}", it.transcript());
+    assert!(n[0] > 0 && n[0] == n[1], "font object numbers: {n:?}");
+    assert!(n[2] > 0 && n[2] == n[3], "page object numbers: {n:?}");
+    assert_eq!(n[4], 1, "new color stack index: {n:?}");
+}

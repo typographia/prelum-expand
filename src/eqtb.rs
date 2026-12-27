@@ -2598,6 +2598,16 @@ pub struct PdfState {
     pub ximages: BTreeMap<i32, PdfXImage>,
     /// Boxes saved by LuaTeX's `\saveboxresource`, keyed by resource number.
     pub box_resources: BTreeMap<i32, Node>,
+    /// PDF object numbers handed to fonts for `\pdffeedback fontname` and
+    /// `fontobjnum`.
+    pub font_objects: BTreeMap<u16, i32>,
+    /// Page object numbers handed out by `\pdffeedback pageref`.
+    pub page_objects: BTreeMap<i32, i32>,
+    /// Token text from `\pdfextension names` and `trailer`.
+    pub names: Vec<u8>,
+    pub trailer: Vec<u8>,
+    /// Font attributes from `\pdfextension fontattr`.
+    pub font_attrs: BTreeMap<u16, Vec<u8>>,
 }
 
 /// Metadata recorded by `\pdfximage` for later reference.
@@ -2647,6 +2657,11 @@ impl Default for PdfState {
             no_ligatures: BTreeMap::new(),
             ximages: BTreeMap::new(),
             box_resources: BTreeMap::new(),
+            font_objects: BTreeMap::new(),
+            page_objects: BTreeMap::new(),
+            names: Vec::new(),
+            trailer: Vec::new(),
+            font_attrs: BTreeMap::new(),
         }
     }
 }
