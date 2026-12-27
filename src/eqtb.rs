@@ -379,12 +379,20 @@ prelum_macros::named_enum! {
         Leaders => b"leaders",
         Cleaders => b"cleaders",
         Xleaders => b"xleaders",
+        Gleaders => b"gleaders" [luatex],
         /// `\mark{...}` (tex.web:21245).
         Mark => b"mark",
         /// `\marks<n>{...}` (etex.ch): `\mark` for mark class `n`.
         Marks => b"marks",
         /// LuaTeX's `\clearmarks<n>`: discard all five marks of class n.
         Clearmarks => b"clearmarks" [luatex],
+        /// LuaTeX's per-language hyphenation data (hyph_data_cmd).
+        Prehyphenchar => b"prehyphenchar" [luatex],
+        Posthyphenchar => b"posthyphenchar" [luatex],
+        Preexhyphenchar => b"preexhyphenchar" [luatex],
+        Postexhyphenchar => b"postexhyphenchar" [luatex],
+        Hyphenationmin => b"hyphenationmin" [luatex],
+        Hjcode => b"hjcode" [luatex],
         /// e-TeX's mark readers with a class digit in front
         /// (etex.ch:2620).  The engine keeps one class, so class 0 reads the
         /// value the classic primitive reads and any other class is empty.
@@ -402,6 +410,8 @@ prelum_macros::named_enum! {
         /// `\\-`: a discretionary whose pre-break list is the current
         /// font's hyphen (tex.web:21399).
         ExplicitHyphen => b"-",
+        ExplicitDiscretionary => b"explicitdiscretionary" [luatex],
+        AutomaticDiscretionary => b"automaticdiscretionary" [luatex],
         /// `\\unkern`: the tail kern is removed (remove_item, tex.web:21256).
         Unkern => b"unkern",
         /// `\\unskip`: the tail glue is removed (remove_item, tex.web:21256).
@@ -475,6 +485,8 @@ prelum_macros::named_enum! {
         Ht => b"ht",
         Dp => b"dp",
         Hrule => b"hrule",
+        Nohrule => b"nohrule" [luatex],
+        Novrule => b"novrule" [luatex],
         Vrule => b"vrule",
         Hskip => b"hskip",
         Vskip => b"vskip",
@@ -772,6 +784,12 @@ prelum_macros::named_enum! {
         Useimageresource => b"useimageresource" [luatex],
         Lastsavedimageresourceindex => b"lastsavedimageresourceindex" [luatex],
         Lastsavedimageresourcepages => b"lastsavedimageresourcepages" [luatex],
+        /// LuaTeX's box resources: save a box register as a reusable form.
+        Saveboxresource => b"saveboxresource" [luatex],
+        Useboxresource => b"useboxresource" [luatex],
+        Lastsavedboxresourceindex => b"lastsavedboxresourceindex" [luatex],
+        /// LuaTeX's scanner local-control terminator.
+        Endlocalcontrol => b"endlocalcontrol" [luatex],
         Pdflastobj => b"pdflastobj" [pdftex],
         Pdflastximage => b"pdflastximage" [pdftex],
         Pdflastximagepages => b"pdflastximagepages" [pdftex],
@@ -885,6 +903,12 @@ prelum_macros::named_enum! {
         /// LuaTeX's `\pdfvariable` (luatex: `variable_cmd`): names a
         /// backend variable such as `gentounicode` or `horigin`.
         Pdfvariable => b"pdfvariable" [luatex],
+        /// LuaTeX's backend extension, feedback and DVI variable commands.
+        Pdfextension => b"pdfextension" [luatex],
+        Pdffeedback => b"pdffeedback" [luatex],
+        Dviextension => b"dviextension" [luatex],
+        Dvifeedback => b"dvifeedback" [luatex],
+        Dvivariable => b"dvivariable" [luatex],
         /// LuaTeX's `\lastnamedcs` (luatex: `cs_name_cmd` chr 1): the
         /// control sequence the last `\ifcsname` tested.
         Lastnamedcs => b"lastnamedcs" [luatex],
@@ -893,12 +917,33 @@ prelum_macros::named_enum! {
         /// inside a string literal escaped, ready to sit between quotes in
         /// a chunk.
         Luaescapestring => b"luaescapestring" [luatex],
+        /// LuaTeX's ghost glyphs (kerning-only virtual characters).
+        Leftghost => b"leftghost" [luatex],
+        Rightghost => b"rightghost" [luatex],
+        /// LuaTeX's paragraph local boxes.
+        Localleftbox => b"localleftbox" [luatex],
+        Localrightbox => b"localrightbox" [luatex],
+        /// LuaTeX's immediate-assignment expansion commands.
+        Immediateassignment => b"immediateassignment" [luatex],
+        Immediateassigned => b"immediateassigned" [luatex],
+        /// LuaTeX's Lua callback commands.
+        Luafunction => b"luafunction" [luatex],
+        Luabytecode => b"luabytecode" [luatex],
+        Luadef => b"luadef" [luatex],
+        Luafunctioncall => b"luafunctioncall" [luatex],
+        Luabytecodecall => b"luabytecodecall" [luatex],
+        Latelua => b"latelua" [luatex],
+        Lateluafunction => b"lateluafunction" [luatex],
         /// LuaTeX's identity: `\luatexversion` is 122 for LuaTeX 1.22, and
         /// `\luatexrevision` is the character `0`.  Like `\directlua`,
         /// they exist only where a Lua does -- a pdfTeX run leaves them
         /// undefined, and packages probe for exactly that.
         Luatexversion => b"luatexversion" [luatex],
         Luatexrevision => b"luatexrevision" [luatex],
+        /// LuaTeX's banner, format name and obsolete math option.
+        Luatexbanner => b"luatexbanner" [luatex],
+        Formatname => b"formatname" [luatex],
+        Mathoption => b"mathoption" [luatex],
         /// LuaTeX's `\initcatcodetable` and `\savecatcodetable`
         /// (`maincontrol.c:636`): table `n` becomes the initial one, or a
         /// copy of the one in force.
@@ -2551,6 +2596,8 @@ pub struct PdfState {
     pub font_expansion: BTreeMap<u16, FontExpansion>,
     pub no_ligatures: BTreeMap<u16, bool>,
     pub ximages: BTreeMap<i32, PdfXImage>,
+    /// Boxes saved by LuaTeX's `\saveboxresource`, keyed by resource number.
+    pub box_resources: BTreeMap<i32, Node>,
 }
 
 /// Metadata recorded by `\pdfximage` for later reference.
@@ -2599,6 +2646,7 @@ impl Default for PdfState {
             font_expansion: BTreeMap::new(),
             no_ligatures: BTreeMap::new(),
             ximages: BTreeMap::new(),
+            box_resources: BTreeMap::new(),
         }
     }
 }

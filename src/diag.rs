@@ -213,6 +213,8 @@ pub enum DiagnosticKind {
     /// "Misplaced \noalign": an alignment command with no alignment to act
     /// on (tex.web:21604).
     MisplacedAlignCommand { command: &'static str },
+    /// LuaTeX's obsolete `\mathoption` command.
+    ObsoleteMathOption,
     /// "Misplaced alignment tab character &": a tab mark with no alignment
     /// open (tex.web:21600).
     MisplacedAlignmentTab,
@@ -581,6 +583,7 @@ impl std::fmt::Display for DiagnosticKind {
                 write!(f, "Extra alignment tab has been changed to \\cr")
             }
             Self::MisplacedAlignCommand { command } => write!(f, "Misplaced {command}"),
+            Self::ObsoleteMathOption => write!(f, "mathoption: obsolete command"),
             Self::MisplacedAlignmentTab => {
                 write!(f, "Misplaced alignment tab character &")
             }

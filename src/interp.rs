@@ -15,6 +15,7 @@
 //! the stream silently; stopping makes the frontier a fact instead of a guess.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
 
 use crate::diag::{Diagnostic, DiagnosticKind};
 use crate::eqtb::{
@@ -188,6 +189,23 @@ pub trait LuaSource {
     ///
     /// When the chunk raised, or when the host has no interpreter.
     fn run(&mut self, code: &[u8]) -> Result<LuaOutput, String>;
+
+    /// Call the Lua function registered in the LuaTeX function table at
+    /// `id` (or the bytecode table when `bytecode` is true).  The default
+    /// lowers to a chunk, so hosts that only implement [`Self::run`] get
+    /// callbacks through the same path.
+    fn run_function(&mut self, id: i32, bytecode: bool) -> Result<LuaOutput, String> {
+        let code = if bytecode {
+            format!(
+                "local f = lua.bytecode[{id}]; if type(f) == 'string' then f = load(f) end; if type(f) == 'function' then f({id}) end"
+            )
+        } else {
+            format!(
+                "local t = lua.get_functions_table(); local f = t[{id}]; if type(f) == 'function' then f({id}) end"
+            )
+        };
+        self.run(code.as_bytes())
+    }
 }
 
 /// What the engine hands the interpreter before a chunk runs: the state a
@@ -674,6 +692,8 @@ enum Group {
         pre: Vec<Node>,
         post: Vec<Node>,
     },
+    /// The body of LuaTeX's `\localleftbox`/`\localrightbox`.
+    LocalBox { right: bool },
     /// The body of `\halign` or `\valign` (tex.web:15345).  The rows are not
     /// math, and the packed alignment becomes one atom of the formula that
     /// stands on its own level below.
@@ -1064,6 +1084,11 @@ pub struct Interpreter {
     /// The insertion classes the current page has taken, and how full each
     /// one is (tex.web:19199).
     page_inserts: Vec<PageInsert>,
+    /// Nesting depth of LuaTeX scanner local control blocks.
+    local_control_level: u32,
+    /// LuaTeX's current paragraph local boxes.
+    local_left_box: Option<Node>,
+    local_right_box: Option<Node>,
     /// The box a `\leaders` repeats, waiting for the skip that follows it
     /// (tex.web:20915).
     pending_leader: Option<(LeaderKind, Node)>,
@@ -1197,6 +1222,9 @@ impl Interpreter {
             immediate: false,
             pending_leader: None,
             page_inserts: Vec::new(),
+            local_control_level: 0,
+            local_left_box: None,
+            local_right_box: None,
             levels: vec![Level {
                 mode: Mode::Vertical,
                 list: Vec::new(),
@@ -2309,6 +2337,19 @@ impl Interpreter {
             Primitive::Pdftrailerid => self.do_pdf_trailer_id(),
             Primitive::Pdfximage | Primitive::Saveimageresource => self.do_pdf_ximage(),
             Primitive::Pdfrefximage | Primitive::Useimageresource => self.do_pdf_refximage(),
+            Primitive::Luadef => self.do_luadef(),
+            Primitive::Luafunctioncall => self.do_lua_function_call(false),
+            Primitive::Luabytecodecall => self.do_lua_function_call(true),
+            Primitive::Latelua => self.do_late_lua(),
+            Primitive::Lateluafunction => self.do_late_lua_function(),
+            Primitive::Leftghost | Primitive::Rightghost => self.do_char_ghost(cs),
+            Primitive::Localleftbox => self.do_local_box(false),
+            Primitive::Localrightbox => self.do_local_box(true),
+            Primitive::Dviextension => self.do_dvi_extension(),
+            Primitive::Pdfextension => self.do_pdf_extension(),
+            Primitive::Saveboxresource => self.do_save_box_resource(),
+            Primitive::Useboxresource => self.do_use_box_resource(),
+            Primitive::Endlocalcontrol => self.do_end_local_control(),
             Primitive::Pdffontexpand | Primitive::ExpandGlyphsInFont => {
                 self.do_pdf_font_expand()
             }
@@ -2322,6 +2363,9 @@ impl Interpreter {
             }
             Primitive::Lastsavedimageresourcepages => {
                 self.cant_use_last_item("lastsavedimageresourcepages")
+            }
+            Primitive::Lastsavedboxresourceindex => {
+                self.cant_use_last_item("lastsavedboxresourceindex")
             }
             Primitive::Pdflastximagecolordepth => {
                 self.cant_use_last_item("pdflastximagecolordepth")
@@ -2498,8 +2542,13 @@ impl Interpreter {
             Primitive::Wd => self.do_box_dimen(BoxDim::Width),
             Primitive::Ht => self.do_box_dimen(BoxDim::Height),
             Primitive::Dp => self.do_box_dimen(BoxDim::Depth),
-            Primitive::Hrule => self.append_rule(false, cs),
-            Primitive::Vrule => self.append_rule(true, cs),
+            Primitive::Hrule => self.append_rule(false, cs, false),
+            Primitive::Nohrule => self.append_rule(false, cs, true),
+            Primitive::Novrule => self.append_rule(true, cs, true),
+            Primitive::Mathoption => {
+                self.diag(DiagnosticKind::ObsoleteMathOption);
+            }
+            Primitive::Vrule => self.append_rule(true, cs, false),
             Primitive::Aligntab => {
                 self.diag(DiagnosticKind::MisplacedAlignmentTab);
             }
@@ -2518,7 +2567,10 @@ impl Interpreter {
             | Primitive::SplitBotMarks => {}
             Primitive::Vadjust => self.do_vadjust(),
             Primitive::Discretionary => self.do_discretionary(cs),
-            Primitive::ExplicitHyphen => self.do_explicit_hyphen(cs),
+            Primitive::ExplicitHyphen | Primitive::ExplicitDiscretionary => {
+                self.do_explicit_hyphen(cs)
+            }
+            Primitive::AutomaticDiscretionary => self.do_automatic_discretionary(cs),
             Primitive::ExSpace => self.do_control_space(cs),
             Primitive::ItalicCorr => self.do_italic_correction(),
             Primitive::Parshape => self.do_par_shape(),
@@ -2547,6 +2599,7 @@ impl Interpreter {
             Primitive::Leaders => self.leader_ship(LeaderKind::Normal),
             Primitive::Cleaders => self.leader_ship(LeaderKind::Centered),
             Primitive::Xleaders => self.leader_ship(LeaderKind::Expanded),
+            Primitive::Gleaders => self.leader_ship(LeaderKind::Global),
             Primitive::Hskip => self.append_skip(false, cs),
             Primitive::Hfil
             | Primitive::Hfill
@@ -2661,6 +2714,12 @@ impl Interpreter {
             Primitive::EndTemplate => {}
             Primitive::Patterns => self.do_patterns(),
             Primitive::Hyphenation => self.do_hyphenation(),
+            Primitive::Prehyphenchar
+            | Primitive::Posthyphenchar
+            | Primitive::Preexhyphenchar
+            | Primitive::Postexhyphenchar
+            | Primitive::Hyphenationmin
+            | Primitive::Hjcode => self.do_hyphen_data(p),
             Primitive::Char => self.do_char(cs),
             Primitive::Accent => self.do_accent(cs),
             Primitive::Noboundary => self.do_noboundary(cs),
@@ -2826,8 +2885,17 @@ impl Interpreter {
             | Primitive::Luaescapestring
             | Primitive::Directlua
             | Primitive::Pdfvariable
+            | Primitive::Pdffeedback
+            | Primitive::Luafunction
+            | Primitive::Luabytecode
+            | Primitive::Immediateassignment
+            | Primitive::Immediateassigned
+            | Primitive::Dvifeedback
+            | Primitive::Dvivariable
             | Primitive::Lastnamedcs
             | Primitive::Luatexrevision
+            | Primitive::Luatexbanner
+            | Primitive::Formatname
             | Primitive::Meaning
             | Primitive::Romannumeral
             | Primitive::Jobname
@@ -3086,6 +3154,23 @@ impl Interpreter {
                         show: GroupShow::Disc { which },
                     },
                 );
+            }
+            Some(Group::LocalBox { right }) => {
+                let level = self
+                    .pop_level()
+                    .expect("a local box level is always pushed");
+                self.close_group();
+                let packed = if level.list.is_empty() {
+                    None
+                } else {
+                    let h = HList::packed(level.list, Target::Natural);
+                    Some(Node::HList(h))
+                };
+                if right {
+                    self.local_right_box = packed;
+                } else {
+                    self.local_left_box = packed;
+                }
             }
             Some(Group::AlignNoAlign) => {
                 // `pop_nest`, not a bare pop: the alignment's `\prevdepth`
@@ -3867,6 +3952,7 @@ impl Interpreter {
             Group::Output => (8, GroupShow::Output),
             Group::Disc { which, .. } => (10, GroupShow::Disc { which: *which }),
             Group::MathChoice { which, .. } => (13, GroupShow::MathChoice { which: *which }),
+            Group::LocalBox { .. } => (11, GroupShow::Simple),
             Group::Align => (6, GroupShow::AlignInner),
             Group::AlignNoAlign => (7, GroupShow::NoAlign),
             Group::Math { dest } => match dest {
@@ -4335,9 +4421,9 @@ impl Interpreter {
             // `\hrule` is not in restricted horizontal mode (tex.web:21039).
             Meaning::Primitive(Primitive::Hrule) => {
                 let node = if matches!(target, BoxTarget::Leader { .. }) {
-                    Some(self.scan_rule(false))
+                    Some(self.scan_rule(false, false))
                 } else {
-                    self.checked_rule(false)
+                    self.checked_rule(false, false)
                 };
                 if let Some(node) = node {
                     self.box_end(target, node);
@@ -4345,9 +4431,9 @@ impl Interpreter {
             }
             Meaning::Primitive(Primitive::Vrule) => {
                 let node = if matches!(target, BoxTarget::Leader { .. }) {
-                    Some(self.scan_rule(true))
+                    Some(self.scan_rule(true, false))
                 } else {
-                    self.checked_rule(true)
+                    self.checked_rule(true, false)
                 };
                 if let Some(node) = node {
                     self.box_end(target, node);
@@ -4721,7 +4807,7 @@ impl Interpreter {
     /// `\hrule` and `\vrule` as commands: a rule belongs to the mode that
     /// takes it, and the wrong mode is reported without scanning the rule
     /// (tex.web:20523).
-    fn append_rule(&mut self, vrule: bool, cs: Cs) {
+    fn append_rule(&mut self, vrule: bool, cs: Cs, empty: bool) {
         // `vmode+vrule` (tex.web:21104) puts the \vrule back and starts a
         // paragraph.  It is read again once \everypar's tokens have run, so
         // scan_rule_spec sees `height`/`width`/`depth` and not those tokens.
@@ -4732,7 +4818,7 @@ impl Interpreter {
             self.new_graf(true);
             return;
         }
-        if let Some(node) = self.checked_rule(vrule) {
+        if let Some(node) = self.checked_rule(vrule, empty) {
             // `mmode+vrule` appends the rule to the mlist itself, not to a
             // node list: a math level's list of nodes is not the formula
             // (tex.web:20519).
@@ -4758,7 +4844,7 @@ impl Interpreter {
     /// The mode check `append_rule` shares with `\setbox0=\hrule`.
     /// A `\vrule` in math or horizontal mode is scanned where it stands
     /// (tex.web:20519); the vertical case re-enters above.
-    fn checked_rule(&mut self, vrule: bool) -> Option<Node> {
+    fn checked_rule(&mut self, vrule: bool, empty: bool) -> Option<Node> {
         if !vrule {
             match self.mode() {
                 // A \hrule in a paragraph ends it first (tex.web:21157).
@@ -4771,13 +4857,13 @@ impl Interpreter {
                 _ => {}
             }
         }
-        Some(self.scan_rule(vrule))
+        Some(self.scan_rule(vrule, empty))
     }
 
     /// `scan_rule_spec` (tex.web:9115): the defaults, then `width`, `height`
     /// and `depth` in any order.  A dimension the user did not give is
     /// running, which the page writer resolves against the enclosing box.
-    fn scan_rule(&mut self, vrule: bool) -> Node {
+    fn scan_rule(&mut self, vrule: bool, empty: bool) -> Node {
         const DEFAULT_RULE: i32 = 26_214;
         let (mut width, mut height, mut depth) = if vrule {
             (DEFAULT_RULE, NULL_DIMEN, NULL_DIMEN)
@@ -4795,7 +4881,11 @@ impl Interpreter {
                 break;
             }
         }
-        Node::rule(width, height, depth)
+        if empty {
+            Node::empty_rule(width, height, depth)
+        } else {
+            Node::rule(width, height, depth)
+        }
     }
 
     /// `\hskip` and `\vskip`: glue in the mode it belongs to.  The mode is
@@ -4987,8 +5077,81 @@ impl Interpreter {
             self.new_graf(true);
             return;
         }
+        if self.personality() == prelum_input::Personality::LuaTeX {
+            let language = self.normalized_language();
+            let data = self.hyphen.language_data(language).clone();
+            let pre = self
+                .hyphen_glyph_for(data.pre_hyphen_char)
+                .into_iter()
+                .collect();
+            let post = self
+                .hyphen_glyph_for(data.post_hyphen_char)
+                .into_iter()
+                .collect();
+            let penalty = self.lua_discretionary_penalty(true);
+            self.push_node(Node::disc_penalized(pre, post, Vec::new(), penalty));
+            return;
+        }
         let pre = self.hyphen_glyph().into_iter().collect();
         self.push_node(Node::disc(pre, Vec::new(), Vec::new()));
+    }
+
+    /// LuaTeX's `\automaticdiscretionary`: the pre-break glyph is the
+    /// language's `\preexhyphenchar` (or `\exhyphenchar`), the post-break
+    /// glyph is `\postexhyphenchar`, and the no-break list carries the
+    /// explicit hyphen character.
+    fn do_automatic_discretionary(&mut self, cs: Cs) {
+        if !self.mode().is_horizontal() {
+            let span = self.ex.lexer().span();
+            self.ex.push_back((Token::Cs(cs), span));
+            self.new_graf(true);
+            return;
+        }
+        let language = self.normalized_language();
+        let data = self.hyphen.language_data(language).clone();
+        let explicit_hyphen = i32::from(b'-');
+        let pre_ch = if data.pre_exhyphen_char > 0 {
+            data.pre_exhyphen_char
+        } else {
+            explicit_hyphen
+        };
+        let pre = self.hyphen_glyph_for(pre_ch).into_iter().collect();
+        let post = self
+            .hyphen_glyph_for(data.post_exhyphen_char)
+            .into_iter()
+            .collect();
+        let replace = self
+            .hyphen_glyph_for(explicit_hyphen)
+            .into_iter()
+            .collect();
+        let penalty = self.lua_discretionary_penalty(false);
+        self.push_node(Node::disc_penalized(pre, post, replace, penalty));
+    }
+
+    /// Select the fixed discretionary penalty from `\hyphenpenaltymode`
+    /// (equivalents.h:set_automatic_disc_penalty/set_explicit_disc_penalty).
+    fn lua_discretionary_penalty(&self, explicit: bool) -> i32 {
+        let e = self.ex.eqtb();
+        let mode = e.int_par(IntPar::Hyphenpenaltymode);
+        let hyphen = e.int_par(IntPar::HyphenPenalty);
+        let ex = e.int_par(IntPar::ExHyphenPenalty);
+        let automatic = e.int_par(IntPar::Automatichyphenpenalty);
+        let expl = e.int_par(IntPar::Explicithyphenpenalty);
+        if explicit {
+            match mode {
+                0 | 3 | 7 => ex,
+                1 | 2 | 8 => hyphen,
+                4..=6 => expl,
+                _ => ex,
+            }
+        } else {
+            match mode {
+                0 | 2 | 5 => ex,
+                1 | 3 | 6 => hyphen,
+                4 | 7 | 8 => automatic,
+                _ => ex,
+            }
+        }
     }
 
     /// `\unkern` (remove_item, tex.web:21256): the tail node goes if it is a
@@ -5565,6 +5728,259 @@ impl Interpreter {
                 colordepth,
             },
         );
+    }
+
+    /// LuaTeX's `\luadef\cs<n>`: define `\cs` to call the Lua function
+    /// number `n` (maincontrol.c:3394).  The definition is a macro body that
+    /// reaches `\luafunctioncall`, so `\let`/group restoration and
+    /// `\meaning` still see an ordinary callable object.
+    fn do_luadef(&mut self) {
+        let global = self.ex.take_global();
+        let Some(target) = self.ex.scan_definition_target() else {
+            return;
+        };
+        self.maybe_equals();
+        let id = self.ex.scan_int();
+        let call_cs = self
+            .ex
+            .lexer_mut()
+            .interner_mut()
+            .intern_multi(b"luafunctioncall");
+        let span = prelum_input::SourceSpan::SYNTHETIC;
+        let mut body: Vec<prelum_input::Spanned> = vec![(Token::Cs(call_cs), span)];
+        for ch in id.to_string().chars() {
+            body.push((Token::Char(ch, Catcode::Other), span));
+        }
+        let mid = self.ex.eqtb_mut().add_macro(crate::eqtb::Macro {
+            param_text: Rc::from([]),
+            body: Rc::from(body),
+            long: false,
+            outer: false,
+            protected: false,
+        });
+        self.ex.eqtb_mut().set(target, Meaning::Macro(mid), global);
+        self.ex.eqtb_mut().release_macro(mid);
+    }
+
+    /// `\luafunctioncall<n>` / `\luabytecodecall<n>` (maincontrol.c:718).
+    fn do_lua_function_call(&mut self, bytecode: bool) {
+        let id = self.ex.scan_int();
+        let valid = if bytecode {
+            (0..=65_535).contains(&id)
+        } else {
+            id > 0
+        };
+        if !valid {
+            let name = if bytecode {
+                "luabytecodecall"
+            } else {
+                "luafunctioncall"
+            };
+            self.diag(DiagnosticKind::LuaError {
+                message: format!("{name}: invalid number"),
+            });
+            return;
+        }
+        self.ex.run_lua_function(id, bytecode);
+    }
+
+    /// `\latelua`: scan the optional state and chunk now.  The engine has no
+    /// page whatsit for late Lua, so the chunk runs where it is read; its
+    /// input effects still reach the current list.
+    fn do_late_lua(&mut self) {
+        self.ex.scan_lua_state();
+        let code = self.ex.general_text_string();
+        self.ex.run_lua_code(code.as_bytes());
+    }
+
+    fn do_late_lua_function(&mut self) {
+        let id = self.ex.scan_int();
+        if id <= 0 {
+            self.diag(DiagnosticKind::LuaError {
+                message: "lateluafunction: invalid number".to_string(),
+            });
+            return;
+        }
+        self.ex.run_lua_function(id, false);
+    }
+
+    /// LuaTeX's `\leftghost`/`\rightghost` (maincontrol.c:run_char_ghost):
+    /// read the next expanded character.  A ghost is a kerning-only glyph
+    /// that LuaTeX removes in `new_ligkern`; this engine has no separate
+    /// ghost subtype yet, so the character is consumed without entering the
+    /// output list.
+    fn do_char_ghost(&mut self, cs: Cs) {
+        if matches!(self.mode(), Mode::Vertical | Mode::InternalVertical) {
+            let span = self.ex.lexer().span();
+            self.ex.push_back((Token::Cs(cs), span));
+            self.new_graf(true);
+            return;
+        }
+        let _ = self.ex.next_expanded_spanned();
+    }
+
+    /// LuaTeX's `\localleftbox`/`\localrightbox`: scan a braced box body
+    /// in restricted horizontal mode and keep the packed box for paragraph
+    /// lines (maincontrol.c:append_local_box, build_local_box).
+    fn do_local_box(&mut self, right: bool) {
+        let line = self.ex.lexer().line();
+        if !self.scan_left_brace() {
+            return;
+        }
+        self.push_level(Mode::RestrictedHorizontal, self.ex.lexer().line() as i32);
+        self.ex.begin_group();
+        self.push_group_with(
+            Group::LocalBox { right },
+            GroupInfo {
+                code: 11,
+                line,
+                show: GroupShow::Simple,
+            },
+        );
+    }
+
+    /// LuaTeX's `\dviextension`: only `literal` and `lateliteral` produce a
+    /// special here (extensions.c:do_extension_dvi).
+    fn do_dvi_extension(&mut self) {
+        if self.ex.scan_keyword(b"literal") {
+            let _ = self.ex.scan_keyword(b"shipout");
+            let data = self.scan_pdf_tokens(true);
+            self.append_whatsit(Node::special(data));
+        } else if self.ex.scan_keyword(b"lateliteral") {
+            let data = self.scan_pdf_tokens(true);
+            self.append_whatsit(Node::special(data));
+        } else {
+            self.pdf_error("dviextension", "unexpected use of \\dviextension");
+        }
+    }
+
+    /// LuaTeX's `\pdfextension`: the keyword surface of the PDF backend
+    /// (extensions.c:do_extension_pdf), routed to the existing handlers.
+    fn do_pdf_extension(&mut self) {
+        if self.ex.scan_keyword(b"literal") {
+            let shipout = self.ex.scan_keyword(b"shipout");
+            let mode = if self.ex.scan_keyword(b"direct") {
+                LiteralMode::DirectAlways
+            } else if self.ex.scan_keyword(b"page") {
+                LiteralMode::DirectPage
+            } else if self.ex.scan_keyword(b"text")
+                || self.ex.scan_keyword(b"raw")
+            {
+                LiteralMode::DirectAlways
+            } else {
+                LiteralMode::SetOrigin
+            };
+            let data = self.scan_pdf_tokens(!shipout);
+            self.append_whatsit(Node::special(pdf_whatsit::literal(mode, &data)));
+        } else if self.ex.scan_keyword(b"lateliteral") {
+            let data = self.scan_pdf_tokens(false);
+            self.append_whatsit(Node::special(pdf_whatsit::literal(
+                LiteralMode::SetOrigin,
+                &data,
+            )));
+        } else if self.ex.scan_keyword(b"dest") {
+            self.do_pdf_dest();
+        } else if self.ex.scan_keyword(b"annot") {
+            self.do_pdf_annot();
+        } else if self.ex.scan_keyword(b"save") {
+            self.do_pdf_save();
+        } else if self.ex.scan_keyword(b"restore") {
+            self.do_pdf_restore();
+        } else if self.ex.scan_keyword(b"setmatrix") {
+            self.do_pdf_setmatrix();
+        } else if self.ex.scan_keyword(b"obj") {
+            self.do_pdf_obj();
+        } else if self.ex.scan_keyword(b"colorstack") {
+            self.do_pdf_colorstack();
+        } else if self.ex.scan_keyword(b"startlink") {
+            self.do_pdf_startlink();
+        } else if self.ex.scan_keyword(b"endlink") {
+            self.do_pdf_endlink();
+        } else if self.ex.scan_keyword(b"outline") {
+            self.do_pdf_outline();
+        } else if self.ex.scan_keyword(b"catalog") {
+            self.do_pdf_catalog();
+        } else if self.ex.scan_keyword(b"info") {
+            self.do_pdf_info();
+        } else if self.ex.scan_keyword(b"mapfile") {
+            self.do_pdf_map(false);
+        } else if self.ex.scan_keyword(b"mapline") {
+            self.do_pdf_map(true);
+        } else if self.ex.scan_keyword(b"linkstate")
+            || self.ex.scan_keyword(b"startthread")
+            || self.ex.scan_keyword(b"thread")
+        {
+            let _ = self.ex.scan_int();
+        } else if self.ex.scan_keyword(b"endthread")
+            || self.ex.scan_keyword(b"glyphtounicode")
+            || self.ex.scan_keyword(b"includechars")
+        {
+        } else {
+            self.pdf_error("pdfextension", "unexpected use of \\pdfextension");
+        }
+    }
+
+    /// LuaTeX's `\saveboxresource`: optional `type`, `attr`, `resources` and
+    /// `margin` keywords, then a box register whose box is removed and kept
+    /// as a reusable resource (pdfxform.c:scan_pdfxform).
+    fn do_save_box_resource(&mut self) {
+        if self.ex.scan_keyword(b"type") {
+            let _ = self.ex.scan_int();
+        }
+        if self.ex.scan_keyword(b"attr") {
+            let _ = self.scan_pdf_tokens(true);
+        }
+        if self.ex.scan_keyword(b"resources") {
+            let _ = self.scan_pdf_tokens(true);
+        }
+        if self.ex.scan_keyword(b"margin") {
+            let _ = self.ex.scan_int();
+        }
+        let n = self.ex.scan_int();
+        let some_box = u16::try_from(n)
+            .ok()
+            .and_then(|n| self.ex.eqtb_mut().take_box_register(n));
+        let Some(node) = some_box else {
+            self.pdf_error("saveboxresource", "xforms cannot be used with a void box");
+            return;
+        };
+        let k = self.ex.eqtb_mut().pdf_mut().new_obj();
+        let pdf = self.ex.eqtb_mut().pdf_mut();
+        pdf.box_resources.insert(k, node);
+        pdf.last_xform = k;
+    }
+
+    /// LuaTeX's `\useboxresource`: aliases to the saved box's dimensions,
+    /// optionally overriding them with `width`, `height` and `depth`
+    /// (pdfxform.c:scan_pdfrefxform).
+    fn do_use_box_resource(&mut self) {
+        let (width, height, depth) = self.scan_pdf_alt_rule();
+        let k = self.ex.scan_int();
+        let Some(node) = self.ex.eqtb().pdf().box_resources.get(&k).cloned() else {
+            self.pdf_error("useboxresource", "cannot find referenced object");
+            return;
+        };
+        let dims = node.dims();
+        let (width, height, depth) = if width == 0 && height == 0 && depth == 0 {
+            (dims.width, dims.height, dims.depth)
+        } else {
+            scale_ximage(
+                width,
+                height,
+                depth,
+                dims.width.max(1),
+                dims.height.max(1),
+            )
+        };
+        let mut placed = node;
+        placed.set_box_dims(Dimensions::new(width, height, depth));
+        self.push_node(placed);
+    }
+
+    fn do_end_local_control(&mut self) {
+        if self.local_control_level > 0 {
+            self.local_control_level -= 1;
+        }
     }
 
     fn do_pdf_refximage(&mut self) {
@@ -6495,6 +6911,12 @@ impl Interpreter {
             // \hsize and zero.
             let (indent, width) = shape.at(i as i32 + 1, params.width);
             let mut line_nodes = line.nodes;
+            if let Some(left) = &self.local_left_box {
+                line_nodes.insert(0, left.clone());
+            }
+            if let Some(right) = &self.local_right_box {
+                line_nodes.push(right.clone());
+            }
             let lr_problems = if params.text_direction {
                 self.fix_line_lr(&mut line_nodes)
             } else {
@@ -6630,6 +7052,14 @@ impl Interpreter {
         let e = self.ex.eqtb();
         let font = e.cur_font();
         let ch = e.font(font).hyphen_char;
+        self.hyphen_glyph_for(ch)
+    }
+
+    /// A glyph node for a character in the current font, used for LuaTeX's
+    /// per-language hyphen characters.
+    fn hyphen_glyph_for(&self, ch: i32) -> Option<Node> {
+        let e = self.ex.eqtb();
+        let font = e.cur_font();
         if !(0..=255).contains(&ch) {
             return None;
         }
@@ -6808,6 +7238,39 @@ impl Interpreter {
 
     /// `\hyphenation`: enter the exception words of the current language
     /// (tex.web:18265).
+    /// LuaTeX's per-language hyphenation data assignments (texlang.c:
+    /// `new_pre_hyphen_char`, `new_hj_code`, ...).  The settings are global
+    /// and are mirrored into the expander for internal-quantity reads.
+    fn do_hyphen_data(&mut self, which: Primitive) {
+        let language = self.normalized_language();
+        if matches!(which, Primitive::Hjcode) {
+            let ch = self.ex.scan_int();
+            self.maybe_equals();
+            let value = self.ex.scan_int();
+            self.hyphen.set_hj_code(language, ch as u32, value);
+        } else if which == Primitive::Hyphenationmin {
+            self.maybe_equals();
+            let value = self.ex.scan_int();
+            self.hyphen.set_hyphenation_min(language, value);
+        } else {
+            self.maybe_equals();
+            let value = self.ex.scan_int();
+            match which {
+                Primitive::Prehyphenchar => self.hyphen.set_pre_hyphen_char(language, value),
+                Primitive::Posthyphenchar => self.hyphen.set_post_hyphen_char(language, value),
+                Primitive::Preexhyphenchar => {
+                    self.hyphen.set_pre_exhyphen_char(language, value)
+                }
+                Primitive::Postexhyphenchar => {
+                    self.hyphen.set_post_exhyphen_char(language, value)
+                }
+                _ => {}
+            }
+        }
+        let data = self.hyphen.all_language_data().to_vec();
+        self.ex.set_hyphen_data(&data);
+    }
+
     fn do_hyphenation(&mut self) {
         let language = self.cur_lang();
         if !self.scan_left_brace() {
@@ -9558,6 +10021,7 @@ impl Interpreter {
                 LeaderKind::Normal => "\\leaders".to_string(),
                 LeaderKind::Centered => "\\cleaders".to_string(),
                 LeaderKind::Expanded => "\\xleaders".to_string(),
+                LeaderKind::Global => "\\gleaders".to_string(),
             },
         }
     }

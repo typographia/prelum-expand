@@ -16,7 +16,7 @@ use crate::eqtb::{
     MarkKind, ToksPar, Undo, ACTIVE_MATH_CHAR, CHAR_FIELD, REGISTERS,
 };
 use crate::interp::{
-    ChunkDestination, FileSource, LuaHostChanges, LuaHostSnapshot, LuaInput, LuaSource, Mode,
+    ChunkDestination, FileSource, LuaHostChanges, LuaHostSnapshot, LuaInput, LuaOutput, LuaSource, Mode,
 };
 use crate::print::{print_glue, print_int, print_mu_glue, print_roman_int};
 use md5::{Digest, Md5};
@@ -846,6 +846,9 @@ pub struct Expander {
     /// The height of each insertion class on the current page, kept in step
     /// with the page builder for LuaTeX's `\insertht<n>`.
     insert_heights: [i32; 256],
+    /// Snapshot of the per-language hyphenation settings for reading
+    /// `\prehyphenchar` and friends while values are scanned.
+    hyphen_data: Vec<prelum_hyphen::LanguageData>,
     /// Expansions performed since the last token was returned.  TeX has no such
     /// limit — it runs until memory is exhausted — but a self-reproducing macro
     /// must not hang the process.
@@ -970,6 +973,8 @@ pub const LUATEX_VERSION: i32 = 122;
 
 /// `\luatexrevision`, as characters: LuaTeX 1.22's is `0`.
 pub const LUATEX_REVISION: &str = "0";
+/// `\luatexbanner`, as characters: LuaTeX prints this banner when it starts.
+pub const LUATEX_BANNER: &str = "This is LuaTeX, Version 1.22";
 
 /// The revision the engine reports, as `\pdftexrevision` prints it.
 ///
@@ -1180,6 +1185,7 @@ impl Expander {
             last_y_pos: 0,
             math_style: None,
             insert_heights: [0; 256],
+            hyphen_data: vec![prelum_hyphen::LanguageData::default(); prelum_hyphen::LANGUAGES],
             arith_error: false,
             expr_depth: 0,
             expr_paren_depth: 0,
@@ -2145,6 +2151,37 @@ impl Expander {
             // e-TeX's `\detokenize`: the text becomes characters, which
             // the loop then reads like any other token.
             Meaning::Primitive(Primitive::Pdfvariable) => self.pdf_variable(),
+            // LuaTeX's DVI feedback/variable have no queryable values; the
+            // PDF feedback convert answers the common backend queries.
+            Meaning::Primitive(Primitive::Dvifeedback | Primitive::Dvivariable) => {}
+            Meaning::Primitive(Primitive::Pdffeedback) => self.pdf_feedback(),
+            Meaning::Primitive(Primitive::Immediateassignment) => {
+                self.immediate_assignment();
+            }
+            Meaning::Primitive(Primitive::Immediateassigned) => {
+                self.immediate_assigned();
+            }
+            // LuaTeX's function/bytecode converts call a registered callback.
+            Meaning::Primitive(Primitive::Luafunction) => {
+                let id = self.scan_int();
+                if id <= 0 {
+                    self.diag(DiagnosticKind::LuaError {
+                        message: "luafunction: invalid number".to_string(),
+                    });
+                } else {
+                    self.run_lua_function(id, false);
+                }
+            }
+            Meaning::Primitive(Primitive::Luabytecode) => {
+                let id = self.scan_int();
+                if !(0..=65_535).contains(&id) {
+                    self.diag(DiagnosticKind::LuaError {
+                        message: "luabytecode: invalid number".to_string(),
+                    });
+                } else {
+                    self.run_lua_function(id, true);
+                }
+            }
             Meaning::Primitive(Primitive::Lastnamedcs) => self.inject_last_named_cs(),
             Meaning::Primitive(Primitive::Directlua) => self.directlua(),
             Meaning::Primitive(Primitive::Luaescapestring) => self.lua_escape_string(),
@@ -2158,6 +2195,16 @@ impl Expander {
                 let span = self.lexer.span();
                 let tokens = string_tokens(LUATEX_REVISION, span);
                 self.push_back_all(tokens);
+            }
+            // LuaTeX's banner and format name converts: the latter is the
+            // empty string in the reference unless a format supplies one.
+            Meaning::Primitive(Primitive::Luatexbanner) => {
+                let span = self.lexer.span();
+                self.push_string(LUATEX_BANNER, span);
+            }
+            Meaning::Primitive(Primitive::Formatname) => {
+                let span = self.lexer.span();
+                self.push_string("", span);
             }
             Meaning::Primitive(Primitive::Pdftexrevision) => {
                 let span = self.lexer.span();
@@ -2424,6 +2471,102 @@ impl Expander {
         }
     }
 
+    /// Skip spaces and `\relax` tokens, returning the next expanded token.
+    fn next_assignment_token(&mut self) -> Option<Spanned> {
+        loop {
+            let (token, span) = self.next_expanded_spanned()?;
+            match token {
+                Token::Char(_, Catcode::Space) => continue,
+                Token::Cs(cs) if matches!(self.eqtb.get(cs), Meaning::Relax) => continue,
+                _ => return Some((token, span)),
+            }
+        }
+    }
+
+    /// LuaTeX's `\immediateassignment`: put the next assignment command
+    /// back for the interpreter to execute before continuing expansion.
+    fn immediate_assignment(&mut self) {
+        let Some(token) = self.next_assignment_token() else {
+            return;
+        };
+        self.push_back(token);
+    }
+
+    /// LuaTeX's `\immediateassigned`: re-queue the contents of the braced
+    /// list so the interpreter runs each assignment at the current level.
+    fn immediate_assigned(&mut self) {
+        let Some((token, span)) = self.next_assignment_token() else {
+            return;
+        };
+        if !matches!(token, Token::Char('{', Catcode::BeginGroup)) {
+            self.push_back((token, span));
+            return;
+        }
+        let mut depth = 1usize;
+        let mut tokens: Vec<Spanned> = Vec::new();
+        while depth > 0 {
+            let Some((next, next_span)) = self.next_spanned() else {
+                break;
+            };
+            match next {
+                Token::Char('{', Catcode::BeginGroup) => {
+                    depth += 1;
+                    tokens.push((next, next_span));
+                }
+                Token::Char('}', Catcode::EndGroup) => {
+                    depth -= 1;
+                    if depth > 0 {
+                        tokens.push((next, next_span));
+                    }
+                }
+                _ => tokens.push((next, next_span)),
+            }
+        }
+        self.push_tokens_as(tokens, crate::expand::TokenListKind::Inserted);
+    }
+
+    /// LuaTeX's `\pdffeedback`: a convert querying the PDF backend state
+    /// (textoken.c:do_feedback_pdf).
+    fn pdf_feedback(&mut self) {
+        let span = self.lexer.span();
+        let text = if self.scan_keyword(b"lastlink") {
+            Some(self.eqtb.pdf().last_link.to_string())
+        } else if self.scan_keyword(b"retval") {
+            Some(self.eqtb.pdf().retval.to_string())
+        } else if self.scan_keyword(b"lastobj") {
+            Some(self.eqtb.pdf().last_obj.to_string())
+        } else if self.scan_keyword(b"lastannot") {
+            Some(self.eqtb.pdf().last_annot.to_string())
+        } else if self.scan_keyword(b"xformname") {
+            let k = self.scan_int();
+            Some(k.to_string())
+        } else if self.scan_keyword(b"creationdate") {
+            Some(PDFTEX_CREATION_DATE.to_string())
+        } else if self.scan_keyword(b"fontname") || self.scan_keyword(b"fontobjnum") {
+            let _ = self.scan_font_ident();
+            Some("0".to_string())
+        } else if self.scan_keyword(b"fontsize") {
+            let font = self.scan_font_ident();
+            let size = self.eqtb.font(font).size;
+            Some(format!("{}pt", print_scaled(size)))
+        } else if self.scan_keyword(b"pageref") {
+            let _ = self.scan_int();
+            Some("0".to_string())
+        } else if self.scan_keyword(b"colorstackinit") {
+            self.pdf_colorstack_init();
+            return;
+        } else if self.scan_keyword(b"version") {
+            Some("140".to_string())
+        } else if self.scan_keyword(b"revision") {
+            Some("0".to_string())
+        } else {
+            None
+        };
+        if let Some(text) = text {
+            self.push_string(&text, span);
+        }
+    }
+
     /// A private integer parameter behind `\pdfvariable <name>`: the
     /// expansion yields this control sequence, so a macro defined with
     /// `\edef\pdfcompresslevel{\pdfvariable compresslevel}` can still be
@@ -2443,9 +2586,24 @@ impl Expander {
         if self.scan_trace.is_some() {
             eprintln!("LUA RUN {:?}", String::from_utf8_lossy(code.as_bytes()));
         }
-        // A read cannot be deferred, so the snapshot goes over before the
-        // chunk runs; what the chunk changed, and what it read, come back as
-        // a report.
+        self.run_lua_code(code.as_bytes());
+    }
+
+    /// Run a Lua chunk (or registered function) and put its reports back
+    /// into the engine, the shared tail of `\directlua` and callbacks.
+    pub(crate) fn run_lua_code(&mut self, code: &[u8]) {
+        self.run_lua(|lua| lua.run(code));
+    }
+
+    /// Invoke a registered Lua function or bytecode entry by number.
+    pub(crate) fn run_lua_function(&mut self, id: i32, bytecode: bool) {
+        self.run_lua(|lua| lua.run_function(id, bytecode));
+    }
+
+    fn run_lua<F>(&mut self, call: F)
+    where
+        F: FnOnce(&mut dyn LuaSource) -> Result<LuaOutput, String>,
+    {
         let input = LuaInput {
             toks: self.lua_toks_snapshot(),
             reads: Vec::new(),
@@ -2457,7 +2615,8 @@ impl Expander {
         };
         lua.prime(&input);
         lua.prime_host(&snapshot);
-        match lua.run(code.as_bytes()) {
+        let result = call(lua.as_mut());
+        match result {
             Ok(output) => {
                 let changes = lua.take_host_changes();
                 self.apply_lua_host_changes(changes);
@@ -2465,26 +2624,16 @@ impl Expander {
                     self.enable_primitive(prefix, name);
                 }
                 self.move_lua_boxes(&output.boxes);
-                // A machine fact the chunk read is in the transcript: a run
-                // that depended on its clock says what it saw, which is what
-                // makes the run replayable (ARCH-TODO section 4).
                 for (name, value) in &output.reads {
                     match value {
                         Some(value) => self.trace_line(&format!("LUA READ {name}={value}")),
                         None => self.trace_line(&format!("LUA READ {name}")),
                     }
                 }
-                // `tex.toks[n] = text` is `\toks<n>={text}`: push it as input
-                // so the engine reads it with the catcodes in force.  The
-                // pushes are in reverse so the first request is read first,
-                // and they land in front of the chunk's own output.
                 for (register, text) in output.toks.iter().rev() {
                     let line = format!("\\toks{register}={{{text}}}");
                     self.push_source(Box::new(BytesSource::new("<lua toks>", line.into_bytes())));
                 }
-                // A transcript chunk is a report, not source: it goes to the
-                // log and the terminal in the order it was written, and is
-                // never read back as input.
                 for chunk in output.chunks.iter() {
                     if chunk.destination != ChunkDestination::Transcript {
                         continue;
@@ -2498,10 +2647,6 @@ impl Expander {
                     self.trace_log
                         .push_str(&String::from_utf8_lossy(&chunk.text));
                 }
-                // Each input chunk goes in front of the input, so the *last*
-                // one pushed is read first; pushing in order would read a
-                // chunk's output backwards.  TeX reads them in the order
-                // they were written.
                 for chunk in output.chunks.iter().rev() {
                     if chunk.destination != ChunkDestination::Input {
                         continue;
@@ -2737,9 +2882,18 @@ impl Expander {
                 | Primitive::Detokenize
                 | Primitive::Directlua
                 | Primitive::Pdfvariable
+                | Primitive::Pdffeedback
+                | Primitive::Luafunction
+                | Primitive::Luabytecode
+                | Primitive::Immediateassignment
+                | Primitive::Immediateassigned
+                | Primitive::Dvifeedback
+                | Primitive::Dvivariable
                 | Primitive::Lastnamedcs
                 | Primitive::Luaescapestring
                 | Primitive::Luatexrevision
+                | Primitive::Luatexbanner
+                | Primitive::Formatname
                 | Primitive::Number
                 | Primitive::String
                 | Primitive::MathStyle
@@ -7085,6 +7239,12 @@ impl Expander {
                     | Primitive::Pageshrink
                     | Primitive::Pagedepth
                     | Primitive::Hyphenchar
+                    | Primitive::Prehyphenchar
+                    | Primitive::Posthyphenchar
+                    | Primitive::Preexhyphenchar
+                    | Primitive::Postexhyphenchar
+                    | Primitive::Hyphenationmin
+                    | Primitive::Hjcode
                     | Primitive::Skewchar
                     | Primitive::IgnoreLigaturesInFont
                     | Primitive::Efcode
@@ -7116,6 +7276,7 @@ impl Expander {
                     | Primitive::Pdflastypos
                     | Primitive::LastXPos
                     | Primitive::LastYPos
+                    | Primitive::Lastsavedboxresourceindex
                     | Primitive::XeTeXcountGlyphs
                     | Primitive::XeTeXcountVariations
                     | Primitive::XeTeXvariation
@@ -7372,6 +7533,15 @@ impl Expander {
     }
 
     /// The primitive half of `scan_something_internal`'s case statement.
+    /// The current `\language` clamped to the 256 tables, as the scanners
+    /// index the per-language settings.
+    fn hyphen_language(&self) -> u8 {
+        match self.eqtb.int_par(IntPar::Language) {
+            n if (0..=255).contains(&n) => n as u8,
+            _ => 0,
+        }
+    }
+
     fn primitive_value(&mut self, p: Primitive, level: Level) -> Option<Value> {
         let value = match p {
             Primitive::Count => {
@@ -7849,6 +8019,38 @@ impl Expander {
                 let f = self.scan_font_ident();
                 Value::Int(self.eqtb.font(f).hyphen_char)
             }
+            Primitive::Prehyphenchar
+            | Primitive::Posthyphenchar
+            | Primitive::Preexhyphenchar
+            | Primitive::Postexhyphenchar
+            | Primitive::Hyphenationmin => {
+                let lang = self.hyphen_language();
+                let data = self.hyphen_data.get(usize::from(lang));
+                let v = data.map_or(0, |data| match p {
+                    Primitive::Prehyphenchar => data.pre_hyphen_char,
+                    Primitive::Posthyphenchar => data.post_hyphen_char,
+                    Primitive::Preexhyphenchar => data.pre_exhyphen_char,
+                    Primitive::Postexhyphenchar => data.post_exhyphen_char,
+                    _ => data.hyphenation_min,
+                });
+                Value::Int(v)
+            }
+            Primitive::Hjcode => {
+                let ch = self.scan_int();
+                let lang = self.hyphen_language();
+                let mapped = self
+                    .hyphen_data
+                    .get(usize::from(lang))
+                    .and_then(|data| data.hj_codes.get(&(ch as u32)).copied());
+                let v = mapped.unwrap_or_else(|| {
+                    if (0..=255).contains(&ch) {
+                        self.eqtb.code(Code::Lower, ch as u8)
+                    } else {
+                        0
+                    }
+                });
+                Value::Int(v)
+            }
             Primitive::IgnoreLigaturesInFont => {
                 let f = self.scan_font_ident();
                 let v = self.eqtb.pdf().no_ligatures.get(&f).copied().unwrap_or(false);
@@ -7885,6 +8087,7 @@ impl Expander {
             Primitive::Pdflastximagepages | Primitive::Lastsavedimageresourcepages => {
                 Value::Int(self.eqtb.pdf().last_ximage_pages)
             }
+            Primitive::Lastsavedboxresourceindex => Value::Int(self.eqtb.pdf().last_xform),
             Primitive::Pdflastximagecolordepth => {
                 Value::Int(self.eqtb.pdf().last_ximage_colordepth)
             }
@@ -8937,6 +9140,12 @@ impl Expander {
     /// Snapshot the page builder's insertion heights for `\insertht`.
     pub fn set_insert_heights(&mut self, heights: [i32; 256]) {
         self.insert_heights = heights;
+    }
+
+    /// Snapshot the per-language hyphenation settings for the scanners.
+    pub fn set_hyphen_data(&mut self, data: &[prelum_hyphen::LanguageData]) {
+        self.hyphen_data.clear();
+        self.hyphen_data.extend_from_slice(data);
     }
 
     fn diag(&mut self, kind: DiagnosticKind) {

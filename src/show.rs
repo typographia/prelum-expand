@@ -695,7 +695,7 @@ impl<'a> Printer<'a> {
             }
             Node::Rule(r) => {
                 self.out.push_str(&print::escape(self.eqtb));
-                self.out.push_str("rule(");
+                self.out.push_str(if r.empty { "norule(" } else { "rule(" });
                 self.rule_dimen(r.dims.height);
                 self.out.push('+');
                 self.rule_dimen(r.dims.depth);
@@ -879,6 +879,7 @@ impl<'a> Printer<'a> {
                     prelum_box::LeaderKind::Normal => "leaders",
                     prelum_box::LeaderKind::Centered => "cleaders",
                     prelum_box::LeaderKind::Expanded => "xleaders",
+                    prelum_box::LeaderKind::Global => "gleaders",
                 });
                 self.out.push(' ');
                 self.out.push_str(&spec(&l.glue));
