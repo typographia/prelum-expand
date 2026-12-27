@@ -840,6 +840,9 @@ pub struct Expander {
     /// read while tokens expand, where the page list is not in reach.
     last_x_pos: i32,
     last_y_pos: i32,
+    /// LuaTeX's current math style while a formula is scanned, for
+    /// `\mathstyle` (`None` outside math mode).
+    math_style: Option<u8>,
     /// Expansions performed since the last token was returned.  TeX has no such
     /// limit — it runs until memory is exhausted — but a self-reproducing macro
     /// must not hang the process.
@@ -1172,6 +1175,7 @@ impl Expander {
             eof_sentinel,
             last_x_pos: 0,
             last_y_pos: 0,
+            math_style: None,
             arith_error: false,
             expr_depth: 0,
             expr_paren_depth: 0,
@@ -2252,6 +2256,20 @@ impl Expander {
                 self.push_back_all(string_tokens(&print_int(value), span));
             }
             Meaning::Primitive(Primitive::Number) => self.number(),
+            // LuaTeX's `\mathstyle` is a convert: the current style number,
+            // or -1 outside math (texmath.c:print_math_style).
+            Meaning::Primitive(Primitive::MathStyle) => {
+                let value = self.math_style.map_or(-1, i32::from);
+                let span = self.lexer.span();
+                self.push_back_all(string_tokens(&print_int(value), span));
+            }
+            // LuaTeX's `\fontid` convert: the font-table number.
+            Meaning::Primitive(Primitive::FontId) => {
+                let font = self.scan_font_ident();
+                let span = self.lexer.span();
+                let tokens = string_tokens(&print_int(i32::from(font)), span);
+                self.push_back_all(tokens);
+            }
             Meaning::Primitive(Primitive::String) => self.string(),
             Meaning::Primitive(Primitive::Meaning) => self.meaning(),
             Meaning::Primitive(Primitive::Romannumeral) => self.romannumeral(),
@@ -2703,6 +2721,8 @@ impl Expander {
                 | Primitive::Luatexrevision
                 | Primitive::Number
                 | Primitive::String
+                | Primitive::MathStyle
+                | Primitive::FontId
                 | Primitive::Scantextokens
                 | Primitive::Begincsname
                 | Primitive::Csstring
@@ -7043,6 +7063,7 @@ impl Expander {
                     | Primitive::Pagedepth
                     | Primitive::Hyphenchar
                     | Primitive::Skewchar
+                    | Primitive::IgnoreLigaturesInFont
                     | Primitive::Efcode
                     | Primitive::Lpcode
                     | Primitive::Rpcode
@@ -7070,6 +7091,8 @@ impl Expander {
                     | Primitive::Glueshrinkorder
                     | Primitive::Pdflastxpos
                     | Primitive::Pdflastypos
+                    | Primitive::LastXPos
+                    | Primitive::LastYPos
                     | Primitive::XeTeXcountGlyphs
                     | Primitive::XeTeXcountVariations
                     | Primitive::XeTeXvariation
@@ -7674,8 +7697,8 @@ impl Expander {
             // `\pdflastxpos` and `\pdflastypos` (pdftex.web:9879) are
             // `last_item`s of pdfTeX's own: where the last shipped
             // `\pdfsavepos` sat, in scaled points from the page's corner.
-            Primitive::Pdflastxpos => Value::Int(self.last_x_pos),
-            Primitive::Pdflastypos => Value::Int(self.last_y_pos),
+            Primitive::Pdflastxpos | Primitive::LastXPos => Value::Int(self.last_x_pos),
+            Primitive::Pdflastypos | Primitive::LastYPos => Value::Int(self.last_y_pos),
             // `\currentgrouptype` (etex.ch:4745): the innermost group's kind,
             // or 0 at the top level.  The interpreter keeps the number, since
             // the group stack lives there.
@@ -7802,6 +7825,11 @@ impl Expander {
             Primitive::Hyphenchar => {
                 let f = self.scan_font_ident();
                 Value::Int(self.eqtb.font(f).hyphen_char)
+            }
+            Primitive::IgnoreLigaturesInFont => {
+                let f = self.scan_font_ident();
+                let v = self.eqtb.pdf().no_ligatures.get(&f).copied().unwrap_or(false);
+                Value::Int(i32::from(v))
             }
             Primitive::Efcode
             | Primitive::Lpcode
@@ -8876,6 +8904,11 @@ impl Expander {
     pub fn set_last_position(&mut self, x: i32, y: i32) {
         self.last_x_pos = x;
         self.last_y_pos = y;
+    }
+
+    /// Record the current math style (LuaTeX's `m_style`), `None` outside math.
+    pub fn set_math_style(&mut self, style: Option<u8>) {
+        self.math_style = style;
     }
 
     fn diag(&mut self, kind: DiagnosticKind) {

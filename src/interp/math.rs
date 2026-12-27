@@ -45,6 +45,8 @@ use super::{
 pub(super) struct MathState {
     /// `$$` rather than `$`.
     pub(super) display: bool,
+    /// LuaTeX's current style while this level is scanned, for `\mathstyle`.
+    pub(super) style: Style,
     /// The atoms read so far.
     pub(super) items: Vec<Item>,
     /// The numerator taken by `\over`, `\atop` or `\above`, if one came.
@@ -91,9 +93,20 @@ fn math_tail_measure(item: Option<&Item>) -> (i32, crate::eqtb::Glue, i32, i32) 
 }
 
 impl MathState {
+    fn at_style(style: Style) -> MathState {
+        let mut state = MathState::new(false);
+        state.style = style;
+        state
+    }
+
     fn new(display: bool) -> MathState {
         MathState {
             display,
+            style: if display {
+                Style::Display
+            } else {
+                Style::Text
+            },
             items: Vec::new(),
             numerator: None,
             bar: None,
@@ -345,6 +358,7 @@ impl Interpreter {
     /// enclosing one needs no saving.
     fn push_math_level(&mut self, state: MathState) {
         let display = state.display;
+        let style = state.style;
         // `push_nest` starts every level at `prev_graf:=0` (tex.web:4379),
         // but the reference engine reports the enclosing line count inside a
         // formula: after a two-line paragraph `$$\message{[\the\prevgraf]}$$`
@@ -362,6 +376,7 @@ impl Interpreter {
         // `\tracingcommands` prints `display math mode` or `math mode`
         // from the sign of TeX's `mode`, which `Mode::Math` merges.
         self.ex.set_display_math(display);
+        self.ex.set_math_style(Some(style.code()));
     }
 
     /// `pop_nest` for a formula: the mlist the level was building.
@@ -381,9 +396,10 @@ impl Interpreter {
     /// Push a math group whose list goes to `dest` when it closes.  The group
     /// is both an eqtb group and a level, as in TeX (tex.web:22331).
     fn open_math_group(&mut self, dest: MathDest) {
+        let style = self.math().map_or(Style::Text, |state| state.style);
         self.ex.begin_group();
         self.push_group(Group::Math { dest });
-        self.push_math_level(MathState::new(false));
+        self.push_math_level(MathState::at_style(style));
     }
 
     /// Open the `$`/`$$` formula level, recording whether it is display or
@@ -406,12 +422,13 @@ impl Interpreter {
                 show: GroupShow::MathShift(kind),
             },
         );
-        self.push_math_level(MathState::new(false));
+        self.push_math_level(MathState::new(display));
     }
 
     /// Open a `\left` or `\middle` body.  Both are `math_left_group` in
     /// e-TeX; `middle` only changes what `\showgroups` prints.
     fn open_math_left_group(&mut self, left: Delimiter, middle: bool) {
+        let style = self.math().map_or(Style::Text, |state| state.style);
         self.ex.begin_group();
         let line = self.ex.lexer().line();
         self.push_group_with(
@@ -424,7 +441,7 @@ impl Interpreter {
                 show: GroupShow::MathLeft { middle },
             },
         );
-        self.push_math_level(MathState::new(false));
+        self.push_math_level(MathState::at_style(style));
         if let Some(state) = self.math_mut() {
             state.left = Some(left);
         }
@@ -433,6 +450,7 @@ impl Interpreter {
     /// Open one branch of a `\mathchoice`: a `math_choice_group` whose
     /// saved branch counter is `which` (etex.ch:22160).
     fn open_choice_group(&mut self, which: u8, choices: [Vec<Item>; 4], line: u32) {
+        let style = self.math().map_or(Style::Text, |state| state.style);
         self.ex.begin_group();
         self.push_group_with(
             Group::MathChoice { which, choices },
@@ -442,7 +460,7 @@ impl Interpreter {
                 show: GroupShow::MathChoice { which },
             },
         );
-        self.push_math_level(MathState::new(false));
+        self.push_math_level(MathState::at_style(style));
     }
 
     /// Append an atom to the formula the main loop is reading.
@@ -1038,6 +1056,16 @@ impl Interpreter {
         }
     }
 
+    /// A style command: append its style item and remember it as the current
+    /// style for `\mathstyle`.
+    fn style_command(&mut self, style: Style) {
+        if let Some(state) = self.math_mut() {
+            state.style = style;
+        }
+        self.ex.set_math_style(Some(style.code()));
+        self.math_push(Item::Style(style));
+    }
+
     /// A math primitive: the style commands, the bars, the delimiters, the
     /// commands that take a field and the ones that start a group.
     ///
@@ -1045,19 +1073,35 @@ impl Interpreter {
     pub(super) fn math_primitive(&mut self, cs: Cs) -> bool {
         match self.ex.eqtb().get(cs) {
             Meaning::Primitive(Primitive::DisplayStyle) => {
-                self.math_push(Item::Style(Style::Display));
+                self.style_command(Style::Display);
                 true
             }
             Meaning::Primitive(Primitive::TextStyle) => {
-                self.math_push(Item::Style(Style::Text));
+                self.style_command(Style::Text);
                 true
             }
             Meaning::Primitive(Primitive::ScriptStyle) => {
-                self.math_push(Item::Style(Style::Script));
+                self.style_command(Style::Script);
                 true
             }
             Meaning::Primitive(Primitive::ScriptScriptStyle) => {
-                self.math_push(Item::Style(Style::ScriptScript));
+                self.style_command(Style::ScriptScript);
+                true
+            }
+            Meaning::Primitive(Primitive::CrampedDisplayStyle) => {
+                self.style_command(Style::DisplayCramped);
+                true
+            }
+            Meaning::Primitive(Primitive::CrampedTextStyle) => {
+                self.style_command(Style::TextCramped);
+                true
+            }
+            Meaning::Primitive(Primitive::CrampedScriptStyle) => {
+                self.style_command(Style::ScriptCramped);
+                true
+            }
+            Meaning::Primitive(Primitive::CrampedScriptScriptStyle) => {
+                self.style_command(Style::ScriptScriptCramped);
                 true
             }
             Meaning::Primitive(Primitive::Over) => {

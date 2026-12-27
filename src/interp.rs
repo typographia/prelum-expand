@@ -2197,16 +2197,26 @@ impl Interpreter {
                 let span = self.ex.lexer().span();
                 self.insert_dollar_sign(Token::Cs(cs), span);
             }
+            // `non_math(math_style_cmd, insert_dollar_sign)` (luatex
+            // maincontrol.c:813): a style command outside a formula opens
+            // one and is read again inside it.
+            Primitive::DisplayStyle
+            | Primitive::TextStyle
+            | Primitive::ScriptStyle
+            | Primitive::ScriptScriptStyle
+            | Primitive::CrampedDisplayStyle
+            | Primitive::CrampedTextStyle
+            | Primitive::CrampedScriptStyle
+            | Primitive::CrampedScriptScriptStyle => {
+                let span = self.ex.lexer().span();
+                self.insert_dollar_sign(Token::Cs(cs), span);
+            }
             Primitive::Over
             | Primitive::Atop
             | Primitive::Above
             | Primitive::OverWithDelims
             | Primitive::AtopWithDelims
             | Primitive::AboveWithDelims
-            | Primitive::DisplayStyle
-            | Primitive::TextStyle
-            | Primitive::ScriptStyle
-            | Primitive::ScriptScriptStyle
             | Primitive::Delimiter
             | Primitive::Limits
             | Primitive::NoLimits
@@ -2273,9 +2283,13 @@ impl Interpreter {
             Primitive::Shellescape => self.cant_use_last_item("shellescape"),
             // `\pdflastxpos` and `\pdflastypos` are `last_item`s too: the
             // position the last shipped page recorded.
-            Primitive::Pdflastxpos => self.cant_use_last_item("pdflastxpos"),
-            Primitive::Pdflastypos => self.cant_use_last_item("pdflastypos"),
-            Primitive::Pdfsavepos => self.do_save_pos(),
+            Primitive::Pdflastxpos | Primitive::LastXPos => {
+                self.cant_use_last_item("pdflastxpos")
+            }
+            Primitive::Pdflastypos | Primitive::LastYPos => {
+                self.cant_use_last_item("pdflastypos")
+            }
+            Primitive::Pdfsavepos | Primitive::SavePos => self.do_save_pos(),
             Primitive::Pdfsave => self.do_pdf_save(),
             Primitive::Pdfrestore => self.do_pdf_restore(),
             Primitive::Pdfsetmatrix => self.do_pdf_setmatrix(),
@@ -2296,6 +2310,7 @@ impl Interpreter {
             Primitive::Pdfrefximage | Primitive::Useimageresource => self.do_pdf_refximage(),
             Primitive::Pdffontexpand => self.do_pdf_font_expand(),
             Primitive::Pdfnoligatures => self.do_pdf_noligatures(),
+            Primitive::IgnoreLigaturesInFont => self.do_ignore_ligatures(),
             Primitive::Pdflastobj => self.cant_use_last_item("pdflastobj"),
             Primitive::Pdflastximage => self.cant_use_last_item("pdflastximage"),
             Primitive::Pdflastximagepages => self.cant_use_last_item("pdflastximagepages"),
@@ -2484,6 +2499,8 @@ impl Interpreter {
             Primitive::Vrule => self.append_rule(true, cs),
             Primitive::Mark => self.do_mark(),
             Primitive::Marks => self.do_marks(),
+            Primitive::Clearmarks => self.do_clear_marks(),
+            Primitive::SetFontId => self.do_set_font_id(),
             // The mark readers are expandable: `Expander::expand_one` inserts
             // their text, so the dispatch never sees them.  The arm exists so
             // the match is total, as with `\currentgrouptype`.
@@ -2796,6 +2813,8 @@ impl Interpreter {
             | Primitive::Filemoddate
             | Primitive::Number
             | Primitive::String
+            | Primitive::MathStyle
+            | Primitive::FontId
             | Primitive::Luaescapestring
             | Primitive::Directlua
             | Primitive::Pdfvariable
@@ -3684,6 +3703,7 @@ impl Interpreter {
         // expander has to see the change (`tex.web:9885`).
         self.ex.set_mode(mode);
         self.ex.set_display_math(false);
+        self.ex.set_math_style(None);
         self.ex.set_space_factor(space_factor);
         self.ex
             .eqtb_mut()
@@ -3785,6 +3805,12 @@ impl Interpreter {
             .and_then(|level| level.math.as_ref())
             .is_some_and(|state| state.display);
         self.ex.set_display_math(display);
+        let math_style = self
+            .levels
+            .last()
+            .and_then(|level| level.math.as_ref())
+            .map(|state| state.style.code());
+        self.ex.set_math_style(math_style);
         let space_factor = self.levels.last().map_or(1000, |level| level.space_factor);
         self.ex.set_space_factor(space_factor);
         self.ex
@@ -5677,6 +5703,13 @@ impl Interpreter {
         self.ex.eqtb_mut().pdf_mut().no_ligatures.insert(f, true);
     }
 
+    /// LuaTeX's `\ignoreligaturesinfont\font`: set the font's no-ligature
+    /// flag; it takes no value (maincontrol.c:3360).
+    fn do_ignore_ligatures(&mut self) {
+        let f = self.ex.scan_font_ident();
+        self.ex.eqtb_mut().pdf_mut().no_ligatures.insert(f, true);
+    }
+
     /// `\mark{...}` (tex.web:21245): the text is scanned with expansion and
     /// travels with the page instead of being set.  In a paragraph it waits
     /// for `\par`, because a mark is not part of a line.
@@ -5691,6 +5724,24 @@ impl Interpreter {
         // paragraph line's marks are moved to the vertical list when the line
         // is packed (tex.web:12956).
         self.push_node(Node::mark(text));
+    }
+
+    /// LuaTeX's `\clearmarks<n>`: delete the current top, first, bot and
+    /// split marks of class n (maincontrol.c:2002).
+    fn do_clear_marks(&mut self) {
+        let class = self.ex.scan_register();
+        self.ex.eqtb_mut().clear_marks(class);
+    }
+
+    /// LuaTeX's `\setfontid<n>`: select a font by its font-table number,
+    /// ignoring a number that names no font (maincontrol.c:3411).
+    fn do_set_font_id(&mut self) {
+        let n = self.ex.scan_int();
+        if let Ok(id) = u16::try_from(n) {
+            if usize::from(id) < self.ex.eqtb().font_count() {
+                self.ex.eqtb_mut().set_cur_font(id);
+            }
+        }
     }
 
     /// `\marks<n>{...}` (etex.ch): the same text as `\mark`, in mark class

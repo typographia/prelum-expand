@@ -305,6 +305,12 @@ prelum_macros::named_enum! {
         TextStyle => b"textstyle",
         ScriptStyle => b"scriptstyle",
         ScriptScriptStyle => b"scriptscriptstyle",
+        /// LuaTeX's cramped style commands and the current-style query.
+        CrampedDisplayStyle => b"crampeddisplaystyle" [luatex],
+        CrampedTextStyle => b"crampedtextstyle" [luatex],
+        CrampedScriptStyle => b"crampedscriptstyle" [luatex],
+        CrampedScriptScriptStyle => b"crampedscriptscriptstyle" [luatex],
+        MathStyle => b"mathstyle" [luatex],
         Toks => b"toks",
         Toksdef => b"toksdef",
         Skip => b"skip",
@@ -375,6 +381,8 @@ prelum_macros::named_enum! {
         Mark => b"mark",
         /// `\marks<n>{...}` (etex.ch): `\mark` for mark class `n`.
         Marks => b"marks",
+        /// LuaTeX's `\clearmarks<n>`: discard all five marks of class n.
+        Clearmarks => b"clearmarks" [luatex],
         /// e-TeX's mark readers with a class digit in front
         /// (etex.ch:2620).  The engine keeps one class, so class 0 reads the
         /// value the classic primitive reads and any other class is empty.
@@ -716,6 +724,13 @@ prelum_macros::named_enum! {
         /// pdfTeX's `\pdfsavepos` (pdftex.web:35229): a whatsit that records
         /// where it sits when the page is shipped.
         Pdfsavepos => b"pdfsavepos",
+        /// LuaTeX's names for the same position whatsit and its result.
+        SavePos => b"savepos" [luatex],
+        LastXPos => b"lastxpos" [luatex],
+        LastYPos => b"lastypos" [luatex],
+        /// LuaTeX's font-id accessors.
+        FontId => b"fontid" [luatex],
+        SetFontId => b"setfontid" [luatex],
         /// pdfTeX's PDF graphics and hyperref extension primitives
         /// (`pdftex.web:33829-33897`).
         Pdfsave => b"pdfsave" [pdftex],
@@ -758,6 +773,10 @@ prelum_macros::named_enum! {
         Pdflastlink => b"pdflastlink" [pdftex],
         Pdffontexpand => b"pdffontexpand" [pdftex],
         Pdfnoligatures => b"pdfnoligatures" [pdftex],
+        /// LuaTeX's name for the no-ligature font flag, a font integer
+        /// (`assign_font_int`): `\ignoreligaturesinfont\font` sets it, and
+        /// reading it tests the flag.
+        IgnoreLigaturesInFont => b"ignoreligaturesinfont" [luatex],
         Pdffontsize => b"pdffontsize" [pdftex],
         /// `\pdflastxpos` and `\pdflastypos` (pdftex.web:9879): `last_item`s,
         /// so they are read as values and do not expand.  The number is in
@@ -4073,6 +4092,17 @@ impl Eqtb {
             } else {
                 self.mark_classes.insert(class, state);
             }
+        }
+    }
+
+    /// LuaTeX's `\clearmarks<n>`: wipe all five mark values of a class.
+    pub fn clear_marks(&mut self, class: u16) {
+        if class == 0 {
+            for kind in [MarkKind::Top, MarkKind::First, MarkKind::Bot, MarkKind::SplitFirst, MarkKind::SplitBot] {
+                self.set_toks_par(kind.toks_par(), Vec::new(), true);
+            }
+        } else {
+            self.mark_classes.remove(&class);
         }
     }
 
