@@ -3114,6 +3114,26 @@ impl Expander {
                     if self.eqtb.macro_(id).outer
                         && self.eqtb.int_par(IntPar::SuppressOuterError) == 0
                     {
+                        let scanner = self.scanner;
+                        if scanner != ScanStatus::Skipping {
+                            // TeX backs the outer control sequence up so it
+                            // can be read again, then inserts the token that
+                            // ends the runaway scan (tex.web:7157, 7218).
+                            self.push_back((token, span));
+                            let recovery = match scanner {
+                                ScanStatus::Defining | ScanStatus::Absorbing => {
+                                    Some(Token::Char('}', Catcode::EndGroup))
+                                }
+                                ScanStatus::Matching => Some(Token::Cs(self.partoken())),
+                                _ => None,
+                            };
+                            if let Some(recovery) = recovery {
+                                self.push_tokens_as(
+                                    vec![(recovery, SourceSpan::SYNTHETIC)],
+                                    TokenListKind::Inserted,
+                                );
+                            }
+                        }
                         self.diag_at(DiagnosticKind::ForbiddenControlSequence, span);
                         token = Token::Char(' ', Catcode::Space);
                     }
@@ -8829,6 +8849,7 @@ impl Expander {
         // \def\t12#101001#{...} a one-parameter macro whose call has to
         // spell 01001{.
         let mut hash_brace = false;
+        let mut empty_body = false;
         loop {
             let Some((token, span)) = self.next_spanned() else {
                 self.diag(DiagnosticKind::MissingBrace);
@@ -8837,6 +8858,15 @@ impl Expander {
             };
             match token {
                 Token::Char(_, Catcode::BeginGroup) => break,
+                // `scan_def` (tex.web:9337): an end-group in the parameter
+                // text is "Missing { inserted"; TeX interprets `\def\a}` as
+                // `\def\a{}` and leaves the rest of the input to run as an
+                // ordinary group.
+                Token::Char(_, Catcode::EndGroup) => {
+                    self.diag_at(DiagnosticKind::MissingLeftBrace, span);
+                    empty_body = true;
+                    break;
+                }
                 Token::Char(_, Catcode::Parameter) => match self.next_spanned() {
                     Some((Token::Char(d, _), _)) if ('1'..='9').contains(&d) => {
                         if d as u8 - b'0' != next_parameter {
@@ -8866,8 +8896,12 @@ impl Expander {
             }
         }
 
-        let mut body = self.scan_body(expand, next_parameter.saturating_sub(1));
-        if hash_brace {
+        let mut body = if empty_body {
+            Vec::new()
+        } else {
+            self.scan_body(expand, next_parameter.saturating_sub(1))
+        };
+        if hash_brace && !empty_body {
             body.push((
                 Token::Char('{', Catcode::BeginGroup),
                 SourceSpan::SYNTHETIC,
