@@ -843,6 +843,9 @@ pub struct Expander {
     /// LuaTeX's current math style while a formula is scanned, for
     /// `\mathstyle` (`None` outside math mode).
     math_style: Option<u8>,
+    /// The height of each insertion class on the current page, kept in step
+    /// with the page builder for LuaTeX's `\insertht<n>`.
+    insert_heights: [i32; 256],
     /// Expansions performed since the last token was returned.  TeX has no such
     /// limit — it runs until memory is exhausted — but a self-reproducing macro
     /// must not hang the process.
@@ -1176,6 +1179,7 @@ impl Expander {
             last_x_pos: 0,
             last_y_pos: 0,
             math_style: None,
+            insert_heights: [0; 256],
             arith_error: false,
             expr_depth: 0,
             expr_paren_depth: 0,
@@ -2263,6 +2267,23 @@ impl Expander {
                 let span = self.lexer.span();
                 self.push_back_all(string_tokens(&print_int(value), span));
             }
+            // LuaTeX's `\insertht<n>` convert: the height taken by class n
+            // on the current page, printed like `\the<dimen>` (0pt if none).
+            Meaning::Primitive(Primitive::Insertht) => {
+                let n = self.scan_register();
+                let h = self
+                    .insert_heights
+                    .get(usize::from(n))
+                    .copied()
+                    .unwrap_or(0);
+                let text = if h == 0 {
+                    "0pt".to_string()
+                } else {
+                    format!("{}pt", print_scaled(h))
+                };
+                let span = self.lexer.span();
+                self.push_string(&text, span);
+            }
             // LuaTeX's `\fontid` convert: the font-table number.
             Meaning::Primitive(Primitive::FontId) => {
                 let font = self.scan_font_ident();
@@ -2723,6 +2744,7 @@ impl Expander {
                 | Primitive::String
                 | Primitive::MathStyle
                 | Primitive::FontId
+                | Primitive::Insertht
                 | Primitive::Scantextokens
                 | Primitive::Begincsname
                 | Primitive::Csstring
@@ -3048,6 +3070,7 @@ impl Expander {
             Token::Cs(cs) => match self.eqtb.get(cs) {
                 Meaning::Primitive(Primitive::Cr | Primitive::Crcr) => AlignScanEnd::Cr,
                 Meaning::Primitive(Primitive::Span) => AlignScanEnd::Span,
+                Meaning::Primitive(Primitive::Aligntab) => AlignScanEnd::Tab,
                 _ => return false,
             },
             _ => return false,
@@ -8909,6 +8932,11 @@ impl Expander {
     /// Record the current math style (LuaTeX's `m_style`), `None` outside math.
     pub fn set_math_style(&mut self, style: Option<u8>) {
         self.math_style = style;
+    }
+
+    /// Snapshot the page builder's insertion heights for `\insertht`.
+    pub fn set_insert_heights(&mut self, heights: [i32; 256]) {
+        self.insert_heights = heights;
     }
 
     fn diag(&mut self, kind: DiagnosticKind) {

@@ -334,6 +334,8 @@ prelum_macros::named_enum! {
         /// pdfTeX's `\letterspacefont` (pdftex.web:6842): a font whose
         /// characters are widened by a fixed amount.
         Letterspacefont => b"letterspacefont" [pdftex],
+        /// LuaTeX's font-table copy and expansion helpers.
+        Copyfont => b"copyfont" [luatex],
         Textfont => b"textfont",
         Scriptfont => b"scriptfont",
         Scriptscriptfont => b"scriptscriptfont",
@@ -437,6 +439,10 @@ prelum_macros::named_enum! {
         Cr => b"cr",
         Crcr => b"crcr",
         Span => b"span",
+        /// LuaTeX's control-sequence spellings of `&` and `#` inside
+        /// alignment templates.
+        Aligntab => b"aligntab" [luatex],
+        Alignmark => b"alignmark" [luatex],
         Omit => b"omit",
         Noalign => b"noalign",
         /// The end of a `v` template; frozen in TeX, a primitive here because the
@@ -731,6 +737,8 @@ prelum_macros::named_enum! {
         /// LuaTeX's font-id accessors.
         FontId => b"fontid" [luatex],
         SetFontId => b"setfontid" [luatex],
+        /// LuaTeX's insertion-height convert.
+        Insertht => b"insertht" [luatex],
         /// pdfTeX's PDF graphics and hyperref extension primitives
         /// (`pdftex.web:33829-33897`).
         Pdfsave => b"pdfsave" [pdftex],
@@ -772,6 +780,7 @@ prelum_macros::named_enum! {
         Pdfretval => b"pdfretval" [pdftex],
         Pdflastlink => b"pdflastlink" [pdftex],
         Pdffontexpand => b"pdffontexpand" [pdftex],
+        ExpandGlyphsInFont => b"expandglyphsinfont" [luatex],
         Pdfnoligatures => b"pdfnoligatures" [pdftex],
         /// LuaTeX's name for the no-ligature font flag, a font integer
         /// (`assign_font_int`): `\ignoreligaturesinfont\font` sets it, and

@@ -1040,11 +1040,13 @@ impl Interpreter {
         // scanner reads through the copied character, so `\ampersand@` in
         // amscd's CD cells must fire the column template at `align_state`
         // zero instead of reaching the math-mode diagnostic (tex.web:7264).
-        matches!(self.char_token(*token), Token::Char(_, Catcode::AlignTab))
+        matches!(self.meaning(token), Some(Primitive::Aligntab))
+            || matches!(self.char_token(*token), Token::Char(_, Catcode::AlignTab))
     }
 
     fn is_param(&self, token: &Token) -> bool {
-        matches!(token, Token::Char(_, Catcode::Parameter))
+        matches!(self.meaning(token), Some(Primitive::Alignmark))
+            || matches!(token, Token::Char(_, Catcode::Parameter))
     }
 
     fn is_space(&self, token: &Token) -> bool {

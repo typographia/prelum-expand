@@ -865,6 +865,11 @@ impl Interpreter {
                 break;
             }
         }
+        let mut heights = [0i32; 256];
+        for entry in &self.page_inserts {
+            heights[usize::from(entry.class)] = entry.height;
+        }
+        self.ex.set_insert_heights(heights);
     }
 }
 

@@ -127,3 +127,39 @@ fn lua_ignoreligaturesinfont_sets_and_reads_the_font_flag() {
     assert_eq!(it.transcript().split_whitespace().collect::<String>(), "BA");
     assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
 }
+
+#[test]
+fn lua_aligntab_and_alignmark_build_the_same_alignment_as_amp_and_sharp() {
+    let it = run_font(r"\font\a=cmr10 \a \setbox0=\vbox{\halign{\hfil#\hfil&\hfil#\hfil\cr A\aligntab B\cr}}\setbox1=\vbox{\halign{\hfil\alignmark\hfil&\hfil\alignmark\hfil\cr A&B\cr}}\message{[\number\wd0][\number\wd1]}");
+    let n = numbers(&it);
+    assert_eq!(n.len(), 2, "{} {:?}", it.transcript(), it.diagnostics());
+    assert!(n[0] > 0 && n[0] == n[1], "{n:?} {:?}", it.diagnostics());
+}
+
+#[test]
+fn lua_copyfont_copies_the_font_metrics_under_a_new_id() {
+    let it = run_font(r"\font\a=cmr10 \copyfont\b=\a \setbox0=\hbox{\a A}\setbox1=\hbox{\b A}\message{[\fontid\a][\fontid\b][\number\wd0][\number\wd1]}");
+    let n = numbers(&it);
+    assert_eq!(n.len(), 4, "{} {:?}", it.transcript(), it.diagnostics());
+    assert!(n[0] > 0 && n[1] > n[0], "{n:?}");
+    assert_eq!(n[2], n[3], "{n:?}");
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+}
+
+#[test]
+fn lua_expandglyphsinfont_records_font_expansion() {
+    let it = run(r"\expandglyphsinfont\nullfont 105 23 10 autoexpand \message{[ok]}");
+    assert!(it.transcript().contains("[ok]"), "{}", it.transcript());
+    let pdf = it.expander().eqtb().pdf();
+    let expand = pdf.font_expansion.get(&0).expect("font expansion");
+    assert_eq!((expand.stretch, expand.shrink, expand.step), (100, 20, 10));
+}
+
+#[test]
+fn lua_insertht_reports_the_class_height_on_the_page() {
+    let it = run(r"\vsize=200pt\message{A[\insertht10]}\insert10{\vbox{\hrule height 10pt width 1pt}}\message{B[\insertht10]}");
+    let text = it.transcript();
+    assert!(text.contains("A[0pt]"), "{text}");
+    assert!(text.contains("B[10.0pt]"), "{text}");
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+}

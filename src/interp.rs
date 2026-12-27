@@ -2268,6 +2268,7 @@ impl Interpreter {
             Primitive::Fontdimen => self.do_fontdimen(),
             Primitive::Font => self.do_font(),
             Primitive::Letterspacefont => self.do_letterspacefont(),
+            Primitive::Copyfont => self.do_copy_font(),
             Primitive::Textfont => self.do_math_font(MathSize::Text),
             Primitive::Scriptfont => self.do_math_font(MathSize::Script),
             Primitive::Scriptscriptfont => self.do_math_font(MathSize::ScriptScript),
@@ -2308,7 +2309,9 @@ impl Interpreter {
             Primitive::Pdftrailerid => self.do_pdf_trailer_id(),
             Primitive::Pdfximage | Primitive::Saveimageresource => self.do_pdf_ximage(),
             Primitive::Pdfrefximage | Primitive::Useimageresource => self.do_pdf_refximage(),
-            Primitive::Pdffontexpand => self.do_pdf_font_expand(),
+            Primitive::Pdffontexpand | Primitive::ExpandGlyphsInFont => {
+                self.do_pdf_font_expand()
+            }
             Primitive::Pdfnoligatures => self.do_pdf_noligatures(),
             Primitive::IgnoreLigaturesInFont => self.do_ignore_ligatures(),
             Primitive::Pdflastobj => self.cant_use_last_item("pdflastobj"),
@@ -2497,6 +2500,10 @@ impl Interpreter {
             Primitive::Dp => self.do_box_dimen(BoxDim::Depth),
             Primitive::Hrule => self.append_rule(false, cs),
             Primitive::Vrule => self.append_rule(true, cs),
+            Primitive::Aligntab => {
+                self.diag(DiagnosticKind::MisplacedAlignmentTab);
+            }
+            Primitive::Alignmark => {}
             Primitive::Mark => self.do_mark(),
             Primitive::Marks => self.do_marks(),
             Primitive::Clearmarks => self.do_clear_marks(),
@@ -2815,6 +2822,7 @@ impl Interpreter {
             | Primitive::String
             | Primitive::MathStyle
             | Primitive::FontId
+            | Primitive::Insertht
             | Primitive::Luaescapestring
             | Primitive::Directlua
             | Primitive::Pdfvariable
@@ -8054,6 +8062,22 @@ impl Interpreter {
             metrics: Some(metrics),
             letterspace: Some(Letterspace { delta, shift }),
         };
+        let id = self.ex.eqtb_mut().add_font(font);
+        self.ex.eqtb_mut().set(target, Meaning::Font(id), global);
+    }
+
+    /// LuaTeX's `\copyfont\new=\old`: add a copy of the source font's
+    /// table entry under a new font number (texfont.c:1919).
+    fn do_copy_font(&mut self) {
+        let global = self.ex.take_global();
+        let Some(target) = self.ex.scan_definition_target() else {
+            return;
+        };
+        self.ex.eqtb_mut().set(target, Meaning::Font(0), global);
+        self.maybe_equals();
+        let source = self.ex.scan_font_ident();
+        let mut font = self.ex.eqtb().font(source).clone();
+        font.id = Some(target);
         let id = self.ex.eqtb_mut().add_font(font);
         self.ex.eqtb_mut().set(target, Meaning::Font(id), global);
     }
