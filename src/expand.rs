@@ -1293,7 +1293,9 @@ impl Expander {
                             .map(|at| self.file_frames.remove(at))
                     };
                     if let Some(frame) = frame {
-                        closed = true;
+                        if frame.pseudo.is_none() {
+                            closed = true;
+                        }
                         self.push_file_close(Some(frame));
                     }
                 }

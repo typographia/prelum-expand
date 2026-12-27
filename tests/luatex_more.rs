@@ -185,6 +185,15 @@ fn lua_mathoption_reports_the_obsolete_command() {
 }
 
 #[test]
+fn lua_scantokens_and_scantextokens_expand_inside_edef() {
+    let it = run(r"\edef\x{\scantokens{a}}\edef\y{\scantextokens{b}}\message{[\meaning\x][\meaning\y]}");
+    let text = it.transcript();
+    assert!(text.contains("macro:->a"), "{text}");
+    assert!(text.contains("macro:->b"), "{text}");
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+}
+
+#[test]
 fn lua_hyphen_data_assigns_and_reads_through_primitive_values() {
     let it = run(r"\message{A[\the\prehyphenchar|\the\posthyphenchar|\the\preexhyphenchar|\the\postexhyphenchar|\the\hyphenationmin]}\prehyphenchar=123 \posthyphenchar=45 \preexhyphenchar=1 \postexhyphenchar=2 \hyphenationmin=5 \hjcode65=66 \message{B[\the\prehyphenchar|\the\posthyphenchar|\the\preexhyphenchar|\the\postexhyphenchar|\the\hyphenationmin|\the\hjcode65|\the\hjcode66]}");
     let text = it.transcript();
