@@ -8723,8 +8723,10 @@ impl Interpreter {
                     .set(target, Meaning::Font(existing), global);
                 return;
             }
+            let features = prelum_font_otf::features_in_name(&name);
             let metrics = FontMetrics::OpenType(std::sync::Arc::new(
-                prelum_font_otf::OtfFont::new(std::sync::Arc::new(parsed), at),
+                prelum_font_otf::OtfFont::new(std::sync::Arc::new(parsed), at)
+                    .with_features(features),
             ));
             let font = Font {
                 id: Some(target),

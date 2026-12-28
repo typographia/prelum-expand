@@ -1657,30 +1657,10 @@ impl Interpreter {
                 family = fam as u8;
             }
         }
-        // A native math font's code is a scalar, and its metrics are keyed by
-        // glyph id (docs/08 F13), so the cmap runs here.  All three sizes use
-        // the same face, so the id is valid at script sizes too.
-        let ch = self.math_glyph(family, ch);
+        // The code stays the scalar (or TFM slot): a native math font maps
+        // it through the style's font when the list is set, so the script
+        // sizes can select their `ssty` variants.
         Item::Atom(Atom::new(class, Nucleus::Char(MathChar::new(family, ch))))
-    }
-
-    /// The glyph id a math scalar names, when the family's font is an
-    /// OpenType font.  A TFM's code is already a slot, so it is unchanged.
-    fn math_glyph(&self, family: u8, scalar: u32) -> u32 {
-        let id = self.ex.eqtb().math_font(MathSize::Text, family);
-        let Some(font) = self
-            .ex
-            .eqtb()
-            .font(id)
-            .metrics
-            .as_ref()
-            .and_then(|m| m.open_type())
-        else {
-            return scalar;
-        };
-        char::from_u32(scalar)
-            .and_then(|c| font.glyph(c))
-            .map_or(scalar, u32::from)
     }
 
     // ------------------------------------------------------------

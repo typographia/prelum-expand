@@ -34,6 +34,13 @@ fn flag_enabled(name: &str, cell: &OnceLock<bool>) -> bool {
     *cell.get_or_init(|| std::env::var_os(name).is_some())
 }
 
+/// A language tag argument to `\XeTeXOTcountfeatures` and friends: zero is
+/// the default language system, a nonzero integer is the four-byte tag.
+fn ot_language_arg(value: i32) -> Option<[u8; 4]> {
+    let tag = value as u32;
+    (tag != 0).then(|| tag.to_be_bytes())
+}
+
 pub(crate) fn trace_scan_enabled() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
     flag_enabled("PRELUM_TRACE_SCAN", &FLAG)
@@ -5510,6 +5517,26 @@ impl Expander {
         name
     }
 
+    /// Ask an OpenType font a layout question; a font that is not OpenType
+    /// has no layout table to answer it.
+    fn ot_layout_query(
+        &self,
+        font: u16,
+        missing: i32,
+        query: impl FnOnce(&prelum_font_otf::OtfFont) -> u32,
+    ) -> i32 {
+        let Some(otf) = self
+            .eqtb
+            .font(font)
+            .metrics
+            .as_ref()
+            .and_then(|metrics| metrics.open_type())
+        else {
+            return missing;
+        };
+        query(otf) as i32
+    }
+
     /// `scan_glyph_number` (`xetex.web:10252`): a glyph id for a native
     /// font, named by `/glyphname`, by `u<char code>`, or written directly.
     pub fn scan_glyph_number(&mut self, font: u16) -> i32 {
@@ -8385,44 +8412,81 @@ impl Expander {
             }
             // XeTeX's font inquiries (xetex.web:30921-30955).  Each scans
             // the arguments the reference scans, so the document is read
-            // correctly, and answers the constant the reader can support:
-            // zero for a table the OpenType reader does not expose.  The
-            // two that read the font's cmap and kind answer truly.
+            // correctly, and answers from the font's cmap, kind and layout
+            // tables; AAT and Graphite have no such tables here.
             Primitive::XeTeXcountGlyphs
             | Primitive::XeTeXcountVariations
             | Primitive::XeTeXvariation
             | Primitive::XeTeXvariationMin
             | Primitive::XeTeXvariationMax
             | Primitive::XeTeXvariationDefault
-            | Primitive::XeTeXcountFeatures
-            | Primitive::XeTeXOTcountScripts => {
+            | Primitive::XeTeXcountFeatures => {
                 let _ = self.scan_font_ident();
                 Value::Int(0)
+            }
+            Primitive::XeTeXOTcountScripts => {
+                let f = self.scan_font_ident();
+                Value::Int(self.ot_layout_query(f, 0, |font| {
+                    prelum_shape::script_tags(font).len() as u32
+                }))
             }
             Primitive::XeTeXfeatureCode
             | Primitive::XeTeXisExclusiveFeature
-            | Primitive::XeTeXcountSelectors
-            | Primitive::XeTeXOTcountLanguages
-            | Primitive::XeTeXOTscriptTag => {
+            | Primitive::XeTeXcountSelectors => {
                 let _ = self.scan_font_ident();
                 let _ = self.scan_int();
                 Value::Int(0)
             }
-            Primitive::XeTeXselectorCode
-            | Primitive::XeTeXisDefaultSelector
-            | Primitive::XeTeXOTcountFeatures
-            | Primitive::XeTeXOTlanguageTag => {
+            Primitive::XeTeXOTcountLanguages => {
+                let f = self.scan_font_ident();
+                let script = (self.scan_int() as u32).to_be_bytes();
+                Value::Int(self.ot_layout_query(f, -1, |font| {
+                    prelum_shape::language_tags(font, script).len() as u32
+                }))
+            }
+            Primitive::XeTeXOTscriptTag => {
+                let f = self.scan_font_ident();
+                let index = self.scan_int() as u32 as usize;
+                Value::Int(self.ot_layout_query(f, -1, |font| {
+                    prelum_shape::script_tags(font)
+                        .get(index)
+                        .map_or(0, |tag| u32::from_be_bytes(*tag))
+                }))
+            }
+            Primitive::XeTeXselectorCode | Primitive::XeTeXisDefaultSelector => {
                 let _ = self.scan_font_ident();
                 let _ = self.scan_int();
                 let _ = self.scan_int();
                 Value::Int(0)
+            }
+            Primitive::XeTeXOTcountFeatures => {
+                let f = self.scan_font_ident();
+                let script = (self.scan_int() as u32).to_be_bytes();
+                let language = ot_language_arg(self.scan_int());
+                Value::Int(self.ot_layout_query(f, -1, |font| {
+                    prelum_shape::feature_tags(font, script, language).len() as u32
+                }))
+            }
+            Primitive::XeTeXOTlanguageTag => {
+                let f = self.scan_font_ident();
+                let script = (self.scan_int() as u32).to_be_bytes();
+                let index = self.scan_int() as u32 as usize;
+                Value::Int(self.ot_layout_query(f, -1, |font| {
+                    prelum_shape::language_tags(font, script)
+                        .get(index)
+                        .map_or(0, |tag| u32::from_be_bytes(*tag))
+                }))
             }
             Primitive::XeTeXOTfeatureTag => {
-                let _ = self.scan_font_ident();
-                let _ = self.scan_int();
-                let _ = self.scan_int();
-                let _ = self.scan_int();
-                Value::Int(0)
+                let f = self.scan_font_ident();
+                let script = (self.scan_int() as u32).to_be_bytes();
+                let language = ot_language_arg(self.scan_int());
+                let index = self.scan_int() as u32 as usize;
+                Value::Int(self.ot_layout_query(f, -1, |font| {
+                    prelum_shape::feature_tags(font, script, language)
+                        .get(index)
+                        .map_or(0, |tag| u32::from_be_bytes(*tag))
+                }))
             }
             Primitive::XeTeXfindVariationByName | Primitive::XeTeXfindFeatureByName => {
                 let _ = self.scan_font_ident();
