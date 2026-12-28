@@ -93,3 +93,29 @@ fn a_kerning_pair_is_one_word_with_two_glyphs() {
     assert_eq!(word.glyphs[0].advance, kerned * 320);
     assert_eq!(word.glyphs[1].advance, font.advance(v).expect("hmtx has V") * 320);
 }
+
+#[test]
+fn xetexglyph_sets_a_native_glyph_by_id_with_its_metrics() {
+    let Some(bytes) = refs(FONT) else {
+        eprintln!("skipping: refs/ is not checked out");
+        return;
+    };
+    let font = prelum_font_otf::Font::parse(&bytes).expect("a valid font");
+    let gid = font.glyph_id(b"A").expect("post names A");
+    let Some(nodes) = set(&format!(
+        r"\XeTeXuseglyphmetrics=1 \x \XeTeXglyph{gid}"
+    )) else {
+        return;
+    };
+    let [Node::Glyph(glyph)] = nodes.as_slice() else {
+        panic!("expected one native glyph, got {nodes:?}");
+    };
+    assert_eq!(glyph.ch, u32::from(gid));
+    let otf = prelum_font_otf::OtfFont::parse(&bytes, prelum_font::DESIGN_SIZE)
+        .expect("a valid OpenType font");
+    let info = otf.glyph_info(gid).expect("hmtx has A");
+    assert_eq!(
+        glyph.dims,
+        prelum_box::Dimensions::new(info.width, info.height, info.depth)
+    );
+}

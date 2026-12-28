@@ -456,3 +456,18 @@ fn lua_pdffeedback_reports_font_and_page_object_numbers() {
     assert!(n[2] > 0 && n[2] == n[3], "page object numbers: {n:?}");
     assert_eq!(n[4], 1, "new color stack index: {n:?}");
 }
+
+#[test]
+fn lua_unicode_math_names_use_the_xetex_wide_codes() {
+    let it = run(
+        r#"\ifdefined\Umathcode\message{[math]}\else\message{[no-math]}\fi\Umathcode`A=7 1 "41 \message{[\the\Umathcodenum`A]}"#,
+    );
+    let text = it.transcript();
+    assert!(text.contains("[math]"), "{text}");
+    assert!(text.contains("[31457345]"), "{text}");
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    let it = run(r#"\ifdefined\Uchar\message{[uchar]}\fi\ifdefined\Ucharcat\message{[ucharcat]}\fi"#);
+    let text = it.transcript();
+    assert!(text.contains("[uchar]"), "{text}");
+    assert!(!text.contains("[ucharcat]"), "{text}");
+}

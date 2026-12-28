@@ -1126,7 +1126,10 @@ impl Expander {
         // XeTeX binds both spellings of each extended math command to the
         // same command and character (xetex.web:27875-27895), so \Umathcode
         // and \XeTeXmathcode are the same meaning, as \ifx says they are.
-        if personality == Personality::XeTeX {
+        // LuaTeX has the same Unicode math names without the XeTeX prefixes
+        // (luatexdir/tex/commands.c:670-673); latex.ltx's fonttext.ltx uses
+        // \ifx\Umathcode\@undefined to choose the TU/Latin Modern defaults.
+        if matches!(personality, Personality::XeTeX | Personality::LuaTeX) {
             for (name, primitive) in [
                 (b"Umathcodenum".as_slice(), Primitive::XeTeXmathCodeNum),
                 (b"Umathcode", Primitive::XeTeXmathCode),
@@ -5477,6 +5480,67 @@ impl Expander {
         name
     }
 
+    /// XeTeX's `scan_and_pack_name` (`xetex.web:31122`): a file name for
+    /// `\XeTeXglyphindex` and glyph-number scanning.  Quotes (`"` or `'`)
+    /// delimit without being stored, and spaces end an unquoted name.
+    fn scan_glyph_name(&mut self) -> Vec<u8> {
+        let mut name = Vec::new();
+        let mut quote: Option<char> = None;
+        let mut pending = loop {
+            match self.next_expanded_spanned() {
+                Some((token, _)) if self.is_blank(&token) => continue,
+                other => break other,
+            }
+        };
+        while let Some((token, span)) = pending {
+            match token {
+                Token::Char(c, _) if c == ' ' && quote.is_none() => break,
+                Token::Char(c, _) if Some(c) == quote => quote = None,
+                Token::Char(c, _) if quote.is_none() && (c == '"' || c == '\'') => {
+                    quote = Some(c);
+                }
+                Token::Char(c, _) => push_char_code(&mut name, u32::from(c)),
+                other => {
+                    self.push_back((other, span));
+                    break;
+                }
+            }
+            pending = self.next_expanded_spanned();
+        }
+        name
+    }
+
+    /// `scan_glyph_number` (`xetex.web:10252`): a glyph id for a native
+    /// font, named by `/glyphname`, by `u<char code>`, or written directly.
+    pub fn scan_glyph_number(&mut self, font: u16) -> i32 {
+        let otf = self
+            .eqtb
+            .font(font)
+            .metrics
+            .as_ref()
+            .and_then(|metrics| metrics.open_type())
+            .cloned();
+        if self.scan_keyword(b"/") {
+            let name = self.scan_glyph_name();
+            return otf
+                .and_then(|font| font.font().glyph_id(&name))
+                .map_or(0, i32::from);
+        }
+        if self.scan_keyword(b"u") {
+            let n = self.scan_int();
+            let ch = if (0..=0x10_FFFF).contains(&n) {
+                char::from_u32(n as u32)
+            } else {
+                self.diag(DiagnosticKind::BadCharacterCode(n));
+                None
+            };
+            return ch
+                .and_then(|ch| otf.and_then(|font| font.glyph(ch)))
+                .map_or(0, i32::from);
+        }
+        self.scan_int()
+    }
+
     /// The control sequence a `\def` or a `\font` names: a control sequence
     /// token, or a character token that names one (an active character).
     pub fn scan_definition_target(&mut self) -> Option<Cs> {
@@ -8371,7 +8435,29 @@ impl Expander {
                 let _ = self.scan_file_name();
                 Value::Int(0)
             }
-            Primitive::XeTeXglyphIndex | Primitive::XeTeXpdfPageCount => {
+            Primitive::XeTeXglyphIndex => {
+                let f = self.eqtb.cur_font();
+                let otf = self
+                    .eqtb
+                    .font(f)
+                    .metrics
+                    .as_ref()
+                    .and_then(|metrics| metrics.open_type())
+                    .cloned();
+                match otf {
+                    Some(font) => {
+                        let name = self.scan_glyph_name();
+                        Value::Int(
+                            font.font().glyph_id(&name).map_or(0, i32::from),
+                        )
+                    }
+                    None => {
+                        let _ = self.scan_file_name();
+                        Value::Int(0)
+                    }
+                }
+            }
+            Primitive::XeTeXpdfPageCount => {
                 let _ = self.scan_file_name();
                 Value::Int(0)
             }
@@ -8704,8 +8790,19 @@ impl Expander {
             | Primitive::Stbscode
             | Primitive::Tagcode => {
                 let f = self.scan_font_ident();
-                let ch = self.scan_int();
                 let kind = CharCodeKind::of(p).expect("the arm lists the font integers");
+                let native = self
+                    .eqtb
+                    .font(f)
+                    .metrics
+                    .as_ref()
+                    .and_then(|metrics| metrics.open_type())
+                    .is_some();
+                let ch = if native && matches!(kind, CharCodeKind::Lp | CharCodeKind::Rp) {
+                    self.scan_glyph_number(f)
+                } else {
+                    self.scan_int()
+                };
                 let v = if ch < 0 {
                     self.diag(DiagnosticKind::BadCharacterCode(ch));
                     0

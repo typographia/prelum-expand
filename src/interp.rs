@@ -2866,10 +2866,10 @@ impl Interpreter {
             Primitive::XeTeXcharClass => self.do_code(Code::SpaceFactor),
             Primitive::XeTeXpicFile => self.do_xetex_picture(false),
             Primitive::XeTeXpdfFile => self.do_xetex_picture(true),
+            Primitive::XeTeXglyph => self.do_xetex_glyph(cs),
             // The remaining extension commands stop the run with Unsupported.
             // Reading their arguments first would only move the failure.
-            Primitive::XeTeXglyph
-            | Primitive::XeTeXlinebreakLocale
+            Primitive::XeTeXlinebreakLocale
             | Primitive::XeTeXinputEncoding
             | Primitive::XeTeXdefaultEncoding => return false,
             Primitive::Luatexversion => self.cant_use_last_item("luatexversion"),
@@ -6298,6 +6298,59 @@ impl Interpreter {
         self.append_whatsit(node);
     }
 
+    /// `\XeTeXglyph<number>` (xetex.web:30525): set one glyph of the
+    /// current native font by glyph id, bypassing the cmap.
+    fn do_xetex_glyph(&mut self, cs: Cs) {
+        if matches!(self.mode(), Mode::Vertical | Mode::InternalVertical) {
+            let span = self.ex.lexer().span();
+            self.ex.push_back((Token::Cs(cs), span));
+            self.new_graf(true);
+            return;
+        }
+        if self.math().is_some() {
+            self.cant_use_here("XeTeXglyph");
+            return;
+        }
+        let font = self.ex.eqtb().cur_font();
+        let otf = self
+            .ex
+            .eqtb()
+            .font(font)
+            .metrics
+            .as_ref()
+            .and_then(|metrics| metrics.open_type())
+            .cloned();
+        let Some(otf) = otf else {
+            let name = String::from_utf8_lossy(&self.ex.eqtb().font(font).name).into_owned();
+            self.diag(DiagnosticKind::XeTeXNotNativeFont { name });
+            return;
+        };
+        let raw = self.ex.scan_int();
+        let gid = if (0..=65_535).contains(&raw) {
+            raw as u16
+        } else {
+            self.diag(DiagnosticKind::BadGlyphNumber(raw));
+            0
+        };
+        let use_metrics = self
+            .ex
+            .eqtb()
+            .int_par(IntPar::XeTeXuseGlyphMetrics)
+            > 0;
+        let (width, height, depth) = match otf.glyph_info(gid) {
+            Some(info) if use_metrics => (info.width, info.height, info.depth),
+            Some(info) => (info.width, otf.height_base(), otf.depth_base()),
+            None if use_metrics => (0, 0, 0),
+            None => (0, otf.height_base(), otf.depth_base()),
+        };
+        let node = Node::glyph(
+            font,
+            u32::from(gid),
+            Dimensions::new(width, height, depth),
+        );
+        self.push_node(node);
+    }
+
     fn do_pdf_font_expand(&mut self) {
         let f = self.ex.scan_font_ident();
         self.maybe_equals();
@@ -8880,7 +8933,19 @@ impl Interpreter {
     /// group does not restore them.
     fn do_char_code(&mut self, kind: CharCodeKind) {
         let f = self.ex.scan_font_ident();
-        let ch = self.ex.scan_int();
+        let native = self
+            .ex
+            .eqtb()
+            .font(f)
+            .metrics
+            .as_ref()
+            .and_then(|metrics| metrics.open_type())
+            .is_some();
+        let ch = if native && matches!(kind, CharCodeKind::Lp | CharCodeKind::Rp) {
+            self.ex.scan_glyph_number(f)
+        } else {
+            self.ex.scan_int()
+        };
         if ch < 0 {
             self.diag(DiagnosticKind::BadCharacterCode(ch));
             return;
@@ -10106,6 +10171,10 @@ impl Interpreter {
             ),
             DiagnosticKind::BadCharacterCode(_) => Some(
                 "A character number must be between 0 and 255.\n\
+                 I changed this one to zero.",
+            ),
+            DiagnosticKind::BadGlyphNumber(_) => Some(
+                "A glyph number must be between 0 and 65535.\n\
                  I changed this one to zero.",
             ),
             DiagnosticKind::BadMathChar(_) => Some(

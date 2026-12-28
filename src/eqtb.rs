@@ -732,7 +732,8 @@ prelum_macros::named_enum! {
         XeTeXinterCharToks => b"XeTeXinterchartoks" [xetex],
         /// \Uchar and \Ucharcat (xetex.web:11066): converts that turn a
         /// scalar, and optionally a category, into one character token.
-        Uchar => b"Uchar" [xetex],
+        /// LuaTeX has \Uchar but not \Ucharcat (luatexdir/tex/commands.c:353).
+        Uchar => b"Uchar" [xetex, luatex],
         Ucharcat => b"Ucharcat" [xetex],
         /// pdfTeX's `\pdfcreationdate` (pdftex.web:10883): the PDF creation
         /// timestamp as characters.  The engine must not read the host clock,

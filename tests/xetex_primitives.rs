@@ -182,7 +182,7 @@ fn the_font_inquiries_answer_without_a_native_font() {
 
 #[test]
 fn an_unimplemented_extension_stops_the_run() {
-    let it = run_for(Personality::XeTeX, r"\XeTeXglyph");
+    let it = run_for(Personality::XeTeX, r"\XeTeXlinebreaklocale");
     assert!(matches!(it.stop(), Some(Stop::Unsupported(_))));
 }
 

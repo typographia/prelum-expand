@@ -656,7 +656,25 @@ impl<'a> Printer<'a> {
 
     fn node(&mut self, node: &Node, level: i32) {
         match node {
-            Node::Glyph(g) => self.font_and_char(g.font, g.ch),
+            Node::Glyph(g) => {
+                let native = self
+                    .eqtb
+                    .font(g.font)
+                    .metrics
+                    .as_ref()
+                    .and_then(|metrics| metrics.open_type())
+                    .is_some();
+                if native {
+                    if let Some(cs) = self.eqtb.font(g.font).id {
+                        self.out
+                            .push_str(&print::sprint_cs(self.lexer, self.eqtb, cs));
+                    }
+                    self.out.push_str(" glyph#");
+                    self.out.push_str(&g.ch.to_string());
+                } else {
+                    self.font_and_char(g.font, g.ch);
+                }
+            }
             // tex.web:3840: the ligature's own character, then the characters
             // it replaced, with a bar for each implicit boundary that took
             // part.

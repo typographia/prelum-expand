@@ -352,6 +352,12 @@ pub enum DiagnosticKind {
     /// XeTeX's `\XeTeXpicfile`/`\XeTeXpdffile` could not read the picture
     /// (`xetex.web:30725`).  The message and help are XeTeX's, not pdfTeX's.
     XeTeXImageError { name: String },
+    /// `\XeTeXglyph` was given a glyph number outside 0..=65535
+    /// (xetex.web:30536).
+    BadGlyphNumber(i32),
+    /// `\XeTeXglyph` was used with a font that is not a native OpenType
+    /// font (`not_native_font_error`, xetex.web:31152).
+    XeTeXNotNativeFont { name: String },
     /// without inserting the value.
     PdfMarginKern,
     /// The host could not write a file a stream closed.
@@ -666,6 +672,11 @@ impl std::fmt::Display for DiagnosticKind {
             Self::XeTeXImageError { name } => {
                 write!(f, "Unable to load picture or PDF file '{name}'.")
             }
+            Self::BadGlyphNumber(n) => write!(f, "Bad glyph number ({n})"),
+            Self::XeTeXNotNativeFont { name } => write!(
+                f,
+                "Cannot use \\XeTeXglyph with {name}; not a native platform font"
+            ),
             Self::PdfMarginKern => {
                 write!(f, "pdfTeX error (marginkern): a non-empty hbox expected")
             }
