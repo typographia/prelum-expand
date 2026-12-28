@@ -330,6 +330,22 @@ pub fn tokens_to_string(lexer: &Lexer, eqtb: &Eqtb, tokens: &[Spanned]) -> Strin
     out
 }
 
+/// A general text as a Lua chunk (`lua_code`, luatex): like
+/// [`tokens_to_string`], except that a `\par` token (including the one a
+/// blank line produces) becomes a newline instead of the text `\par`.
+#[must_use]
+pub fn tokens_to_lua_string(lexer: &Lexer, eqtb: &Eqtb, tokens: &[Spanned], par: Cs) -> String {
+    let mut out = String::new();
+    for (token, _) in tokens {
+        if *token == Token::Cs(par) {
+            out.push('\n');
+        } else {
+            out.push_str(&token_to_string_raw(lexer, eqtb, *token));
+        }
+    }
+    out
+}
+
 fn token_to_string_raw(lexer: &Lexer, eqtb: &Eqtb, token: Token) -> String {
     match token {
         Token::Cs(cs) => print_cs_raw(lexer, eqtb, cs),

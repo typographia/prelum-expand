@@ -3132,7 +3132,13 @@ impl Expander {
     /// `tex.print` output is read back as input.
     fn directlua(&mut self) {
         self.scan_lua_state();
-        let code = self.general_text_string();
+        let tokens = self.scan_tokens(true);
+        let code = crate::print::tokens_to_lua_string(
+            self.lexer(),
+            self.eqtb(),
+            &tokens,
+            self.partoken(),
+        );
         if self.scan_trace.is_some() {
             eprintln!("LUA RUN {:?}", String::from_utf8_lossy(code.as_bytes()));
         }

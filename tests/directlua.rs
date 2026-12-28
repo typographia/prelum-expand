@@ -51,6 +51,18 @@ fn the_chunk_is_the_general_text() {
 }
 
 #[test]
+fn a_blank_line_in_the_chunk_becomes_a_newline() {
+    // TeX reads the blank line as `\par`; LuaTeX writes that token into the
+    // chunk as a newline, so Lua accepts it and the blank line acts as
+    // script whitespace (babel's luababel.def relies on this).
+    let (_it, seen) = run(
+        "\\directlua{local x = 1\n\nlocal y = 2}",
+        Ok(LuaOutput::default()),
+    );
+    assert_eq!(*seen.borrow(), b"local x = 1 \nlocal y = 2");
+}
+
+#[test]
 fn what_the_chunk_wrote_is_read_as_input() {
     // `\message` puts a space before its text unless the transcript is at
     // the start of a line (tex.web:23556), which is the one space here.
