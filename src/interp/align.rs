@@ -118,7 +118,7 @@ impl Alignment {
 
 impl Interpreter {
     /// `init_align` (tex.web:15327).
-    pub(super) fn init_align(&mut self, halign: bool) {
+    pub(super) fn init_align(&mut self, command: prelum_input::Cs, halign: bool) {
         let mode = if halign {
             Mode::InternalVertical
         } else {
@@ -164,7 +164,9 @@ impl Interpreter {
             },
         );
         self.ex.set_align_state(-1_000_000);
+        let saved_scan = self.ex.begin_alignment_scan(command);
         let (leading, preamble, loop_at) = self.scan_preamble();
+        self.ex.restore_scan(saved_scan);
         let cur_loop = loop_at.map(|start| (start, preamble.len() - start));
         self.aligns.push(Alignment {
             line: outer_line as i32,
@@ -253,9 +255,11 @@ impl Interpreter {
             return (leading, preamble, loop_at);
         };
         loop {
-            if self.is_cr(&token) {
-                break;
-            }
+            // The first token of each column goes through `u`; only a `\cr`
+            // returned by `v` (where `align_state` was the alignment's own)
+            // ends the preamble.  An empty preamble is still one column:
+            // `\halign{\cr}` has a `\cr` inside the preamble, not an
+            // immediate end.
             let column = preamble.len();
             let (u, _after_u) = self.scan_template_u(token, column, &mut loop_at);
             let (v, after_v) = self.scan_template_v();
@@ -317,8 +321,15 @@ impl Interpreter {
                         None => return (out, token),
                     }
                 }
-                // `Missing # inserted in alignment preamble`.
-                self.diag(crate::diag::DiagnosticKind::MissingSharpInPreamble);
+                // `Missing # inserted in alignment preamble`: `back_error`
+                // backs the delimiter up, so the v template sees the same
+                // tab mark or `\cr` and ends immediately.
+                let span = self.ex.lexer().span();
+                self.ex.push_back((token, span));
+                self.diag_at(
+                    crate::diag::DiagnosticKind::MissingSharpInPreamble,
+                    span,
+                );
                 return (out, token);
             }
             // A space at the very start of a template is dropped.

@@ -190,13 +190,25 @@ enum Delim {
 /// TeX's `scanner_status` (tex.web:6597): what the expander is currently
 /// scanning.  An `\outer` macro is forbidden while this is not `Normal`, and
 /// `\suppressoutererror` turns that error off.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ScanStatus {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) enum ScanStatus {
     Normal,
     Skipping,
     Defining,
     Matching,
+    Aligning,
     Absorbing,
+}
+
+/// TeX's `long_state` (tex.web:8009): what a macro call's parameter scanner
+/// does when it meets `\par`.  `OuterCall` is the state an outer-control-
+/// sequence recovery leaves behind: the error was already reported, so the
+/// next `\par` aborts the call without reporting again (tex.web:8083).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LongState {
+    Call,
+    LongCall,
+    OuterCall,
 }
 
 /// pdfTeX's lagged-Fibonacci random numbers (pdftex web, line 2545).
@@ -791,6 +803,10 @@ pub struct Expander {
     /// The control sequence `\relax`, which `insert_relax` puts before a
     /// conditional delimiter that a scanner met too early.
     relax: Cs,
+    /// TeX's `name_in_progress` (tex.web:10208): set while a file name is
+    /// scanned, so an `\input` that turns up there inserts a `\relax`
+    /// instead of recursively opening another file.
+    name_in_progress: bool,
     /// The last control sequences expanded, kept only when
     /// `PRELUM_TRACE_EXPANSION` is set: a runaway names itself in the
     /// diagnostic instead of stopping the run with no clue.
@@ -830,7 +846,8 @@ pub struct Expander {
     group_depth: usize,
     group_meta: Vec<(u8, u32)>,
     file_frames: Vec<FileFrame>,
-    notices: Vec<Notice>,
+    notices: Vec<(u64, Notice)>,
+    event_seq: u64,
     skip_line: u32,
     closed_outer_context: Option<Vec<ContextEntry>>,
     runaway_definition: Vec<Spanned>,
@@ -859,6 +876,9 @@ pub struct Expander {
     /// Set by the extra-right-brace recovery: the call being scanned is
     /// abandoned (tex.web:8085).
     args_aborted: bool,
+    /// Whether the parameter scan in progress accepts `\par` and whether a
+    /// runaway argument was already reported (tex.web:8009, 8083).
+    long_state: LongState,
     /// Reused argument buffers for macro calls, emptied after each call.
     arg_buffers: Vec<Vec<Spanned>>,
     /// The conditionals that are open, innermost last.
@@ -1172,11 +1192,13 @@ impl Expander {
             outer: false,
             protected: false,
             relax_guard: None,
+            name_in_progress: false,
             group_type: 0,
             group_depth: 0,
             group_meta: Vec::new(),
             file_frames: Vec::new(),
             notices: Vec::new(),
+            event_seq: 0,
             skip_line: 0,
             closed_outer_context: None,
             runaway_definition: Vec::new(),
@@ -1207,6 +1229,7 @@ impl Expander {
             budget: EXPANSION_BUDGET,
             limit_hit: false,
             args_aborted: false,
+            long_state: LongState::Call,
             arg_buffers: Vec::new(),
             cond: Vec::new(),
             cond_kind: Vec::new(),
@@ -1281,7 +1304,7 @@ impl Expander {
                     if let Some(frame) = self.file_frames.last_mut() {
                         frame.id = Some(id);
                     }
-                    self.notices.push(Notice::FileOpen(name));
+                    self.queue_notice(Notice::FileOpen(name));
                 }
                 prelum_input::FileEvent::Close { id } => {
                     let frame = if self.file_frames.last().and_then(|f| f.id) == Some(id) {
@@ -1293,9 +1316,7 @@ impl Expander {
                             .map(|at| self.file_frames.remove(at))
                     };
                     if let Some(frame) = frame {
-                        if frame.pseudo.is_none() {
-                            closed = true;
-                        }
+                        closed = true;
                         self.push_file_close(Some(frame));
                     }
                 }
@@ -1359,7 +1380,7 @@ impl Expander {
         } else {
             (Vec::new(), None, true)
         };
-        self.notices.push(Notice::FileClose {
+        self.queue_notice(Notice::FileClose {
             lines,
             context,
             prints_paren,
@@ -1392,8 +1413,18 @@ impl Expander {
         self.file_frames.iter().filter(|frame| frame.prints_paren()).count()
     }
 
-    pub(crate) fn take_notices(&mut self) -> Vec<Notice> {
+    pub(crate) fn take_notices(&mut self) -> Vec<(u64, Notice)> {
         std::mem::take(&mut self.notices)
+    }
+
+    fn bump_seq(&mut self) -> u64 {
+        self.event_seq += 1;
+        self.event_seq
+    }
+
+    fn queue_notice(&mut self, notice: Notice) {
+        let seq = self.bump_seq();
+        self.notices.push((seq, notice));
     }
 
     pub(crate) fn file_conditional_warnings(&self, mark: usize) -> Vec<String> {
@@ -1472,6 +1503,47 @@ impl Expander {
             Some(cs) => crate::print::sprint_cs(&self.lexer, &self.eqtb, cs),
             None => String::from("\\???"),
         }
+    }
+
+    /// Enter TeX's `scanner_status:=aligning` with `warning_index` naming the
+    /// alignment command, saving the enclosing scanner state.
+    pub(crate) fn begin_alignment_scan(
+        &mut self,
+        warning: Cs,
+    ) -> (ScanStatus, Option<Cs>) {
+        let saved = (self.scanner, self.warning_cs.replace(warning));
+        self.scanner = ScanStatus::Aligning;
+        saved
+    }
+
+    pub(crate) fn restore_scan(&mut self, saved: (ScanStatus, Option<Cs>)) {
+        self.scanner = saved.0;
+        self.warning_cs = saved.1;
+    }
+
+    pub(crate) fn replace_warning_cs(&mut self, cs: Cs) -> Option<Cs> {
+        self.warning_cs.replace(cs)
+    }
+
+    /// The TeX "Incomplete \if...; all text was ignored after line N"
+    /// diagnostic naming the conditional currently on the stack.
+    fn incomplete_conditional_kind(&self) -> DiagnosticKind {
+        let esc = crate::print::escape_char(&self.eqtb).unwrap_or('\\');
+        let (kind, unless) = self.cond_kind.last().copied().unwrap_or((Primitive::If, false));
+        let name = String::from_utf8_lossy(kind.name());
+        let label = if unless {
+            format!("{esc}unless{esc}{name}")
+        } else {
+            format!("{esc}{name}")
+        };
+        DiagnosticKind::IncompleteConditional {
+            name: label,
+            line: self.skip_line,
+        }
+    }
+
+    pub(crate) fn restore_warning_cs(&mut self, saved: Option<Cs>) {
+        self.warning_cs = saved;
     }
 
     fn runaway_text(&self, tokens: &[Spanned]) -> String {
@@ -1769,6 +1841,14 @@ impl Expander {
 
     /// `align_state`: braces counted relative to the alignment
     /// (tex.web:15322).
+    pub(crate) fn name_in_progress(&self) -> bool {
+        self.name_in_progress
+    }
+
+    pub(crate) fn set_name_in_progress(&mut self, value: bool) {
+        self.name_in_progress = value;
+    }
+
     #[must_use]
     pub fn align_state(&self) -> i32 {
         self.lexer.align_state()
@@ -2039,7 +2119,18 @@ impl Expander {
             // `input` is expandable (tex.web:7686): `\message{\input file}`
             // scans the file's tokens as part of the message, and `\@@input`
             // in LaTeX's `\SHOWFILE` relies on it.
-            Meaning::Primitive(Primitive::Input) => self.expand_input(),
+            Meaning::Primitive(Primitive::Input) => {
+                if self.name_in_progress {
+                    let span = self.lexer.span();
+                    self.push_back((Token::Cs(cs), span));
+                    self.push_tokens_as(
+                        vec![(Token::Cs(self.relax), span)],
+                        TokenListKind::Inserted,
+                    );
+                } else {
+                    self.expand_input();
+                }
+            }
             Meaning::Primitive(Primitive::Scantokens) => self.expand_scantokens(),
             Meaning::Primitive(Primitive::Scantextokens) => self.expand_scantextokens(),
             Meaning::Primitive(Primitive::Begincsname) => self.begin_csname(),
@@ -3471,10 +3562,12 @@ impl Expander {
                 }));
             }
             self.push_tokens_as(vec![(brace, span)], TokenListKind::Inserted);
+            let seq = self.bump_seq();
             self.diags.push(Diagnostic {
                 kind: DiagnosticKind::FileEndedScanningDefinition { name, runaway },
                 span,
                 context: Some(context),
+                seq,
             });
             return self.next_raw();
         }
@@ -3508,6 +3601,7 @@ impl Expander {
                 }));
             }
             self.push_tokens_as(vec![(fi_token, span)], TokenListKind::Inserted);
+            let seq = self.bump_seq();
             self.diags.push(Diagnostic {
                 kind: DiagnosticKind::IncompleteConditional {
                     name: label,
@@ -3515,6 +3609,7 @@ impl Expander {
                 },
                 span,
                 context: Some(context),
+                seq,
             });
             return self.next_raw();
         }
@@ -3562,26 +3657,70 @@ impl Expander {
                         && self.eqtb.int_par(IntPar::SuppressOuterError) == 0
                     {
                         let scanner = self.scanner;
-                        if scanner != ScanStatus::Skipping {
-                            // TeX backs the outer control sequence up so it
-                            // can be read again, then inserts the token that
-                            // ends the runaway scan (tex.web:7157, 7218).
-                            self.push_back((token, span));
-                            let recovery = match scanner {
-                                ScanStatus::Defining | ScanStatus::Absorbing => {
-                                    Some(Token::Char('}', Catcode::EndGroup))
+                        // Back up the outer control sequence so it can be
+                        // reread after the recovery token(s).
+                        self.push_back((token, span));
+                        if scanner <= ScanStatus::Skipping {
+                            let kind = self.incomplete_conditional_kind();
+                            self.diag_at(kind, span);
+                            let fi = self.lexer.interner_mut().intern_multi(b"fi");
+                            self.push_tokens_as(
+                                vec![(Token::Cs(fi), SourceSpan::SYNTHETIC)],
+                                TokenListKind::Inserted,
+                            );
+                        } else {
+                            let mut recovery: Vec<Spanned> = Vec::new();
+                            match scanner {
+                                ScanStatus::Defining | ScanStatus::Absorbing => recovery
+                                    .push((
+                                        Token::Char('}', Catcode::EndGroup),
+                                        SourceSpan::SYNTHETIC,
+                                    )),
+                                ScanStatus::Matching => {
+                                    // TeX's recovery sets `long_state` to
+                                    // `outer_call`: the inserted `\par` ends
+                                    // the argument scan without a second error,
+                                    // even for a `\long` macro (tex.web:7215,
+                                    // 8085).
+                                    self.long_state = LongState::OuterCall;
+                                    recovery.push((
+                                        Token::Cs(self.partoken()),
+                                        SourceSpan::SYNTHETIC,
+                                    ));
                                 }
-                                ScanStatus::Matching => Some(Token::Cs(self.partoken())),
-                                _ => None,
-                            };
-                            if let Some(recovery) = recovery {
-                                self.push_tokens_as(
-                                    vec![(recovery, SourceSpan::SYNTHETIC)],
-                                    TokenListKind::Inserted,
-                                );
+                                ScanStatus::Aligning => {
+                                    let cr = self
+                                        .lexer
+                                        .interner_mut()
+                                        .intern_multi(b"cr");
+                                    recovery.push((
+                                        Token::Cs(cr),
+                                        SourceSpan::SYNTHETIC,
+                                    ));
+                                    recovery.push((
+                                        Token::Char('}', Catcode::EndGroup),
+                                        SourceSpan::SYNTHETIC,
+                                    ));
+                                    self.lexer.set_align_state(-1_000_000);
+                                }
+                                _ => {}
                             }
+                            if !recovery.is_empty() {
+                                self.push_tokens_as(recovery, TokenListKind::Inserted);
+                            }
+                            let what = match scanner {
+                                ScanStatus::Defining => "definition",
+                                ScanStatus::Matching => "use",
+                                ScanStatus::Aligning => "preamble",
+                                ScanStatus::Absorbing => "text",
+                                _ => "text",
+                            };
+                            let name = self.warning_name();
+                            self.diag_at(
+                                DiagnosticKind::ForbiddenControlSequence { what, name },
+                                span,
+                            );
                         }
-                        self.diag_at(DiagnosticKind::ForbiddenControlSequence, span);
                         token = Token::Char(' ', Catcode::Space);
                     }
                 }
@@ -4619,6 +4758,8 @@ impl Expander {
         args: &mut Vec<Vec<Spanned>>,
     ) {
         let saved_scanner = std::mem::replace(&mut self.scanner, ScanStatus::Matching);
+        let saved_long_state =
+            std::mem::replace(&mut self.long_state, if long { LongState::LongCall } else { LongState::Call });
         for arg in args.iter_mut() {
             arg.clear();
         }
@@ -4666,6 +4807,7 @@ impl Expander {
         }
         args.truncate(used);
         self.scanner = saved_scanner;
+        self.long_state = saved_long_state;
     }
 
     /// Whether a token is a blank: `cur_cmd=spacer` (tex.web:4077).
@@ -4775,10 +4917,6 @@ impl Expander {
     /// space as `#2`, and skipping it would hand the group to `#2` and read
     /// `#3` from beyond the call.
     fn scan_undelimited(&mut self, long: bool, out: &mut Vec<Spanned>) {
-        // `long_state` (tex.web:8082): an extra right brace while a parameter
-        // is scanned sets it to `call`, so the `\par` inserted there is a
-        // runaway argument even for a `\long` macro.
-        let mut forced_call = false;
         loop {
             let token = loop {
                 match self.next_spanned() {
@@ -4792,28 +4930,20 @@ impl Expander {
             };
             if matches!(token.0, Token::Char(_, Catcode::BeginGroup)) {
                 self.scan_group(long, out, token);
-                tidy_group(out);
+                if !self.args_aborted {
+                    tidy_group(out);
+                }
                 return;
             }
             if matches!(token.0, Token::Char(_, Catcode::EndGroup)) {
                 self.report_argument_extra_brace(token);
-                forced_call = true;
                 continue;
             }
             if self.is_par(token.0)
-                && (!long || forced_call)
+                && self.long_state != LongState::LongCall
                 && self.eqtb.int_par(IntPar::SuppressLongError) == 0
             {
-                self.push_back(token);
-                let runaway = self.runaway_text(out);
-                self.diag_at(
-                    DiagnosticKind::ParagraphEnded {
-                        name: self.warning_name(),
-                        runaway,
-                    },
-                    token.1,
-                );
-                self.args_aborted = true;
+                self.runaway_par(token, out);
                 return;
             }
             out.push(token);
@@ -4821,12 +4951,40 @@ impl Expander {
         }
     }
 
+    /// `@<Report a runaway argument and abort@>` (tex.web:8085): a `\par`
+    /// in a parameter scan aborts the macro call.  When `long_state` is
+    /// `Call` the error is reported and the `\par` is backed up; when it is
+    /// `OuterCall` the outer validity recovery already reported the error, so
+    /// the `\par` is simply consumed.
+    fn runaway_par(&mut self, token: Spanned, out: &[Spanned]) {
+        if self.long_state == LongState::Call {
+            let runaway = self.runaway_text(out);
+            self.push_back(token);
+            self.diag_at(
+                DiagnosticKind::ParagraphEnded {
+                    name: self.warning_name(),
+                    runaway,
+                },
+                token.1,
+            );
+        }
+        self.args_aborted = true;
+    }
+
     /// `@<Report an extra right brace and |goto continue|@>` in `macro_call`
     /// (tex.web:8066): back the brace up, insert `\par` as an inserted
     /// token, report `Argument of \cs has an extra }`, and leave the
     /// scanner to meet the inserted `\par` (a runaway argument).
     fn report_argument_extra_brace(&mut self, token: Spanned) {
+        // `long_state:=call` (tex.web:8079) turns the inserted `\par` into
+        // a runaway argument even for a `\long` macro.
+        self.long_state = LongState::Call;
         self.push_back(token);
+        // TeX backs the brace up and then increments `align_state` once
+        // more (tex.web:8069, 8079): the spurious right brace must not
+        // disturb the alignment's brace level.
+        let state = self.lexer.align_state();
+        self.lexer.set_align_state(state + 1);
         self.push_tokens_as(
             vec![(Token::Cs(self.partoken), token.1)],
             TokenListKind::Inserted,
@@ -4875,7 +5033,6 @@ impl Expander {
         // The tokens matched against the delimiter so far, oldest first.
         let mut matched: Vec<Spanned> = Vec::new();
         let mut pending = Some(first);
-        let mut forced_call = false;
         loop {
             let next = match pending.take() {
                 Some(t) => Some(t),
@@ -4890,6 +5047,15 @@ impl Expander {
             if token == delim[matched.len()] {
                 matched.push((token, span));
                 if matched.len() == delim.len() {
+                    // `@<Advance r|...>@` (tex.web:8062): a delimiter that
+                    // ends in `{` has counted that brace in `align_state`
+                    // when it was read, but the brace belongs to the macro
+                    // call, not to a group being scanned.  TeX undoes the
+                    // count once the delimiter is complete.
+                    if matches!(token, Token::Char(_, Catcode::BeginGroup)) {
+                        let state = self.lexer.align_state();
+                        self.lexer.set_align_state(state - 1);
+                    }
                     return;
                 }
                 continue;
@@ -4914,6 +5080,10 @@ impl Expander {
                 }
                 if resumed {
                     if matched.len() == delim.len() {
+                        if matches!(token, Token::Char(_, Catcode::BeginGroup)) {
+                            let state = self.lexer.align_state();
+                            self.lexer.set_align_state(state - 1);
+                        }
                         return;
                     }
                     continue;
@@ -4926,6 +5096,9 @@ impl Expander {
                 // (tex.web:8054).
                 Token::Char(_, Catcode::BeginGroup) => {
                     self.scan_group(long, arg, (token, span));
+                    if self.args_aborted {
+                        return;
+                    }
                 }
                 Token::Char(_, Catcode::EndGroup) => {
                     // `@<Report an extra right brace and |goto continue|@>`
@@ -4934,20 +5107,10 @@ impl Expander {
                     // the inserted `\par` next and reports a runaway
                     // argument (tex.web:8085).
                     self.report_argument_extra_brace((token, span));
-                    forced_call = true;
                 }
-                Token::Cs(cs) if cs == self.partoken && (!long || forced_call) => {
+                Token::Cs(cs) if cs == self.partoken && self.long_state != LongState::LongCall => {
                     if self.eqtb.int_par(IntPar::SuppressLongError) == 0 {
-                        let runaway = self.runaway_text(arg);
-                        self.push_back((token, span));
-                        self.diag_at(
-                            DiagnosticKind::ParagraphEnded {
-                                name: self.warning_name(),
-                                runaway,
-                            },
-                            span,
-                        );
-                        self.args_aborted = true;
+                        self.runaway_par((token, span), arg);
                         return;
                     }
                     arg.push((token, span));
@@ -4960,7 +5123,7 @@ impl Expander {
     /// A group, opening and closing braces included.  `open` has already
     /// been consumed from the input; `tidy_group` strips the pair again for
     /// an undelimited parameter that is one group.
-    fn scan_group(&mut self, long: bool, inner: &mut Vec<Spanned>, open: Spanned) {
+    fn scan_group(&mut self, _long: bool, inner: &mut Vec<Spanned>, open: Spanned) {
         inner.push(open);
         let mut depth = 1;
         while let Some((token, span)) = self.next_spanned() {
@@ -4976,18 +5139,9 @@ impl Expander {
                         return;
                     }
                 }
-                Token::Cs(cs) if cs == self.partoken && !long => {
+                Token::Cs(cs) if cs == self.partoken && self.long_state != LongState::LongCall => {
                     if self.eqtb.int_par(IntPar::SuppressLongError) == 0 {
-                        let runaway = self.runaway_text(inner);
-                        self.push_back((token, span));
-                        self.diag_at(
-                            DiagnosticKind::ParagraphEnded {
-                                name: self.warning_name(),
-                                runaway,
-                            },
-                            span,
-                        );
-                        self.args_aborted = true;
+                        self.runaway_par((token, span), inner);
                         return;
                     }
                     inner.push((token, span));
@@ -5018,6 +5172,13 @@ impl Expander {
                     return;
                 }
             }
+        }
+        // The same `{` delimiter correction `scan_delimited` makes
+        // (tex.web:8062) applies to the literal text before the first
+        // parameter.
+        if matches!(delim.last(), Some(Token::Char(_, Catcode::BeginGroup))) {
+            let state = self.lexer.align_state();
+            self.lexer.set_align_state(state - 1);
         }
     }
 
@@ -5167,6 +5328,14 @@ impl Expander {
     /// names (tex.ch:1998, 1670): the first expanded non-blank token decides
     /// between a brace-delimited name and a run of name characters.
     fn scan_input_file_name(&mut self) -> Option<String> {
+        let was = self.name_in_progress;
+        self.name_in_progress = true;
+        let result = self.scan_input_file_name_inner();
+        self.name_in_progress = was;
+        result
+    }
+
+    fn scan_input_file_name_inner(&mut self) -> Option<String> {
         let (first, span) = self.next_expanded_nonspace()?;
         if matches!(first, Token::Char(_, Catcode::BeginGroup)) {
             let tokens = self.scan_tokens(true);
@@ -7380,7 +7549,7 @@ impl Expander {
             } else {
                 None
             };
-            self.notices.push(Notice::Warning { text, context });
+            self.queue_notice(Notice::Warning { text, context });
         }
     }
 
@@ -9291,7 +9460,7 @@ impl Expander {
         };
         let saved_warning = self.warning_cs.replace(cs);
         let mut param_text = Vec::new();
-        let mut next_parameter = 1u8;
+        let mut parameters = 0u8;
         // A hash followed by a left brace is not a parameter number: TeX
         // stores the brace as the last token of the parameter text, so it
         // becomes part of the last delimiter, and puts the same brace at the
@@ -9313,34 +9482,43 @@ impl Expander {
                 // `\def\a{}` and leaves the rest of the input to run as an
                 // ordinary group.
                 Token::Char(_, Catcode::EndGroup) => {
+                    // `incr(align_state)` (tex.web:9351): the `}` was read
+                    // (undoing its group close) and the definition is
+                    // treated as having an empty `{}` body.
+                    let state = self.lexer.align_state();
+                    self.lexer.set_align_state(state + 1);
                     self.diag_at(DiagnosticKind::MissingLeftBrace, span);
                     empty_body = true;
                     break;
                 }
                 Token::Char(_, Catcode::Parameter) => match self.next_spanned() {
-                    Some((Token::Char(d, _), _)) if ('1'..='9').contains(&d) => {
-                        if d as u8 - b'0' != next_parameter {
-                            self.diag_at(
-                                DiagnosticKind::IllegalParameter {
-                                    name: self.warning_name(),
-                                },
-                                span,
-                            );
-                        }
-                        next_parameter = d as u8 - b'0' + 1;
-                        param_text.push(Token::Param(d as u8 - b'0'));
-                    }
                     Some((Token::Char(_, Catcode::BeginGroup), _)) => {
                         param_text.push(Token::Char('{', Catcode::BeginGroup));
                         hash_brace = true;
                         break;
                     }
-                    _ => self.diag_at(
-                        DiagnosticKind::IllegalParameter {
-                            name: self.warning_name(),
-                        },
-                        span,
-                    ),
+                    Some((following, following_span)) => {
+                        if parameters == 9 {
+                            self.diag_at(DiagnosticKind::TooManyParameters, span);
+                        } else {
+                            parameters += 1;
+                            let expected = char::from_digit(u32::from(parameters), 10)
+                                .expect("parameters range from one to nine");
+                            if following != Token::Char(expected, Catcode::Other) {
+                                self.diag_at(
+                                    DiagnosticKind::ParametersNotConsecutive,
+                                    span,
+                                );
+                                self.push_back((following, following_span));
+                            }
+                            param_text.push(Token::Param(parameters));
+                        }
+                    }
+                    None => {
+                        self.diag(DiagnosticKind::MissingBrace);
+                        self.warning_cs = saved_warning;
+                        return;
+                    }
                 },
                 other => param_text.push(other),
             }
@@ -9349,7 +9527,7 @@ impl Expander {
         let mut body = if empty_body {
             Vec::new()
         } else {
-            self.scan_body(expand, next_parameter.saturating_sub(1))
+            self.scan_body(expand, parameters)
         };
         if hash_brace && !empty_body {
             body.push((
@@ -9650,10 +9828,12 @@ impl Expander {
             } else {
                 None
             };
+        let seq = self.bump_seq();
         self.diags.push(Diagnostic {
             kind,
             span,
             context,
+            seq,
         });
     }
 }

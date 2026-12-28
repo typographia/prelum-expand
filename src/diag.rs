@@ -23,6 +23,8 @@ pub enum DiagnosticKind {
     /// `#` not followed by `1`..`9` where a parameter was expected, or
     /// parameters out of order.
     IllegalParameter { name: String },
+    ParametersNotConsecutive,
+    TooManyParameters,
     /// A definition or group ended at end of input.
     MissingBrace,
     /// A token list was expected and the next token was not `{`.
@@ -96,7 +98,7 @@ pub enum DiagnosticKind {
     /// An `\outer` macro turned up while a scanner was reading an argument,
     /// a definition, a token list or skipped conditional text; suppressed
     /// by `\suppressoutererror`.
-    ForbiddenControlSequence,
+    ForbiddenControlSequence { what: &'static str, name: String },
     /// `\expandafter` at the end of the input.
     MissingToken,
     /// `\vsplit<n>` without the keyword `to` (tex.web:20997).
@@ -442,6 +444,9 @@ pub struct Diagnostic {
     /// so the input stack has usually moved on by the time the interpreter
     /// prints the error.
     pub context: Option<Vec<crate::expand::ContextEntry>>,
+    /// Order among the expander's notices, so a diagnostic raised before a
+    /// file closes prints before the `)` or `Warning:` line the close emits.
+    pub seq: u64,
 }
 
 impl std::fmt::Display for DiagnosticKind {
@@ -450,6 +455,10 @@ impl std::fmt::Display for DiagnosticKind {
             Self::ParagraphEnded { name, .. } => {
                 write!(f, "Paragraph ended before {name} was complete")
             }
+            Self::ParametersNotConsecutive => {
+                write!(f, "Parameters must be numbered consecutively")
+            }
+            Self::TooManyParameters => write!(f, "You already have nine parameters"),
             Self::IllegalParameter { name } => {
                 write!(f, "Illegal parameter number in definition of {name}")
             }
@@ -494,8 +503,11 @@ impl std::fmt::Display for DiagnosticKind {
                 write!(f, "Use of {name} doesn't match its definition")
             }
             Self::MissingPrimitiveName => write!(f, "Missing primitive name"),
-            Self::ForbiddenControlSequence => {
-                write!(f, "Forbidden control sequence found while scanning text")
+            Self::ForbiddenControlSequence { what, name } => {
+                write!(
+                    f,
+                    "Forbidden control sequence found while scanning {what} of {name}"
+                )
             }
             Self::MissingToken => write!(f, "Missing token inserted"),
             Self::MissingTo => write!(f, "Missing `to' inserted"),

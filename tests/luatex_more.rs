@@ -190,7 +190,17 @@ fn lua_scantokens_and_scantextokens_expand_inside_edef() {
     let text = it.transcript();
     assert!(text.contains("macro:->a"), "{text}");
     assert!(text.contains("macro:->b"), "{text}");
-    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    // The pseudo file ends while the definition is still being scanned, so
+    // e-TeX and LuaTeX report `File ended while scanning definition` and
+    // insert the closing brace (checked against etex and luatex).
+    assert!(
+        it.diagnostics().iter().any(|d| matches!(
+            d.kind,
+            prelum_expand::DiagnosticKind::FileEndedScanningDefinition { .. }
+        )),
+        "{:?}",
+        it.diagnostics()
+    );
 }
 
 #[test]

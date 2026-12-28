@@ -31,8 +31,8 @@ use crate::print;
 use crate::show;
 use prelum_box::pdf_whatsit::{self, ColorStackCommand, LiteralMode};
 use prelum_box::{
-    badness, hlist_totals, print_scaled, visit_positions, vlist_totals, Dimensions, DirKind,
-    Glue as BoxGlue,
+    badness, hlist_totals, print_scaled, visit_positions_with_context, vlist_totals, Dimensions,
+    DirKind, Glue as BoxGlue,
     GlueSetting, HList, LeaderKind, Node, Order, Sign, Target, VList, MAX_DIMEN, NULL_DIMEN,
 };
 use prelum_hyphen::{Hyphenation, MAX_PATTERN};
@@ -957,6 +957,9 @@ fn fatal_input_context(name: &str) -> Vec<crate::expand::ContextEntry> {
 
 pub struct Interpreter {
     ex: Expander,
+    /// The control sequence being dispatched, for scanner error messages
+    /// that name the command (`\tokens`, ...).
+    command_cs: Option<Cs>,
     tokens: Vec<Token>,
     capture_tokens: bool,
     /// A token the expander has already read and that the main loop must
@@ -1192,6 +1195,7 @@ impl Interpreter {
             .intern_multi(b"prelum@endoutput");
         Self {
             ex,
+            command_cs: None,
             tokens: Vec::new(),
             capture_tokens: false,
             pending_token: None,
@@ -1839,7 +1843,9 @@ impl Interpreter {
             .take_primitive_override()
             .unwrap_or_else(|| self.ex.eqtb().get(cs));
         let assignment = Self::is_assignment_meaning(meaning);
+        let saved_command = self.command_cs.replace(cs);
         let ok = self.dispatch(cs, meaning);
+        self.command_cs = saved_command;
         if assignment && ok {
             self.run_after_assignment();
         }
@@ -2139,6 +2145,10 @@ impl Interpreter {
                     | Primitive::Pagediscards
                     | Primitive::Splitdiscards
                     | Primitive::Vskip
+                    | Primitive::Vfil
+                    | Primitive::Vfill
+                    | Primitive::Vss
+                    | Primitive::Vfilneg
                     | Primitive::Hrule
                     | Primitive::Valign
             )
@@ -2661,13 +2671,13 @@ impl Interpreter {
                             dest: math::MathDest::Formula
                         })
                     ) {
-                        self.init_align(true);
+                        self.init_align(cs, true);
                     } else {
                         let span = self.ex.lexer().span();
                         self.off_save(Token::Cs(cs), span);
                     }
                 } else if matches!(self.mode(), Mode::Vertical | Mode::InternalVertical) {
-                    self.init_align(true);
+                    self.init_align(cs, true);
                 } else if self.mode() == Mode::Horizontal {
                     // `hmode+halign` (tex.web:21172) ends the paragraph and
                     // reads the alignment again in vertical mode.
@@ -2696,20 +2706,24 @@ impl Interpreter {
                         return true;
                     }
                     if self.mode().is_horizontal() {
-                        self.init_align(false);
+                        self.init_align(cs, false);
                     }
                 }
             }
             // These are intercepted by the scanner while an alignment is
-            // open (tex.web:15460); anywhere else they are misplaced.
+            // open (tex.web:15460); when one reaches main_control it is
+            // `align_error` (tex.web:21557).
             Primitive::Cr => {
-                self.diag(DiagnosticKind::MisplacedAlignCommand { command: "\\cr" });
+                let span = self.ex.lexer().span();
+                self.align_error(Token::Cs(cs), span);
             }
             Primitive::Crcr => {
-                self.diag(DiagnosticKind::MisplacedAlignCommand { command: "\\crcr" });
+                let span = self.ex.lexer().span();
+                self.align_error(Token::Cs(cs), span);
             }
             Primitive::Span => {
-                self.diag(DiagnosticKind::MisplacedAlignCommand { command: "\\span" });
+                let span = self.ex.lexer().span();
+                self.align_error(Token::Cs(cs), span);
             }
             Primitive::Omit => {
                 self.diag(DiagnosticKind::MisplacedAlignCommand { command: "\\omit" });
@@ -2735,7 +2749,15 @@ impl Interpreter {
             // in vertical mode only resets the paragraph parameters
             // (tex.web:21152).
             Primitive::Par => {
-                if self.mode() == Mode::Horizontal {
+                if self.mode().is_horizontal() {
+                    // `hmode+par_end` (tex.web:21155): with an alignment
+                    // brace still open the paragraph end cannot be used, so
+                    // TeX closes the alignment group and reads the `\par`
+                    // again after it.
+                    if self.ex.align_state() < 0 && !self.aligns.is_empty() {
+                        let span = self.ex.lexer().span();
+                        self.off_save(Token::Cs(cs), span);
+                    }
                     self.end_graf();
                 } else if self.math().is_some() {
                     // mmode+par_end (tex.web:20407): TeX inserts a `$` and
@@ -3029,6 +3051,40 @@ impl Interpreter {
         true
     }
 
+    /// `align_error` (tex.web:21562): a tab or `\cr` reached main_control
+    /// with no alignment at the right brace level.  A small imbalance is
+    /// repaired by inserting the brace that would restore `align_state` to
+    /// zero; a large one is a misplaced alignment command.
+    fn align_error(&mut self, token: Token, span: SourceSpan) {
+        let state = self.ex.align_state();
+        if self.aligns.is_empty() || state.abs() > 2 {
+            let command = match token {
+                Token::Char(_, Catcode::AlignTab) => {
+                    self.diag_at(DiagnosticKind::MisplacedAlignmentTab, span);
+                    return;
+                }
+                Token::Cs(cs) => match self.ex.eqtb().get(cs) {
+                    Meaning::Primitive(Primitive::Cr) => "\\cr",
+                    Meaning::Primitive(Primitive::Crcr) => "\\crcr",
+                    _ => "\\span",
+                },
+                _ => "\\cr",
+            };
+            self.diag_at(DiagnosticKind::MisplacedAlignCommand { command }, span);
+            return;
+        }
+        self.ex.push_back((token, span));
+        if state < 0 {
+            self.diag_at(DiagnosticKind::MissingLeftBrace, span);
+            self.ex.set_align_state(state + 1);
+            self.ex.push_back((Token::Char('{', Catcode::BeginGroup), span));
+        } else {
+            self.diag_at(DiagnosticKind::MissingRightBrace, span);
+            self.ex.set_align_state(state - 1);
+            self.ex.push_back((Token::Char('}', Catcode::EndGroup), span));
+        }
+    }
+
     /// A `}`: close the innermost group.  A box group packs its list first.
     fn end_group(&mut self) {
         if self.reinsert_partoken_at_group_close() {
@@ -3057,6 +3113,8 @@ impl Interpreter {
         // writer may have forgotten.
         match self.groups.last() {
             Some(Group::SemiSimple) => {
+                let state = self.ex.align_state();
+                self.ex.set_align_state(state + 1);
                 self.diag(DiagnosticKind::ExtraBrace {
                     forgotten: "\\endgroup",
                 });
@@ -3065,12 +3123,16 @@ impl Interpreter {
             Some(Group::Math {
                 dest: math::MathDest::Formula,
             }) => {
+                let state = self.ex.align_state();
+                self.ex.set_align_state(state + 1);
                 self.diag(DiagnosticKind::ExtraBrace { forgotten: "$" });
                 return;
             }
             Some(Group::Math {
                 dest: math::MathDest::Left { .. },
             }) => {
+                let state = self.ex.align_state();
+                self.ex.set_align_state(state + 1);
                 self.diag(DiagnosticKind::ExtraBrace {
                     forgotten: "\\right",
                 });
@@ -3424,11 +3486,12 @@ impl Interpreter {
                     self.append_space();
                 }
             }
-            // A tab mark outside an alignment is misplaced (tex.web:21600);
-            // inside one it never reaches here, because the scanner fires the
-            // column's template first.
+            // A tab mark that reaches main_control is `align_error`
+            // (tex.web:21557); normally the scanner fires the column's
+            // template first.
             Token::Char(_, Catcode::AlignTab) => {
-                self.diag(DiagnosticKind::MisplacedAlignmentTab);
+                let span = self.ex.lexer().span();
+                self.align_error(token, span);
             }
             Token::Char(
                 c,
@@ -4272,6 +4335,11 @@ impl Interpreter {
                 Some((Token::Cs(cs), _)) if matches!(self.ex.eqtb().get(cs), Meaning::Relax) => {}
                 Some((token, span)) => {
                     self.ex.push_back((token, span));
+                    // `cur_tok:=left_brace_token+"{"; incr(align_state)`
+                    // (tex.web:8203): the virtual brace counts as opened so
+                    // the matching `}` closes it.
+                    let state = self.ex.align_state();
+                    self.ex.set_align_state(state + 1);
                     self.diag(DiagnosticKind::MissingLeftBrace);
                     return true;
                 }
@@ -7525,17 +7593,37 @@ impl Interpreter {
     /// after every step.
     fn absorb(&mut self) {
         self.drain_trace();
-        self.trace_files();
+        self.trace_files_and_diagnostics();
         self.report_lexer_notices();
-        // An error raised while scanning an assignment's operand is printed
-        // before the assignment it belongs to is carried out, so the
-        // `{changing ...}`/`{into ...}` lines that follow it come after.
-        self.report_pending_diagnostics();
         // `\tracingassigns`: the eqtb reported each `{changing ...}` and
         // `{into ...}` line with its values, and the lexer renders them
         // (etex.ch:5365).  The queue is empty unless a document turned the
         // parameter on.
         self.drain_assigns();
+    }
+
+    /// Drain file notices and scanner diagnostics in the order they were
+    /// raised.  A diagnostic from `expand` is reported at the point TeX
+    /// would call `error` there, so it precedes a file close that only
+    /// happens while the expansion loop asks for the next token.
+    fn trace_files_and_diagnostics(&mut self) {
+        let mut notices = self.ex.take_notices().into_iter().peekable();
+        let mut diags = self.ex.take_diagnostics().into_iter().peekable();
+        loop {
+            let notice_first = match (notices.peek(), diags.peek()) {
+                (Some((ns, _)), Some(d)) => *ns <= d.seq,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            if notice_first {
+                let (_, notice) = notices.next().expect("peeked");
+                self.trace_notice(notice);
+            } else {
+                let diagnostic = diags.next().expect("peeked");
+                self.flush_diagnostic(diagnostic);
+            }
+        }
     }
 
     /// Append what `\tracingmacros` has written to the transcript, on a
@@ -7579,6 +7667,7 @@ impl Interpreter {
                         kind: DiagnosticKind::InvalidCharacter,
                         span: SourceSpan::SYNTHETIC,
                         context: Some(entries),
+                        seq: 0,
                     };
                     self.complaints.push(diagnostic.kind.to_string());
                     self.report_diagnostic(&diagnostic);
@@ -7593,10 +7682,14 @@ impl Interpreter {
     fn report_pending_diagnostics(&mut self) {
         let diags = self.ex.take_diagnostics();
         for d in diags {
-            self.complaints.push(d.kind.to_string());
-            self.report_diagnostic(&d);
-            self.diags.push(d);
+            self.flush_diagnostic(d);
         }
+    }
+
+    fn flush_diagnostic(&mut self, d: Diagnostic) {
+        self.complaints.push(d.kind.to_string());
+        self.report_diagnostic(&d);
+        self.diags.push(d);
     }
 
     /// Render and write the `\tracingassigns` lines the eqtb has queued.
@@ -8288,6 +8381,17 @@ impl Interpreter {
     /// token parameter or token register whose list is copied
     /// (@<If the right-hand side is a token parameter...@>, tex.web:22970).
     fn scan_token_list(&mut self) -> Option<(Vec<Spanned>, u32)> {
+        let saved_warning = self
+            .command_cs
+            .map(|cs| self.ex.replace_warning_cs(cs));
+        let result = self.scan_token_list_inner();
+        if let Some(saved) = saved_warning {
+            self.ex.restore_warning_cs(saved);
+        }
+        result
+    }
+
+    fn scan_token_list_inner(&mut self) -> Option<(Vec<Spanned>, u32)> {
         // @<Get the next non-blank non-relax non-call token@> (tex.web:22950):
         // spaces and \relax are skipped, and nothing is expanded.
         let (token, span) = loop {
@@ -8807,9 +8911,13 @@ impl Interpreter {
         self.maybe_equals();
         let n = self.ex.scan_int();
         match Interaction::from_index(n) {
-            // `\interactionmode` is an integer assignment, not
-            // `new_interaction`; it prints no line break (pdftex.web:37739).
-            Some(mode) => self.ex.eqtb_mut().set_interaction(mode),
+            // `alter_integer` for `set_page_int` calls `new_interaction`
+            // (pdftex.web:37760), which prints a line break first
+            // (pdftex.web:32462), just like the mode primitives.
+            Some(mode) => {
+                self.push_line_break();
+                self.ex.eqtb_mut().set_interaction(mode);
+            }
             None => self.diag(DiagnosticKind::BadInteractionMode(n)),
         }
     }
@@ -9031,7 +9139,9 @@ impl Interpreter {
         // (tex.web:1884).
         self.write_line(&format!("! {text}."));
         // `show_context` comes before the help text (tex.web:1884-1892).
-        self.show_context();
+        if self.show_context() {
+            self.push_line_break();
+        }
         if let Some(help) = help {
             self.write_line(&help);
         }
@@ -9118,8 +9228,8 @@ impl Interpreter {
                     .saturating_add(INCH.saturating_mul(2)),
                 height => height,
             };
-            visit_positions(&node, &mut |node, h, v| match node {
-                Node::Write(w) => {
+            visit_positions_with_context(&node, &mut |node, h, v, in_leaders| match node {
+                Node::Write(w) if !in_leaders => {
                     if w.stream == show::LATE_LUA_CODE_STREAM {
                         actions.push(ShipWrite::LateLua {
                             tokens: w.tokens.clone(),
@@ -9332,7 +9442,7 @@ impl Interpreter {
     /// A `\write` to the log-only pseudo-stream (tex.web:24855): it ends the
     /// transcript line but does not touch the terminal's line offset.
     fn write_log_only(&mut self, text: &str) {
-        if self.column > 0 {
+        if self.term_column > 0 || self.column > 0 {
             self.push_log_line_break();
         }
         let max = max_print_line(self.ex.lexer().has_file_source());
@@ -9412,15 +9522,49 @@ impl Interpreter {
             self.diag(DiagnosticKind::StreamAlreadyOpen { number });
             return;
         }
-        // web2c logs the opened output stream (tex.ch:4572): the line is
-        // written to the transcript only, and l3build's normalizer drops it.
-        let line = format!("\\openout{number} = `{name}'.");
-        self.write_log_only(&line);
-        self.push_log_line_break();
+        let trace_name = name.clone();
         self.streams[at] = Some(Stream {
             name,
             text: String::new(),
         });
+        if log_openout_enabled() {
+            self.trace_openout(number, &trace_name);
+        }
+    }
+
+    /// web2c's log_openout trace (`tex.ch:4572`): after the stream opens,
+    /// the log gets `\openout<n> = `name'.` followed by a blank line.
+    /// With tracingonline <= 0 the selector is log_only, so the line breaks
+    /// end the transcript line without moving the terminal's column.
+    fn trace_openout(&mut self, number: i32, name: &str) {
+        let line = format!("\\openout{number} = `{name}'.");
+        let max = max_print_line(self.ex.lexer().has_file_source());
+        if self.ex.eqtb().int_par(IntPar::TracingOnline) > 0 {
+            if self.term_column > 0 || self.column > 0 {
+                self.push_line_break();
+            }
+            for c in line.chars() {
+                self.push_char(c);
+                if max > 0 && self.column >= max {
+                    self.push_line_break();
+                }
+            }
+            self.push_line_break();
+            self.push_line_break();
+        } else {
+            if self.term_column > 0 || self.column > 0 {
+                self.push_log_line_break();
+            }
+            for c in line.chars() {
+                self.transcript.push(c);
+                self.column += 1;
+                if max > 0 && self.column >= max {
+                    self.push_log_line_break();
+                }
+            }
+            self.push_log_line_break();
+            self.push_log_line_break();
+        }
     }
 
     /// Close an output stream: the `\closeout` whatsit's action at ship time.
@@ -9539,73 +9683,83 @@ impl Interpreter {
     /// `start_input`/`end_file_reading` (tex.web:10392, 7572): the transcript
     /// names a file as `(name` when it opens and closes it with `)`.
     fn trace_files(&mut self) {
+        let notices: Vec<crate::expand::Notice> = self
+            .ex
+            .take_notices()
+            .into_iter()
+            .map(|(_, notice)| notice)
+            .collect();
+        for notice in notices {
+            self.trace_notice(notice);
+        }
+    }
+
+    fn trace_notice(&mut self, notice: crate::expand::Notice) {
         let stack_levels = self.ex.eqtb().int_par(IntPar::TracingStackLevels);
-        for notice in self.ex.take_notices() {
-            match notice {
-                crate::expand::Notice::Warning { text, context } => {
-                    self.write_line(&text);
-                    if let Some(context) = &context {
-                        self.show_context_with(Some(context));
-                    }
+        match notice {
+            crate::expand::Notice::Warning { text, context } => {
+                self.write_line(&text);
+                if let Some(context) = &context {
+                    self.show_context_with(Some(context));
                 }
-                crate::expand::Notice::FileOpen(name) => {
-                    if let Some(traced) = crate::expand::pseudo_file_traced(&name) {
-                        if traced {
-                            let max_print = max_print_line(self.ex.lexer().has_file_source());
-                            if self.term_column > max_print.saturating_sub(3) {
-                                if self.column > 0 || self.term_column > 0 {
-                                    self.push_line_break();
-                                }
-                            } else if self.term_column > 0 || self.column > 0 {
-                                self.push_char(' ');
+            }
+            crate::expand::Notice::FileOpen(name) => {
+                if let Some(traced) = crate::expand::pseudo_file_traced(&name) {
+                    if traced {
+                        let max_print = max_print_line(self.ex.lexer().has_file_source());
+                        if self.term_column > max_print.saturating_sub(3) {
+                            if self.column > 0 || self.term_column > 0 {
+                                self.push_line_break();
                             }
-                            self.push_text("( ");
+                        } else if self.term_column > 0 || self.column > 0 {
+                            self.push_char(' ');
                         }
-                        continue;
+                        self.push_text("( ");
                     }
-                    let max_print = max_print_line(self.ex.lexer().has_file_source());
-                    if self.term_column + name.chars().count() > max_print - 2 {
-                        self.push_line_break();
-                    } else if self.term_column > 0 || self.column > 0 {
-                        self.push_char(' ');
-                    }
-                    self.push_char('(');
-                    self.push_text(&name);
-                    if stack_levels > 0 {
-                        // tracingstacklevels.ch: after `(name`, print_ln, then
-                        // `~` with `input_ptr-1` dots (or a second `~` when
-                        // the depth reaches the threshold) and `INPUT name`.
-                        self.push_line_break();
-                        let depth = self.ex.lexer().depth() as i32;
-                        let v = (depth - 1).max(0);
-                        let mut line = String::from("~");
-                        if v < stack_levels {
-                            for _ in 0..v {
-                                line.push('.');
-                            }
-                        } else {
-                            line.push('~');
-                        }
-                        line.push_str("INPUT ");
-                        line.push_str(name.strip_prefix("./").unwrap_or(&name));
-                        self.push_text(&line);
-                        self.push_line_break();
-                    }
+                    return;
                 }
-                crate::expand::Notice::FileClose {
-                    lines,
-                    context,
-                    prints_paren,
-                } => {
-                    for line in lines {
-                        self.write_line(&line);
+                let max_print = max_print_line(self.ex.lexer().has_file_source());
+                if self.term_column + name.chars().count() > max_print - 2 {
+                    self.push_line_break();
+                } else if self.term_column > 0 || self.column > 0 {
+                    self.push_char(' ');
+                }
+                self.push_char('(');
+                self.push_text(&name);
+                if stack_levels > 0 {
+                    // tracingstacklevels.ch: after `(name`, print_ln, then
+                    // `~` with `input_ptr-1` dots (or a second `~` when
+                    // the depth reaches the threshold) and `INPUT name`.
+                    self.push_line_break();
+                    let depth = self.ex.lexer().depth() as i32;
+                    let v = (depth - 1).max(0);
+                    let mut line = String::from("~");
+                    if v < stack_levels {
+                        for _ in 0..v {
+                            line.push('.');
+                        }
+                    } else {
+                        line.push('~');
                     }
-                    if let Some(context) = &context {
-                        self.show_context_with(Some(context));
-                    }
-                    if prints_paren {
-                        self.push_char(')');
-                    }
+                    line.push_str("INPUT ");
+                    line.push_str(name.strip_prefix("./").unwrap_or(&name));
+                    self.push_text(&line);
+                    self.push_line_break();
+                }
+            }
+            crate::expand::Notice::FileClose {
+                lines,
+                context,
+                prints_paren,
+            } => {
+                for line in lines {
+                    self.write_line(&line);
+                }
+                if let Some(context) = &context {
+                    self.show_context_with(Some(context));
+                }
+                if prints_paren {
+                    self.push_char(')');
                 }
             }
         }
@@ -9627,22 +9781,22 @@ impl Interpreter {
     /// intermediate levels are omitted, which is the common case.  The
     /// pseudoprint widths are TeX's `error_line` and `half_error_line`
     /// (72 and 42, tex.web:399-400).
-    fn show_context(&mut self) {
-        self.show_context_with(None);
+    fn show_context(&mut self) -> bool {
+        self.show_context_with(None)
     }
 
-    fn show_context_with(&mut self, context: Option<&[crate::expand::ContextEntry]>) {
+    fn show_context_with(&mut self, context: Option<&[crate::expand::ContextEntry]>) -> bool {
         // A saved context can outlive the file level: an error raised at the
         // end of an input file is reported after the lexer has popped it.
         if context.is_none() && !self.ex.lexer().has_file_source() {
-            return;
+            return false;
         }
         let entries = match context {
             Some(entries) => entries.to_vec(),
             None => self.ex.context_entries(),
         };
         if entries.is_empty() {
-            return;
+            return false;
         }
         let limit = self.ex.eqtb().int_par(IntPar::ErrorContextLines);
         let mut nn: i32 = -1;
@@ -9660,12 +9814,10 @@ impl Interpreter {
             }
         }
         // `show_context` leaves the second line of the last entry without a
-        // newline; TeX's `error` and `end_diagnostic` always follow it with
-        // `print_nl`/`print_ln`, so the next file open or message starts on a
-        // fresh line.
-        if self.column > 0 || self.term_column > 0 {
-            self.push_line_break();
-        }
+        // newline.  Callers that print a following line use `write_line`
+        // (which starts a fresh line when needed); a file closing right after
+        // its warning appends `)` on the current line (tex.web:6772).
+        true
     }
 
     fn show_context_entry(&mut self, entry: &crate::expand::ContextEntry) {
@@ -9716,7 +9868,9 @@ impl Interpreter {
         context: Option<Vec<crate::expand::ContextEntry>>,
     ) {
         self.write_line("! Emergency stop.");
-        self.show_context_with(context.as_deref());
+        if self.show_context_with(context.as_deref()) {
+            self.push_line_break();
+        }
         self.write_line(help);
         self.stop = Some(Stop::Fatal);
     }
@@ -9757,7 +9911,9 @@ impl Interpreter {
                     font
                 );
                 self.write_line(&text);
-                self.show_context_with(context);
+                if self.show_context_with(context) {
+                    self.push_line_break();
+                }
             } else {
                 self.write_line(&kind.to_string());
             }
@@ -9783,7 +9939,9 @@ impl Interpreter {
             message.push('.');
         }
         self.write_line(&format!("! {message}"));
-        self.show_context_with(context);
+        if self.show_context_with(context) {
+            self.push_line_break();
+        }
         // `<Put help message on the transcript file>` (tex.web:2022-2032):
         // the help lines follow the context, and in batch mode they go to the
         // transcript without the terminal.
@@ -10022,6 +10180,14 @@ impl Interpreter {
     /// The driver resolves the name, so the engine only assembles it: no
     /// area, no extension and no search path are added here.
     fn scan_file_name(&mut self) -> Option<String> {
+        let was = self.ex.name_in_progress();
+        self.ex.set_name_in_progress(true);
+        let result = self.scan_file_name_inner();
+        self.ex.set_name_in_progress(was);
+        result
+    }
+
+    fn scan_file_name_inner(&mut self) -> Option<String> {
         // `@<Get the next non-blank non-call token@>`: the first token is
         // read expanded and put back, because only a brace changes how the
         // rest is scanned.
@@ -10095,7 +10261,10 @@ impl Interpreter {
 
     /// \show<token> (\show_whatever\, tex.web:23664): the meaning of a token.
     fn do_show(&mut self) {
-        let Some((token, _)) = self.ex.next_nonspace() else {
+        // `get_token` (tex.web:23696) reads one token without expanding or
+        // skipping blanks: `\show\test` shows a control sequence that was
+        // `\let` to a character, which `next_nonspace` would skip over.
+        let Some(token) = self.ex.next_token() else {
             self.diag(DiagnosticKind::MissingToken);
             return;
         };
@@ -10133,7 +10302,9 @@ impl Interpreter {
             line.push_str(&body);
             line.push('.');
             self.write_line(&line);
-            self.show_context();
+            if self.show_context() {
+                self.push_line_break();
+            }
         }
     }
 
@@ -10348,7 +10519,9 @@ impl Interpreter {
             self.push_show_stream(at, &out);
         } else {
             self.write_line(&format!("> {text}."));
-            self.show_context();
+            if self.show_context() {
+                self.push_line_break();
+            }
         }
     }
 
@@ -10390,7 +10563,9 @@ impl Interpreter {
     fn finish_show_with_ok(&mut self) {
         if self.ex.lexer().has_file_source() {
             self.write_line("! OK.");
-            self.show_context();
+            if self.show_context() {
+                self.push_line_break();
+            }
         }
         self.complaints.push("OK".to_string());
     }
@@ -10625,7 +10800,9 @@ impl Interpreter {
             self.push_show_stream(at, &out);
         } else {
             self.write_line(&format!("> {text}."));
-            self.show_context();
+            if self.show_context() {
+                self.push_line_break();
+            }
         }
     }
 
@@ -10675,11 +10852,24 @@ impl Interpreter {
             kind,
             span,
             context: None,
+            seq: 0,
         });
     }
 }
 
 // PORT STATUS: confidence=medium todos=0 spec=spec/interp.allium
+
+/// web2c's `log_openout` setting (`tex.ch:4572`), overridable from the
+/// environment like the transcript widths.  Modern web2c defaults it on.
+fn log_openout_enabled() -> bool {
+    match std::env::var("log_openout") {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "f" | "no" | "n" | "off"
+        ),
+        Err(_) => true,
+    }
+}
 
 /// `max_print_line` (tex.web:402), with web2c's environment override as
 /// l3build sets it (`max_print_line=9999`).  A file-backed run is the

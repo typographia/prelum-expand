@@ -280,7 +280,7 @@ fn suppressoutererror_allows_an_outer_macro_in_a_message() {
         loud
             .diagnostics()
             .iter()
-            .any(|d| d.kind == DiagnosticKind::ForbiddenControlSequence),
+            .any(|d| matches!(d.kind, DiagnosticKind::ForbiddenControlSequence { .. })),
         "{:?}",
         loud.diagnostics()
     );
