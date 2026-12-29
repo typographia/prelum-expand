@@ -2578,7 +2578,7 @@ impl Interpreter {
             Primitive::Fontdimen => self.do_fontdimen(),
             Primitive::Font => self.do_font(),
             Primitive::Letterspacefont => self.do_letterspacefont(),
-            Primitive::Copyfont => self.do_copy_font(),
+            Primitive::Copyfont | Primitive::Pdfcopyfont => self.do_copy_font(),
             Primitive::Textfont => self.do_math_font(MathSize::Text),
             Primitive::Scriptfont => self.do_math_font(MathSize::Script),
             Primitive::Scriptscriptfont => self.do_math_font(MathSize::ScriptScript),
@@ -2637,7 +2637,13 @@ impl Interpreter {
                 self.do_pdf_extension_marker(PdfExtension::SnapRefPoint)
             }
             Primitive::Pdfsnapycomp => self.do_pdf_snapy_comp(),
+            Primitive::Pdfsnapy => self.do_pdf_snapy(),
             Primitive::Pdfendthread => self.do_pdf_extension_marker(PdfExtension::EndThread),
+            Primitive::Pdfxform => self.do_pdf_xform(),
+            Primitive::Pdfrefxform => self.do_pdf_refxform(),
+            Primitive::Pdfrefobj => self.do_pdf_refobj(),
+            Primitive::Pdfthread => self.do_pdf_thread(false),
+            Primitive::Pdfstartthread => self.do_pdf_thread(true),
             Primitive::Pdfmapfile => self.do_pdf_map(false),
             Primitive::Pdfmapline => self.do_pdf_map(true),
             Primitive::Pdfobj => self.do_pdf_obj(),
@@ -2664,6 +2670,7 @@ impl Interpreter {
             Primitive::Pdfnoligatures => self.do_pdf_noligatures(),
             Primitive::IgnoreLigaturesInFont => self.do_ignore_ligatures(),
             Primitive::Pdflastobj => self.cant_use_last_item("pdflastobj"),
+            Primitive::Pdflastxform => self.cant_use_last_item("pdflastxform"),
             Primitive::Pdflastximage => self.cant_use_last_item("pdflastximage"),
             Primitive::Pdflastximagepages => self.cant_use_last_item("pdflastximagepages"),
             Primitive::Lastsavedimageresourceindex => {
@@ -3178,6 +3185,12 @@ impl Interpreter {
             | Primitive::Expanded
             | Primitive::Detokenize
             | Primitive::Pdftexrevision
+            | Primitive::Pdftexbanner
+            | Primitive::Pdffontname
+            | Primitive::Pdffontobjnum
+            | Primitive::Pdfpageref
+            | Primitive::Pdfxformname
+            | Primitive::Pdfximagebbox
             | Primitive::XeTeXrevision
             | Primitive::Pdfcreationdate
             | Primitive::Creationdate
@@ -6294,6 +6307,7 @@ impl Interpreter {
         let natural_h = info.map_or(0, |info| info.height);
         let pages = info.map_or(1, |info| info.pages);
         let colordepth = info.map_or(8, |info| info.colordepth);
+        let bbox = info.map_or([0; 4], |info| info.bbox);
         let (width, height, depth) = scale_ximage(
             width,
             height,
@@ -6318,6 +6332,7 @@ impl Interpreter {
                 mime: kind.mime(),
                 pages,
                 colordepth,
+                bbox,
             },
         );
     }
@@ -6597,18 +6612,25 @@ impl Interpreter {
         } else if self.ex.scan_keyword(b"mapline") {
             self.do_pdf_map(true);
         } else if self.ex.scan_keyword(b"refobj") {
-            let _ = self.ex.scan_int();
+            self.do_pdf_refobj();
+        } else if self.ex.scan_keyword(b"xform") {
+            self.do_pdf_xform();
+        } else if self.ex.scan_keyword(b"refxform") {
+            self.do_pdf_refxform();
+        } else if self.ex.scan_keyword(b"snapy") {
+            self.do_pdf_snapy();
         } else if self.ex.scan_keyword(b"fontattr") {
             self.do_pdf_font_attr();
         } else if self.ex.scan_keyword(b"names") {
             self.do_pdf_names();
         } else if self.ex.scan_keyword(b"trailer") {
             self.do_pdf_trailer();
-        } else if self.ex.scan_keyword(b"linkstate")
-            || self.ex.scan_keyword(b"startthread")
-            || self.ex.scan_keyword(b"thread")
-        {
+        } else if self.ex.scan_keyword(b"linkstate") {
             let _ = self.ex.scan_int();
+        } else if self.ex.scan_keyword(b"startthread") {
+            self.do_pdf_thread(true);
+        } else if self.ex.scan_keyword(b"thread") {
+            self.do_pdf_thread(false);
         } else if self.ex.scan_keyword(b"glyphtounicode") {
             self.do_pdf_glyph_to_unicode();
         } else if self.ex.scan_keyword(b"endthread") {
@@ -6676,6 +6698,94 @@ impl Interpreter {
         placed.set_box_dims(Dimensions::new(width, height, depth));
         self.push_node(Node::Tag(prelum_box::BOX_RESOURCE_TAG));
         self.push_node(placed);
+    }
+
+    /// pdfTeX's `\pdfsnapy` (`pdftex.web:35215`): a snap node carrying a
+    /// non-negative glue specification.
+    fn do_pdf_snapy(&mut self) {
+        let glue = box_glue(self.ex.scan_glue());
+        if glue.width < 0 {
+            self.pdf_error("pdfsnapy", "negative snap glue");
+        }
+        self.do_pdf_extension_marker(PdfExtension::SnapY(glue));
+    }
+
+    /// pdfTeX's `\pdfxform` (`pdftex.web:34410`): optional `attr` and
+    /// `resources` keywords, then a box register whose box is stored as a
+    /// reusable form object.
+    fn do_pdf_xform(&mut self) {
+        if self.ex.scan_keyword(b"attr") {
+            let _ = self.scan_pdf_tokens(true);
+        }
+        if self.ex.scan_keyword(b"resources") {
+            let _ = self.scan_pdf_tokens(true);
+        }
+        let n = self.ex.scan_int();
+        let some_box = u16::try_from(n)
+            .ok()
+            .and_then(|n| self.ex.eqtb_mut().take_box_register(n));
+        let Some(node) = some_box else {
+            self.pdf_error("pdfxform", "\\pdfxform cannot be used with a void box");
+            return;
+        };
+        let pdf = self.ex.eqtb_mut().pdf_mut();
+        let k = pdf.new_obj();
+        pdf.xform_count += 1;
+        let name = pdf.xform_count;
+        pdf.xform_names.insert(k, name);
+        pdf.box_resources.insert(k, node);
+        pdf.last_xform = k;
+    }
+
+    /// pdfTeX's `\pdfrefxform` (`pdftex.web:34441`): place a saved form with
+    /// its recorded dimensions.
+    fn do_pdf_refxform(&mut self) {
+        let k = self.ex.scan_int();
+        let Some(node) = self.ex.eqtb().pdf().box_resources.get(&k).cloned() else {
+            self.pdf_error("pdfrefxform", "cannot find referenced object");
+            return;
+        };
+        self.push_node(Node::Tag(prelum_box::PDF_REFXFORM_TAG));
+        self.push_node(node);
+    }
+
+    /// pdfTeX's `\pdfrefobj` (`pdftex.web:34395`): reference the body of an
+    /// object created by `\pdfobj`.
+    fn do_pdf_refobj(&mut self) {
+        let k = self.ex.scan_int();
+        let Some(mut data) = self.ex.eqtb().pdf().objects.get(&k).cloned() else {
+            self.pdf_error("pdfrefobj", "cannot find referenced object");
+            return;
+        };
+        if !self.ex.eqtb().pdf().stream_objects.contains_key(&k) {
+            while data.last() == Some(&b'\n') {
+                data.pop();
+            }
+        }
+        self.append_whatsit(Node::special(pdf_whatsit::ref_obj(&data)));
+    }
+
+    /// pdfTeX's `\pdfthread` and `\pdfstartthread` (`pdftex.web:35143`):
+    /// `num <integer>` or `name <text>` identifies the thread.
+    fn do_pdf_thread(&mut self, start: bool) {
+        let primitive = if start {
+            "pdfstartthread"
+        } else {
+            "pdfthread"
+        };
+        let (named, id) = if self.ex.scan_keyword(b"num") {
+            let n = self.ex.scan_int();
+            if n <= 0 {
+                self.pdf_error(primitive, "num identifier must be positive");
+            }
+            (false, n.to_string().into_bytes())
+        } else if self.ex.scan_keyword(b"name") {
+            (true, self.scan_pdf_tokens(true))
+        } else {
+            self.pdf_error(primitive, "identifier type missing");
+            return;
+        };
+        self.append_whatsit(Node::special(pdf_whatsit::thread(start, named, &id)));
     }
 
     fn do_end_local_control(&mut self) {

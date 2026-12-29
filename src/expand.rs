@@ -1016,6 +1016,10 @@ pub const LUATEX_BANNER: &str = "This is LuaTeX, Version 1.22";
 /// what the engine prints.
 pub const PDFTEX_REVISION: &str = "28";
 
+/// `\pdftexbanner`, the complete banner pdfTeX prints at startup.
+pub const PDFTEX_BANNER: &str =
+    "This is pdfTeX, Version 3.141592653-2.6-1.40.28 (TeX Live 2025/Debian) kpathsea version 6.4.1";
+
 /// XeTeX's version, as `\XeTeXversion` reports it: `XeTeX_version` is 0
 /// (xetex.web:321), which is what XeTeX releases print.
 pub const XETEX_VERSION: i32 = 0;
@@ -2347,6 +2351,19 @@ impl Expander {
                 let tokens = string_tokens(PDFTEX_REVISION, span);
                 self.push_back_all(tokens);
             }
+            Meaning::Primitive(Primitive::Pdftexbanner) => {
+                let span = self.lexer.span();
+                self.push_string(PDFTEX_BANNER, span);
+            }
+            Meaning::Primitive(Primitive::Pdffontname) => {
+                self.pdf_font_name(false);
+            }
+            Meaning::Primitive(Primitive::Pdffontobjnum) => {
+                self.pdf_font_name(true);
+            }
+            Meaning::Primitive(Primitive::Pdfpageref) => self.pdf_page_ref(),
+            Meaning::Primitive(Primitive::Pdfxformname) => self.pdf_xform_name(),
+            Meaning::Primitive(Primitive::Pdfximagebbox) => self.pdf_ximage_bbox(),
             // `\XeTeXrevision` is the same kind of `convert` in XeTeX
             // (xetex.web:31230), so the revision is characters too.
             Meaning::Primitive(Primitive::XeTeXrevision) => {
@@ -3967,6 +3984,12 @@ impl Expander {
                 | Primitive::EtexVersion
                 | Primitive::EtexRevision
                 | Primitive::Pdftexrevision
+                | Primitive::Pdftexbanner
+                | Primitive::Pdffontname
+                | Primitive::Pdffontobjnum
+                | Primitive::Pdfpageref
+                | Primitive::Pdfxformname
+                | Primitive::Pdfximagebbox
                 | Primitive::Pdfcolorstackinit
                 | Primitive::Pdffontsize
                 | Primitive::XeTeXrevision
@@ -9511,6 +9534,7 @@ impl Expander {
                 Value::Int(self.eqtb.font(f).skew_char)
             }
             Primitive::Pdflastobj => Value::Int(self.eqtb.pdf().last_obj),
+            Primitive::Pdflastxform => Value::Int(self.eqtb.pdf().last_xform),
             Primitive::Pdflastximage | Primitive::Lastsavedimageresourceindex => {
                 Value::Int(self.eqtb.pdf().last_ximage)
             }
@@ -9633,6 +9657,120 @@ impl Expander {
         let size = self.eqtb.font(f).size;
         let span = self.lexer.span();
         self.push_string(&format!("{}pt", print_scaled(size)), span);
+    }
+
+    /// `\pdffontname` and `\pdffontobjnum` (`pdftex.web:11359-11364`): both
+    /// initialize the font object on first use; the first prints the font
+    /// identifier the object records, the second its object number.
+    fn pdf_font_name(&mut self, object_number: bool) {
+        let font = self.scan_font_ident();
+        let primitive = if object_number {
+            "pdffontobjnum"
+        } else {
+            "pdffontname"
+        };
+        if font == 0 {
+            self.diag(DiagnosticKind::PdfBackend {
+                primitive,
+                message: "invalid font identifier".to_string(),
+            });
+            let span = self.lexer.span();
+            self.push_string("0", span);
+            return;
+        }
+        let pdf = self.eqtb.pdf_mut();
+        let number = match pdf.font_objects.get(&font) {
+            Some(&number) => number,
+            None => {
+                let number = pdf.new_obj();
+                pdf.font_objects.insert(font, number);
+                number
+            }
+        };
+        let value = if object_number {
+            number
+        } else {
+            i32::from(font)
+        };
+        let span = self.lexer.span();
+        self.push_string(&value.to_string(), span);
+    }
+
+    /// `\pdfpageref` (`pdftex.web:11370`): the object number of a page,
+    /// created on first reference.
+    fn pdf_page_ref(&mut self) {
+        let page = self.scan_int();
+        if page <= 0 {
+            self.diag(DiagnosticKind::PdfBackend {
+                primitive: "pdfpageref",
+                message: "invalid page number".to_string(),
+            });
+            let span = self.lexer.span();
+            self.push_string("0", span);
+            return;
+        }
+        let pdf = self.eqtb.pdf_mut();
+        let number = match pdf.page_objects.get(&page) {
+            Some(&number) => number,
+            None => {
+                let number = pdf.new_obj();
+                pdf.page_objects.insert(page, number);
+                number
+            }
+        };
+        let span = self.lexer.span();
+        self.push_string(&number.to_string(), span);
+    }
+
+    /// `\pdfxformname` (`pdftex.web:11400`): the xform identifier recorded
+    /// when `\pdfxform` created the object.
+    fn pdf_xform_name(&mut self) {
+        let k = self.scan_int();
+        let out = match self.eqtb.pdf().xform_names.get(&k) {
+            Some(&name) => name.to_string(),
+            None => {
+                self.diag(DiagnosticKind::PdfBackend {
+                    primitive: "pdfxformname",
+                    message: "cannot find referenced object".to_string(),
+                });
+                "0".to_string()
+            }
+        };
+        let span = self.lexer.span();
+        self.push_string(&out, span);
+    }
+
+    /// `\pdfximagebbox` (`pdftex.web:11416`): one coordinate of a PDF
+    /// image's natural page box, or zero for a bitmap.
+    fn pdf_ximage_bbox(&mut self) {
+        let k = self.scan_int();
+        let ximage = self.eqtb.pdf().ximages.get(&k).cloned();
+        let Some(ximage) = ximage else {
+            self.diag(DiagnosticKind::PdfBackend {
+                primitive: "pdfximagebbox",
+                message: "cannot find referenced object".to_string(),
+            });
+            let _ = self.scan_int();
+            let span = self.lexer.span();
+            self.push_string("0.0pt", span);
+            return;
+        };
+        let j = self.scan_int();
+        let value = if (1..=4).contains(&j) {
+            if ximage.mime == "application/pdf" {
+                ximage.bbox[(j - 1) as usize]
+            } else {
+                0
+            }
+        } else {
+            self.diag(DiagnosticKind::PdfBackend {
+                primitive: "pdfximagebbox",
+                message: "invalid parameter".to_string(),
+            });
+            0
+        };
+        let span = self.lexer.span();
+        self.push_string(&format!("{}pt", print_scaled(value)), span);
     }
 
     /// The expanded token list of a pdfTeX string converter, as bytes

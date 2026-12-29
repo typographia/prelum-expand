@@ -46,6 +46,8 @@ pub(crate) struct Info {
     pub(crate) height: i32,
     pub(crate) pages: i32,
     pub(crate) colordepth: i32,
+    /// The PDF page box in scaled points, zero for bitmap images.
+    pub(crate) bbox: [i32; 4],
 }
 
 /// Encode the private whatsit payload for one placed image.
@@ -120,6 +122,15 @@ fn bp_to_sp(value: f64) -> i32 {
     }
 }
 
+fn bp_to_sp_signed(value: f64) -> i32 {
+    let scaled = (value * SP_PER_BP).round();
+    if !scaled.is_finite() {
+        0
+    } else {
+        scaled.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+    }
+}
+
 fn pixels_to_sp(pixels: f64) -> i32 {
     bp_to_sp(pixels)
 }
@@ -144,6 +155,7 @@ fn png_info(data: &[u8]) -> Option<Info> {
         height: pixels_to_sp(f64::from(height)),
         pages: 1,
         colordepth: if depth == 0 { 8 } else { depth },
+        bbox: [0; 4],
     })
 }
 
@@ -218,6 +230,7 @@ fn jpeg_info(data: &[u8]) -> Option<Info> {
         height: pixels_to_sp(f64::from(height)),
         pages: 1,
         colordepth: if depth == 0 { 8 } else { depth },
+        bbox: [0; 4],
     })
 }
 
@@ -276,6 +289,12 @@ fn pdf_info(data: &[u8]) -> Option<Info> {
         height,
         pages: pages.max(count).max(1),
         colordepth: 0,
+        bbox: [
+            bp_to_sp_signed(media[0]),
+            bp_to_sp_signed(media[1]),
+            bp_to_sp_signed(media[2]),
+            bp_to_sp_signed(media[3]),
+        ],
     })
 }
 

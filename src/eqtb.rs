@@ -340,6 +340,8 @@ prelum_macros::named_enum! {
         Letterspacefont => b"letterspacefont" [pdftex, luatex],
         /// LuaTeX's font-table copy and expansion helpers.
         Copyfont => b"copyfont" [luatex],
+        /// pdfTeX's name for the same font copy (`pdftex.web:6844`).
+        Pdfcopyfont => b"pdfcopyfont" [pdftex],
         Textfont => b"textfont",
         Scriptfont => b"scriptfont",
         Scriptscriptfont => b"scriptscriptfont",
@@ -649,6 +651,14 @@ prelum_macros::named_enum! {
         Fontname => b"fontname",
         Pdftexversion => b"pdftexversion" [pdftex],
         Pdftexrevision => b"pdftexrevision" [pdftex],
+        /// pdfTeX's identity and object queries (`pdftex.web:10859-10910`,
+        /// `11359`).
+        Pdftexbanner => b"pdftexbanner" [pdftex],
+        Pdffontname => b"pdffontname" [pdftex],
+        Pdffontobjnum => b"pdffontobjnum" [pdftex],
+        Pdfpageref => b"pdfpageref" [pdftex],
+        Pdfxformname => b"pdfxformname" [pdftex],
+        Pdfximagebbox => b"pdfximagebbox" [pdftex],
         /// XeTeX's identity (xetex.web:321-322): \XeTeXversion is a
         /// last_item, so it is read with \the and does not expand, and
         /// \XeTeXrevision is a convert and expands to characters.  Neither
@@ -791,6 +801,7 @@ prelum_macros::named_enum! {
         Pdfrunninglinkon => b"pdfrunninglinkon" [pdftex],
         Pdfsnaprefpoint => b"pdfsnaprefpoint" [pdftex],
         Pdfsnapycomp => b"pdfsnapycomp" [pdftex],
+        Pdfsnapy => b"pdfsnapy" [pdftex],
         Pdfendthread => b"pdfendthread" [pdftex],
         /// pdfTeX's font-map loading commands (`pdftex.web:35386`):
         /// `\pdfmapfile` adds a map file's entries and `\pdfmapline` one
@@ -801,6 +812,11 @@ prelum_macros::named_enum! {
         Pdfobj => b"pdfobj" [pdftex],
         Pdfximage => b"pdfximage" [pdftex],
         Pdfrefximage => b"pdfrefximage" [pdftex],
+        Pdfxform => b"pdfxform" [pdftex],
+        Pdfrefxform => b"pdfrefxform" [pdftex],
+        Pdfrefobj => b"pdfrefobj" [pdftex],
+        Pdfthread => b"pdfthread" [pdftex],
+        Pdfstartthread => b"pdfstartthread" [pdftex],
         Pdftrailerid => b"pdftrailerid" [pdftex],
         /// LuaTeX's image primitives (luatex: `saveimageresource`,
         /// `useimageresource`, `lastsavedimageresourceindex`,
@@ -817,6 +833,7 @@ prelum_macros::named_enum! {
         /// LuaTeX's scanner local-control terminator.
         Endlocalcontrol => b"endlocalcontrol" [luatex],
         Pdflastobj => b"pdflastobj" [pdftex],
+        Pdflastxform => b"pdflastxform" [pdftex],
         Pdflastximage => b"pdflastximage" [pdftex],
         Pdflastximagepages => b"pdflastximagepages" [pdftex],
         Pdflastximagecolordepth => b"pdflastximagecolordepth" [pdftex],
@@ -2687,8 +2704,13 @@ pub struct PdfState {
     pub font_expansion: BTreeMap<u16, FontExpansion>,
     pub no_ligatures: BTreeMap<u16, bool>,
     pub ximages: BTreeMap<i32, PdfXImage>,
-    /// Boxes saved by LuaTeX's `\saveboxresource`, keyed by resource number.
+    /// Boxes saved by LuaTeX's `\saveboxresource` and pdfTeX's `\pdfxform`,
+    /// keyed by object number.
     pub box_resources: BTreeMap<i32, Node>,
+    /// The xform identifier `\pdfxformname` prints, keyed by object number.
+    pub xform_names: BTreeMap<i32, i32>,
+    /// The next identifier `\pdfxform` hands a form.
+    pub xform_count: i32,
     /// PDF object numbers handed to fonts for `\pdffeedback fontname` and
     /// `fontobjnum`.
     pub font_objects: BTreeMap<u16, i32>,
@@ -2726,6 +2748,9 @@ pub struct PdfXImage {
     pub pages: i32,
     /// Bits per colour component reported by `\pdflastximagecolordepth`.
     pub colordepth: i32,
+    /// The source page's box in scaled points for a PDF image, zero
+    /// otherwise.
+    pub bbox: [i32; 4],
 }
 
 impl Default for PdfState {
@@ -2756,6 +2781,8 @@ impl Default for PdfState {
             no_ligatures: BTreeMap::new(),
             ximages: BTreeMap::new(),
             box_resources: BTreeMap::new(),
+            xform_names: BTreeMap::new(),
+            xform_count: 0,
             font_objects: BTreeMap::new(),
             page_objects: BTreeMap::new(),
             names: Vec::new(),

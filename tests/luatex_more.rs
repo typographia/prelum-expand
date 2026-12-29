@@ -447,7 +447,7 @@ fn lua_immediate_assignment_and_assigned_run_during_edef() {
 #[test]
 fn lua_pdffeedback_reports_font_and_page_object_numbers() {
     let it = run_font(
-        r"\font\a=cmr10 \a \message{[\pdffeedback fontobjnum\a][\pdffeedback fontname\a][\pdffeedback pageref 1][\pdffeedback pageref 1][\pdffeedback colorstackinit raw{0 g 0 G}]}\pdfextension refobj 1 \pdfextension fontattr\a{ABC}\pdfextension names{/X 1}\pdfextension trailer{/T 1}",
+        r"\pdfextension obj reserveobjnum \font\a=cmr10 \a \message{[\pdffeedback fontobjnum\a][\pdffeedback fontname\a][\pdffeedback pageref 1][\pdffeedback pageref 1][\pdffeedback colorstackinit raw{0 g 0 G}]}\pdfextension refobj 1 \pdfextension fontattr\a{ABC}\pdfextension names{/X 1}\pdfextension trailer{/T 1}",
     );
     assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
     let n = numbers(&it);

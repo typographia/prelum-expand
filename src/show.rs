@@ -637,8 +637,11 @@ impl<'a> Printer<'a> {
         }
         let mut n = 0;
         let mut pending_kern = None;
-        for node in nodes {
-            if let Node::Tag(id) = node.borrow() {
+        let mut index = 0;
+        while index < nodes.len() {
+            let node = nodes[index].borrow();
+            index += 1;
+            if let Node::Tag(id) = node {
                 if let Some(kind) = kern_tag_kind(*id) {
                     pending_kern = Some(kind);
                     continue;
@@ -647,6 +650,33 @@ impl<'a> Printer<'a> {
                     continue;
                 }
                 if self.lua_direction && language_tag_parts(*id).is_some() {
+                    continue;
+                }
+                if *id == prelum_box::PDF_REFXFORM_TAG {
+                    if let Some(next) = nodes.get(index).map(std::borrow::Borrow::borrow) {
+                        if matches!(next, Node::HList(_) | Node::VList(_)) {
+                            self.out.push('\n');
+                            for _ in 0..level {
+                                self.out.push('.');
+                            }
+                            n += 1;
+                            if n > self.breadth {
+                                self.out.push_str("etc.");
+                                return;
+                            }
+                            let dims = next.dims();
+                            self.out.push_str(&print::escape(self.eqtb));
+                            self.out.push_str("pdfrefxform(");
+                            self.out.push_str(&print_scaled(dims.height));
+                            self.out.push('+');
+                            self.out.push_str(&print_scaled(dims.depth));
+                            self.out.push_str(")x");
+                            self.out.push_str(&print_scaled(dims.width));
+                            index += 1;
+                            pending_kern = None;
+                            continue;
+                        }
+                    }
                     continue;
                 }
             }
@@ -660,7 +690,7 @@ impl<'a> Printer<'a> {
                 return;
             }
             self.kern_kind = pending_kern.take();
-            self.node(node.borrow(), level);
+            self.node(node, level);
             self.kern_kind = None;
         }
     }
@@ -908,6 +938,38 @@ impl<'a> Printer<'a> {
                                 self.out.push_str(&ratio.to_string());
                             }
                             PdfExtension::EndThread => self.out.push_str("pdfendthread"),
+                            PdfExtension::SnapY(glue) => {
+                                self.out.push_str("pdfsnapy ");
+                                self.out.push_str(&spec(&glue));
+                                self.out.push_str(" 0.0");
+                            }
+                        }
+                    }
+                    Some(prelum_box::pdf_whatsit::PdfWhat::RefObj(data)) => {
+                        self.out.push_str(&esc);
+                        self.out.push_str("pdfrefobj{");
+                        self.out.push_str(&String::from_utf8_lossy(data));
+                        self.out.push('}');
+                    }
+                    Some(prelum_box::pdf_whatsit::PdfWhat::Thread {
+                        start,
+                        named,
+                        id,
+                    }) => {
+                        self.out.push_str(&esc);
+                        self.out.push_str(if start {
+                            "pdfstartthread"
+                        } else {
+                            "pdfthread"
+                        });
+                        self.out.push_str("(*+*)x*");
+                        if named {
+                            self.out.push_str(" name{");
+                            self.out.push_str(&String::from_utf8_lossy(id));
+                            self.out.push('}');
+                        } else {
+                            self.out.push_str(" num");
+                            self.out.push_str(&String::from_utf8_lossy(id));
                         }
                     }
                     None => {
@@ -947,6 +1009,8 @@ impl<'a> Printer<'a> {
                         self.out.push_str(&print::escape(self.eqtb));
                         self.out.push_str(line);
                     }
+                } else if *id == prelum_box::PDF_REFXFORM_TAG {
+                    // The form itself is printed by the list loop.
                 } else {
                     // A host's tag is not a TeX node; the printer names it so
                     // a host debugging its own list can see it.

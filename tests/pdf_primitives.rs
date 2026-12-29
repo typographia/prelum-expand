@@ -1,11 +1,37 @@
 //! PDF-output primitives: parsing, state, and expansion.
 
+use std::path::PathBuf;
+
 use prelum_expand::eqtb::{DimenPar, IntPar};
-use prelum_expand::{DiagnosticKind, Interpreter};
+use prelum_expand::{DiagnosticKind, FontSource, Interpreter};
 use prelum_input::{BytesSource, CatcodeTable, Personality};
 
 fn run(src: &str) -> Interpreter {
     let mut it = Interpreter::plain_with_personality(Personality::PdfTeX, CatcodeTable::plain());
+    it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
+    it.run();
+    it
+}
+
+struct Cmr10;
+
+impl FontSource for Cmr10 {
+    fn read(&mut self, name: &[u8]) -> Option<Vec<u8>> {
+        if name != b"cmr10" {
+            return None;
+        }
+        std::fs::read(tfm_path()).ok()
+    }
+}
+
+fn tfm_path() -> PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../refs/engines/texlive-source/texk/dvipdfm-x/tests/cmr10.tfm")
+}
+
+fn run_font(src: &str) -> Interpreter {
+    let mut it = Interpreter::plain_with_personality(Personality::PdfTeX, CatcodeTable::plain());
+    it.set_font_source(Box::new(Cmr10));
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     it.run();
     it
@@ -423,3 +449,95 @@ fn pdf_insertht_reports_the_insertion_class_height() {
     assert!(text.contains("B[10.0pt]"), "{text}");
     assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
 }
+
+#[test]
+fn pdftexbanner_font_names_and_object_numbers_expand() {
+    let it = run_font(
+        "\\font\\a=cmr10 \
+         \\edef\\fn{\\pdffontname\\a}\\edef\\fo{\\pdffontobjnum\\a}\
+         \\edef\\pr{\\pdfpageref3}\
+         \\message{[\\fn][\\fo][\\pr][\\pdftexbanner]}",
+    );
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    let pdf = it.expander().eqtb().pdf();
+    let (&font, &objnum) = pdf.font_objects.iter().next().expect("one font object");
+    assert_eq!(objnum, 1, "the first object number");
+    assert_eq!(pdf.page_objects.get(&3), Some(&2), "page object 2");
+    let expected = format!(
+        "[{font}][1][2][This is pdfTeX, Version 3.141592653-2.6-1.40.28 (TeX Live 2025/Debian) kpathsea version 6.4.1"
+    );
+    assert!(it.transcript().contains(&expected), "{}", it.transcript());
+}
+
+#[test]
+fn pdfxform_creates_forms_and_pdfrefxform_places_them() {
+    let it = run_font(
+        "\\font\\a=cmr10 \\a\
+         \\setbox0=\\hbox{A}\
+         \\pdfxform attr{/X 1} resources{/R 1} 0\
+         \\message{[\\the\\pdflastxform][\\pdfxformname\\pdflastxform][\\the\\wd0]}\
+         \\setbox1=\\hbox{\\pdfrefxform\\pdflastxform}\
+         \\showboxdepth=5\\showboxbreadth=99 \\showbox1",
+    );
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    assert!(it.transcript().contains("[1][1][0.0pt]"), "{}", it.transcript());
+    let pdf = it.expander().eqtb().pdf();
+    assert!(pdf.box_resources.contains_key(&1));
+    assert_eq!(pdf.xform_names.get(&1), Some(&1));
+    assert!(it.transcript().contains("\\pdfrefxform("), "{}", it.transcript());
+}
+
+#[test]
+fn pdfrefobj_snapy_and_threads_build_whatsits_with_show_output() {
+    let it = run(
+        "\\pdfobj {(hello)}\
+         \\setbox0=\\hbox{\\pdfrefobj\\pdflastobj\
+           \\pdfsnapy 10pt plus 2pt\
+           \\pdfthread num 3\\pdfstartthread name {T1}}\
+         \\showboxdepth=5\\showboxbreadth=99 \\showbox0",
+    );
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    let shown = it.transcript();
+    for expected in [
+        "pdfrefobj{(hello)}",
+        "pdfsnapy 10.0 plus 2.0 0.0",
+        "pdfthread(*+*)x* num3",
+        "pdfstartthread(*+*)x* name{T1}",
+    ] {
+        assert!(shown.contains(expected), "{expected} missing in {shown}");
+    }
+}
+
+#[test]
+fn pdfcopyfont_copies_the_font_table_entry() {
+    let it = run_font(
+        "\\font\\a=cmr10 \\a \\pdfcopyfont\\b=\\a\
+         \\message{[\\fontname\\b][\\fontname\\a]}\
+         \\ifx\\b\\a\\message{FAILED}\\else\\message{DISTINCT}\\fi",
+    );
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    let text = it.transcript();
+    assert!(text.contains("[cmr10][cmr10]"), "{text}");
+    assert!(text.contains("DISTINCT"), "{text}");
+}
+
+#[test]
+fn pdfximagebbox_reports_the_pdf_page_box_in_points() {
+    let pdf_bytes = b"%PDF-1.4\n2 0 obj\n<< /Type /Pages /Count 1 >>\nendobj\n\
+                      3 0 obj\n<< /Type /Page /MediaBox [0 0 100 50] >>\nendobj\n"
+        .to_vec();
+    let it = run_with_files(
+        "\\pdfximage {doc.pdf}\
+         \\message{[\\pdfximagebbox\\pdflastximage 1][\\pdfximagebbox\\pdflastximage 2]\
+         [\\pdfximagebbox\\pdflastximage 3][\\pdfximagebbox\\pdflastximage 4]}",
+        &[("doc.pdf", pdf_bytes)],
+    );
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    assert!(
+        it.transcript()
+            .contains("[0.0pt][0.0pt][100.375pt][50.1875pt]"),
+        "{}",
+        it.transcript()
+    );
+}
+
