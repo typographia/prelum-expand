@@ -29,7 +29,7 @@ use crate::expand::{
 };
 use crate::print;
 use crate::show;
-use prelum_box::pdf_whatsit::{self, ColorStackCommand, LiteralMode};
+use prelum_box::pdf_whatsit::{self, ColorStackCommand, LiteralMode, PdfExtension};
 use prelum_box::{
     badness, hlist_totals, print_scaled, visit_positions_with_context, vlist_totals, Dimensions,
     DirKind, Glue as BoxGlue,
@@ -2613,6 +2613,31 @@ impl Interpreter {
             Primitive::Pdfoutline => self.do_pdf_outline(),
             Primitive::Pdfcatalog => self.do_pdf_catalog(),
             Primitive::Pdfinfo => self.do_pdf_info(),
+            Primitive::Pdfnames => self.do_pdf_names(),
+            Primitive::Pdftrailer => self.do_pdf_trailer(),
+            Primitive::Pdffontattr => self.do_pdf_font_attr(),
+            Primitive::Pdfincludechars => self.do_pdf_include_chars(),
+            Primitive::Pdfglyphtounicode => self.do_pdf_glyph_to_unicode(),
+            Primitive::Pdfnobuiltintounicode => self.do_pdf_no_builtin_tounicode(),
+            Primitive::Pdfspacefont => self.do_pdf_space_font(),
+            Primitive::Pdfinterwordspaceon => {
+                self.do_pdf_extension_marker(PdfExtension::InterwordSpaceOn)
+            }
+            Primitive::Pdfinterwordspaceoff => {
+                self.do_pdf_extension_marker(PdfExtension::InterwordSpaceOff)
+            }
+            Primitive::Pdffakespace => self.do_pdf_extension_marker(PdfExtension::FakeSpace),
+            Primitive::Pdfrunninglinkoff => {
+                self.do_pdf_extension_marker(PdfExtension::RunningLinkOff)
+            }
+            Primitive::Pdfrunninglinkon => {
+                self.do_pdf_extension_marker(PdfExtension::RunningLinkOn)
+            }
+            Primitive::Pdfsnaprefpoint => {
+                self.do_pdf_extension_marker(PdfExtension::SnapRefPoint)
+            }
+            Primitive::Pdfsnapycomp => self.do_pdf_snapy_comp(),
+            Primitive::Pdfendthread => self.do_pdf_extension_marker(PdfExtension::EndThread),
             Primitive::Pdfmapfile => self.do_pdf_map(false),
             Primitive::Pdfmapline => self.do_pdf_map(true),
             Primitive::Pdfobj => self.do_pdf_obj(),
@@ -3157,6 +3182,10 @@ impl Interpreter {
             | Primitive::Pdfcreationdate
             | Primitive::Creationdate
             | Primitive::Pdfstrcmp
+            | Primitive::Pdfescapestring
+            | Primitive::Pdfescapename
+            | Primitive::Pdfescapehex
+            | Primitive::Pdfunescapehex
             | Primitive::Pdfmatch
             | Primitive::Pdflastmatch
             | Primitive::Pdffilesize
@@ -3177,6 +3206,7 @@ impl Interpreter {
             | Primitive::MathStyle
             | Primitive::FontId
             | Primitive::Insertht
+            | Primitive::Pdfinsertht
             | Primitive::Luaescapestring
             | Primitive::Directlua
             | Primitive::Pdfvariable
@@ -6012,6 +6042,78 @@ impl Interpreter {
         self.ex.eqtb_mut().pdf_mut().info.extend_from_slice(&data);
     }
 
+    fn do_pdf_names(&mut self) {
+        let data = self.scan_pdf_tokens(true);
+        self.ex.eqtb_mut().pdf_mut().names.extend_from_slice(&data);
+    }
+
+    fn do_pdf_trailer(&mut self) {
+        let data = self.scan_pdf_tokens(true);
+        self.ex.eqtb_mut().pdf_mut().trailer.extend_from_slice(&data);
+    }
+
+    fn do_pdf_font_attr(&mut self) {
+        let font = self.ex.scan_font_ident();
+        let data = self.scan_pdf_tokens(true);
+        if font != 0 {
+            self.ex.eqtb_mut().pdf_mut().font_attrs.insert(font, data);
+        }
+    }
+
+    fn do_pdf_include_chars(&mut self) {
+        let font = self.ex.scan_font_ident();
+        let data = self.scan_pdf_tokens(true);
+        if font != 0 {
+            let chars = self
+                .ex
+                .eqtb_mut()
+                .pdf_mut()
+                .included_chars
+                .entry(font)
+                .or_default();
+            for &byte in &data {
+                if !chars.contains(&byte) {
+                    chars.push(byte);
+                }
+            }
+        }
+    }
+
+    fn do_pdf_glyph_to_unicode(&mut self) {
+        let code = self.scan_pdf_tokens(true);
+        let unicode = self.scan_pdf_tokens(true);
+        self.ex
+            .eqtb_mut()
+            .pdf_mut()
+            .glyph_to_unicode
+            .push((code, unicode));
+    }
+
+    fn do_pdf_no_builtin_tounicode(&mut self) {
+        let font = self.ex.scan_font_ident();
+        if font != 0 {
+            self.ex
+                .eqtb_mut()
+                .pdf_mut()
+                .no_builtin_tounicode
+                .insert(font, true);
+        }
+    }
+
+    fn do_pdf_space_font(&mut self) {
+        let data = self.scan_pdf_tokens(true);
+        self.ex.eqtb_mut().pdf_mut().space_font_name = data;
+    }
+
+    fn do_pdf_extension_marker(&mut self, extension: PdfExtension) {
+        self.append_whatsit(Node::special(pdf_whatsit::extension(extension)));
+    }
+
+    fn do_pdf_snapy_comp(&mut self) {
+        let ratio = self.ex.scan_int().clamp(0, 1000);
+        self.do_pdf_extension_marker(PdfExtension::SnapYComp(ratio));
+    }
+
     /// `\pdfmapfile` and `\pdfmapline` (`pdftex.web:35386`): add the lines of
     /// one map file or one map line to the runtime font map.  The host merges
     /// them after the run, as later entries replace earlier ones.  Leading
@@ -6497,26 +6599,22 @@ impl Interpreter {
         } else if self.ex.scan_keyword(b"refobj") {
             let _ = self.ex.scan_int();
         } else if self.ex.scan_keyword(b"fontattr") {
-            let font = self.ex.scan_font_ident();
-            let data = self.scan_pdf_tokens(true);
-            if font != 0 {
-                self.ex.eqtb_mut().pdf_mut().font_attrs.insert(font, data);
-            }
+            self.do_pdf_font_attr();
         } else if self.ex.scan_keyword(b"names") {
-            let data = self.scan_pdf_tokens(true);
-            self.ex.eqtb_mut().pdf_mut().names.extend_from_slice(&data);
+            self.do_pdf_names();
         } else if self.ex.scan_keyword(b"trailer") {
-            let data = self.scan_pdf_tokens(true);
-            self.ex.eqtb_mut().pdf_mut().trailer.extend_from_slice(&data);
+            self.do_pdf_trailer();
         } else if self.ex.scan_keyword(b"linkstate")
             || self.ex.scan_keyword(b"startthread")
             || self.ex.scan_keyword(b"thread")
         {
             let _ = self.ex.scan_int();
         } else if self.ex.scan_keyword(b"glyphtounicode") {
-            let _name = self.scan_pdf_tokens(true);
-            let _code = self.scan_pdf_tokens(true);
-        } else if self.ex.scan_keyword(b"endthread") || self.ex.scan_keyword(b"includechars") {
+            self.do_pdf_glyph_to_unicode();
+        } else if self.ex.scan_keyword(b"endthread") {
+            self.do_pdf_extension_marker(PdfExtension::EndThread);
+        } else if self.ex.scan_keyword(b"includechars") {
+            self.do_pdf_include_chars();
         } else {
             self.pdf_error("pdfextension", "unexpected use of \\pdfextension");
         }

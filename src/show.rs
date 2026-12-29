@@ -883,6 +883,33 @@ impl<'a> Printer<'a> {
                         self.out.push_str("pdfdest ");
                         self.out.push_str(&String::from_utf8_lossy(data));
                     }
+                    Some(prelum_box::pdf_whatsit::PdfWhat::Extension(extension)) => {
+                        use prelum_box::pdf_whatsit::PdfExtension;
+                        self.out.push_str(&esc);
+                        match extension {
+                            PdfExtension::InterwordSpaceOn => {
+                                self.out.push_str("pdfinterwordspaceon");
+                            }
+                            PdfExtension::InterwordSpaceOff => {
+                                self.out.push_str("pdfinterwordspaceoff");
+                            }
+                            PdfExtension::FakeSpace => self.out.push_str("pdffakespace"),
+                            PdfExtension::RunningLinkOff => {
+                                self.out.push_str("pdfrunninglinkoff");
+                            }
+                            PdfExtension::RunningLinkOn => {
+                                self.out.push_str("pdfrunninglinkon");
+                            }
+                            PdfExtension::SnapRefPoint => {
+                                self.out.push_str("pdfsnaprefpoint");
+                            }
+                            PdfExtension::SnapYComp(ratio) => {
+                                self.out.push_str("pdfsnapycomp ");
+                                self.out.push_str(&ratio.to_string());
+                            }
+                            PdfExtension::EndThread => self.out.push_str("pdfendthread"),
+                        }
+                    }
                     None => {
                         self.out.push_str(&esc);
                         self.out.push_str("special{");

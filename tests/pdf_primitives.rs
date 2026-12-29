@@ -349,3 +349,77 @@ fn pdf_map_commands_record_file_and_line_entries() {
         "{lines:?}"
     );
 }
+
+#[test]
+fn pdf_escape_converters_match_pdftex() {
+    let it = run(
+        "\\edef\\a{\\pdfescapestring{a(b)c}}\
+         \\edef\\b{\\pdfescapename{a b/}}\
+         \\edef\\c{\\pdfescapehex{AB}}\
+         \\edef\\e{\\pdfescapehex{\\pdfunescapehex{41 42zzf}}}\
+         \\edef\\f{\\pdfescapestring{\\pdfunescapehex{0109}}}\
+         \\message{[\\a][\\b][\\c][\\e][\\f]}",
+    );
+    assert!(
+        it.transcript()
+            .contains("[a\\(b\\)c][a#20b#2F][4142][4142F0][\\001\\011]"),
+        "{}",
+        it.transcript()
+    );
+}
+
+#[test]
+fn pdf_extension_directives_record_names_trailer_and_glyph_maps() {
+    let it = run(
+        "\\pdfnames{/A 1 /B 2}\
+         \\pdftrailer{/ID [<00><00>]}\
+         \\pdfglyphtounicode{0003}{0020}\
+         \\pdfspacefont{/SpaceFont}\
+         \\message{[ok]}",
+    );
+    assert!(it.transcript().contains("[ok]"), "{}", it.transcript());
+    let pdf = it.expander().eqtb().pdf();
+    assert_eq!(pdf.names, b"/A 1 /B 2");
+    assert_eq!(pdf.trailer, b"/ID [<00><00>]");
+    assert_eq!(
+        pdf.glyph_to_unicode,
+        vec![(b"0003".to_vec(), b"0020".to_vec())]
+    );
+    assert_eq!(pdf.space_font_name, b"/SpaceFont");
+}
+
+#[test]
+fn pdf_extension_markers_build_whatsits_and_show_them() {
+    let it = run(
+        "\\setbox0=\\hbox{\\pdfinterwordspaceon\\pdfinterwordspaceoff\
+         \\pdffakespace\\pdfrunninglinkoff\\pdfrunninglinkon\
+         \\pdfsnaprefpoint\\pdfsnapycomp 1200\\pdfendthread}\
+         \\showboxdepth=5 \\showboxbreadth=99 \\showbox0\\message{END}",
+    );
+    let shown = it.transcript();
+    for name in [
+        "pdfinterwordspaceon",
+        "pdfinterwordspaceoff",
+        "pdffakespace",
+        "pdfrunninglinkoff",
+        "pdfrunninglinkon",
+        "pdfsnaprefpoint",
+        "pdfsnapycomp 1000",
+        "pdfendthread",
+    ] {
+        assert!(shown.contains(name), "{name} missing in {shown}");
+    }
+}
+
+#[test]
+fn pdf_insertht_reports_the_insertion_class_height() {
+    let it = run(
+        "\\vsize=200pt\\message{A[\\pdfinsertht10]}\
+         \\insert10{\\vbox{\\hrule height 10pt width 1pt}}\
+         \\message{B[\\pdfinsertht10]}",
+    );
+    let text = it.transcript();
+    assert!(text.contains("A[0pt]"), "{text}");
+    assert!(text.contains("B[10.0pt]"), "{text}");
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+}

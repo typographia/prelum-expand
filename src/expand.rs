@@ -1192,6 +1192,14 @@ impl Expander {
             let cs = lexer.interner_mut().intern_multi(p.name());
             eqtb.set(cs, Meaning::ToksPar(p), true);
         }
+        if personality == Personality::PdfTeX {
+            // pdfTeX binds both names to `pdf_minor_version_code`
+            // (`pdftex.web:6087`).
+            let alias = lexer
+                .interner_mut()
+                .intern_multi(b"pdfoptionpdfminorversion");
+            eqtb.set(alias, Meaning::IntPar(IntPar::PdfMinorVersion), true);
+        }
         // `\relax` is always defined, and it is what `\csname` gives an
         // undefined name (`tex.web:7866`).
         let relax = lexer.interner_mut().intern_multi(b"relax");
@@ -2412,6 +2420,10 @@ impl Expander {
                 self.push_back_all(tokens);
             }
             Meaning::Primitive(Primitive::Pdfstrcmp | Primitive::Strcmp) => self.pdf_strcmp(),
+            Meaning::Primitive(Primitive::Pdfescapestring) => self.pdf_escape_string(),
+            Meaning::Primitive(Primitive::Pdfescapename) => self.pdf_escape_name(),
+            Meaning::Primitive(Primitive::Pdfescapehex) => self.pdf_escape_hex(),
+            Meaning::Primitive(Primitive::Pdfunescapehex) => self.pdf_unescape_hex(),
             Meaning::Primitive(Primitive::Pdfmatch) => self.pdf_match(),
             Meaning::Primitive(Primitive::Pdflastmatch) => self.pdf_last_match(),
             Meaning::Primitive(Primitive::Pdffilesize | Primitive::Filesize) => {
@@ -2442,9 +2454,10 @@ impl Expander {
                 let span = self.lexer.span();
                 self.push_back_all(string_tokens(&print_int(value), span));
             }
-            // LuaTeX's `\insertht<n>` convert: the height taken by class n
-            // on the current page, printed like `\the<dimen>` (0pt if none).
-            Meaning::Primitive(Primitive::Insertht) => {
+            // LuaTeX's `\insertht<n>` and pdfTeX's `\pdfinsertht<n>`
+            // converts: the height taken by class n on the current page,
+            // printed like `\the<dimen>` (0pt if none).
+            Meaning::Primitive(Primitive::Insertht | Primitive::Pdfinsertht) => {
                 let n = self.scan_register();
                 let h = self
                     .insert_heights
@@ -3943,6 +3956,7 @@ impl Expander {
                 | Primitive::MathStyle
                 | Primitive::FontId
                 | Primitive::Insertht
+                | Primitive::Pdfinsertht
                 | Primitive::Scantextokens
                 | Primitive::Begincsname
                 | Primitive::Csstring
@@ -3963,6 +3977,10 @@ impl Expander {
                 | Primitive::Uchar
                 | Primitive::Ucharcat
                 | Primitive::Pdfstrcmp
+                | Primitive::Pdfescapestring
+                | Primitive::Pdfescapename
+                | Primitive::Pdfescapehex
+                | Primitive::Pdfunescapehex
                 | Primitive::Pdfmatch
                 | Primitive::Pdflastmatch
                 | Primitive::Pdffilesize
@@ -9615,6 +9633,109 @@ impl Expander {
         let size = self.eqtb.font(f).size;
         let span = self.lexer.span();
         self.push_string(&format!("{}pt", print_scaled(size)), span);
+    }
+
+    /// The expanded token list of a pdfTeX string converter, as bytes
+    /// (`tokens_to_string`, pdftex.web:15777).  pdfTeX is an 8-bit engine, so
+    /// a token's character code up to 255 is one byte, not its UTF-8
+    /// encoding.
+    fn pdf_converter_bytes(&mut self) -> Vec<u8> {
+        let tokens = self.scan_tokens(true);
+        let text = crate::print::tokens_to_string(self.lexer(), self.eqtb(), &tokens);
+        let mut out = Vec::with_capacity(text.len());
+        for ch in text.chars() {
+            if let Ok(byte) = u8::try_from(u32::from(ch)) {
+                out.push(byte);
+            } else {
+                let mut buffer = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+            }
+        }
+        out
+    }
+
+    /// `\pdfescapestring` (pdftex.web:11036, `utils.c:474`): characters
+    /// outside `!`..`~` become `\ooo` octal escapes, and the PDF string
+    /// delimiters `(`, `)` and `\` are backslash-escaped.
+    fn pdf_escape_string(&mut self) {
+        let input = self.pdf_converter_bytes();
+        let mut out = Vec::with_capacity(input.len());
+        for &byte in &input {
+            if !(b'!'..=b'~').contains(&byte) {
+                out.extend_from_slice(format!("\\{byte:03o}").as_bytes());
+                continue;
+            }
+            if matches!(byte, b'(' | b')' | b'\\') {
+                out.push(b'\\');
+            }
+            out.push(byte);
+        }
+        let span = self.lexer.span();
+        self.push_bytes(&out, span);
+    }
+
+    /// `\pdfescapename` (pdftex.web:11056, `utils.c:545`): characters that
+    /// are PDF name delimiters or outside the printable range become
+    /// `#XX`; a NUL is dropped.
+    fn pdf_escape_name(&mut self) {
+        let input = self.pdf_converter_bytes();
+        let mut out = Vec::with_capacity(input.len());
+        for &byte in &input {
+            if byte == 0 {
+                continue;
+            }
+            let escape = (1..=32).contains(&byte)
+                || byte >= 127
+                || matches!(
+                    byte,
+                    b'#' | b'%' | b'(' | b')' | b'/' | b'<' | b'>' | b'[' | b']' | b'{' | b'}'
+                );
+            if escape {
+                out.extend_from_slice(format!("#{byte:02X}").as_bytes());
+            } else {
+                out.push(byte);
+            }
+        }
+        let span = self.lexer.span();
+        self.push_bytes(&out, span);
+    }
+
+    /// `\pdfescapehex` (pdftex.web:11076, `utils.c:603`): uppercase
+    /// hexadecimal of every byte.
+    fn pdf_escape_hex(&mut self) {
+        let input = self.pdf_converter_bytes();
+        let mut out = Vec::with_capacity(input.len() * 2);
+        for &byte in &input {
+            out.extend_from_slice(format!("{byte:02X}").as_bytes());
+        }
+        let span = self.lexer.span();
+        self.push_bytes(&out, span);
+    }
+
+    /// `\pdfunescapehex` (pdftex.web:11096, `utils.c:633`): hex digits to
+    /// bytes, ignoring every other character; a trailing lone nibble is
+    /// padded with zero, as the PDF specification allows.
+    fn pdf_unescape_hex(&mut self) {
+        let input = self.pdf_converter_bytes();
+        let mut out = Vec::with_capacity(input.len() / 2 + 1);
+        let mut high: Option<u8> = None;
+        for &byte in &input {
+            let digit = match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'A'..=b'F' => byte - b'A' + 10,
+                b'a'..=b'f' => byte - b'a' + 10,
+                _ => continue,
+            };
+            match high.take() {
+                Some(hi) => out.push((hi << 4) | digit),
+                None => high = Some(digit),
+            }
+        }
+        if let Some(hi) = high {
+            out.push(hi << 4);
+        }
+        let span = self.lexer.span();
+        self.push_bytes(&out, span);
     }
 
     /// `\pdfstrcmp` (pdftex.web:34169): both arguments are expanded general

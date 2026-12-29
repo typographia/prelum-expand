@@ -756,6 +756,9 @@ prelum_macros::named_enum! {
         SetFontId => b"setfontid" [luatex],
         /// LuaTeX's insertion-height convert.
         Insertht => b"insertht" [luatex],
+        /// pdfTeX's name for the same insertion-class height convert
+        /// (`pdftex.web:10837`, `11331`).
+        Pdfinsertht => b"pdfinsertht" [pdftex],
         /// pdfTeX's PDF graphics and hyperref extension primitives
         /// (`pdftex.web:33829-33897`).
         Pdfsave => b"pdfsave" [pdftex],
@@ -771,6 +774,24 @@ prelum_macros::named_enum! {
         Pdfoutline => b"pdfoutline" [pdftex],
         Pdfcatalog => b"pdfcatalog" [pdftex],
         Pdfinfo => b"pdfinfo" [pdftex],
+        /// pdfTeX's PDF-extension commands (`pdftex.web:33861-33913`,
+        /// `35177-35447`): list directives, font attributes, glyph Unicode
+        /// maps, and the zero-size backend marker whatsits.
+        Pdfnames => b"pdfnames" [pdftex],
+        Pdftrailer => b"pdftrailer" [pdftex],
+        Pdffontattr => b"pdffontattr" [pdftex],
+        Pdfincludechars => b"pdfincludechars" [pdftex],
+        Pdfglyphtounicode => b"pdfglyphtounicode" [pdftex],
+        Pdfnobuiltintounicode => b"pdfnobuiltintounicode" [pdftex],
+        Pdfspacefont => b"pdfspacefont" [pdftex],
+        Pdfinterwordspaceon => b"pdfinterwordspaceon" [pdftex],
+        Pdfinterwordspaceoff => b"pdfinterwordspaceoff" [pdftex],
+        Pdffakespace => b"pdffakespace" [pdftex],
+        Pdfrunninglinkoff => b"pdfrunninglinkoff" [pdftex],
+        Pdfrunninglinkon => b"pdfrunninglinkon" [pdftex],
+        Pdfsnaprefpoint => b"pdfsnaprefpoint" [pdftex],
+        Pdfsnapycomp => b"pdfsnapycomp" [pdftex],
+        Pdfendthread => b"pdfendthread" [pdftex],
         /// pdfTeX's font-map loading commands (`pdftex.web:35386`):
         /// `\pdfmapfile` adds a map file's entries and `\pdfmapline` one
         /// line of map data.  The entries are kept in order in `PdfState` and
@@ -818,6 +839,14 @@ prelum_macros::named_enum! {
         /// pdfTeX's `\pdfstrcmp` (pdftex.web:34169): two general texts,
         /// compared byte by byte, as `-1`, `0` or `1`.
         Pdfstrcmp => b"pdfstrcmp" [pdftex, xetex],
+        /// pdfTeX's PDF string converters (`pdftex.web:10875-10881`,
+        /// `utils.c:474-680`): the expanded token list is spelled as a PDF
+        /// literal string, a PDF name (without `/`), uppercase hex, or read
+        /// back from hex to bytes.
+        Pdfescapestring => b"pdfescapestring" [pdftex],
+        Pdfescapename => b"pdfescapename" [pdftex],
+        Pdfescapehex => b"pdfescapehex" [pdftex],
+        Pdfunescapehex => b"pdfunescapehex" [pdftex],
         /// pdfTeX's `\pdfmatch` (pdftex.web:11234): match an extended
         /// regular expression against a string, answering `1`, `0`, or `-1`
         /// for an invalid pattern; optional `icase` and `subcount N`.
@@ -1385,6 +1414,32 @@ prelum_macros::named_enum! {
         PdfPkResolution => b"pdfpkresolution" [pdftex],
         PdfMajorVersion => b"pdfmajorversion" [pdftex],
         PdfMinorVersion => b"pdfminorversion" [pdftex],
+        /// pdfTeX's PDF backend switches and limits (`pdftex.web:5686-5719`).
+        /// `\pdfoptionpdfminorversion` is bound to `PdfMinorVersion` as an
+        /// alias in `with_personality`, because pdfTeX gives both names the
+        /// same `pdf_minor_version_code`.
+        PdfMoveChars => b"pdfmovechars" [pdftex],
+        PdfUniqueResName => b"pdfuniqueresname" [pdftex],
+        PdfOptionAlwaysUsePdfPageBox => b"pdfoptionalwaysusepdfpagebox" [pdftex],
+        PdfOptionPdfInclusionErrorLevel => b"pdfoptionpdfinclusionerrorlevel" [pdftex],
+        PdfForcePageBox => b"pdfforcepagebox" [pdftex],
+        PdfPageBox => b"pdfpagebox" [pdftex],
+        PdfInclusionErrorLevel => b"pdfinclusionerrorlevel" [pdftex],
+        PdfGamma => b"pdfgamma" [pdftex],
+        PdfImageGamma => b"pdfimagegamma" [pdftex],
+        PdfImageHicolor => b"pdfimagehicolor" [pdftex],
+        PdfImageApplyGamma => b"pdfimageapplygamma" [pdftex],
+        PdfTracingFonts => b"pdftracingfonts" [pdftex],
+        PdfGenToUnicode => b"pdfgentounicode" [pdftex],
+        PdfDraftMode => b"pdfdraftmode" [pdftex],
+        PdfInclusionCopyFont => b"pdfinclusioncopyfonts" [pdftex],
+        PdfSuppressWarningDupDest => b"pdfsuppresswarningdupdest" [pdftex],
+        PdfSuppressWarningDupMap => b"pdfsuppresswarningdupmap" [pdftex],
+        PdfSuppressWarningPageGroup => b"pdfsuppresswarningpagegroup" [pdftex],
+        PdfOmitCharSet => b"pdfomitcharset" [pdftex],
+        PdfOmitInfoDict => b"pdfomitinfodict" [pdftex],
+        PdfOmitProcSet => b"pdfomitprocset" [pdftex],
+        PdfPtexUseUnderscore => b"pdfptexuseunderscore" [pdftex],
         /// pdfTeX's micro-typography switches (`pdftex.web:5932-5937`):
         /// `\pdfadjustspacing`, `\pdfprotrudechars`,
         /// `\pdfadjustinterwordglue`, `\pdfprependkern`,
@@ -1571,6 +1626,10 @@ impl IntPar {
             Self::PdfImageResolution => 72,
             Self::PdfMajorVersion => 1,
             Self::PdfMinorVersion => 4,
+            // pdfTeX's image gamma configuration (`pdftex.web:15136-15138`).
+            Self::PdfGamma => 1000,
+            Self::PdfImageGamma => 2200,
+            Self::PdfImageHicolor => 1,
             _ => 0,
         }
     }
@@ -1626,6 +1685,17 @@ prelum_macros::named_enum! {
         PdfVOrigin => b"pdfvorigin" [pdftex],
         PdfLinkMargin => b"pdflinkmargin" [pdftex],
         PdfDestMargin => b"pdfdestmargin" [pdftex],
+        /// pdfTeX's pixel size and line-height overrides
+        /// (`pdftex.web:6267-6271`, `6413-6425`).  The line heights default
+        /// to `ignore_depth` and mean "leave the packed height alone" until
+        /// a document sets them.
+        PdfPxDim => b"pdfpxdimen" [pdftex],
+        PdfThreadMargin => b"pdfthreadmargin" [pdftex],
+        PdfIgnoredDimen => b"pdfignoreddimen" [pdftex],
+        PdfFirstLineHeight => b"pdffirstlineheight" [pdftex],
+        PdfLastLineDepth => b"pdflastlinedepth" [pdftex],
+        PdfEachLineHeight => b"pdfeachlineheight" [pdftex],
+        PdfEachLineDepth => b"pdfeachlinedepth" [pdftex],
         Pagebottomoffset => b"pagebottomoffset" [luatex],
         Pageheight => b"pageheight" [luatex],
         Pageleftoffset => b"pageleftoffset" [luatex],
@@ -1659,6 +1729,13 @@ impl DimenPar {
             // 4_736_287; TeX's `1in` unit and the format configuration are
             // 4_736_286, which is what LaTeX's shipout origins expect.
             Self::PdfHOrigin | Self::PdfVOrigin => 4_736_286,
+            // `one_bp` (pdftex.web:15809).
+            Self::PdfPxDim => 65_782,
+            Self::PdfIgnoredDimen
+            | Self::PdfFirstLineHeight
+            | Self::PdfLastLineDepth
+            | Self::PdfEachLineHeight
+            | Self::PdfEachLineDepth => crate::interp::IGNORE_DEPTH,
             _ => 0,
         }
     }
@@ -1775,6 +1852,8 @@ prelum_macros::named_enum! {
         PdfPagesAttr => b"pdfpagesattr" [pdftex],
         PdfPageAttr => b"pdfpageattr" [pdftex],
         PdfPageResources => b"pdfpageresources" [pdftex],
+        /// pdfTeX's `\pdfpkmode` token list (`pdftex.web:5485`).
+        PdfPkMode => b"pdfpkmode" [pdftex],
         /// LuaTeX's `\pdfvariable` token-list backend variables.  The
         /// names are internal aliases; LuaTeX reaches them through
         /// `\pdfvariable <keyword>`, not as primitives.
@@ -2620,6 +2699,14 @@ pub struct PdfState {
     pub trailer: Vec<u8>,
     /// Font attributes from `\pdfextension fontattr`.
     pub font_attrs: BTreeMap<u16, Vec<u8>>,
+    /// Glyph-code and Unicode string pairs from `\pdfglyphtounicode`.
+    pub glyph_to_unicode: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Characters `\pdfincludechars` asked to include, per font.
+    pub included_chars: BTreeMap<u16, Vec<u8>>,
+    /// Fonts whose built-in ToUnicode map `\pdfnobuiltintounicode` turned off.
+    pub no_builtin_tounicode: BTreeMap<u16, bool>,
+    /// The font name set by `\pdfspacefont`.
+    pub space_font_name: Vec<u8>,
 }
 
 /// Metadata recorded by `\pdfximage` for later reference.
@@ -2674,6 +2761,10 @@ impl Default for PdfState {
             names: Vec::new(),
             trailer: Vec::new(),
             font_attrs: BTreeMap::new(),
+            glyph_to_unicode: Vec::new(),
+            included_chars: BTreeMap::new(),
+            no_builtin_tounicode: BTreeMap::new(),
+            space_font_name: Vec::new(),
         }
     }
 }
