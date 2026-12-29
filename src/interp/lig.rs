@@ -14,7 +14,7 @@ use prelum_box::{Dimensions, Node};
 use prelum_font_tfm::Piece;
 use prelum_input::{Catcode, Cs, Personality, Token};
 
-use crate::eqtb::{FontMetrics, Meaning, Primitive};
+use crate::eqtb::{FontMetrics, IntPar, Meaning, Primitive};
 
 use super::{Interpreter, Mode};
 
@@ -28,19 +28,22 @@ impl Interpreter {
             self.missing_character(first);
             return;
         };
-        // An OpenType font under `xetex` sets its own glyphs: there is no
-        // ligature program to run, and before a shaper exists one character is
-        // one glyph (docs/12 6.1).
+        // An OpenType font (XeTeX native names, and LuaTeX TU names handled
+        // by the built-in loader) sets its own glyphs: there is no ligature
+        // program to run, and the shaper turns the word into glyphs.
         if let FontMetrics::OpenType(otf) = &metrics {
-            if self.personality() == Personality::XeTeX {
+            if matches!(
+                self.personality(),
+                Personality::XeTeX | Personality::LuaTeX
+            ) {
                 let otf = otf.clone();
                 self.set_native_word(first, font, &otf);
                 return;
             }
         }
         let FontMetrics::Tfm(tfm) = metrics else {
-            // Only `xetex` loads a native font, so this is unreachable in a
-            // `pdftex` run; a character with no TFM still has no metrics.
+            // A character with no TFM still has no metrics; this is the
+            // pdfTeX name path, where only metric files load.
             self.missing_character(first);
             return;
         };
@@ -113,7 +116,10 @@ impl Interpreter {
                 Piece::Glyph { ch, info } => {
                     let dims = Dimensions::new(info.width, info.height, info.depth);
                     self.push_node(Node::glyph(font, ch, dims));
-                    if Some(ch) == hyphen && self.mode() == Mode::Horizontal {
+                    if self.personality() != Personality::LuaTeX
+                        && Some(ch) == hyphen
+                        && self.mode() == Mode::Horizontal
+                    {
                         self.push_node(Node::disc(Vec::new(), Vec::new(), Vec::new()));
                     }
                 }
@@ -128,7 +134,10 @@ impl Interpreter {
                         .last()
                         .is_some_and(|&c| Some(u32::from(c)) == hyphen);
                     self.push_node(Node::ligature(font, ch, dims, components, boundaries));
-                    if ends_hyphen && self.mode() == Mode::Horizontal {
+                    if self.personality() != Personality::LuaTeX
+                        && ends_hyphen
+                        && self.mode() == Mode::Horizontal
+                    {
                         self.push_node(Node::disc(Vec::new(), Vec::new(), Vec::new()));
                     }
                 }
@@ -165,6 +174,24 @@ impl Interpreter {
         for &code in &chars {
             self.adjust_space_factor(char::from_u32(code).unwrap_or('\0'));
         }
+        // LuaTeX's `+tlig` and XeTeX's `mapping=tex-text` turn the plain
+        // TeX input conventions into the mapped Unicode characters before
+        // shaping.
+        let chars = if otf.has_tex_ligatures() {
+            apply_tex_ligatures(otf, &chars)
+        } else {
+            chars
+        };
+        // HarfBuzz normalizes canonical singletons (U+2126 -> U+03A9, etc.)
+        // before shaping even when the original character also has a glyph;
+        // rustybuzz short-circuits that path.  Normalize them in the LuaTeX
+        // shaper so its glyph nodes carry the same nominal characters.
+        let chars = if self.personality() == Personality::LuaTeX {
+            let chars = normalize_canonical_singletons(chars);
+            expand_szss(otf, chars)
+        } else {
+            chars
+        };
         // A character the cmap does not map is TeX's `char_warning`; it stays
         // in the run and is set to `.notdef`, as XeTeX does
         // (xetex.web:16634).
@@ -179,7 +206,166 @@ impl Interpreter {
         // gets its `\setlanguage` node before the glyphs, like the TFM path
         // (xetex.web:16677 and `fix_language`).
         self.fix_language();
-        self.push_node(native_word(font, otf, &chars));
+        if self.personality() == Personality::LuaTeX {
+            let shaped = shape_native(otf, &chars);
+            self.push_lua_glyphs(font, otf, &chars, &shaped);
+            return;
+        }
+        // XeTeX breaks a native word after its hyphen character and, when
+        // `\XeTeXdashbreakstate` is positive, after an en or em dash
+        // (`collected`, xetex.web:24490).
+        let hyphen_char = self.ex.eqtb().font(font).hyphen_char;
+        let dash_break = self.ex.eqtb().int_par(IntPar::XeTeXdashBreakState) > 0;
+        let mut start = 0;
+        for (index, &code) in chars.iter().enumerate() {
+            let breaks = i32::try_from(code).ok() == Some(hyphen_char)
+                || (dash_break && (code == 0x2014 || code == 0x2013));
+            if breaks {
+                self.push_xetex_word(font, otf, chars[start..=index].to_vec());
+                self.push_node(Node::disc(Vec::new(), Vec::new(), Vec::new()));
+                start = index + 1;
+            }
+        }
+        if start < chars.len() {
+            self.push_xetex_word(font, otf, chars[start..].to_vec());
+        }
+    }
+
+    /// Append a XeTeX native word, extending a preceding word in the same
+    /// font as `main_control`'s native collector does (`collected`,
+    /// xetex.web:24480).
+    fn push_xetex_word(
+        &mut self,
+        font: u16,
+        otf: &prelum_font_otf::OtfFont,
+        chars: Vec<u32>,
+    ) {
+        if let Some(level) = self.levels.last_mut() {
+            if let Some(Node::Word(prev)) = level.list.last_mut() {
+                if prev.font == font {
+                    let mut combined = prev.chars.clone();
+                    combined.extend_from_slice(&chars);
+                    let shaped = shape_native(otf, &combined);
+                    *prev = prelum_box::Word::new(
+                        font,
+                        combined,
+                        shaped.glyphs,
+                        shaped.dims,
+                        shaped.right_to_left,
+                    );
+                    return;
+                }
+            }
+        }
+        let shaped = shape_native(otf, &chars);
+        self.push_node(Node::word(
+            font,
+            chars,
+            shaped.glyphs,
+            shaped.dims,
+            shaped.right_to_left,
+        ));
+    }
+
+    /// LuaTeX keeps a shaped word as individual glyph and kern nodes, the
+    /// node list luaotfload's HarfBuzz plug produces: every glyph gets its
+    /// own node, and an advance the glyph itself does not carry becomes a
+    /// `font_kern` node after it.
+    fn push_lua_glyphs(
+        &mut self,
+        font: u16,
+        otf: &prelum_font_otf::OtfFont,
+        chars: &[u32],
+        shaped: &prelum_shape::Shaped,
+    ) {
+        for (index, glyph) in shaped.glyphs.iter().enumerate() {
+            let start = (glyph.cluster as usize).min(chars.len());
+            let end = shaped.glyphs[index + 1..]
+                .iter()
+                .map(|next| (next.cluster as usize).min(chars.len()))
+                .find(|&cluster| cluster > start)
+                .unwrap_or(chars.len())
+                .max(start);
+            let span = &chars[start..end.max(start)];
+            let source = span.first().copied();
+            let source_glyph = span.iter().copied().find_map(|code| {
+                let character = char::from_u32(code)?;
+                (otf.glyph(character) == Some(glyph.glyph)).then_some(code)
+            });
+            if glyph.glyph == 0 {
+                // A missing character keeps its original Unicode node and
+                // gains the .notdef glyph, which luaotfload maps to the
+                // first private-use slot 0xF0000.  Several shaped glyphs can
+                // share a cluster (a combining mark with its base), so take
+                // only the span characters the font has no glyph for.
+                let mut codes: Vec<u32> = span
+                    .iter()
+                    .copied()
+                    .filter(|&code| {
+                        !char::from_u32(code).is_some_and(|c| otf.glyph(c).is_some())
+                    })
+                    .collect();
+                if codes.is_empty() {
+                    if let Some(source) = source {
+                        codes.push(source);
+                    }
+                }
+                for code in codes {
+                    self.push_node(Node::glyph(font, code, Dimensions::new(0, 0, 0)));
+                    let dims = otf
+                        .glyph_info(0)
+                        .map_or(Dimensions::new(0, 0, 0), |info| {
+                            Dimensions::new(info.width, info.height, info.depth)
+                        });
+                    self.push_node(Node::glyph(font, 0xF0000, dims));
+                }
+                continue;
+            }
+            let ch = otf
+                .nominal_char(glyph.glyph)
+                .map(u32::from)
+                .or(source_glyph)
+                .or(source)
+                .unwrap_or(0xF0000 + u32::from(glyph.glyph));
+            let info = otf.glyph_info(glyph.glyph);
+            let (width, height, depth) = match info {
+                Some(info) => (
+                    info.width,
+                    (info.height + glyph.y_offset).max(0),
+                    (info.depth - glyph.y_offset).max(0),
+                ),
+                None => (glyph.advance, 0, 0),
+            };
+            self.push_node(Node::glyph(
+                font,
+                ch,
+                Dimensions::new(width, height, depth),
+            ));
+            if let Some(info) = info {
+                // luaotfload inserts the kern as `(x_advance - width) * scale`
+                // in font units and stores the rounded scaled result, not the
+                // difference of two separately rounded scaled widths.
+                let upem = f64::from(otf.font().units_per_em());
+                let size = f64::from(otf.size_scaled());
+                let advance_units = if size > 0.0 && otf.is_lua_scaling() {
+                    (f64::from(glyph.advance) * upem / size).round() as i32
+                } else {
+                    glyph.advance
+                };
+                let width_units = otf
+                    .font()
+                    .advance(glyph.glyph)
+                    .unwrap_or(advance_units);
+                let kern = if otf.is_lua_scaling() {
+                    otf.scale_units(advance_units - width_units)
+                } else {
+                    glyph.advance - info.width
+                };
+                if advance_units != width_units || (!otf.is_lua_scaling() && kern != 0) {
+                    self.push_kern_node(kern, Some(crate::show::KERN_TAG_FONT));
+                }
+            }
+        }
     }
 
     fn next_lig_char(&mut self, bchar: &mut Option<u32>) -> (Option<u32>, bool) {
@@ -246,7 +432,7 @@ pub(super) fn native_word(
     otf: &prelum_font_otf::OtfFont,
     chars: &[u32],
 ) -> Node {
-    let shaped = prelum_shape::shape(otf, chars);
+    let shaped = shape_native(otf, chars);
     Node::word(
         font,
         chars.to_vec(),
@@ -254,4 +440,106 @@ pub(super) fn native_word(
         shaped.dims,
         shaped.right_to_left,
     )
+}
+
+/// Map TeX's ASCII ligature conventions the way luaotfload's tlig feature
+/// and XeTeX's tex-text mapping do.  Only characters the font actually has
+/// are replaced.
+fn apply_tex_ligatures(otf: &prelum_font_otf::OtfFont, chars: &[u32]) -> Vec<u32> {
+    fn present(otf: &prelum_font_otf::OtfFont, code: u32) -> bool {
+        char::from_u32(code).is_some_and(|c| otf.glyph(c).is_some())
+    }
+    let mut out = Vec::with_capacity(chars.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let rest = &chars[index..];
+        let pair = rest.get(0..2);
+        let mapped = match rest.get(0..3) {
+            Some(&[0x002D, 0x002D, 0x002D]) => Some((0x2014, 3)),
+            _ => match pair {
+                Some(&[0x002D, 0x002D]) => Some((0x2013, 2)),
+                Some(&[0x0060, 0x0060]) => Some((0x201C, 2)),
+                Some(&[0x0027, 0x0027]) => Some((0x201D, 2)),
+                Some(&[0x002C, 0x002C]) => Some((0x201E, 2)),
+                Some(&[0x003C, 0x003C]) => Some((0x00AB, 2)),
+                Some(&[0x003E, 0x003E]) => Some((0x00BB, 2)),
+                Some(&[0x0021, 0x0060]) => Some((0x00A1, 2)),
+                Some(&[0x003F, 0x0060]) => Some((0x00BF, 2)),
+                _ => rest.first().and_then(|&code| {
+                    let mapped = match code {
+                        0x0022 => 0x201D,
+                        0x0027 => 0x2019,
+                        0x0060 => 0x2018,
+                        _ => return None,
+                    };
+                    Some((mapped, 1))
+                }),
+            },
+        };
+        match mapped {
+            Some((code, width)) if present(otf, code) => {
+                out.push(code);
+                index += width;
+            }
+            _ => {
+                out.push(chars[index]);
+                index += 1;
+            }
+        }
+    }
+    out
+}
+
+/// luaotfload's `szss` feature, enabled by default: a font without a
+/// capital sharp S sets U+1E9E as two `S` glyphs.
+fn expand_szss(otf: &prelum_font_otf::OtfFont, chars: Vec<u32>) -> Vec<u32> {
+    if otf
+        .glyph(char::from_u32(0x1E9E).expect("capital sharp S is a scalar"))
+        .is_some()
+    {
+        return chars;
+    }
+    let mut out = Vec::with_capacity(chars.len());
+    for code in chars {
+        if code == 0x1E9E {
+            out.push(u32::from(b'S'));
+            out.push(u32::from(b'S'));
+        } else {
+            out.push(code);
+        }
+    }
+    out
+}
+
+/// Shape with the OpenType features the font name selected (`+tlig`, ...).
+/// LuaTeX's luaotfload HarfBuzz setup writes the OHM SIGN as GREEK CAPITAL
+/// LETTER OMEGA in a glyph node; the other engines keep U+2126.
+fn normalize_canonical_singletons(chars: Vec<u32>) -> Vec<u32> {
+    chars
+        .into_iter()
+        .map(|code| if code == 0x2126 { 0x03A9 } else { code })
+        .collect()
+}
+
+pub(super) fn shape_native(
+    otf: &prelum_font_otf::OtfFont,
+    chars: &[u32],
+) -> prelum_shape::Shaped {
+    let features: Vec<prelum_shape::FeatureSetting> = otf
+        .feature_settings()
+        .iter()
+        .map(|&(tag, value)| prelum_shape::FeatureSetting { tag, value })
+        .collect();
+    if features.is_empty() {
+        prelum_shape::shape(otf, chars)
+    } else {
+        prelum_shape::shape_with(
+            otf,
+            chars,
+            &prelum_shape::ShapeOptions {
+                features,
+                ..prelum_shape::ShapeOptions::default()
+            },
+        )
+    }
 }

@@ -278,8 +278,18 @@ pub fn show_token(lexer: &Lexer, eqtb: &Eqtb, token: Token) -> String {
 /// a one-line `\PackageError` becomes several lines in the log.
 #[must_use]
 pub fn print_char_with(eqtb: &Eqtb, c: u32) -> String {
+    print_char_with_lua(eqtb, c, false)
+}
+
+/// [`print_char_with`], with LuaTeX's rule that tab, line feed and carriage
+/// return are printed raw while other control characters are escaped.
+#[must_use]
+pub fn print_char_with_lua(eqtb: &Eqtb, c: u32, lua: bool) -> String {
     if u32::try_from(eqtb.int_par(IntPar::NewLineChar)).ok() == Some(c) {
         return String::from("\n");
+    }
+    if lua && matches!(c, 9 | 10 | 13) {
+        return String::from(char::from_u32(c).unwrap_or('?'));
     }
     print_char(c)
 }

@@ -37,5 +37,6 @@ pub use expand::{has_file_extension, tex_file_name, DefKind, Expander, Value};
 pub use interp::{
     BoxMove, ChunkDestination, FileSink, FileSource, FontSource, Interpreter, LuaChunk,
     LuaHostChanges, LuaHostSnapshot, LuaInput, LuaMacroBody, LuaOutput, LuaPushToken, LuaScanRequest,
+    LuaWrittenNode, LuaTokenSnapshot,
     LuaScanValue, LuaScannedToken, LuaSource, Mode, Stop,
 };

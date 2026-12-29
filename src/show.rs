@@ -30,7 +30,8 @@ use crate::print;
 /// Internal tag values carried immediately before a kern node to keep the
 /// e-TeX/pdfTeX kern subtype through layout.  They are never printed.
 pub(crate) use prelum_box::{
-    KERN_TAG_ACCENT, KERN_TAG_EXPLICIT, KERN_TAG_LEFT_MARGIN, KERN_TAG_RIGHT_MARGIN,
+    KERN_TAG_ACCENT, KERN_TAG_EXPLICIT, KERN_TAG_FONT, KERN_TAG_ITALIC,
+    KERN_TAG_LEFT_MARGIN, KERN_TAG_RIGHT_MARGIN, LOCAL_PAR_TAG,
 };
 /// Marks an hlist as e-TeX's `dlist` (a display formula): show_box prints
 /// `, display` and the node itself is not mirrored in right-to-left text.
@@ -41,6 +42,8 @@ enum KernSpelling {
     Normal,
     Explicit,
     Accent,
+    Font,
+    Italic,
     LeftMargin,
     RightMargin,
 }
@@ -63,6 +66,8 @@ fn kern_tag_kind(id: u32) -> Option<KernSpelling> {
     match id {
         KERN_TAG_EXPLICIT => Some(KernSpelling::Explicit),
         KERN_TAG_ACCENT => Some(KernSpelling::Accent),
+        KERN_TAG_FONT => Some(KernSpelling::Font),
+        KERN_TAG_ITALIC => Some(KernSpelling::Italic),
         KERN_TAG_LEFT_MARGIN => Some(KernSpelling::LeftMargin),
         KERN_TAG_RIGHT_MARGIN => Some(KernSpelling::RightMargin),
         _ => None,
@@ -148,6 +153,8 @@ pub struct Printer<'a> {
     out: String,
     kern_kind: Option<KernSpelling>,
     unset_boxes: bool,
+    /// LuaTeX prints `, direction TLT` on every box.
+    lua_direction: bool,
 }
 
 impl<'a> Printer<'a> {
@@ -168,6 +175,7 @@ impl<'a> Printer<'a> {
             out: String::new(),
             kern_kind: None,
             unset_boxes: false,
+            lua_direction: lexer.personality() == prelum_input::Personality::LuaTeX,
         }
     }
 
@@ -638,6 +646,9 @@ impl<'a> Printer<'a> {
                 if *id == DISPLAY_TAG {
                     continue;
                 }
+                if self.lua_direction && language_tag_parts(*id).is_some() {
+                    continue;
+                }
             }
             self.out.push('\n');
             for _ in 0..level {
@@ -664,7 +675,7 @@ impl<'a> Printer<'a> {
                     .as_ref()
                     .and_then(|metrics| metrics.open_type())
                     .is_some();
-                if native {
+                if native && !self.lua_direction {
                     if let Some(cs) = self.eqtb.font(g.font).id {
                         self.out
                             .push_str(&print::sprint_cs(self.lexer, self.eqtb, cs));
@@ -685,8 +696,11 @@ impl<'a> Printer<'a> {
                     self.out.push('|');
                 }
                 for &c in &l.components {
-                    self.out
-                        .push_str(&print::print_char_with(self.eqtb, u32::from(c)));
+                    self.out.push_str(&print::print_char_with_lua(
+                        self.eqtb,
+                        u32::from(c),
+                        self.lua_direction,
+                    ));
                 }
                 if l.boundaries % 2 == 1 {
                     self.out.push('|');
@@ -698,8 +712,11 @@ impl<'a> Printer<'a> {
             Node::Word(w) => {
                 self.font_and_char(w.font, w.chars.first().copied().unwrap_or(0));
                 for &c in w.chars.iter().skip(1) {
-                    self.out
-                        .push_str(&print::print_char_with(self.eqtb, c));
+                    self.out.push_str(&print::print_char_with_lua(
+                        self.eqtb,
+                        c,
+                        self.lua_direction,
+                    ));
                 }
             }
             Node::HList(b) => {
@@ -861,6 +878,11 @@ impl<'a> Printer<'a> {
                             ColorStackCommand::Current => self.out.push_str(" current"),
                         }
                     }
+                    Some(prelum_box::pdf_whatsit::PdfWhat::Dest(data)) => {
+                        self.out.push_str(&esc);
+                        self.out.push_str("pdfdest ");
+                        self.out.push_str(&String::from_utf8_lossy(data));
+                    }
                     None => {
                         self.out.push_str(&esc);
                         self.out.push_str("special{");
@@ -876,10 +898,28 @@ impl<'a> Printer<'a> {
             }
             Node::Tag(id) => {
                 if let Some((language, left, right)) = language_tag_parts(*id) {
+                    if !self.lua_direction {
+                        self.out.push_str(&print::escape(self.eqtb));
+                        self.out.push_str(&format!(
+                            "setlanguage{language} (hyphenmin {left},{right})"
+                        ));
+                    }
+                } else if *id == LOCAL_PAR_TAG {
                     self.out.push_str(&print::escape(self.eqtb));
-                    self.out.push_str(&format!(
-                        "setlanguage{language} (hyphenmin {left},{right})"
-                    ));
+                    self.out.push_str("localpar");
+                    for line in [
+                        "localinterlinepenalty=0",
+                        "localbrokenpenalty=0",
+                        "localleftbox=null",
+                        "localrightbox=null",
+                    ] {
+                        self.out.push('\n');
+                        for _ in 0..=level {
+                            self.out.push('.');
+                        }
+                        self.out.push_str(&print::escape(self.eqtb));
+                        self.out.push_str(line);
+                    }
                 } else {
                     // A host's tag is not a TeX node; the printer names it so
                     // a host debugging its own list can see it.
@@ -922,20 +962,37 @@ impl<'a> Printer<'a> {
             }
             Node::Kern(w) => {
                 // A normal kern has no space; explicit and accent kerns do
-                // (tex.web:3813).  Accent kerns also say what they are, and
-                // margin kerns print pdfTeX's suffix without the space.
+                // under plain TeX (tex.web:3813).  LuaTeX never separates the
+                // value and names font, italic and accent kerns in parentheses.
                 let kind = self.kern_kind.unwrap_or(KernSpelling::Normal);
                 self.out.push_str(&print::escape(self.eqtb));
                 self.out.push_str("kern");
-                if matches!(kind, KernSpelling::Explicit | KernSpelling::Accent) {
+                if !self.lua_direction && matches!(kind, KernSpelling::Explicit | KernSpelling::Accent)
+                {
                     self.out.push(' ');
                 }
                 self.out.push_str(&print_scaled(*w));
-                match kind {
-                    KernSpelling::Accent => self.out.push_str(" (for accent)"),
-                    KernSpelling::LeftMargin => self.out.push_str(" (left margin)"),
-                    KernSpelling::RightMargin => self.out.push_str(" (right margin)"),
-                    KernSpelling::Normal | KernSpelling::Explicit => {}
+                if self.lua_direction {
+                    match kind {
+                        KernSpelling::Accent => self.out.push_str(" (accent)"),
+                        KernSpelling::Font | KernSpelling::Normal => {
+                            self.out.push_str(" (font)")
+                        }
+                        KernSpelling::Italic => self.out.push_str(" (italic)"),
+                        KernSpelling::LeftMargin => self.out.push_str(" (left margin)"),
+                        KernSpelling::RightMargin => self.out.push_str(" (right margin)"),
+                        KernSpelling::Explicit => {}
+                    }
+                } else {
+                    match kind {
+                        KernSpelling::Accent => self.out.push_str(" (for accent)"),
+                        KernSpelling::LeftMargin => self.out.push_str(" (left margin)"),
+                        KernSpelling::RightMargin => self.out.push_str(" (right margin)"),
+                        KernSpelling::Normal
+                        | KernSpelling::Explicit
+                        | KernSpelling::Font
+                        | KernSpelling::Italic => {}
+                    }
                 }
             }
             Node::Penalty(p) => {
@@ -946,23 +1003,53 @@ impl<'a> Printer<'a> {
             Node::Discretionary(d) => {
                 self.out.push_str(&print::escape(self.eqtb));
                 self.out.push_str("discretionary");
+                if self.lua_direction {
+                    let penalty = d.penalty.unwrap_or_else(|| {
+                        if d.pre.is_empty() {
+                            self.eqtb.int_par(IntPar::ExHyphenPenalty)
+                        } else {
+                            self.eqtb.int_par(IntPar::HyphenPenalty)
+                        }
+                    });
+                    self.out.push_str(" (penalty ");
+                    self.out.push_str(&penalty.to_string());
+                    self.out.push(')');
+                }
                 if d.replace_count > 0 {
                     self.out.push_str(" replacing ");
                     self.out.push_str(&d.replace_count.to_string());
                 }
-                if !d.pre.is_empty() {
-                    self.list(&d.pre, level + 1);
-                }
-                if !d.post.is_empty() {
-                    // TeX prefixes every post-break node with `|` at the
-                    // discretionary's own indentation.
-                    for node in &d.post {
-                        self.out.push('\n');
-                        for _ in 0..level {
-                            self.out.push('.');
+                if self.lua_direction {
+                    for (marker, list) in [
+                        ('<', &d.pre),
+                        ('>', &d.post),
+                        ('=', &d.replace),
+                    ] {
+                        for node in list {
+                            self.out.push('\n');
+                            for _ in 0..=level {
+                                self.out.push('.');
+                            }
+                            self.out.push(marker);
+                            self.out.push(' ');
+                            self.node(node, level + 1);
                         }
-                        self.out.push('|');
-                        self.node(node, level);
+                    }
+                } else {
+                    if !d.pre.is_empty() {
+                        self.list(&d.pre, level + 1);
+                    }
+                    if !d.post.is_empty() {
+                        // TeX prefixes every post-break node with `|` at the
+                        // discretionary's own indentation.
+                        for node in &d.post {
+                            self.out.push('\n');
+                            for _ in 0..level {
+                                self.out.push('.');
+                            }
+                            self.out.push('|');
+                            self.node(node, level);
+                        }
                     }
                 }
             }
@@ -1022,8 +1109,16 @@ impl<'a> Printer<'a> {
                 }
                 self.out.push_str(&print_scaled(20_000 * UNITY));
             } else {
-                let product =
-                    (setting.ratio.num() as f64 / setting.ratio.den() as f64) * f64::from(UNITY);
+                // LuaTeX stores `glue_set` as a C `float` (`glue_ratio` is
+                // 32-bit there) and prints `round(unity * g)`; TeX's other
+                // engines keep a double.
+                let ratio = setting.ratio.num() as f64 / setting.ratio.den() as f64;
+                let ratio = if self.lua_direction {
+                    f64::from(ratio as f32)
+                } else {
+                    ratio
+                };
+                let product = ratio * f64::from(UNITY);
                 let value = if product >= 0.0 {
                     (product + 0.5) as i64
                 } else {
@@ -1041,6 +1136,9 @@ impl<'a> Printer<'a> {
         if shift != 0 {
             self.out.push_str(", shifted ");
             self.out.push_str(&print_scaled(shift));
+        }
+        if self.lua_direction {
+            self.out.push_str(", direction TLT");
         }
     }
 
@@ -1077,7 +1175,7 @@ impl<'a> Printer<'a> {
         }
         self.out.push(' ');
         self.out
-            .push_str(&print::print_char_with(self.eqtb, ch));
+            .push_str(&print::print_char_with_lua(self.eqtb, ch, self.lua_direction));
     }
 }
 
@@ -1115,7 +1213,11 @@ fn short_display_into(
                     out.push(' ');
                     *font = Some(glyph.font);
                 }
-                out.push_str(&print::print_char_with(eqtb, glyph.ch));
+                out.push_str(&print::print_char_with_lua(
+                    eqtb,
+                    glyph.ch,
+                    lexer.personality() == prelum_input::Personality::LuaTeX,
+                ));
             }
             // TeX follows `lig_ptr` into the characters the ligature replaced
             // (tex.web:3568).
@@ -1130,12 +1232,28 @@ fn short_display_into(
                         out.push(' ');
                         *font = Some(l.font);
                     }
-                    out.push_str(&print::print_char_with(eqtb, u32::from(c)));
+                    out.push_str(&print::print_char_with_lua(
+                        eqtb,
+                        u32::from(c),
+                        lexer.personality() == prelum_input::Personality::LuaTeX,
+                    ));
                 }
             }
             Node::Word(w) => {
+                if *font != Some(w.font) {
+                    match eqtb.font(w.font).id {
+                        Some(cs) => out.push_str(&print::sprint_cs(lexer, eqtb, cs)),
+                        None => out.push('*'),
+                    }
+                    out.push(' ');
+                    *font = Some(w.font);
+                }
                 for &c in &w.chars {
-                    out.push_str(&print::print_char_with(eqtb, c));
+                    out.push_str(&print::print_char_with_lua(
+                        eqtb,
+                        c,
+                        lexer.personality() == prelum_input::Personality::LuaTeX,
+                    ));
                 }
             }
             Node::HList(_)
@@ -1149,8 +1267,11 @@ fn short_display_into(
             | Node::Dir(_) => out.push_str("[]"),
             Node::Tag(id) => {
                 // A language node is a whatsit in pdfTeX, and `short_display`
-                // prints every whatsit as `[]` (pdftex.web:4150).
-                if language_tag_parts(*id).is_some() {
+                // prints every whatsit as `[]` (pdftex.web:4150).  LuaTeX
+                // keeps the language on its glyphs and has no such node.
+                if language_tag_parts(*id).is_some()
+                    && lexer.personality() != prelum_input::Personality::LuaTeX
+                {
                     out.push_str("[]");
                 }
             }

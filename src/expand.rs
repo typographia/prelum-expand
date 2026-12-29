@@ -927,6 +927,11 @@ pub struct Expander {
     file_source: Option<Box<dyn FileSource>>,
     /// Where `\directlua` runs its chunk, when the host has Lua.
     lua: Option<Rc<dyn LuaSource>>,
+    /// The shared name/meaning table handed to Lua host snapshots.
+    lua_tokens: crate::interp::LuaTokenSnapshot,
+    /// Glyph nodes a Lua chunk wrote with `node.write`, waiting to be
+    /// appended to the current list by the interpreter.
+    lua_writes: Vec<Node>,
     /// The boxes a chunk has copied out, by the handle it was given.  They
     /// outlive the chunk: pgf copies a node's box in one `\directlua` and
     /// ships it in a later one.
@@ -1257,6 +1262,8 @@ impl Expander {
             reads: std::array::from_fn(|_| None),
             file_source: None,
             lua: None,
+            lua_tokens: crate::interp::LuaTokenSnapshot::default(),
+            lua_writes: Vec::new(),
             lua_boxes: Vec::new(),
             context_meta: Vec::new(),
             warning_cs: None,
@@ -1816,6 +1823,11 @@ impl Expander {
     pub fn set_lua_source(&mut self, source: Box<dyn LuaSource>) {
         self.install_luatex();
         self.lua = Some(Rc::from(source));
+    }
+
+    /// Take the nodes Lua chunks wrote with `node.write`, in order.
+    pub(crate) fn take_lua_write_nodes(&mut self) -> Vec<Node> {
+        std::mem::take(&mut self.lua_writes)
     }
 
     pub fn file_source_mut(&mut self) -> Option<&mut Box<dyn FileSource>> {
@@ -3265,6 +3277,35 @@ impl Expander {
                 for (prefix, name) in &output.primitives {
                     self.enable_primitive(prefix, name);
                 }
+                for written in &output.node_writes {
+                    let crate::interp::LuaWrittenNode::Glyph { font, ch } = *written;
+                    let dimensions = match self.eqtb.font(font).metrics.as_ref() {
+                        Some(crate::eqtb::FontMetrics::OpenType(otf)) => {
+                            char::from_u32(ch)
+                                .and_then(|character| otf.glyph(character))
+                                .and_then(|glyph| otf.glyph_info(glyph))
+                                .map_or(prelum_box::Dimensions::new(0, 0, 0), |info| {
+                                    prelum_box::Dimensions::new(
+                                        info.width,
+                                        info.height,
+                                        info.depth,
+                                    )
+                                })
+                        }
+                        Some(crate::eqtb::FontMetrics::Tfm(tfm)) => u16::try_from(ch)
+                            .ok()
+                            .and_then(|code| tfm.char_info(code))
+                            .map_or(prelum_box::Dimensions::new(0, 0, 0), |info| {
+                                prelum_box::Dimensions::new(
+                                    info.width,
+                                    info.height,
+                                    info.depth,
+                                )
+                            }),
+                        None => prelum_box::Dimensions::new(0, 0, 0),
+                    };
+                    self.lua_writes.push(Node::glyph(font, ch, dimensions));
+                }
                 self.move_lua_boxes(&output.boxes);
                 for (name, value) in &output.reads {
                     match value {
@@ -3646,10 +3687,17 @@ impl Expander {
         let span = SourceSpan::SYNTHETIC;
         let mut tokens = Vec::with_capacity(chars.len());
         let mut at = 0usize;
+        let mut skip_after_control_word = false;
         while at < chars.len() {
             let ch = chars[at];
             at += 1;
             let cat = catcodes.get(u32::from(ch));
+            if skip_after_control_word {
+                if cat == Catcode::Space || ch == '\n' || ch == '\r' {
+                    continue;
+                }
+                skip_after_control_word = false;
+            }
             match cat {
                 Catcode::Ignored => {}
                 Catcode::Comment => {
@@ -3681,6 +3729,7 @@ impl Expander {
                         }
                         let cs = self.lexer.interner_mut().intern_multi(name.as_bytes());
                         tokens.push((Token::Cs(cs), span));
+                        skip_after_control_word = true;
                     } else {
                         let mut name = String::new();
                         name.push(next);
@@ -4343,6 +4392,11 @@ impl Expander {
         self.protected = on;
     }
 
+    /// Consume a pending `\protected` prefix.
+    pub fn take_protected(&mut self) -> bool {
+        std::mem::take(&mut self.protected)
+    }
+
     pub fn begin_group(&mut self) {
         self.eqtb.begin_group();
         self.after_marks.push(self.after_tokens.len());
@@ -4490,12 +4544,15 @@ impl Expander {
         snapshot.catcodes = (0..256u32)
             .map(|ch| catcodes.get(ch).as_u8())
             .collect();
-        snapshot.catcode_tables = self
-            .lexer
-            .catcode_tables()
-            .into_iter()
-            .map(|(number, _)| number)
-            .collect();
+        snapshot.cur_font = self.eqtb.cur_font();
+        snapshot.mode = match self.mode {
+            crate::interp::Mode::Vertical => 1,
+            crate::interp::Mode::InternalVertical => -1,
+            crate::interp::Mode::Horizontal => 2,
+            crate::interp::Mode::RestrictedHorizontal => -2,
+            crate::interp::Mode::Math => 3,
+        };
+        snapshot.catcode_tables = self.lexer.catcode_table_numbers();
         for &par in IntPar::ALL {
             snapshot.int_pars.push((
                 String::from_utf8_lossy(par.name()).into_owned(),
@@ -4514,22 +4571,9 @@ impl Expander {
                 self.eqtb.glue_par(par),
             ));
         }
-        let names: Vec<(Cs, Rc<[u8]>)> = self
-            .lexer
-            .interner()
-            .names()
-            .filter(|(_, name, _)| !name.is_empty())
-            .filter_map(|(cs, _, _)| {
-                self.lexer
-                    .interner()
-                    .name_shared(cs)
-                    .map(|name| (cs, name))
-            })
-            .collect();
-        for (cs, name) in names {
-            let meaning = self.eqtb.get(cs);
-            snapshot.tokens.push((name, meaning));
-        }
+        self.lua_tokens
+            .refresh(self.lexer.interner(), &self.eqtb);
+        snapshot.tokens = self.lua_tokens.clone();
         snapshot
     }
 
@@ -6022,6 +6066,36 @@ impl Expander {
             pending = self.next_expanded_spanned();
         }
         name
+    }
+
+    /// A font name, with XeTeX and LuaTeX's quoted form: a name in `"` or
+    /// `'` may contain spaces, and the quotes themselves do not become part
+    /// of the name.  The unquoted fallback is `scan_file_name`.
+    pub fn scan_font_file_name(&mut self) -> Vec<u8> {
+        let mut pending = loop {
+            match self.next_expanded_spanned() {
+                Some((token, _)) if self.is_blank(&token) => continue,
+                other => break other,
+            }
+        };
+        if let Some((Token::Char(quote @ ('"' | '\''), _), _)) = pending {
+            let mut name = Vec::new();
+            while let Some((token, span)) = self.next_expanded_spanned() {
+                match token {
+                    Token::Char(c, _) if c == quote => return name,
+                    Token::Char(c, _) => push_char_code(&mut name, u32::from(c)),
+                    other => {
+                        self.push_back((other, span));
+                        return name;
+                    }
+                }
+            }
+            return name;
+        }
+        if let Some((token, span)) = pending.take() {
+            self.push_back((token, span));
+        }
+        self.scan_file_name()
     }
 
     /// XeTeX's `scan_and_pack_name` (`xetex.web:31122`): a file name for
@@ -9901,13 +9975,14 @@ impl Expander {
         for (token, span) in tokens {
             let token = match token {
                 Token::Char(c, cat) => {
-                    // The case tables are 256 entries (TeX's are); a scalar
-                    // above them has no mapping yet, so it is left alone.
-                    let mapped = u8::try_from(c).map_or(0, |code| self.eqtb.code(kind, code));
-                    match u8::try_from(mapped) {
+                    // The case tables are scalar-keyed in the Unicode engines,
+                    // so a \(l|u)ccode\z@ assignment can name a character
+                    // above 255 (LaTeX's TU composites do).
+                    let mapped = self.eqtb.code_at(kind, u32::from(c));
+                    match u32::try_from(mapped).ok().and_then(char::from_u32) {
                         // A zero mapping leaves the character alone
                         // (tex.web:23621).
-                        Ok(byte) if byte != 0 => Token::Char(char::from(byte), cat),
+                        Some(mapped) if mapped != '\0' => Token::Char(mapped, cat),
                         _ => token,
                     }
                 }

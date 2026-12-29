@@ -215,7 +215,7 @@ const fn math_size(size: Size) -> MathSize {
 }
 
 /// The parameters a formula reads from the eqtb (tex.web:13815).
-fn parameters(eqtb: &Eqtb) -> Parameters {
+fn parameters(eqtb: &Eqtb, lua_kerns: bool) -> Parameters {
     Parameters {
         thin: box_glue(eqtb.glue_par(GluePar::ThinMuSkip)),
         med: box_glue(eqtb.glue_par(GluePar::MedMuSkip)),
@@ -226,6 +226,7 @@ fn parameters(eqtb: &Eqtb) -> Parameters {
         delimiter_shortfall: eqtb.dimen_par(DimenPar::DelimiterShortfall),
         rel_penalty: eqtb.int_par(IntPar::RelPenalty),
         bin_op_penalty: eqtb.int_par(IntPar::BinOpPenalty),
+        lua_kerns,
     }
 }
 
@@ -1810,7 +1811,7 @@ impl Interpreter {
         let (boxed, lost) = {
             let eqtb = self.ex.eqtb();
             let fonts = EqtbFonts::new(eqtb);
-            let params = parameters(eqtb);
+            let params = parameters(eqtb, self.personality() == Personality::LuaTeX);
             let boxed = mlist_to_hlist_with(items, style, &fonts, &params, penalties);
             (boxed, fonts.take_lost())
         };

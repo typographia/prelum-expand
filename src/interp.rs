@@ -56,6 +56,13 @@ use page::{PageInsert, END_PENALTY};
 pub trait FontSource {
     /// The bytes of a TFM file, or `None` when there is no such file.
     fn read(&mut self, name: &[u8]) -> Option<Vec<u8>>;
+    /// The bytes of an installed OpenType font named by family and style
+    /// (`name:TeX Gyre Termes`, `name:TeXGyreHeros/B`), as luaotfload's
+    /// name lookup resolves it.  Hosts without a name database decline.
+    fn read_named_font(&mut self, family: &str, style: Option<&str>) -> Option<Vec<u8>> {
+        let _ = (family, style);
+        None
+    }
 }
 
 /// Where `\input` finds a file.
@@ -98,6 +105,89 @@ pub trait FileSink {
     fn write(&mut self, name: &str, text: &str) -> bool;
 }
 
+/// Every interned name with its meaning at a Lua host snapshot.
+///
+/// The table is shared and refreshed in place before each Lua call: names are
+/// append-only and only the newest slots are copied, and the meanings are
+/// refreshed in one contiguous pass.  Cloning this handle is O(1), which is
+/// what keeps the per-call snapshot cost off the token table's size.
+#[derive(Clone, Debug, Default)]
+pub struct LuaTokenSnapshot {
+    table: Rc<std::cell::RefCell<LuaTokenTable>>,
+}
+
+#[derive(Debug, Default)]
+struct LuaTokenTable {
+    names: Vec<Rc<[u8]>>,
+    css: Vec<Cs>,
+    meanings: Vec<Meaning>,
+    epoch: u64,
+}
+
+impl LuaTokenSnapshot {
+    /// Refresh the shared table from the interner and eqtb.
+    pub(crate) fn refresh(&self, interner: &prelum_input::Interner, eqtb: &Eqtb) {
+        let mut table = self.table.borrow_mut();
+        let total = interner.len();
+        while table.css.len() < total {
+            let index = u32::try_from(table.css.len()).unwrap_or(u32::MAX);
+            let Some(cs) = interner.cs(index) else {
+                break;
+            };
+            let name = interner.name(cs);
+            let shared: Rc<[u8]> = Rc::from(name);
+            table.css.push(cs);
+            table.names.push(shared);
+            table.meanings.push(eqtb.get(cs));
+        }
+        let epoch = eqtb.meaning_epoch();
+        if table.epoch != epoch {
+            for index in 0..table.css.len() {
+                let cs = table.css[index];
+                table.meanings[index] = eqtb.get(cs);
+            }
+            table.epoch = epoch;
+        }
+    }
+
+    /// The meaning of `name`, or `None` when no such name is interned.
+    #[must_use]
+    pub fn lookup(&self, name: &[u8]) -> Option<Meaning> {
+        let table = self.table.borrow();
+        table
+            .names
+            .iter()
+            .position(|entry| entry.as_ref() == name)
+            .map(|index| table.meanings[index])
+    }
+
+    /// Every non-empty interned name as text, for `tex.hashtokens`.
+    #[must_use]
+    pub fn hashtokens(&self) -> Vec<String> {
+        let table = self.table.borrow();
+        table
+            .names
+            .iter()
+            .filter(|name| !name.is_empty())
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect()
+    }
+
+    /// Every non-empty name with its meaning, for tests.
+    #[must_use]
+    pub fn iter(&self) -> std::vec::IntoIter<(Rc<[u8]>, Meaning)> {
+        let table = self.table.borrow();
+        table
+            .names
+            .iter()
+            .zip(table.meanings.iter())
+            .filter(|(name, _)| !name.is_empty())
+            .map(|(name, meaning)| (Rc::clone(name), *meaning))
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+}
+
 /// The engine state a Lua chunk may read, taken before it runs.
 ///
 /// LuaTeX's `tex.*` and `token.*` libraries read the eqtb while a chunk is
@@ -107,9 +197,9 @@ pub trait FileSink {
 /// they changed comes back in [`LuaHostChanges`] after the chunk.
 #[derive(Clone, Debug, Default)]
 pub struct LuaHostSnapshot {
-    /// Every interned name with its meaning at the snapshot, sharing the
-    /// interner's name bytes so a snapshot is cheap to build.
-    pub tokens: Vec<(Rc<[u8]>, Meaning)>,
+    /// Every interned name with its meaning at the snapshot, refreshed in
+    /// place so a snapshot is O(1) to hand over.
+    pub tokens: LuaTokenSnapshot,
     /// Integer registers below the attribute base that are not zero.
     pub counts: Vec<(u16, i32)>,
     /// Attribute registers that are not unset.
@@ -122,6 +212,10 @@ pub struct LuaHostSnapshot {
     pub mu_skips: Vec<(u16, Glue)>,
     /// Catcodes 0..=255, in numeric order.
     pub catcodes: Vec<u8>,
+    /// The current font id.
+    pub cur_font: u16,
+    /// The current list mode in LuaTeX's numbering.
+    pub mode: i64,
     /// Numbers of the catcode tables that exist.
     pub catcode_tables: Vec<u16>,
     /// Lowercase codes 0..=255.
@@ -349,6 +443,15 @@ pub struct LuaOutput {
     /// engine writes one line per read into the transcript, so a run that
     /// depended on the machine says on what.
     pub reads: Vec<(String, Option<String>)>,
+    /// Nodes `node.write` asked the engine to append to the current list.
+    pub node_writes: Vec<LuaWrittenNode>,
+}
+
+/// One node a Lua chunk wrote with `node.write`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LuaWrittenNode {
+    /// A glyph node for `font` at character code `ch`.
+    Glyph { font: u16, ch: u32 },
 }
 
 /// One move of a box register a chunk asked for.
@@ -1005,6 +1108,36 @@ fn scale_by(value: i32, n: i32, d: i32) -> i32 {
     (i64::from(value) * i64::from(n) / i64::from(d)) as i32
 }
 
+/// XeTeX's `snap_zone` (`XeTeX_ext.c`): snap a metric to a known zone
+/// (baseline, x-height, cap-height) when within 4% of the em.
+fn snap_zone_metric(value: i32, zone: i32, fuzz: i32) -> i32 {
+    let difference = value - zone;
+    if difference <= fuzz && difference >= -fuzz {
+        zone
+    } else {
+        value
+    }
+}
+
+/// One channel of the `rg ... RG` colour command l3color/luaotfload builds.
+fn format_color_channel(value: f64) -> String {
+    if (value - 0.0).abs() < 1e-9 {
+        String::from("0.0")
+    } else if (value - 1.0).abs() < 1e-9 {
+        String::from("1.0")
+    } else {
+        let text = format!("{value:.3}");
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn color_command(rgb: [f64; 3]) -> String {
+    let r = format_color_channel(rgb[0]);
+    let g = format_color_channel(rgb[1]);
+    let b = format_color_channel(rgb[2]);
+    format!("{r} {g} {b} rg {r} {g} {b} RG")
+}
+
 /// TeX's `round`: the nearest integer, halfway cases away from zero.
 fn round_half_away(num: i64, den: i64) -> i32 {
     let rounded = if num >= 0 {
@@ -1181,6 +1314,8 @@ pub struct Interpreter {
     ini_build: bool,
     /// Where `\font` reads metric files.
     font_source: Option<Box<dyn FontSource>>,
+    /// Whether the luaotfload colour-handler callback messages were written.
+    lua_color_handler_logged: bool,
     /// The open write streams, by number: a `\write` to a stream that is
     /// open goes to its file, not to the transcript (tex.web:24930).
     streams: [Option<Stream>; 16],
@@ -1333,6 +1468,7 @@ impl Interpreter {
             end_output,
             after_token: None,
             font_source: None,
+            lua_color_handler_logged: false,
             streams: Default::default(),
             sink: None,
             immediate: false,
@@ -1693,6 +1829,14 @@ impl Interpreter {
         self.ex.conditional_depth()
     }
 
+    /// Append any nodes a Lua chunk wrote with `node.write`.
+    fn absorb_lua_node_writes(&mut self) {
+        let nodes = self.ex.take_lua_write_nodes();
+        for node in nodes {
+            self.push_node(node);
+        }
+    }
+
     /// Run until the input ends or an unimplemented control sequence appears.
     pub fn run(&mut self) -> Stop {
         // `main_control` opens with `if every_job<>null then
@@ -1725,6 +1869,7 @@ impl Interpreter {
             }
             let Some(token) = token else {
                 self.absorb();
+                self.absorb_lua_node_writes();
                 // A scan that ran out of expansion budget gave up half way
                 // through its input; TeX's overflow is fatal too
                 // (tex.web:1183).  A token stack past `mem_max` ends the
@@ -1768,6 +1913,7 @@ impl Interpreter {
                 return stop;
             };
             self.absorb();
+            self.absorb_lua_node_writes();
             if let Some(since) = &mut mark {
                 *since = std::time::Instant::now();
             }
@@ -3720,16 +3866,61 @@ impl Interpreter {
             // (tex.web:11303), which is the current one: the scan is looking
             // at a glyph of `cur_f`.
             let font_id = self.ex.eqtb().cur_font();
-            let font = {
-                let eqtb = self.ex.eqtb();
-                String::from_utf8_lossy(&eqtb.font(font_id).name).into_owned()
-            };
-            let suffix = self.missing_character_suffix(font_id, u32::from(ch));
-            self.diag(DiagnosticKind::MissingCharacter {
-                ch: u32::from(ch),
-                font,
-                suffix,
-            });
+            self.emit_missing_character_in(font_id, u32::from(ch));
+        }
+    }
+
+    fn emit_missing_character_in(&mut self, font_id: u16, ch: u32) {
+        let font = {
+            let eqtb = self.ex.eqtb();
+            String::from_utf8_lossy(&eqtb.font(font_id).name).into_owned()
+        };
+        let suffix = self.missing_character_suffix(font_id, ch);
+        self.diag(DiagnosticKind::MissingCharacter { ch, font, suffix });
+    }
+
+    /// Whether a glyph node's character is missing from its font.  The
+    /// synthetic 0xF0000 notdef slot is not reported again by LuaTeX.
+    fn glyph_is_missing(&self, font_id: u16, ch: u32) -> bool {
+        if ch == 0xF0000 {
+            return false;
+        }
+        let Some(character) = char::from_u32(ch) else {
+            return false;
+        };
+        matches!(
+            self.ex.eqtb().font(font_id).metrics,
+            Some(FontMetrics::OpenType(ref otf)) if otf.glyph(character).is_none()
+        )
+    }
+
+    fn missing_glyphs_in(&self, nodes: &[Node]) -> Vec<(u16, u32)> {
+        let mut missing = Vec::new();
+        for node in nodes {
+            if let Node::Glyph(g) = node {
+                if self.glyph_is_missing(g.font, g.ch) {
+                    missing.push((g.font, g.ch));
+                }
+            }
+        }
+        missing
+    }
+
+    /// LuaTeX checks lost characters while line breaking and while packing
+    /// lines when `\tracinglostchars > 3` (luatexdir/tex/linebreak.c:2145,
+    /// packaging.c:648).
+    fn warn_missing_in_scan(&mut self, nodes: &[Node], times: u8) {
+        if self.personality() != Personality::LuaTeX
+            || self.ex.eqtb().int_par(IntPar::TracingLostChars) <= 3
+            || times == 0
+        {
+            return;
+        }
+        let missing = self.missing_glyphs_in(nodes);
+        for _ in 0..times {
+            for &(font, ch) in &missing {
+                self.emit_missing_character_in(font, ch);
+            }
         }
     }
 
@@ -3738,6 +3929,11 @@ impl Interpreter {
     /// pdfTeX leaves the code implicit in the printed character.
     fn missing_character_suffix(&self, font_id: u16, code: u32) -> String {
         let level = self.ex.eqtb().int_par(IntPar::TracingLostChars);
+        if self.personality() == Personality::LuaTeX {
+            // LuaTeX's char_warning always prints the scalar as U+XXXX
+            // (luatexdir/tex/errors.c:961).
+            return format!(" (U+{code:04X})");
+        }
         if self.personality() != Personality::XeTeX {
             // pdfTeX only reports the hex code when the missing character is
             // promoted to an error (char-warning-pdftex.ch:39).
@@ -3822,11 +4018,38 @@ impl Interpreter {
                 self.push_kern_node(delta, Some(crate::show::KERN_TAG_ACCENT));
                 self.push_node(accent_node);
                 self.push_kern_node(-a - delta, Some(crate::show::KERN_TAG_ACCENT));
-                self.push_node(Node::glyph(
-                    body_font,
-                    u32::from(ch),
-                    Dimensions::new(w, h, d),
-                ));
+                let body_node = if self.personality() != Personality::LuaTeX {
+                    let otf = self
+                        .ex
+                        .eqtb()
+                        .font(body_font)
+                        .metrics
+                        .as_ref()
+                        .and_then(|metrics| metrics.open_type());
+                    match otf.and_then(|otf| otf.glyph(ch).map(|gid| (otf, gid))) {
+                        Some((_otf, gid)) => Node::word(
+                            body_font,
+                            vec![u32::from(ch)],
+                            vec![prelum_box::ShapedGlyph {
+                                glyph: gid,
+                                advance: w,
+                                x_offset: 0,
+                                y_offset: 0,
+                                cluster: 0,
+                            }],
+                            Dimensions::new(w, h, d),
+                            false,
+                        ),
+                        None => Node::glyph(
+                            body_font,
+                            u32::from(ch),
+                            Dimensions::new(w, h, d),
+                        ),
+                    }
+                } else {
+                    Node::glyph(body_font, u32::from(ch), Dimensions::new(w, h, d))
+                };
+                self.push_node(body_node);
             }
             None => self.push_node(accent_node),
         }
@@ -3859,7 +4082,26 @@ impl Interpreter {
             }
         };
         let info = self.char_metrics(font, ch)?;
-        Some((font, ch, info.0, info.1, info.2))
+        let (w, mut h, mut d) = info;
+        if self.personality() == Personality::XeTeX
+            && matches!(
+                self.ex.eqtb().font(font).metrics.as_ref(),
+                Some(FontMetrics::OpenType(_))
+            )
+        {
+            // `getnativecharheightdepth` (XeTeX_ext.c): snap native glyph
+            // height and depth to the font's known zones.
+            let params = self.ex.eqtb().font(font).params.clone();
+            let quad = params.get(5).copied().unwrap_or(0);
+            let fuzz = quad / 25;
+            let x_height = params.get(4).copied().unwrap_or(0);
+            let cap_height = params.get(7).copied().unwrap_or(0);
+            d = snap_zone_metric(d, 0, fuzz);
+            h = snap_zone_metric(h, 0, fuzz);
+            h = snap_zone_metric(h, x_height, fuzz);
+            h = snap_zone_metric(h, cap_height, fuzz);
+        }
+        Some((font, ch, w, h, d))
     }
 
     /// A character's width, height and depth in one font, if it has metrics
@@ -3900,7 +4142,14 @@ impl Interpreter {
         let width = f.params.get(1).copied().unwrap_or(0);
         let stretch = f.params.get(2).copied().unwrap_or(0);
         let shrink = f.params.get(3).copied().unwrap_or(0);
-        BoxGlue::new(width, stretch, shrink)
+        let glue = BoxGlue::new(width, stretch, shrink);
+        // LuaTeX marks an interword space glue node with the spaceskip
+        // subtype, which its node dump prints as `\glue(\spaceskip)`.
+        if self.personality() == Personality::LuaTeX {
+            glue.named(b"spaceskip")
+        } else {
+            glue
+        }
     }
 
     /// A space in a horizontal list: glue as wide as the font's space, with
@@ -3934,11 +4183,16 @@ impl Interpreter {
             box_glue(spaceskip).named(b"spaceskip")
         } else {
             let f = self.ex.eqtb().font(font);
-            BoxGlue::new(
+            let glue = BoxGlue::new(
                 f.params.get(1).copied().unwrap_or(0),
                 f.params.get(2).copied().unwrap_or(0),
                 f.params.get(3).copied().unwrap_or(0),
-            )
+            );
+            if self.personality() == Personality::LuaTeX {
+                glue.named(b"spaceskip")
+            } else {
+                glue
+            }
         };
         if factor >= 2000 {
             let extra = self
@@ -4017,9 +4271,9 @@ impl Interpreter {
     /// character's `\sfcode`, except that a value below 1000 is never raised
     /// above 1000 and an `\sfcode` of zero changes nothing.
     fn adjust_space_factor(&mut self, ch: char) {
-        // The table is 256 entries; a scalar above it has no space factor,
-        // which leaves the current one in force, as a zero entry does.
-        let sf = u8::try_from(ch).map_or(0, |code| self.ex.eqtb().code(Code::SpaceFactor, code));
+        // XeTeX keys `sf_code` by scalar, so a character above 255 can carry
+        // its own space factor (LaTeX sets 999 on the uppercase letters).
+        let sf = self.ex.eqtb().code_at(Code::SpaceFactor, u32::from(ch));
         let current = self.space_factor();
         let next = if sf == 1000 {
             1000
@@ -5430,24 +5684,53 @@ impl Interpreter {
         let Some(level) = self.levels.last() else {
             return;
         };
-        let (font, ch) = match level.list.last() {
-            Some(Node::Glyph(g)) => (g.font, g.ch),
-            Some(Node::Ligature(l)) => (l.font, l.ch),
+        let italic = match level.list.last() {
+            Some(Node::Glyph(g)) => {
+                let metrics = self.ex.eqtb().font(g.font).metrics.clone();
+                match metrics.as_ref() {
+                    Some(FontMetrics::OpenType(otf)) => char::from_u32(g.ch)
+                        .and_then(|c| otf.glyph(c))
+                        .and_then(|glyph| otf.glyph_info(glyph))
+                        .map_or(0, |info| info.italic),
+                    Some(FontMetrics::Tfm(_)) => metrics
+                        .as_ref()
+                        .and_then(|metrics| {
+                            metrics.metrics().char_info(u16::try_from(g.ch).ok()?)
+                        })
+                        .map_or(0, |info| info.italic),
+                    None => 0,
+                }
+            }
+            Some(Node::Ligature(l)) => self
+                .ex
+                .eqtb()
+                .font(l.font)
+                .metrics
+                .as_ref()
+                .and_then(|metrics| {
+                    metrics
+                        .metrics()
+                        .char_info(u16::try_from(l.ch).ok()?)
+                })
+                .map_or(0, |info| info.italic),
+            Some(Node::Word(w)) => {
+                let glyph = w.glyphs.last().map(|glyph| glyph.glyph);
+                let metrics = self.ex.eqtb().font(w.font).metrics.clone();
+                match (glyph, metrics.as_ref()) {
+                    (Some(glyph), Some(FontMetrics::OpenType(otf))) => otf
+                        .glyph_info(glyph)
+                        .map_or(0, |info| info.italic),
+                    _ => 0,
+                }
+            }
             _ => return,
         };
-        let italic = self
-            .ex
-            .eqtb()
-            .font(font)
-            .metrics
-            .as_ref()
-            .and_then(|metrics| {
-                metrics
-                    .metrics()
-                    .char_info(u16::try_from(ch).ok()?)
-            })
-            .map_or(0, |info| info.italic);
-        self.push_kern_node(italic, Some(crate::show::KERN_TAG_EXPLICIT));
+        let tag = if self.personality() == Personality::LuaTeX {
+            crate::show::KERN_TAG_ITALIC
+        } else {
+            crate::show::KERN_TAG_EXPLICIT
+        };
+        self.push_kern_node(italic, Some(tag));
     }
 
     /// `\special{...}` (tex.web:13500): a whatsit for whatever reads the
@@ -5487,17 +5770,6 @@ impl Interpreter {
             primitive,
             message: message.into(),
         });
-    }
-
-    fn scan_pdf_any_keyword(&mut self, keywords: &[&[u8]]) -> bool {
-        let mut matched = false;
-        for &keyword in keywords {
-            if self.ex.scan_keyword(keyword) {
-                matched = true;
-                break;
-            }
-        }
-        matched
     }
 
     fn scan_pdf_alt_rule(&mut self) -> (i32, i32, i32) {
@@ -5623,29 +5895,48 @@ impl Interpreter {
     }
 
     fn do_pdf_dest(&mut self) {
+        let mut descriptor = Vec::new();
         if self.ex.scan_keyword(b"struct") {
-            let _ = self.ex.scan_int();
+            let n = self.ex.scan_int();
+            descriptor.extend_from_slice(format!("struct {n} ").as_bytes());
         }
         if self.ex.scan_keyword(b"num") {
-            let _ = self.ex.scan_int();
+            let n = self.ex.scan_int();
+            descriptor.extend_from_slice(format!("num {n}").as_bytes());
         } else if self.ex.scan_keyword(b"name") {
-            let _ = self.scan_pdf_tokens(true);
+            let data = self.scan_pdf_tokens(true);
+            descriptor.extend_from_slice(b"name{");
+            descriptor.extend_from_slice(&data);
+            descriptor.push(b'}');
         } else {
             self.pdf_error("pdfdest", "identifier type missing");
         }
+        descriptor.push(b' ');
         if self.ex.scan_keyword(b"xyz") {
+            descriptor.extend_from_slice(b"xyz");
             if self.ex.scan_keyword(b"zoom") {
-                let _ = self.ex.scan_int();
+                let zoom = self.ex.scan_int();
+                descriptor.extend_from_slice(format!(" zoom {zoom}").as_bytes());
             }
-        } else if self.scan_pdf_any_keyword(&[
-            b"fitbh", b"fitbv", b"fitb", b"fith", b"fitv", b"fit",
-        ]) {
+        } else if self.ex.scan_keyword(b"fitbh") {
+            descriptor.extend_from_slice(b"fitbh");
+        } else if self.ex.scan_keyword(b"fitbv") {
+            descriptor.extend_from_slice(b"fitbv");
+        } else if self.ex.scan_keyword(b"fitb") {
+            descriptor.extend_from_slice(b"fitb");
+        } else if self.ex.scan_keyword(b"fith") {
+            descriptor.extend_from_slice(b"fith");
+        } else if self.ex.scan_keyword(b"fitv") {
+            descriptor.extend_from_slice(b"fitv");
         } else if self.ex.scan_keyword(b"fitr") {
             let _ = self.scan_pdf_alt_rule();
+            descriptor.extend_from_slice(b"fitr");
         } else if self.ex.scan_keyword(b"fit") {
+            descriptor.extend_from_slice(b"fit");
         } else {
             self.pdf_error("pdfdest", "destination type missing");
         }
+        self.append_whatsit(Node::special(pdf_whatsit::dest(&descriptor)));
     }
 
     fn do_pdf_startlink(&mut self) {
@@ -5727,7 +6018,11 @@ impl Interpreter {
     /// `+`/`=` select the add/replace form `pdftexdir/mapfile.c` documents;
     /// `-` removes a `\pdfmapline` entry by its TeX font name.
     fn do_pdf_map(&mut self, line: bool) {
-        if self.ex.eqtb().int_par(IntPar::Pdfoutput) <= 0 {
+        let pdf_output = match self.personality() {
+            Personality::LuaTeX => self.ex.eqtb().int_par(IntPar::Outputmode) > 0,
+            _ => self.ex.eqtb().int_par(IntPar::Pdfoutput) > 0,
+        };
+        if !pdf_output {
             let primitive = if line { "pdfmapline" } else { "pdfmapfile" };
             self.pdf_error(primitive, "not allowed in DVI mode (\\pdfoutput <= 0)");
             return;
@@ -5926,35 +6221,20 @@ impl Interpreter {
     }
 
     /// LuaTeX's `\luadef\cs<n>`: define `\cs` to call the Lua function
-    /// number `n` (maincontrol.c:3394).  The definition is a macro body that
-    /// reaches `\luafunctioncall`, so `\let`/group restoration and
-    /// `\meaning` still see an ordinary callable object.
+    /// number `n` (maincontrol.c:3394).  Without `\protected` the call is
+    /// expandable (`lua_expandable_call_cmd`); with it the call runs as a
+    /// command, which is what LaTeX's `\newprotectedluacmd` asks for.
     fn do_luadef(&mut self) {
         let global = self.ex.take_global();
+        let protected = self.ex.take_protected();
         let Some(target) = self.ex.scan_definition_target() else {
             return;
         };
         self.maybe_equals();
         let id = self.ex.scan_int();
-        let call_cs = self
-            .ex
-            .lexer_mut()
-            .interner_mut()
-            .intern_multi(b"luafunctioncall");
-        let span = prelum_input::SourceSpan::SYNTHETIC;
-        let mut body: Vec<prelum_input::Spanned> = vec![(Token::Cs(call_cs), span)];
-        for ch in id.to_string().chars() {
-            body.push((Token::Char(ch, Catcode::Other), span));
-        }
-        let mid = self.ex.eqtb_mut().add_macro(crate::eqtb::Macro {
-            param_text: Rc::from([]),
-            body: Rc::from(body),
-            long: false,
-            outer: false,
-            protected: false,
-        });
-        self.ex.eqtb_mut().set(target, Meaning::Macro(mid), global);
-        self.ex.eqtb_mut().release_macro(mid);
+        self.ex
+            .eqtb_mut()
+            .set(target, Meaning::LuaCall { id, expandable: !protected }, global);
     }
 
     /// `\luafunctioncall<n>` / `\luabytecodecall<n>` (maincontrol.c:718).
@@ -6724,6 +7004,9 @@ impl Interpreter {
         // This engine reads them from the parameters directly, so the value
         // stays zero, which is what \prevgraf reports while a paragraph is
         // open: it walks down to the nearest vertical level (tex.web:8505).
+        if self.personality() == Personality::LuaTeX {
+            self.push_node(Node::Tag(prelum_box::LOCAL_PAR_TAG));
+        }
         if indented {
             // The indent is an empty box, so that it takes part in
             // justification like any other word (tex.web:21125).
@@ -6760,7 +7043,13 @@ impl Interpreter {
         if self.mode() != Mode::Horizontal {
             return;
         }
-        if self.list().is_empty() {
+        // A paragraph that never got material drops out even when LuaTeX's
+        // local_paragraph node is sitting at its head.
+        if self
+            .list()
+            .iter()
+            .all(|node| matches!(node, Node::Tag(prelum_box::LOCAL_PAR_TAG)))
+        {
             let _ = self.pop_level();
         } else {
             let _ = self.break_paragraph(false);
@@ -7148,6 +7437,71 @@ impl Interpreter {
     ///
     /// Returns where the last line box landed in the enclosing list, which is
     /// what a display needs to measure `\predisplaysize` (tex.web:21760).
+    /// luaotfload's colour handler on a packed line: insert pdfcolorstack
+    /// whatsits as the glyph font's colour changes.  Push enters a colour
+    /// from none, set switches between colours, pop returns to none; a line
+    /// ends with a pop when its last glyph was coloured.
+    fn colorize_line_nodes(&self, nodes: &mut Vec<Node>) {
+        let font_color = |font: u16| -> Option<String> {
+            self.ex
+                .eqtb()
+                .font(font)
+                .metrics
+                .as_ref()
+                .and_then(|metrics| metrics.open_type())
+                .and_then(|otf| otf.color_rgb())
+                .map(str::to_owned)
+        };
+        let mut out = Vec::with_capacity(nodes.len());
+        let mut current: Option<String> = None;
+        for node in nodes.drain(..) {
+            let next = match &node {
+                Node::Glyph(g) => Some(font_color(g.font)),
+                Node::Word(w) => Some(font_color(w.font)),
+                Node::Special(_) | Node::Write(_) | Node::SavePos => Some(None),
+                _ => None,
+            };
+            if let Some(next) = next {
+                if next != current {
+                    match (&current, &next) {
+                        (None, Some(color)) => {
+                            out.push(Node::special(pdf_whatsit::colorstack(
+                                0,
+                                ColorStackCommand::Push,
+                                color.as_bytes(),
+                            )));
+                        }
+                        (Some(_), Some(color)) => {
+                            out.push(Node::special(pdf_whatsit::colorstack(
+                                0,
+                                ColorStackCommand::Set,
+                                color.as_bytes(),
+                            )));
+                        }
+                        (Some(_), None) => {
+                            out.push(Node::special(pdf_whatsit::colorstack(
+                                0,
+                                ColorStackCommand::Pop,
+                                b"",
+                            )));
+                        }
+                        (None, None) => {}
+                    }
+                    current = next;
+                }
+            }
+            out.push(node);
+        }
+        if current.is_some() {
+            out.push(Node::special(pdf_whatsit::colorstack(
+                0,
+                ColorStackCommand::Pop,
+                b"",
+            )));
+        }
+        *nodes = out;
+    }
+
     fn break_paragraph(&mut self, display_widow: bool) -> Option<i32> {
         // The first line break of an iniTeX run packs the packed trie
         // (tex.web:17513); after it, saved hyph codes are in force.
@@ -7166,6 +7520,7 @@ impl Interpreter {
         // line the paragraph began on.
         let pack_begin_line = level.line;
         let mut list = level.list;
+        self.kern_lua_glyph_boundaries(&mut list);
         // `check_shrinkage` (tex.web:16281): a paragraph's glue may not have
         // infinite shrink, because that would let a line of any length fit.
         // TeX complains once and makes the shrink finite before breaking.
@@ -7251,9 +7606,9 @@ impl Interpreter {
             None
         };
         let start_line = prev_graf.saturating_add(1).max(1);
-        let (lines, lr_stack, trace) = if tracing_paragraphs {
-            let (lines, lr_stack, trace) =
-                prelum_par::break_lines_with_lr_looseness_from_traced_protrusion(
+        let (lines, lr_stack, trace, passes) = if tracing_paragraphs {
+            let (lines, lr_stack, trace, passes) =
+                prelum_par::break_lines_with_lr_looseness_from_traced_protrusion_passes(
                     &list,
                     &break_params,
                     break_shape,
@@ -7263,10 +7618,10 @@ impl Interpreter {
                     start_line,
                     protrusion_ref,
                 );
-            (lines, lr_stack, Some(trace))
+            (lines, lr_stack, Some(trace), passes)
         } else {
-            let (lines, lr_stack) =
-                prelum_par::break_lines_with_lr_looseness_from_protrusion(
+            let (lines, lr_stack, passes) =
+                prelum_par::break_lines_with_lr_looseness_from_protrusion_passes(
                     &list,
                     &break_params,
                     break_shape,
@@ -7276,7 +7631,7 @@ impl Interpreter {
                     start_line,
                     protrusion_ref,
                 );
-            (lines, lr_stack, None)
+            (lines, lr_stack, None, passes)
         };
         self.lr_stack = lr_stack;
         if let Some(trace) = trace {
@@ -7284,6 +7639,10 @@ impl Interpreter {
                 self.write_line(line);
             }
         }
+        // The glyphs made while reading the paragraph already warned once
+        // (the first scanning pass); extra passes and line packing each
+        // report the missing characters again in LuaTeX.
+        self.warn_missing_in_scan(&list, passes.saturating_sub(1));
 
         let count = lines.len();
         // \prevgraf is the number of lines the paragraph made, and it
@@ -7324,6 +7683,8 @@ impl Interpreter {
             } else {
                 0
             };
+            self.colorize_line_nodes(&mut line_nodes);
+            self.warn_missing_in_scan(&line_nodes, 1);
             let (mut line_box, hoisted) =
                 HList::packed_detaching(line_nodes, Target::To(width), self.overfull());
             if lr_problems > 0 {
@@ -7450,6 +7811,76 @@ impl Interpreter {
     /// The glyph a hyphen break inserts: `\hyphenchar` of the current font,
     /// or nothing when it is negative or the font has no such character
     /// (tex.web:17558).
+    /// Pair kerning between two adjacent LuaTeX glyph nodes that were
+    /// shaped in separate runs (for instance the body of `\accent` and the
+    /// following token).  HarfBuzz shapes a whole run of glyph nodes at
+    /// once, so a kern crosses those run boundaries.
+    fn lua_pair_kern(&self, font: u16, first: u32, second: u32) -> Option<prelum_box::Scaled> {
+        let (Some(a), Some(b)) = (char::from_u32(first), char::from_u32(second)) else {
+            return None;
+        };
+        let eqtb = self.ex.eqtb();
+        let Some(FontMetrics::OpenType(otf)) = eqtb.font(font).metrics.as_ref() else {
+            return None;
+        };
+        let glyph_a = otf.glyph(a)?;
+        let glyph_b = otf.glyph(b)?;
+        let shaped = crate::interp::lig::shape_native(otf, &[first, second]);
+        if shaped.glyphs.len() != 2
+            || shaped.glyphs[0].glyph != glyph_a
+            || shaped.glyphs[1].glyph != glyph_b
+        {
+            return None;
+        }
+        let upem = f64::from(otf.font().units_per_em());
+        let size = f64::from(otf.size_scaled());
+        if size <= 0.0 || !otf.is_lua_scaling() {
+            return None;
+        }
+        let advance_units =
+            (f64::from(shaped.glyphs[0].advance) * upem / size).round() as i32;
+        let width_units = otf.font().advance(glyph_a)?;
+        (advance_units != width_units)
+            .then(|| otf.scale_units(advance_units - width_units))
+    }
+
+    /// Apply kerning across adjacent LuaTeX glyph nodes that were shaped as
+    /// separate words (LuaTeX's shaper processes the whole contiguous run).
+    fn kern_lua_glyph_boundaries(&self, nodes: &mut Vec<Node>) {
+        if self.personality() != Personality::LuaTeX {
+            return;
+        }
+        let mut i = 0;
+        while i + 1 < nodes.len() {
+            let pair = match &nodes[i] {
+                Node::Glyph(a) => {
+                    let mut j = i + 1;
+                    while j < nodes.len()
+                        && matches!(nodes[j], Node::Tag(tag) if tag & 0xff00_0000 == 0x4c00_0000)
+                    {
+                        j += 1;
+                    }
+                    match nodes.get(j) {
+                        Some(Node::Glyph(b)) if a.font == b.font => {
+                            Some((j, a.font, a.ch, b.ch))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some((j, font, first, second)) = pair {
+                if let Some(kern) = self.lua_pair_kern(font, first, second) {
+                    nodes.insert(j, Node::Kern(kern));
+                    nodes.insert(j, Node::Tag(crate::show::KERN_TAG_FONT));
+                    i = j + 2;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
     fn hyphen_glyph(&self) -> Option<Node> {
         let e = self.ex.eqtb();
         let font = e.cur_font();
@@ -7465,16 +7896,17 @@ impl Interpreter {
         if !(0..=255).contains(&ch) {
             return None;
         }
+        let code = u32::from(u8::try_from(ch).ok()?);
         let metrics = e.font(font).metrics.as_ref()?;
-        // A TFM code is the character; a native font's code is a glyph id,
-        // so the hyphen character goes through the cmap first.
-        let code = match metrics {
-            FontMetrics::Tfm(_) => u32::from(ch as u8),
+        let info = match metrics {
+            FontMetrics::Tfm(_) => {
+                u16::try_from(code).ok().and_then(|c| metrics.metrics().char_info(c))?
+            }
             FontMetrics::OpenType(otf) => {
-                u32::from(otf.glyph(char::from(u8::try_from(ch).ok()?))?)
+                let glyph = char::from_u32(code).and_then(|c| otf.glyph(c))?;
+                otf.glyph_info(glyph)?
             }
         };
-        let info = metrics.metrics().char_info(u16::try_from(code).ok()?)?;
         Some(Node::glyph(
             font,
             code,
@@ -8409,6 +8841,25 @@ impl Interpreter {
     /// the host that resolves the name has no way to know that, so the three
     /// OpenType extensions are tried here.  A name with an extension, and
     /// every TFM name (the whole `pdftex` path), is read once, as before.
+    /// Resolve a LuaTeX `name:` font specification through the host's font
+    /// name table: `name:Family`, `name:Family/B`, `/I`, `/BI`.  The options
+    /// after the next colon (`:mode=node;...`) are not part of the name.
+    fn read_named_font_file(&mut self, name: &[u8]) -> Option<Vec<u8>> {
+        let spec = name.strip_prefix(b"name:")?;
+        let end = spec.iter().position(|&b| b == b':').unwrap_or(spec.len());
+        let family_part = &spec[..end];
+        let (family, style) = match family_part.iter().rposition(|&b| b == b'/') {
+            Some(i) => (&family_part[..i], Some(&family_part[i + 1..])),
+            None => (family_part, None),
+        };
+        let family = std::str::from_utf8(family).ok()?;
+        let style = match style {
+            Some(bytes) => Some(std::str::from_utf8(bytes).ok()?),
+            None => None,
+        };
+        self.font_source.as_mut()?.read_named_font(family, style)
+    }
+
     fn read_font_file(&mut self, file: &[u8], native: bool) -> Option<Vec<u8>> {
         let source = self.font_source.as_mut()?;
         if !native || file.contains(&b'.') {
@@ -8716,7 +9167,7 @@ impl Interpreter {
         // the font that was just defined.
         self.ex.eqtb_mut().set(target, Meaning::Font(0), global);
         self.maybe_equals();
-        let name = self.ex.scan_file_name();
+        let name = self.ex.scan_font_file_name();
         if name.is_empty() {
             self.diag(DiagnosticKind::MissingFileName);
             self.ex.eqtb_mut().set(target, Meaning::Font(0), global);
@@ -8726,7 +9177,8 @@ impl Interpreter {
         // which is how a native font with spaces in it can be named; the
         // brackets that mark a file are then the first thing inside the
         // quotes.  `pdftex` keeps the quotes in the name, as it always has.
-        let name = if self.personality() == Personality::XeTeX
+        let unicode_engine = matches!(self.personality(), Personality::XeTeX | Personality::LuaTeX);
+        let name = if unicode_engine
             && name.len() >= 2
             && name.first() == Some(&b'"')
             && name.last() == Some(&b'"')
@@ -8779,14 +9231,21 @@ impl Interpreter {
         // lookups -- so the list is dropped here and the file between the
         // brackets is what the provider is asked for.  A name that is not
         // bracketed is a TFM name, colon and all.
-        let native = self.personality() == Personality::XeTeX && name.starts_with(b"[");
-        let file: &[u8] = if native {
+        let named = unicode_engine && name.starts_with(b"name:");
+        let bracketed = unicode_engine && name.starts_with(b"[");
+        let native = named || bracketed;
+        let file: &[u8] = if bracketed {
             let close = name.iter().position(|&b| b == b']').unwrap_or(name.len());
             &name[1..close]
         } else {
             &name[..]
         };
-        let Some(bytes) = self.read_font_file(file, native) else {
+        let bytes = if named {
+            self.read_named_font_file(&name)
+        } else {
+            self.read_font_file(file, native)
+        };
+        let Some(bytes) = bytes else {
             self.font_not_loadable(DiagnosticKind::FontNotLoadable {
                 target: target_name,
                 name: shown,
@@ -8844,10 +9303,34 @@ impl Interpreter {
                 return;
             }
             let features = prelum_font_otf::features_in_name(&name);
-            let metrics = FontMetrics::OpenType(std::sync::Arc::new(
-                prelum_font_otf::OtfFont::new(std::sync::Arc::new(parsed), at)
-                    .with_features(features),
-            ));
+            let tex_ligatures = features
+                .iter()
+                .any(|&(tag, value)| tag == *b"tlig" && value != 0)
+                || name
+                    .windows(b"mapping=tex-text".len())
+                    .any(|window| window == b"mapping=tex-text");
+            let mut otf = prelum_font_otf::OtfFont::new(std::sync::Arc::new(parsed), at)
+                .with_features(features)
+                .with_tex_ligatures(tex_ligatures);
+            if self.personality() == Personality::LuaTeX {
+                otf = otf.with_lua_scaling();
+                if let Some(rgb) = prelum_font_otf::color_in_name(&name) {
+                    if !self.lua_color_handler_logged {
+                        self.lua_color_handler_logged = true;
+                        for callback in [
+                            "post_linebreak_filter",
+                            "hpack_filter",
+                            "post_mlist_to_hlist_filter",
+                        ] {
+                            self.write_line(&format!(
+                                "Inserting `luaotfload.color_handler' in `{callback}'."
+                            ));
+                        }
+                    }
+                    otf = otf.with_color(Some(color_command(rgb)));
+                }
+            }
+            let metrics = FontMetrics::OpenType(std::sync::Arc::new(otf));
             let font = Font {
                 id: Some(target),
                 base_name: file_name,
@@ -9399,6 +9882,7 @@ impl Interpreter {
         } else if self.ex.lexer().has_file_source() {
             self.print_shipout_page(&counts);
         }
+        self.warn_missing_in_shipped_box(&node);
         let mut actions = Vec::new();
         {
             /// `4736286 = 1in, the funny DVI origin offset` (pdftex.web:36175).
@@ -9501,6 +9985,43 @@ impl Interpreter {
         }
         self.page_counts.push(counts);
         self.pages.push(node);
+    }
+
+    /// LuaTeX's PDF backend reports a missing glyph while writing it out
+    /// (`output_one_char`, luatexdir/pdf/pdffont.c:46, which calls
+    /// `char_warning` through `lua_glyph_not_found_callback`).  The test
+    /// suite compares that transcript while this engine writes DVI, so mirror
+    /// the warning for every missing glyph in the shipped box.
+    fn warn_missing_in_shipped_box(&mut self, node: &Node) {
+        if self.ex.lexer().personality() != Personality::LuaTeX
+            || self.ex.eqtb().int_par(IntPar::TracingLostChars) <= 0
+        {
+            return;
+        }
+        let mut missing = Vec::new();
+        self.collect_missing_glyphs_in_box(node, &mut missing);
+        for (font, ch) in missing {
+            self.emit_missing_character_in(font, ch);
+        }
+    }
+
+    fn collect_missing_glyphs_in_box(&self, node: &Node, out: &mut Vec<(u16, u32)>) {
+        match node {
+            Node::HList(h) => {
+                for child in &h.list {
+                    self.collect_missing_glyphs_in_box(child, out);
+                }
+            }
+            Node::VList(v) => {
+                for child in &v.list {
+                    self.collect_missing_glyphs_in_box(child, out);
+                }
+            }
+            Node::Glyph(g) if self.glyph_is_missing(g.font, g.ch) => {
+                out.push((g.font, g.ch));
+            }
+            _ => {}
+        }
     }
 
     /// pdfTeX's `pdf_special` with a non-PDF special in PDF mode
@@ -10090,7 +10611,12 @@ impl Interpreter {
         // code in hex (char-warning-pdftex.ch:33).
         if let DiagnosticKind::MissingCharacter { ch, font, suffix } = kind {
             let level = self.ex.eqtb().int_par(IntPar::TracingLostChars);
-            if level > 2 {
+            let is_error = if self.personality() == Personality::LuaTeX {
+                level == 3 || level > 4
+            } else {
+                level > 2
+            };
+            if is_error {
                 let text = format!(
                     "! Missing character: There is no {}{} in font {}.",
                     crate::diag::print_ascii(*ch),

@@ -2687,6 +2687,9 @@ impl PdfState {
 
 pub struct Eqtb {
     meanings: Vec<Meaning>,
+    /// Bumped whenever a meaning slot is written or restored, so a Lua
+    /// host snapshot can reuse its unchanged meaning table.
+    meaning_epoch: u64,
     save: Vec<Save>,
     /// `PRELUM_TIMING` counters: assignments made, and save entries walked.
     assigns: u64,
@@ -2891,6 +2894,7 @@ impl Eqtb {
         }
         Self {
             meanings: Vec::new(),
+            meaning_epoch: 0,
             save: Vec::new(),
             assigns: 0,
             scanned: 0,
@@ -3022,6 +3026,10 @@ impl Eqtb {
 
     /// The meaning of `cs`, or `Undefined` if the slot has never been written.
     #[must_use]
+    pub fn meaning_epoch(&self) -> u64 {
+        self.meaning_epoch
+    }
+
     pub fn get(&self, cs: Cs) -> Meaning {
         self.meanings
             .get(cs.index() as usize)
@@ -3226,6 +3234,7 @@ impl Eqtb {
     /// releases its reference after the call, as `delete_token_ref(def_ref)`
     /// does (tex.web:22824).
     pub fn set(&mut self, cs: Cs, meaning: Meaning, global: bool) {
+        self.meaning_epoch = self.meaning_epoch.wrapping_add(1);
         let slot = cs.index() as usize;
         if slot >= self.meanings.len() {
             self.meanings.resize(slot + 1, Meaning::Undefined);
@@ -4550,6 +4559,7 @@ impl Eqtb {
                         let current = std::mem::replace(&mut self.meanings[slot], old);
                         self.release(current);
                         self.levels[slot] = level;
+                        self.meaning_epoch = self.meaning_epoch.wrapping_add(1);
                     }
                     if report {
                         events.push(RestoreEvent {
