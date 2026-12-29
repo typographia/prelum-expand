@@ -243,6 +243,9 @@ pub enum DiagnosticKind {
     ImproperAtSize(Scaled),
     /// "Illegal magnification has been changed to 1000".
     IllegalMagnification,
+    /// "Incompatible magnification (1999);\n the previous value will be
+    /// retained (2000)." (`prepare_mag`, tex.web:6133).
+    IncompatibleMagnification { value: i32, retained: i32 },
     /// `\the` (or `\showthe`) was followed by something that is not an
     /// internal quantity.
     /// A backtick followed by a control sequence that is not a single
@@ -641,6 +644,12 @@ impl std::fmt::Display for DiagnosticKind {
             }
             Self::IllegalMagnification => {
                 write!(f, "Illegal magnification has been changed to 1000")
+            }
+            Self::IncompatibleMagnification { value, retained } => {
+                write!(
+                    f,
+                    "Incompatible magnification ({value});\n the previous value will be retained ({retained})."
+                )
             }
             Self::ImproperAlphabeticConstant => {
                 write!(f, "Improper alphabetic constant")

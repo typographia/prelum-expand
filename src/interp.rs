@@ -10073,6 +10073,7 @@ impl Interpreter {
     /// deferred \write inside it runs now, in the order the page would draw
     /// them.
     fn ship(&mut self, node: Node) {
+        self.ex.prepare_mag();
         // \count0 through \count9 are read now, not when the file is written:
         // an output routine sets them per page (tex.web:12650).
         let mut counts = [0i32; 10];

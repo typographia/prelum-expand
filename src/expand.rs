@@ -798,6 +798,8 @@ pub struct Expander {
     relax_guard: Option<(Token, usize)>,
     /// Set when an expression step went out of range (`arith_error`).
     arith_error: bool,
+    /// `mag_set` (tex.web:6124): the magnification frozen by `prepare_mag`.
+    mag_set: i32,
     /// How deep the expression scanner is nested.
     expr_depth: u32,
     /// How many parentheses are open in the current `scan_expr` call.  Each
@@ -1237,6 +1239,7 @@ impl Expander {
             insert_heights: [0; 256],
             hyphen_data: vec![prelum_hyphen::LanguageData::default(); prelum_hyphen::LANGUAGES],
             arith_error: false,
+            mag_set: 0,
             expr_depth: 0,
             expr_paren_depth: 0,
             glue_id: 0,
@@ -6547,12 +6550,8 @@ impl Expander {
         // `f`; an illegal `\mag` is reported and reset to 1000 just as
         // `prepare_mag` does before converting.
         if true_unit {
-            let mut mag = self.eqtb.int_par(IntPar::Mag);
-            if !(1..=32_768).contains(&mag) {
-                self.diag(DiagnosticKind::IllegalMagnification);
-                mag = 1000;
-                self.eqtb_mut().set_int_par(IntPar::Mag, mag, true);
-            }
+            self.prepare_mag();
+            let mag = self.eqtb.int_par(IntPar::Mag);
             if mag != 1000 {
                 let mag = i64::from(mag);
                 let (q, r) = xn_over_d(cur_val, 1000, mag);
@@ -7079,6 +7078,28 @@ impl Expander {
         }
         normalize_glue(&mut out);
         out
+    }
+
+    /// `prepare_mag` (tex.web:6132): freeze the magnification ratio for the
+    /// job.  A later change is reported and reverted to the first value;
+    /// an out-of-range value is reported and becomes 1000.
+    pub fn prepare_mag(&mut self) {
+        let mut mag = self.eqtb.int_par(IntPar::Mag);
+        if self.mag_set > 0 && mag != self.mag_set {
+            let retained = self.mag_set;
+            self.diag(DiagnosticKind::IncompatibleMagnification {
+                value: mag,
+                retained,
+            });
+            mag = retained;
+            self.eqtb_mut().set_int_par(IntPar::Mag, mag, true);
+        }
+        if !(1..=32_768).contains(&mag) {
+            self.diag(DiagnosticKind::IllegalMagnification);
+            mag = 1000;
+            self.eqtb_mut().set_int_par(IntPar::Mag, mag, true);
+        }
+        self.mag_set = mag;
     }
 
     /// `scan_glue` (tex.web:9074): a width, then an optional `plus` and

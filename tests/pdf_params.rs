@@ -1,7 +1,7 @@
 //! pdfTeX's configuration parameters and TeX's `true` units.
 
 use prelum_expand::eqtb::{DimenPar, IntPar, ToksPar};
-use prelum_expand::Interpreter;
+use prelum_expand::{DiagnosticKind, Interpreter};
 use prelum_input::{BytesSource, CatcodeTable, Personality};
 
 fn run(src: &str) -> Interpreter {
@@ -108,4 +108,36 @@ fn true_units_compensate_for_magnification() {
     let it = run("\\mag=2000 \\dimen0=1truein \\dimen1=0.5in \\ifdim\\dimen0=\\dimen1 \\message{EQUAL}\\else \\message{UNEQUAL}\\fi");
     assert!(it.transcript().contains("EQUAL"), "{}", it.transcript());
     assert_eq!(it.expander().eqtb().dimen(0), 2_368_143);
+}
+
+#[test]
+fn prepare_mag_freezes_and_reverts_later_changes() {
+    let it = run(
+        "\\mag=2000 \\dimen0=1truein \\mag=1999 \\dimen1=1truein \
+         \\message{[\\the\\mag][\\the\\dimen0][\\the\\dimen1]}",
+    );
+    assert!(
+        it.transcript()
+            .contains("[2000][36.135pt][36.135pt]"),
+        "{}",
+        it.transcript()
+    );
+    assert!(
+        it.diagnostics().iter().any(|d| matches!(
+            d.kind,
+            DiagnosticKind::IncompatibleMagnification {
+                value: 1999,
+                retained: 2000
+            }
+        )),
+        "{:?}",
+        it.diagnostics()
+    );
+
+    let it = run("\\mag=0 \\dimen0=1truein \\message{[\\the\\mag]}");
+    assert!(it.transcript().contains("[1000]"), "{}", it.transcript());
+    assert!(it
+        .diagnostics()
+        .iter()
+        .any(|d| matches!(d.kind, DiagnosticKind::IllegalMagnification)));
 }
