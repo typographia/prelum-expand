@@ -17,7 +17,7 @@ use crate::eqtb::{
 };
 use crate::interp::{
     ChunkDestination, FileSource, LuaHostChanges, LuaHostSnapshot, LuaInput, LuaOutput,
-    LuaPushToken, LuaScanRequest, LuaScanValue, LuaScannedToken, LuaSource, Mode,
+    LuaMacroBody, LuaPushToken, LuaScanRequest, LuaScanValue, LuaScannedToken, LuaSource, Mode,
 };
 use crate::print::{print_glue, print_int, print_mu_glue, print_roman_int};
 use md5::{Digest, Md5};
@@ -2558,10 +2558,67 @@ impl Expander {
                 b"prelum@pdfvariable@minorversion",
                 IntPar::PdfMinorVersion,
             ));
+        } else if self.scan_keyword(b"majorversion") {
+            keyword_int = true;
+            alias = Some(self.pdf_variable_alias(
+                b"prelum@pdfvariable@majorversion",
+                IntPar::PdfMajorVersion,
+            ));
+        } else if self.scan_keyword(b"objcompresslevel") {
+            keyword_int = true;
+            alias = Some(self.pdf_variable_alias(
+                b"prelum@pdfvariable@objcompresslevel",
+                IntPar::PdfObjCompressLevel,
+            ));
+        } else if self.scan_keyword(b"linkmargin") {
+            alias = Some(self.pdf_variable_dimen_alias(
+                b"prelum@pdfvariable@linkmargin",
+                DimenPar::PdfLinkMargin,
+            ));
+        } else if self.scan_keyword(b"pagesattr") {
+            alias = Some(self.pdf_variable_toks_alias(
+                b"prelum@pdfvariable@pagesattr",
+                ToksPar::PdfPagesAttr,
+            ));
+        } else if self.scan_keyword(b"pageresources") {
+            alias = Some(self.pdf_variable_toks_alias(
+                b"prelum@pdfvariable@pageresources",
+                ToksPar::PdfPageResources,
+            ));
+        } else if self.scan_keyword(b"pageattr") {
+            alias = Some(self.pdf_variable_toks_alias(
+                b"prelum@pdfvariable@pageattr",
+                ToksPar::PdfPageAttr,
+            ));
+        } else if self.scan_keyword(b"xformattr") {
+            alias = Some(self.pdf_variable_toks_alias(
+                b"prelum@pdfvariable@xformattr",
+                ToksPar::PdfVariableXFormAttr,
+            ));
+        } else if self.scan_keyword(b"xformresources") {
+            alias = Some(self.pdf_variable_toks_alias(
+                b"prelum@pdfvariable@xformresources",
+                ToksPar::PdfVariableXFormResources,
+            ));
+        } else if self.scan_keyword(b"pkmode") {
+            alias = Some(self.pdf_variable_toks_alias(
+                b"prelum@pdfvariable@pkmode",
+                ToksPar::PdfVariablePkMode,
+            ));
+        } else if self.scan_keyword(b"trailerid") {
+            alias = Some(self.pdf_variable_toks_alias(
+                b"prelum@pdfvariable@trailerid",
+                ToksPar::PdfVariableTrailerId,
+            ));
         } else if self.scan_keyword(b"horigin") || self.scan_keyword(b"vorigin") {
             keyword_text.push_str("1in");
         } else {
             self.diag(DiagnosticKind::MissingNumber);
+            return;
+        }
+        if let Some(cs) = alias {
+            let span = self.lexer.span();
+            self.push_back((Token::Cs(cs), span));
             return;
         }
         let mut next = self.next_expanded_spanned();
@@ -2580,11 +2637,7 @@ impl Expander {
             self.push_back(token);
         }
         let span = self.lexer.span();
-        if let Some(cs) = alias {
-            self.push_back((Token::Cs(cs), span));
-        } else {
-            self.push_back_all(string_tokens(&keyword_text, span));
-        }
+        self.push_back_all(string_tokens(&keyword_text, span));
     }
 
     /// Skip spaces and `\relax` tokens, returning the next expanded token.
@@ -3140,6 +3193,18 @@ impl Expander {
         cs
     }
 
+    fn pdf_variable_dimen_alias(&mut self, name: &[u8], parameter: DimenPar) -> Cs {
+        let cs = self.lexer.interner_mut().intern_multi(name);
+        self.eqtb.set(cs, Meaning::DimenPar(parameter), true);
+        cs
+    }
+
+    fn pdf_variable_toks_alias(&mut self, name: &[u8], parameter: ToksPar) -> Cs {
+        let cs = self.lexer.interner_mut().intern_multi(name);
+        self.eqtb.set(cs, Meaning::ToksPar(parameter), true);
+        cs
+    }
+
     /// `\directlua` (luatex: `lua_code`): a convert, so it expands -- inside
     /// an `\edef` its output is part of the body -- and the chunk's
     /// `tex.print` output is read back as input.
@@ -3237,6 +3302,8 @@ impl Expander {
                     }
                     if let Some(catcode) = chunk.catcode {
                         self.push_lua_cprint(&chunk.text, catcode);
+                    } else if let Some(table) = chunk.catcode_table {
+                        self.push_lua_table_text(&chunk.text, table);
                     } else if chunk.other {
                         self.push_lua_text(&chunk.text);
                     } else if !chunk.text.is_empty() {
@@ -3308,6 +3375,12 @@ impl Expander {
                 *ch,
                 Catcode::from_u8(*cat).unwrap_or(Catcode::Other),
             ),
+            LuaPushToken::CharGiven(ch) => {
+                let name = format!(" prelum lua char {:x}", u32::from(*ch));
+                let cs = self.lexer.interner_mut().intern_multi(name.as_bytes());
+                self.eqtb.set(cs, Meaning::Char(*ch), true);
+                Token::Cs(cs)
+            }
             LuaPushToken::Cs { name, active } => {
                 let cs = if *active {
                     let ch = name.chars().next().unwrap_or('\0');
@@ -3553,6 +3626,70 @@ impl Expander {
                 for &byte in text {
                     tokens.push((Token::Char(char::from(byte), cat), SourceSpan::SYNTHETIC));
                 }
+            }
+        }
+        self.push_back_all(tokens);
+    }
+
+    /// Read back a chunk written with a positive catcode-table selector
+    /// (`tex.print(table, ...)`): the text is tokenized under that table,
+    /// not the active one.
+    fn push_lua_table_text(&mut self, text: &[u8], table: u16) {
+        let Some(catcodes) = self.lexer.catcodes_of(table).cloned() else {
+            self.push_lua_text(text);
+            return;
+        };
+        let chars: Vec<char> = match std::str::from_utf8(text) {
+            Ok(text) => text.chars().collect(),
+            Err(_) => text.iter().map(|&byte| char::from(byte)).collect(),
+        };
+        let span = SourceSpan::SYNTHETIC;
+        let mut tokens = Vec::with_capacity(chars.len());
+        let mut at = 0usize;
+        while at < chars.len() {
+            let ch = chars[at];
+            at += 1;
+            let cat = catcodes.get(u32::from(ch));
+            match cat {
+                Catcode::Ignored => {}
+                Catcode::Comment => {
+                    while at < chars.len() && chars[at] != '\n' && chars[at] != '\r' {
+                        at += 1;
+                    }
+                    if at < chars.len() {
+                        at += 1;
+                        if chars[at - 1] == '\r' && at < chars.len() && chars[at] == '\n' {
+                            at += 1;
+                        }
+                    }
+                }
+                Catcode::Escape => {
+                    let Some(&next) = chars.get(at) else {
+                        break;
+                    };
+                    at += 1;
+                    if catcodes.get(u32::from(next)) == Catcode::Letter {
+                        let mut name = String::new();
+                        name.push(next);
+                        while let Some(&letter) = chars.get(at) {
+                            if catcodes.get(u32::from(letter)) == Catcode::Letter {
+                                name.push(letter);
+                                at += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let cs = self.lexer.interner_mut().intern_multi(name.as_bytes());
+                        tokens.push((Token::Cs(cs), span));
+                    } else {
+                        let mut name = String::new();
+                        name.push(next);
+                        let cs = self.lexer.interner_mut().intern_multi(name.as_bytes());
+                        tokens.push((Token::Cs(cs), span));
+                    }
+                }
+                Catcode::Space => tokens.push((Token::Char(' ', Catcode::Space), span)),
+                _ => tokens.push((Token::Char(ch, cat), span)),
             }
         }
         self.push_back_all(tokens);
@@ -4353,6 +4490,12 @@ impl Expander {
         snapshot.catcodes = (0..256u32)
             .map(|ch| catcodes.get(ch).as_u8())
             .collect();
+        snapshot.catcode_tables = self
+            .lexer
+            .catcode_tables()
+            .into_iter()
+            .map(|(number, _)| number)
+            .collect();
         for &par in IntPar::ALL {
             snapshot.int_pars.push((
                 String::from_utf8_lossy(par.name()).into_owned(),
@@ -4444,6 +4587,9 @@ impl Expander {
             let cs = self.lexer.interner_mut().intern(name.as_bytes());
             self.eqtb.set(cs, meaning, global);
         }
+        for definition in changes.macros {
+            self.apply_lua_macro(definition);
+        }
         for batch in changes.pushed_tokens {
             let mut tokens = Vec::with_capacity(batch.len());
             for token in &batch {
@@ -4451,6 +4597,74 @@ impl Expander {
             }
             self.push_back_all(tokens);
         }
+    }
+
+    fn apply_lua_macro(&mut self, change: LuaMacroBody) {
+        let catcodes = change
+            .table
+            .and_then(|table| u16::try_from(table).ok())
+            .and_then(|table| self.lexer.catcodes_of(table).cloned())
+            .unwrap_or_else(|| self.lexer.catcodes().clone());
+        let mut body: Vec<Spanned> = Vec::new();
+        let chars: Vec<char> = change.text.chars().collect();
+        let mut at = 0usize;
+        while at < chars.len() {
+            let ch = chars[at];
+            let cat = catcodes.get(u32::from(ch));
+            at += 1;
+            if cat != Catcode::Escape || at >= chars.len() {
+                body.push((Token::Char(ch, cat), SourceSpan::SYNTHETIC));
+                continue;
+            }
+            let name_start = at;
+            let next = chars[at];
+            let next_cat = catcodes.get(u32::from(next));
+            let found = if next_cat == Catcode::Letter {
+                let mut name = String::new();
+                while at < chars.len() {
+                    let letter = chars[at];
+                    if catcodes.get(u32::from(letter)) == Catcode::Letter {
+                        name.push(letter);
+                        at += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let found = self.lexer.interner().lookup_multi(name.as_bytes());
+                if found.is_some() {
+                    if at < chars.len()
+                        && catcodes.get(u32::from(chars[at])) == Catcode::Space
+                    {
+                        at += 1;
+                    }
+                } else {
+                    at = name_start;
+                }
+                found
+            } else {
+                at += 1;
+                let found = self.lexer.interner().lookup_single(u32::from(next));
+                if found.is_none() {
+                    at = name_start;
+                }
+                found
+            };
+            match found {
+                Some(cs) => body.push((Token::Cs(cs), SourceSpan::SYNTHETIC)),
+                None => body.push((Token::Char(ch, cat), SourceSpan::SYNTHETIC)),
+            }
+        }
+        let id = self.eqtb.add_macro(Macro {
+            param_text: Rc::from([]),
+            body: Rc::from(body),
+            long: false,
+            outer: false,
+            protected: false,
+        });
+        let unicode = self.lexer.personality().is_unicode();
+        let cs = self.lexer.interner_mut().intern_text(change.name.as_bytes(), unicode);
+        self.eqtb.set(cs, Meaning::Macro(id), change.global);
+        self.eqtb.release_macro(id);
     }
 
     fn lua_toks_snapshot(&self) -> Vec<(u16, String)> {

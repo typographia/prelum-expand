@@ -1775,6 +1775,13 @@ prelum_macros::named_enum! {
         PdfPagesAttr => b"pdfpagesattr" [pdftex],
         PdfPageAttr => b"pdfpageattr" [pdftex],
         PdfPageResources => b"pdfpageresources" [pdftex],
+        /// LuaTeX's `\pdfvariable` token-list backend variables.  The
+        /// names are internal aliases; LuaTeX reaches them through
+        /// `\pdfvariable <keyword>`, not as primitives.
+        PdfVariableXFormAttr => b"prelum@pdfvariable@xformattr" [pdftex],
+        PdfVariableXFormResources => b"prelum@pdfvariable@xformresources" [pdftex],
+        PdfVariablePkMode => b"prelum@pdfvariable@pkmode" [pdftex],
+        PdfVariableTrailerId => b"prelum@pdfvariable@trailerid" [pdftex],
     }
 }
 

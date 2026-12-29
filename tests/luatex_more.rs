@@ -265,7 +265,7 @@ fn lua_luadef_and_function_callbacks_invoke_the_lua_source() {
             let text = String::from_utf8_lossy(code).into_owned();
             self.0.borrow_mut().push(text.clone());
             if text.contains("get_functions_table") {
-                Ok(LuaOutput { chunks: vec![LuaChunk { text: b"OK".to_vec(), other: true, catcode: None, destination: ChunkDestination::Input }], ..LuaOutput::default() })
+                Ok(LuaOutput { chunks: vec![LuaChunk { text: b"OK".to_vec(), other: true, catcode: None, catcode_table: None, destination: ChunkDestination::Input }], ..LuaOutput::default() })
             } else {
                 Ok(LuaOutput::default())
             }
@@ -393,7 +393,7 @@ fn lua_late_lua_runs_at_shipout_not_where_it_is_read() {
             Ok(LuaOutput {
                 chunks: vec![LuaChunk {
                     text: b"[RUN]".to_vec(),
-                    other: false, catcode: None,
+                    other: false, catcode: None, catcode_table: None,
                     destination: ChunkDestination::Transcript,
                 }],
                 ..LuaOutput::default()

@@ -72,7 +72,7 @@ fn what_the_chunk_wrote_is_read_as_input() {
             chunks: vec![LuaChunk {
                 text: b"\\message{lua}".to_vec(),
                 other: false,
-                catcode: None,
+                catcode: None, catcode_table: None,
                 destination: ChunkDestination::Input,
             }],
             primitives: Vec::new(),
@@ -174,7 +174,7 @@ fn directlua_expands_inside_an_edef() {
         Ok(LuaOutput {
             chunks: vec![LuaChunk {
                 text: b"v0.33".to_vec(),
-                other: true, catcode: None,
+                other: true, catcode: None, catcode_table: None,
                 destination: ChunkDestination::Input,
             }],
             primitives: Vec::new(),
@@ -197,7 +197,7 @@ fn write_output_is_other_characters() {
         Ok(LuaOutput {
             chunks: vec![LuaChunk {
                 text: b"\\a".to_vec(),
-                other: true, catcode: None,
+                other: true, catcode: None, catcode_table: None,
                 destination: ChunkDestination::Input,
             }],
             primitives: Vec::new(),
@@ -220,7 +220,7 @@ fn print_output_is_read_as_tex() {
             chunks: vec![LuaChunk {
                 text: b"\\message{printed}".to_vec(),
                 other: false,
-                catcode: None,
+                catcode: None, catcode_table: None,
                 destination: ChunkDestination::Input,
             }],
             primitives: Vec::new(),

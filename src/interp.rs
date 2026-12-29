@@ -122,6 +122,8 @@ pub struct LuaHostSnapshot {
     pub mu_skips: Vec<(u16, Glue)>,
     /// Catcodes 0..=255, in numeric order.
     pub catcodes: Vec<u8>,
+    /// Numbers of the catcode tables that exist.
+    pub catcode_tables: Vec<u16>,
     /// Lowercase codes 0..=255.
     pub lower: Vec<i32>,
     /// Uppercase codes 0..=255.
@@ -158,12 +160,29 @@ pub struct LuaHostChanges {
     /// Token batches pushed with `token.put_next`, in call order.  Each
     /// batch is read in order; later calls are read before earlier ones.
     pub pushed_tokens: Vec<Vec<LuaPushToken>>,
+    /// Macros defined by `token.set_macro`, tokenized and installed when
+    /// the chunk returns.
+    pub macros: Vec<LuaMacroBody>,
+}
+
+/// A macro body assigned by `token.set_macro`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LuaMacroBody {
+    /// The catcode table number to tokenize with, when one was named.
+    pub table: Option<i32>,
+    /// The control sequence name, without the escape character.
+    pub name: String,
+    /// The source text of the body.
+    pub text: String,
+    /// Whether the assignment is global.
+    pub global: bool,
 }
 
 /// A token pushed back into the TeX input from Lua.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LuaPushToken {
     Char { ch: char, cat: u8 },
+    CharGiven(char),
     Cs { name: String, active: bool },
     Param(u8),
     DontExpand,
@@ -369,6 +388,8 @@ pub struct LuaChunk {
     pub other: bool,
     /// The catcode `tex.cprint` asked for each character, when it named one.
     pub catcode: Option<u8>,
+    /// The positive catcode table `tex.print(table, ...)` selected.
+    pub catcode_table: Option<u16>,
     /// Where the bytes go: the input or the transcript.
     pub destination: ChunkDestination,
 }
@@ -1266,6 +1287,11 @@ impl Interpreter {
     #[must_use]
     pub fn with_personality(personality: Personality, catcodes: CatcodeTable) -> Self {
         let mut ex = Expander::with_personality(personality, catcodes);
+        if personality == Personality::LuaTeX {
+            ex.eqtb_mut().set_int_par(IntPar::Outputmode, 1, true);
+            ex.eqtb_mut().set_dimen_par(DimenPar::Pagewidth, 39_158_276, true);
+            ex.eqtb_mut().set_dimen_par(DimenPar::Pageheight, 55_380_990, true);
+        }
         // \nullfont exists before any \font runs (tex.web:10784).
         let nullfont = ex.lexer_mut().interner_mut().intern_multi(b"nullfont");
         ex.eqtb_mut().set(nullfont, Meaning::Font(0), true);
@@ -6207,10 +6233,10 @@ impl Interpreter {
             || self.ex.scan_keyword(b"thread")
         {
             let _ = self.ex.scan_int();
-        } else if self.ex.scan_keyword(b"endthread")
-            || self.ex.scan_keyword(b"glyphtounicode")
-            || self.ex.scan_keyword(b"includechars")
-        {
+        } else if self.ex.scan_keyword(b"glyphtounicode") {
+            let _name = self.scan_pdf_tokens(true);
+            let _code = self.scan_pdf_tokens(true);
+        } else if self.ex.scan_keyword(b"endthread") || self.ex.scan_keyword(b"includechars") {
         } else {
             self.pdf_error("pdfextension", "unexpected use of \\pdfextension");
         }

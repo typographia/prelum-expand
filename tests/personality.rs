@@ -113,4 +113,8 @@ fn the_luatex_personality_drops_pdf_names_and_adds_luatex_ones() {
     assert_eq!(it.transcript(), "[F][F][T][1]");
     let utf8 = run_for(Personality::LuaTeX, "caf\u{e9}");
     assert_eq!(text(&utf8), "caf\u{e9}");
+    let page = run_for(Personality::LuaTeX, r"\message{[\the\pagewidth][\the\pageheight]}");
+    assert_eq!(page.transcript(), "[597.50787pt][845.04684pt]");
+    let mode = run_for(Personality::LuaTeX, r"\message{[\the\outputmode]}");
+    assert_eq!(mode.transcript(), "[1]");
 }

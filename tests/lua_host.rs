@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use prelum_expand::eqtb::{ATTRIBUTE_BASE, UNUSED_ATTRIBUTE};
 use prelum_expand::{
-    Interpreter, LuaHostChanges, LuaHostSnapshot, LuaOutput, LuaSource, Meaning,
+    Interpreter, LuaHostChanges, LuaHostSnapshot, LuaMacroBody, LuaOutput, LuaSource, Meaning,
 };
 use prelum_input::{BytesSource, CatcodeTable, Personality};
 
@@ -159,4 +159,43 @@ fn pdfvariable_reads_and_assigns_compresslevel_and_minorversion() {
     assert!(it.transcript().contains("[9][4]"), "{}", it.transcript());
     assert!(it.transcript().contains("[0][7]"), "{}", it.transcript());
     assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+}
+
+#[test]
+fn pdfvariable_handles_majorversion_objcompresslevel_and_linkmargin() {
+    let (it, _seen) = run_host(
+        "\\edef\\a{\\pdfvariable majorversion}\\edef\\o{\\pdfvariable objcompresslevel}\\edef\\l{\\pdfvariable linkmargin}\\message{[\\the\\a][\\the\\l]}\\pdfvariable objcompresslevel=2\\l=1pt\\message{[\\the\\o][\\the\\l]}\\edef\\pa{\\pdfvariable pageattr}\\pa{/Rotate 0}\\message{[\\the\\pa]}",
+        LuaHostChanges::default(),
+    );
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    assert_eq!(it.transcript(), "[1][0.0pt] [2][1.0pt] [/Rotate 0]");
+}
+
+#[test]
+fn pdfextension_glyphtounicode_consumes_its_two_token_lists() {
+    let (it, _seen) = run_host(
+        "\\setbox0=\\hbox{\\pdfextension glyphtounicode{A}{0041}}\\message{[\\the\\wd0]}",
+        LuaHostChanges::default(),
+    );
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    assert_eq!(it.transcript(), "[0.0pt]");
+}
+
+#[test]
+fn directlua_host_macro_bodies_use_the_named_catcode_table() {
+    let changes = LuaHostChanges {
+        macros: vec![LuaMacroBody {
+            table: Some(1),
+            name: "luafoo".to_string(),
+            text: "%".to_string(),
+            global: true,
+        }],
+        ..LuaHostChanges::default()
+    };
+    let (it, _seen) = run_host(
+        "\\initcatcodetable1 \\catcodetable1 \\catcode`\\%=12 \\catcodetable0 \\directlua{x}\\message{[\\luafoo]}",
+        changes,
+    );
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    assert_eq!(it.transcript(), "[%]");
 }
