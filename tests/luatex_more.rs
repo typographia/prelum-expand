@@ -261,11 +261,11 @@ fn lua_luadef_and_function_callbacks_invoke_the_lua_source() {
     use prelum_expand::{LuaChunk, ChunkDestination, LuaOutput, LuaSource};
     struct Rec( Rc<RefCell<Vec<String>>> );
     impl LuaSource for Rec {
-        fn run(&mut self, code: &[u8]) -> Result<LuaOutput, String> {
+        fn run(&self, code: &[u8]) -> Result<LuaOutput, String> {
             let text = String::from_utf8_lossy(code).into_owned();
             self.0.borrow_mut().push(text.clone());
             if text.contains("get_functions_table") {
-                Ok(LuaOutput { chunks: vec![LuaChunk { text: b"OK".to_vec(), other: true, destination: ChunkDestination::Input }], ..LuaOutput::default() })
+                Ok(LuaOutput { chunks: vec![LuaChunk { text: b"OK".to_vec(), other: true, catcode: None, destination: ChunkDestination::Input }], ..LuaOutput::default() })
             } else {
                 Ok(LuaOutput::default())
             }
@@ -386,14 +386,14 @@ fn lua_late_lua_runs_at_shipout_not_where_it_is_read() {
     use prelum_expand::{ChunkDestination, LuaChunk, LuaOutput, LuaSource};
     struct Rec(Rc<RefCell<Vec<String>>>);
     impl LuaSource for Rec {
-        fn run(&mut self, code: &[u8]) -> Result<LuaOutput, String> {
+        fn run(&self, code: &[u8]) -> Result<LuaOutput, String> {
             self.0
                 .borrow_mut()
                 .push(String::from_utf8_lossy(code).into_owned());
             Ok(LuaOutput {
                 chunks: vec![LuaChunk {
                     text: b"[RUN]".to_vec(),
-                    other: false,
+                    other: false, catcode: None,
                     destination: ChunkDestination::Transcript,
                 }],
                 ..LuaOutput::default()
@@ -470,4 +470,13 @@ fn lua_unicode_math_names_use_the_xetex_wide_codes() {
     let text = it.transcript();
     assert!(text.contains("[uchar]"), "{text}");
     assert!(!text.contains("[ucharcat]"), "{text}");
+}
+
+#[test]
+fn alignmark_is_a_parameter_character_in_macro_definitions() {
+    let it = run(
+        r"\def\a{\ifx\alignmark\alignmark N\else Y\fi}\def\b#1{\ifx\alignmark\alignmark#1T\else F\fi}\message{\a[\b\alignmark][\b x]}",
+    );
+    assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
+    assert_eq!(it.transcript(), "Y[T][F]");
 }

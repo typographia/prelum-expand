@@ -20,15 +20,15 @@ struct HostStub {
 }
 
 impl LuaSource for HostStub {
-    fn prime_host(&mut self, snapshot: &LuaHostSnapshot) {
-        self.seen.borrow_mut().snapshot = Some(snapshot.clone());
+    fn prime_host(&self, snapshot: LuaHostSnapshot) {
+        self.seen.borrow_mut().snapshot = Some(snapshot);
     }
 
-    fn take_host_changes(&mut self) -> LuaHostChanges {
+    fn take_host_changes(&self) -> LuaHostChanges {
         std::mem::take(&mut self.seen.borrow_mut().changes)
     }
 
-    fn run(&mut self, _code: &[u8]) -> Result<LuaOutput, String> {
+    fn run(&self, _code: &[u8]) -> Result<LuaOutput, String> {
         Ok(LuaOutput::default())
     }
 }
@@ -78,10 +78,13 @@ fn directlua_host_snapshot_carries_registers_and_names() {
     let foo = snapshot
         .tokens
         .iter()
-        .find(|(name, _)| name == "foo")
+        .find(|(name, _)| name.as_ref() == b"foo")
         .expect("defined macro is in the snapshot");
     assert!(matches!(foo.1, Meaning::Macro(_)));
-    assert!(snapshot.hashtokens.iter().any(|name| name == "foo"));
+    assert!(snapshot
+        .tokens
+        .iter()
+        .any(|(name, _)| name.as_ref() == b"foo"));
 }
 
 #[test]

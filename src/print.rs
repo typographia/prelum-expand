@@ -505,6 +505,13 @@ pub fn meaning_value(
             }
         }
         Meaning::Font(f) => select_font(eqtb, f),
+        Meaning::LuaCall { id, expandable } => {
+            if expandable {
+                format!("expandable luacall {id}")
+            } else {
+                format!("luacall {id}")
+            }
+        }
     }
 }
 
@@ -673,6 +680,13 @@ pub fn trace_cs(lexer: &Lexer, eqtb: &Eqtb, cs: Cs) -> String {
         Meaning::DimenPar(p) => format!("{e}{}", String::from_utf8_lossy(p.name())),
         Meaning::GluePar(p) => format!("{e}{}", String::from_utf8_lossy(p.name())),
         Meaning::ToksPar(p) => format!("{e}{}", String::from_utf8_lossy(p.name())),
+        Meaning::LuaCall { id, expandable } => {
+            if expandable {
+                format!("expandable luacall {id}")
+            } else {
+                format!("luacall {id}")
+            }
+        }
     }
 }
 

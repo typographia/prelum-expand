@@ -71,6 +71,10 @@ pub enum Meaning {
     /// A named token parameter, `\everypar`.  The list lives in the
     /// parameter table, not in the meaning, so two aliases see one list.
     ToksPar(ToksPar),
+    /// A Lua function bound by `token.set_lua`, called as a TeX command.
+    /// `id` indexes the interpreter's function table; `expandable` is the
+    /// LuaTeX distinction between `lua_expandable_call` and `lua_call`.
+    LuaCall { id: i32, expandable: bool },
 }
 
 /// Which personalities bind a name in the tables below.
@@ -103,8 +107,8 @@ impl PrimitiveMask {
         let bit = match personality {
             Personality::PdfTeX => Self::PDFTEX.0,
             Personality::XeTeX => Self::XETEX.0,
-            // LuaTeX keeps the pdfTeX surface and adds its own names.
-            Personality::LuaTeX => Self::LUATEX.0 | Self::PDFTEX.0,
+            // LuaTeX drops the old pdfTeX names and binds its own surface.
+            Personality::LuaTeX => Self::LUATEX.0,
         };
         self.0 & bit != 0
     }
@@ -333,7 +337,7 @@ prelum_macros::named_enum! {
         Font => b"font",
         /// pdfTeX's `\letterspacefont` (pdftex.web:6842): a font whose
         /// characters are widened by a fixed amount.
-        Letterspacefont => b"letterspacefont" [pdftex],
+        Letterspacefont => b"letterspacefont" [pdftex, luatex],
         /// LuaTeX's font-table copy and expansion helpers.
         Copyfont => b"copyfont" [luatex],
         Textfont => b"textfont",
@@ -357,7 +361,7 @@ prelum_macros::named_enum! {
         /// (pdftex web, assign_font_int): the expansion factor and the protrusion and
         /// kerning codes.  The primitive is the storage and its reading;
         /// acting on the values is the PDF writer's job.
-        Efcode => b"efcode" [pdftex],
+        Efcode => b"efcode" [pdftex, luatex],
         Lpcode => b"lpcode",
         Rpcode => b"rpcode",
         Knaccode => b"knaccode" [pdftex],
@@ -365,7 +369,7 @@ prelum_macros::named_enum! {
         Knbscode => b"knbscode" [pdftex],
         Shbscode => b"shbscode" [pdftex],
         Stbscode => b"stbscode" [pdftex],
-        Tagcode => b"tagcode",
+        Tagcode => b"tagcode" [pdftex, luatex],
         /// Lists and boxes.
         Hbox => b"hbox",
         Vbox => b"vbox",
@@ -586,7 +590,7 @@ prelum_macros::named_enum! {
         Indent => b"indent",
         /// pdfTeX's `\quitvmode` (pdftex web, line 29909): a paragraph start
         /// that does nothing outside vertical mode.
-        Quitvmode => b"quitvmode" [pdftex],
+        Quitvmode => b"quitvmode" [pdftex, luatex],
         Noindent => b"noindent",
         /// Conditionals.
         If => b"if",
@@ -620,7 +624,7 @@ prelum_macros::named_enum! {
         Ifpdfabsnum => b"ifpdfabsnum" [pdftex],
         Ifpdfabsdim => b"ifpdfabsdim" [pdftex],
         Ifpdfprimitive => b"ifpdfprimitive" [pdftex],
-        Ifprimitive => b"ifprimitive" [xetex],
+        Ifprimitive => b"ifprimitive" [xetex, luatex],
         /// LuaTeX's names for the absolute comparisons.
         Ifabsnum => b"ifabsnum" [luatex],
         Ifabsdim => b"ifabsdim" [luatex],
@@ -742,7 +746,7 @@ prelum_macros::named_enum! {
         Pdfcreationdate => b"pdfcreationdate" [pdftex],
         /// pdfTeX's `\pdfsavepos` (pdftex.web:35229): a whatsit that records
         /// where it sits when the page is shipped.
-        Pdfsavepos => b"pdfsavepos",
+        Pdfsavepos => b"pdfsavepos" [pdftex, xetex],
         /// LuaTeX's names for the same position whatsit and its result.
         SavePos => b"savepos" [luatex],
         LastXPos => b"lastxpos" [luatex],
@@ -771,8 +775,8 @@ prelum_macros::named_enum! {
         /// `\pdfmapfile` adds a map file's entries and `\pdfmapline` one
         /// line of map data.  The entries are kept in order in `PdfState` and
         /// merged into the host's font map after the run.
-        Pdfmapfile => b"pdfmapfile" [pdftex],
-        Pdfmapline => b"pdfmapline" [pdftex],
+        Pdfmapfile => b"pdfmapfile" [pdftex, xetex],
+        Pdfmapline => b"pdfmapline" [pdftex, xetex],
         Pdfobj => b"pdfobj" [pdftex],
         Pdfximage => b"pdfximage" [pdftex],
         Pdfrefximage => b"pdfrefximage" [pdftex],
@@ -809,11 +813,11 @@ prelum_macros::named_enum! {
         /// `\pdflastxpos` and `\pdflastypos` (pdftex.web:9879): `last_item`s,
         /// so they are read as values and do not expand.  The number is in
         /// scaled points from the page's top-left corner.
-        Pdflastxpos => b"pdflastxpos",
-        Pdflastypos => b"pdflastypos",
+        Pdflastxpos => b"pdflastxpos" [pdftex, xetex],
+        Pdflastypos => b"pdflastypos" [pdftex, xetex],
         /// pdfTeX's `\pdfstrcmp` (pdftex.web:34169): two general texts,
         /// compared byte by byte, as `-1`, `0` or `1`.
-        Pdfstrcmp => b"pdfstrcmp" [pdftex],
+        Pdfstrcmp => b"pdfstrcmp" [pdftex, xetex],
         /// pdfTeX's `\pdfmatch` (pdftex.web:11234): match an extended
         /// regular expression against a string, answering `1`, `0`, or `-1`
         /// for an invalid pattern; optional `icase` and `subcount N`.
@@ -848,13 +852,13 @@ prelum_macros::named_enum! {
         /// pdfTeX's and XeTeX's random numbers: the seed, the uniform
         /// deviate and the seed setter (pdftex web, line 33895).
         Pdfrandomseed => b"pdfrandomseed" [pdftex],
-        Randomseed => b"randomseed" [xetex],
+        Randomseed => b"randomseed" [xetex, luatex],
         Pdfuniformdeviate => b"pdfuniformdeviate" [pdftex],
-        Uniformdeviate => b"uniformdeviate" [xetex],
+        Uniformdeviate => b"uniformdeviate" [xetex, luatex],
         Pdfnormaldeviate => b"pdfnormaldeviate" [pdftex],
-        Normaldeviate => b"normaldeviate" [xetex],
+        Normaldeviate => b"normaldeviate" [xetex, luatex],
         Pdfsetrandomseed => b"pdfsetrandomseed" [pdftex],
-        Setrandomseed => b"setrandomseed" [xetex],
+        Setrandomseed => b"setrandomseed" [xetex, luatex],
         /// `\pdfmdfivesum`/`\mdfivesum`: the uppercase MD5 of a file's
         /// contents (with the `file` keyword) or of the text itself.
         Pdfmdfivesum => b"pdfmdfivesum" [pdftex],
@@ -882,13 +886,13 @@ prelum_macros::named_enum! {
         /// here, and the writers reverse every run that is not in the
         /// direction in force.  With `\TeXXeTstate` not positive the
         /// directive is "Improper \beginL" (etex.ch:3873).
-        Beginl => b"beginL",
+        Beginl => b"beginL" [pdftex, xetex],
         /// `\endL` (etex.ch:3858): the left-to-right run ends here.
-        Endl => b"endL",
+        Endl => b"endL" [pdftex, xetex],
         /// `\beginR` (etex.ch:3860): a right-to-left run starts here.
-        Beginr => b"beginR",
+        Beginr => b"beginR" [pdftex, xetex],
         /// `\endR` (etex.ch:3862): the right-to-left run ends here.
-        Endr => b"endR",
+        Endr => b"endR" [pdftex, xetex],
         /// `\showbox`: the box in a register, printed (tex.web:23714).
         Showbox => b"showbox",
         /// `\showlists`: the whole nest, printed (show_activities, tex.web:4394).
@@ -958,7 +962,7 @@ prelum_macros::named_enum! {
         /// no-op flagged as an if-test, so a macro that expands to a real
         /// conditional can supply the test while branch skipping still
         /// counts this token as an opener.
-        Ifcondition => b"ifcondition",
+        Ifcondition => b"ifcondition" [luatex],
         /// LuaTeX's `\toksapp` family (commands.c, combine_toks_cmd):
         /// append or prepend a braced token list to a token register, with
         /// the `e` form expanding the source and the `g`/`x` forms assigning
@@ -1360,7 +1364,7 @@ prelum_macros::named_enum! {
         /// XeTeX's switch that turns a missing font into a silent null font
         /// (xetex web, line 30400) and pdfTeX's switch for `\primitive`
         /// (pdftex web, line 27698).
-        SuppressFontNotFoundError => b"suppressfontnotfounderror" [xetex],
+        SuppressFontNotFoundError => b"suppressfontnotfounderror" [xetex, luatex],
         IgnorePrimitiveError => b"ignoreprimitiveerror",        /// LuaTeX's `\catcodetable`: an integer parameter that names the
         /// table in force (`assign_int_cmd`, `int_base+cat_code_table_code`).
         /// Assigning it switches; a group that restores it switches back,
@@ -1394,7 +1398,7 @@ prelum_macros::named_enum! {
         /// e-TeX's TeX-XeT switch (etex.ch:3847): positive enables the
         /// direction directives.  The value is stored and the directives are
         /// gated on it (see `Beginl` and its relatives).
-        TeXXeTstate => b"TeXXeTstate",
+        TeXXeTstate => b"TeXXeTstate" [pdftex, xetex],
         /// XeTeX's integer state variables (xetex.web:31930-31951).  They are
         /// assign_int primitives: a package that writes one and reads it back
         /// sees the value it wrote, a group restores it, and \ifdefined finds
@@ -1450,11 +1454,11 @@ prelum_macros::named_enum! {
         /// LuaTeX's error-suppression switches (commands.c,
         /// suppress_*_error_code): each is an assignable integer whose
         /// non-zero value hides one class of error.
-        SuppressLongError => b"suppresslongerror",
-        SuppressOuterError => b"suppressoutererror",
-        SuppressMathParError => b"suppressmathparerror",
-        SuppressIfcsnameError => b"suppressifcsnameerror",
-        SuppressPrimitiveError => b"suppressprimitiveerror",
+        SuppressLongError => b"suppresslongerror" [luatex],
+        SuppressOuterError => b"suppressoutererror" [luatex],
+        SuppressMathParError => b"suppressmathparerror" [luatex],
+        SuppressIfcsnameError => b"suppressifcsnameerror" [luatex],
+        SuppressPrimitiveError => b"suppressprimitiveerror" [luatex],
         // LuaTeX's integer parameters and direction codes.  They are stored
         // state (assign_int/assign_dir); the features that read them land
         // with their gates.
@@ -1501,8 +1505,8 @@ prelum_macros::named_enum! {
         Prerelpenalty => b"prerelpenalty" [luatex],
         Protrudechars => b"protrudechars" [luatex],
         Shapemode => b"shapemode" [luatex],
-        Synctex => b"synctex" [luatex],
-        Tracingfonts => b"tracingfonts" [luatex],
+        Synctex => b"synctex",
+        Tracingfonts => b"tracingfonts",
         Variablefam => b"variablefam" [luatex],
         Bodydir => b"bodydir" [luatex],
         Linedir => b"linedir" [luatex],
@@ -1613,13 +1617,13 @@ prelum_macros::named_enum! {
         /// size of the PDF output.  Zero means "the page box plus the
         /// margins", and the DVI writer ignores them, but `\pdflastypos`
         /// measures from the top of this page, so the value is read there.
-        PdfPageWidth => b"pdfpagewidth",
-        PdfPageHeight => b"pdfpageheight",
+        PdfPageWidth => b"pdfpagewidth" [pdftex, xetex],
+        PdfPageHeight => b"pdfpageheight" [pdftex, xetex],
         /// pdfTeX's `\pdfhorigin` and `\pdfvorigin`
         /// (`pdftex.web:6260-6261`): the DVI page origin offset from the
         /// upper-left corner of the paper, one inch by default.
-        PdfHOrigin => b"pdfhorigin",
-        PdfVOrigin => b"pdfvorigin",
+        PdfHOrigin => b"pdfhorigin" [pdftex],
+        PdfVOrigin => b"pdfvorigin" [pdftex],
         PdfLinkMargin => b"pdflinkmargin" [pdftex],
         PdfDestMargin => b"pdfdestmargin" [pdftex],
         Pagebottomoffset => b"pagebottomoffset" [luatex],
@@ -2694,6 +2698,19 @@ pub struct Eqtb {
     /// "set in an outer group".
     levels: Vec<u16>,
     counts: Vec<i32>,
+    /// One past the highest integer register written to a non-zero value,
+    /// so a Lua host snapshot scans the used prefix, not all 32768 slots.
+    count_high: usize,
+    /// One past the highest attribute slot written to a used value.
+    attribute_high: usize,
+    /// One past the highest dimension register written to a non-zero value.
+    dimen_high: usize,
+    /// One past the highest nonzero glue register.
+    skip_high: usize,
+    /// One past the highest nonzero muglue register.
+    mu_skip_high: usize,
+    /// One past the highest non-empty token register.
+    toks_high: usize,
     /// The level each integer register was saved at (`xeq_level`,
     /// tex.web:5975): `\advance` goes through `word_define`, which is
     /// `eq_word_define` locally (tex.web:22774), so a second `\advance` in
@@ -2882,6 +2899,12 @@ impl Eqtb {
                 }
                 counts
             },
+            count_high: 0,
+            attribute_high: 0,
+            dimen_high: 0,
+            skip_high: 0,
+            mu_skip_high: 0,
+            toks_high: 0,
             count_levels: vec![0; REGISTERS * 2],
             dimens: vec![0; REGISTERS],
             dimen_levels: vec![0; REGISTERS],
@@ -2938,27 +2961,35 @@ impl Eqtb {
 
     /// Fill the read side of the Lua host boundary from the eqtb.
     pub(crate) fn fill_lua_host_snapshot(&self, snapshot: &mut crate::interp::LuaHostSnapshot) {
-        for (index, &value) in self.counts[..REGISTERS].iter().enumerate() {
+        let count_high = self.count_high.min(REGISTERS);
+        for (index, &value) in self.counts[..count_high].iter().enumerate() {
             if value != 0 {
                 snapshot.counts.push((index as u16, value));
             }
         }
-        for (index, &value) in self.counts[REGISTERS..].iter().enumerate() {
+        let attribute_high = self.attribute_high.min(REGISTERS);
+        for (index, &value) in self.counts[REGISTERS..REGISTERS + attribute_high]
+            .iter()
+            .enumerate()
+        {
             if value != UNUSED_ATTRIBUTE {
                 snapshot.attributes.push((index as u16, value));
             }
         }
-        for (index, &value) in self.dimens.iter().enumerate() {
+        let dimen_high = self.dimen_high.min(REGISTERS);
+        for (index, &value) in self.dimens[..dimen_high].iter().enumerate() {
             if value != 0 {
                 snapshot.dimens.push((index as u16, value));
             }
         }
-        for (index, &value) in self.skips.iter().enumerate() {
+        let skip_high = self.skip_high.min(REGISTERS);
+        for (index, &value) in self.skips[..skip_high].iter().enumerate() {
             if value != Glue::default() {
                 snapshot.skips.push((index as u16, value));
             }
         }
-        for (index, &value) in self.mu_skips.iter().enumerate() {
+        let mu_skip_high = self.mu_skip_high.min(REGISTERS);
+        for (index, &value) in self.mu_skips[..mu_skip_high].iter().enumerate() {
             if value != Glue::default() {
                 snapshot.mu_skips.push((index as u16, value));
             }
@@ -3361,6 +3392,13 @@ impl Eqtb {
             }
         }
         self.counts[slot] = value;
+        if slot < REGISTERS {
+            if value != 0 {
+                self.count_high = self.count_high.max(slot + 1);
+            }
+        } else if value != UNUSED_ATTRIBUTE {
+            self.attribute_high = self.attribute_high.max(slot - REGISTERS + 1);
+        }
         if !skip_into {
             self.assign_after(SaveKey::Count(i), AssignValue::Count(value));
         }
@@ -3405,6 +3443,9 @@ impl Eqtb {
         }
         self.assigns += 1;
         self.dimens[slot] = value;
+        if value != 0 {
+            self.dimen_high = self.dimen_high.max(slot + 1);
+        }
         if !skip_into {
             self.assign_after(SaveKey::Dimen(i), AssignValue::Dimen(value));
         }
@@ -3418,6 +3459,12 @@ impl Eqtb {
     #[must_use]
     pub fn toks(&self, i: u16) -> &[Spanned] {
         &self.toks[usize::from(i)]
+    }
+
+    /// One past the highest token register that has ever held a list.
+    #[must_use]
+    pub(crate) fn toks_high(&self) -> usize {
+        self.toks_high.min(self.toks.len())
     }
 
     /// The pointer-identity token of a token register, 0 for the shared
@@ -3494,6 +3541,9 @@ impl Eqtb {
                 }
                 self.toks_levels[slot] = level;
             }
+        }
+        if !value.is_empty() {
+            self.toks_high = self.toks_high.max(slot + 1);
         }
         self.toks[slot] = value;
         self.toks_ids[slot] = id;
@@ -3572,6 +3622,9 @@ impl Eqtb {
         }
         self.skips[slot] = value;
         self.skip_ids[slot] = id;
+        if value != Glue::default() {
+            self.skip_high = self.skip_high.max(slot + 1);
+        }
         self.assign_after(SaveKey::Skip(i), AssignValue::Skip(value));
     }
 
@@ -3818,6 +3871,9 @@ impl Eqtb {
         }
         self.mu_skips[slot] = value;
         self.mu_skip_ids[slot] = id;
+        if value != Glue::default() {
+            self.mu_skip_high = self.mu_skip_high.max(slot + 1);
+        }
         self.assign_after(SaveKey::MuSkip(i), AssignValue::MuSkip(value));
     }
 

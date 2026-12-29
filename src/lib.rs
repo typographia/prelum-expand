@@ -36,5 +36,6 @@ pub use eqtb::{
 pub use expand::{has_file_extension, tex_file_name, DefKind, Expander, Value};
 pub use interp::{
     BoxMove, ChunkDestination, FileSink, FileSource, FontSource, Interpreter, LuaChunk,
-    LuaHostChanges, LuaHostSnapshot, LuaInput, LuaOutput, LuaSource, Mode, Stop,
+    LuaHostChanges, LuaHostSnapshot, LuaInput, LuaOutput, LuaPushToken, LuaScanRequest,
+    LuaScanValue, LuaScannedToken, LuaSource, Mode, Stop,
 };

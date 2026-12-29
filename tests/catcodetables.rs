@@ -13,7 +13,7 @@ use prelum_input::{BytesSource, CatcodeTable};
 struct NoLua;
 
 impl LuaSource for NoLua {
-    fn run(&mut self, _code: &[u8]) -> Result<LuaOutput, String> {
+    fn run(&self, _code: &[u8]) -> Result<LuaOutput, String> {
         Ok(LuaOutput::default())
     }
 }

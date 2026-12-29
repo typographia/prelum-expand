@@ -16,7 +16,8 @@ use crate::eqtb::{
     MarkKind, ToksPar, Undo, ACTIVE_MATH_CHAR, CHAR_FIELD, REGISTERS,
 };
 use crate::interp::{
-    ChunkDestination, FileSource, LuaHostChanges, LuaHostSnapshot, LuaInput, LuaOutput, LuaSource, Mode,
+    ChunkDestination, FileSource, LuaHostChanges, LuaHostSnapshot, LuaInput, LuaOutput,
+    LuaPushToken, LuaScanRequest, LuaScanValue, LuaScannedToken, LuaSource, Mode,
 };
 use crate::print::{print_glue, print_int, print_mu_glue, print_roman_int};
 use md5::{Digest, Md5};
@@ -925,7 +926,7 @@ pub struct Expander {
     /// Where `\input`, `\openin` and `\pdffilesize` read their files.
     file_source: Option<Box<dyn FileSource>>,
     /// Where `\directlua` runs its chunk, when the host has Lua.
-    lua: Option<Box<dyn LuaSource>>,
+    lua: Option<Rc<dyn LuaSource>>,
     /// The boxes a chunk has copied out, by the handle it was given.  They
     /// outlive the chunk: pgf copies a node's box in one `\directlua` and
     /// ships it in a later one.
@@ -1814,7 +1815,7 @@ impl Expander {
     /// name: it is LuaTeX's alone (see `install_luatex`).
     pub fn set_lua_source(&mut self, source: Box<dyn LuaSource>) {
         self.install_luatex();
-        self.lua = Some(source);
+        self.lua = Some(Rc::from(source));
     }
 
     pub fn file_source_mut(&mut self) -> Option<&mut Box<dyn FileSource>> {
@@ -2126,6 +2127,18 @@ impl Expander {
         }
         match meaning {
             Meaning::Macro(id) => self.call(id, Some(cs)),
+            Meaning::LuaCall {
+                id,
+                expandable: true,
+            } => {
+                if id <= 0 {
+                    self.diag(DiagnosticKind::LuaError {
+                        message: "luacall: invalid number".to_string(),
+                    });
+                } else {
+                    self.run_lua_function(id, false);
+                }
+            }
             // `input` is expandable (tex.web:7686): `\message{\input file}`
             // scans the file's tokens as part of the message, and `\@@input`
             // in LaTeX's `\SHOWFILE` relies on it.
@@ -3148,34 +3161,42 @@ impl Expander {
     /// Run a Lua chunk (or registered function) and put its reports back
     /// into the engine, the shared tail of `\directlua` and callbacks.
     pub(crate) fn run_lua_code(&mut self, code: &[u8]) {
-        self.run_lua(|lua| lua.run(code));
+        self.run_lua(|lua, scan| lua.run_with_scan(code, scan));
     }
 
     /// Invoke a registered Lua function or bytecode entry by number.
     pub(crate) fn run_lua_function(&mut self, id: i32, bytecode: bool) {
-        self.run_lua(|lua| lua.run_function(id, bytecode));
+        self.run_lua(|lua, scan| lua.run_function_with_scan(id, bytecode, scan));
     }
 
     fn run_lua<F>(&mut self, call: F)
     where
-        F: FnOnce(&mut dyn LuaSource) -> Result<LuaOutput, String>,
+        F: FnOnce(
+            &dyn LuaSource,
+            &mut dyn FnMut(&LuaScanRequest) -> Result<LuaScanValue, String>,
+        ) -> Result<LuaOutput, String>,
     {
+        let Some(lua) = self.lua.clone() else {
+            self.diag(DiagnosticKind::LuaUnavailable);
+            return;
+        };
         let input = LuaInput {
             toks: self.lua_toks_snapshot(),
             reads: Vec::new(),
         };
         let snapshot = self.lua_host_snapshot();
-        let Some(lua) = self.lua.as_mut() else {
-            self.diag(DiagnosticKind::LuaUnavailable);
-            return;
-        };
         lua.prime(&input);
-        lua.prime_host(&snapshot);
-        let result = call(lua.as_mut());
+        lua.prime_host(snapshot);
+        let result = {
+            let mut scan = |request: &LuaScanRequest| self.lua_scan(request);
+            call(lua.as_ref(), &mut scan)
+        };
+        let changes = result.as_ref().ok().map(|_| lua.take_host_changes());
         match result {
             Ok(output) => {
-                let changes = lua.take_host_changes();
-                self.apply_lua_host_changes(changes);
+                if let Some(changes) = changes {
+                    self.apply_lua_host_changes(changes);
+                }
                 for (prefix, name) in &output.primitives {
                     self.enable_primitive(prefix, name);
                 }
@@ -3214,7 +3235,9 @@ impl Expander {
                             String::from_utf8_lossy(&chunk.text)
                         );
                     }
-                    if chunk.other {
+                    if let Some(catcode) = chunk.catcode {
+                        self.push_lua_cprint(&chunk.text, catcode);
+                    } else if chunk.other {
                         self.push_lua_text(&chunk.text);
                     } else if !chunk.text.is_empty() {
                         self.push_source(Box::new(BytesSource::new(
@@ -3225,6 +3248,265 @@ impl Expander {
                 }
             }
             Err(message) => self.diag(DiagnosticKind::LuaError { message }),
+        }
+    }
+
+    /// Answer one `token.scan_*` request while the interpreter is suspended.
+    fn lua_scan(&mut self, request: &LuaScanRequest) -> Result<LuaScanValue, String> {
+        match request {
+            LuaScanRequest::Int => Ok(LuaScanValue::Int(i64::from(self.scan_int()))),
+            LuaScanRequest::Keyword {
+                text,
+                case_sensitive,
+            } => {
+                let matched = if *case_sensitive {
+                    self.scan_keyword_exact(text.as_bytes())
+                } else {
+                    self.scan_keyword(text.as_bytes())
+                };
+                Ok(LuaScanValue::Bool(matched))
+            }
+            LuaScanRequest::String => Ok(self.lua_scan_string()),
+            LuaScanRequest::Argument { expand } => Ok(self.lua_scan_argument(*expand)),
+            LuaScanRequest::Word => Ok(self.lua_scan_word()),
+            LuaScanRequest::Next => Ok(match self.next_spanned() {
+                Some((token, _)) => self.lua_scanned_token(token),
+                None => LuaScanValue::Nil,
+            }),
+            LuaScanRequest::Token => Ok(match self.next_expanded_spanned() {
+                Some((token, _)) => self.lua_scanned_token(token),
+                None => LuaScanValue::Nil,
+            }),
+            LuaScanRequest::Insert(batches) => {
+                for batch in batches {
+                    let tokens: Vec<Spanned> = batch
+                        .iter()
+                        .map(|token| (self.lua_push_token(token), SourceSpan::SYNTHETIC))
+                        .collect();
+                    self.push_back_all(tokens);
+                }
+                Ok(LuaScanValue::Nil)
+            }
+            LuaScanRequest::CsName => Ok(match self.next_spanned() {
+                Some((Token::Cs(cs), _)) => {
+                    let name = String::from_utf8_lossy(self.lexer.interner().name(cs))
+                        .into_owned();
+                    LuaScanValue::String(name.into_bytes())
+                }
+                Some((token, span)) => {
+                    self.push_back((token, span));
+                    LuaScanValue::Nil
+                }
+                None => LuaScanValue::Nil,
+            }),
+        }
+    }
+
+    fn lua_push_token(&mut self, token: &LuaPushToken) -> Token {
+        match token {
+            LuaPushToken::Char { ch, cat } => Token::Char(
+                *ch,
+                Catcode::from_u8(*cat).unwrap_or(Catcode::Other),
+            ),
+            LuaPushToken::Cs { name, active } => {
+                let cs = if *active {
+                    let ch = name.chars().next().unwrap_or('\0');
+                    self.lexer.interner_mut().intern_active(u32::from(ch))
+                } else {
+                    self.lexer.interner_mut().intern(name.as_bytes())
+                };
+                Token::Cs(cs)
+            }
+            LuaPushToken::Param(n) => Token::Param(*n),
+            LuaPushToken::DontExpand => Token::DontExpand,
+        }
+    }
+
+    fn lua_scanned_token(&self, token: Token) -> LuaScanValue {
+        match token {
+            Token::Char(ch, cat) => LuaScanValue::Token(LuaScannedToken::Char {
+                ch,
+                cat: cat.as_u8(),
+            }),
+            Token::Cs(cs) => {
+                let name = String::from_utf8_lossy(self.lexer.interner().name(cs))
+                    .into_owned();
+                LuaScanValue::Token(LuaScannedToken::Cs {
+                    name,
+                    meaning: self.eqtb.get(cs),
+                })
+            }
+            Token::Param(n) => LuaScanValue::Token(LuaScannedToken::Param(n)),
+            Token::DontExpand => LuaScanValue::Token(LuaScannedToken::DontExpand),
+        }
+    }
+
+    /// `token.scan_keyword` with the case-sensitive variant.
+    fn scan_keyword_exact(&mut self, kw: &[u8]) -> bool {
+        let mut read: Vec<Spanned> = Vec::with_capacity(kw.len());
+        for k in kw {
+            let mut next = self.next_expanded_spanned();
+            while read.is_empty() {
+                match next {
+                    Some((Token::Char(' ', _), _)) => next = self.next_expanded_spanned(),
+                    _ => break,
+                }
+            }
+            let Some((t, sp)) = next else {
+                break;
+            };
+            match t {
+                Token::Char(c, _) if c == char::from(*k) => read.push((t, sp)),
+                _ => {
+                    self.push_back((t, sp));
+                    break;
+                }
+            }
+        }
+        if read.len() == kw.len() {
+            return true;
+        }
+        self.push_back_all(read);
+        false
+    }
+
+    fn lua_scan_string(&mut self) -> LuaScanValue {
+        let first = loop {
+            match self.next_expanded_nonspace() {
+                Some((Token::Cs(cs), _)) if self.eqtb.get(cs) == Meaning::Relax => continue,
+                other => break other,
+            }
+        };
+        let Some((token, span)) = first else {
+            return LuaScanValue::Nil;
+        };
+        match token {
+            Token::Char(_, Catcode::BeginGroup) => {
+                self.push_back((token, span));
+                let tokens = self.scan_tokens(true);
+                let text = crate::print::tokens_to_string(&self.lexer, &self.eqtb, &tokens);
+                LuaScanValue::String(text.into_bytes())
+            }
+            Token::Cs(cs) => match self.eqtb.get(cs) {
+                Meaning::Macro(id) => {
+                    let body = self.eqtb.macro_(id).body.clone();
+                    let text =
+                        crate::print::tokens_to_string(&self.lexer, &self.eqtb, &body);
+                    LuaScanValue::String(text.into_bytes())
+                }
+                _ => {
+                    self.push_back((token, span));
+                    LuaScanValue::Nil
+                }
+            },
+            Token::Char(ch, Catcode::Letter | Catcode::Other) => {
+                let mut text = String::new();
+                text.push(ch);
+                while let Some((next, next_span)) = self.next_expanded_spanned() {
+                    match next {
+                        Token::Char(c, Catcode::Letter | Catcode::Other) => text.push(c),
+                        other => {
+                            self.push_back((other, next_span));
+                            break;
+                        }
+                    }
+                }
+                LuaScanValue::String(text.into_bytes())
+            }
+            other => {
+                self.push_back((other, span));
+                LuaScanValue::Nil
+            }
+        }
+    }
+
+    fn lua_scan_argument(&mut self, expand: bool) -> LuaScanValue {
+        let first = loop {
+            match self.next_spanned() {
+                Some((token, span)) => {
+                    if self.is_blank(&token) {
+                        continue;
+                    }
+                    if let Token::Cs(cs) = token {
+                        if self.eqtb.get(cs) == Meaning::Relax {
+                            continue;
+                        }
+                    }
+                    break Some((token, span));
+                }
+                None => break None,
+            }
+        };
+        let Some((token, span)) = first else {
+            return LuaScanValue::Nil;
+        };
+        match token {
+            Token::Char(_, Catcode::BeginGroup) => {
+                self.push_back((token, span));
+                let tokens = self.scan_tokens(expand);
+                let text = crate::print::tokens_to_string(&self.lexer, &self.eqtb, &tokens);
+                LuaScanValue::String(text.into_bytes())
+            }
+            Token::Cs(cs) if matches!(self.eqtb.get(cs), Meaning::Macro(_)) => {
+                self.push_back((Token::Char('}', Catcode::EndGroup), span));
+                if expand || !self.expand_one(cs) {
+                    self.push_back((token, span));
+                }
+                self.push_back((Token::Char('{', Catcode::BeginGroup), span));
+                let tokens = self.scan_tokens(expand);
+                let text = crate::print::tokens_to_string(&self.lexer, &self.eqtb, &tokens);
+                LuaScanValue::String(text.into_bytes())
+            }
+            Token::Char(ch, Catcode::Letter | Catcode::Other) => {
+                let mut text = String::new();
+                text.push(ch);
+                while let Some((next, next_span)) = self.next_expanded_spanned() {
+                    match next {
+                        Token::Char(c, Catcode::Letter | Catcode::Other) => text.push(c),
+                        other => {
+                            self.push_back((other, next_span));
+                            break;
+                        }
+                    }
+                }
+                LuaScanValue::String(text.into_bytes())
+            }
+            other => {
+                self.push_back((other, span));
+                LuaScanValue::Nil
+            }
+        }
+    }
+
+    fn lua_scan_word(&mut self) -> LuaScanValue {
+        let first = loop {
+            match self.next_expanded_nonspace() {
+                Some((Token::Cs(cs), _)) if self.eqtb.get(cs) == Meaning::Relax => continue,
+                other => break other,
+            }
+        };
+        let Some((token, span)) = first else {
+            return LuaScanValue::Nil;
+        };
+        match token {
+            Token::Char(ch, Catcode::Letter | Catcode::Other) => {
+                let mut text = String::new();
+                text.push(ch);
+                while let Some((next, next_span)) = self.next_expanded_spanned() {
+                    match next {
+                        Token::Char(c, Catcode::Letter | Catcode::Other) => text.push(c),
+                        other => {
+                            self.push_back((other, next_span));
+                            break;
+                        }
+                    }
+                }
+                LuaScanValue::String(text.into_bytes())
+            }
+            other => {
+                self.push_back((other, span));
+                LuaScanValue::Nil
+            }
         }
     }
 
@@ -3255,6 +3537,25 @@ impl Expander {
             }
             return;
         }
+    }
+
+    /// `tex.cprint`: every character of the text gets the catcode it named.
+    fn push_lua_cprint(&mut self, text: &[u8], catcode: u8) {
+        let cat = Catcode::from_u8(catcode).unwrap_or(Catcode::Other);
+        let mut tokens = Vec::new();
+        match std::str::from_utf8(text) {
+            Ok(text) => {
+                for ch in text.chars() {
+                    tokens.push((Token::Char(ch, cat), SourceSpan::SYNTHETIC));
+                }
+            }
+            Err(_) => {
+                for &byte in text {
+                    tokens.push((Token::Char(char::from(byte), cat), SourceSpan::SYNTHETIC));
+                }
+            }
+        }
+        self.push_back_all(tokens);
     }
 
     /// Read back what a chunk wrote.
@@ -3426,6 +3727,7 @@ impl Expander {
     fn would_expand(&self, cs: Cs) -> bool {
         match self.eqtb.get(cs) {
             Meaning::Undefined | Meaning::Macro(_) => true,
+            Meaning::LuaCall { expandable: true, .. } => true,
             // Everything else is a meaning a scanner reads as it is: a
             // register, a font, a character a `\let` copied, `\relax`.
             Meaning::Primitive(
@@ -4069,14 +4371,21 @@ impl Expander {
                 self.eqtb.glue_par(par),
             ));
         }
-        for (cs, name, _) in self.lexer.interner().names() {
-            if name.is_empty() {
-                continue;
-            }
-            let name = String::from_utf8_lossy(name).into_owned();
+        let names: Vec<(Cs, Rc<[u8]>)> = self
+            .lexer
+            .interner()
+            .names()
+            .filter(|(_, name, _)| !name.is_empty())
+            .filter_map(|(cs, _, _)| {
+                self.lexer
+                    .interner()
+                    .name_shared(cs)
+                    .map(|name| (cs, name))
+            })
+            .collect();
+        for (cs, name) in names {
             let meaning = self.eqtb.get(cs);
-            snapshot.tokens.push((name.clone(), meaning));
-            snapshot.hashtokens.push(name);
+            snapshot.tokens.push((name, meaning));
         }
         snapshot
     }
@@ -4135,10 +4444,17 @@ impl Expander {
             let cs = self.lexer.interner_mut().intern(name.as_bytes());
             self.eqtb.set(cs, meaning, global);
         }
+        for batch in changes.pushed_tokens {
+            let mut tokens = Vec::with_capacity(batch.len());
+            for token in &batch {
+                tokens.push((self.lua_push_token(token), SourceSpan::SYNTHETIC));
+            }
+            self.push_back_all(tokens);
+        }
     }
 
     fn lua_toks_snapshot(&self) -> Vec<(u16, String)> {
-        (0..REGISTERS as u16)
+        (0..self.eqtb.toks_high() as u16)
             .filter_map(|register| {
                 let list = self.eqtb.toks(register);
                 (!list.is_empty()).then(|| {
@@ -5354,8 +5670,9 @@ impl Expander {
     fn scan_input_file_name_inner(&mut self) -> Option<String> {
         let (first, span) = self.next_expanded_nonspace()?;
         if matches!(first, Token::Char(_, Catcode::BeginGroup)) {
+            self.push_back((first, span));
             let tokens = self.scan_tokens(true);
-            let text = crate::print::show_tokens(&self.lexer, &self.eqtb, &tokens);
+            let text = crate::print::tokens_to_string(&self.lexer, &self.eqtb, &tokens);
             let name: String = text.chars().filter(|&c| c != '"').collect();
             return (!name.is_empty()).then_some(name);
         }
@@ -8262,7 +8579,9 @@ impl Expander {
                 self.diag_at(DiagnosticKind::MissingNumber, span);
                 return Some(Value::Int(0));
             }
-            Meaning::Undefined | Meaning::Relax | Meaning::Macro(_) => return None,
+            Meaning::Undefined | Meaning::Relax | Meaning::Macro(_) | Meaning::LuaCall { .. } => {
+                return None
+            }
         };
         Some(value)
     }
@@ -9658,7 +9977,7 @@ impl Expander {
                     empty_body = true;
                     break;
                 }
-                Token::Char(_, Catcode::Parameter) => match self.next_spanned() {
+                token if self.is_definition_parameter_token(token) => match self.next_spanned() {
                     Some((Token::Char(_, Catcode::BeginGroup), _)) => {
                         param_text.push(Token::Char('{', Catcode::BeginGroup));
                         hash_brace = true;
@@ -9769,8 +10088,8 @@ impl Expander {
                     self.runaway_definition.push((token, span));
                     body.push((token, span));
                 }
-                Token::Char(_, Catcode::Parameter) => {
-                    if let Some(token) = self.hash_parameter(expand, span, params) {
+                token if self.is_definition_parameter_token(token) => {
+                    if let Some(token) = self.hash_parameter(expand, span, params, token) {
                         self.runaway_definition.push((token, span));
                         body.push((token, span));
                     }
@@ -9795,7 +10114,28 @@ impl Expander {
     ///
     /// The token is read the way the body is being read: `\xdef` expands it
     /// (`get_x_token`, `tex.web:9413`), `\def` does not (`get_token`).
-    fn hash_parameter(&mut self, expand: bool, at: SourceSpan, params: u8) -> Option<Token> {
+    fn is_definition_parameter_token(&self, token: Token) -> bool {
+        match token {
+            Token::Char(_, Catcode::Parameter) => true,
+            Token::Cs(cs) => matches!(
+                self.eqtb.get(cs),
+                Meaning::Primitive(Primitive::Alignmark)
+                    | Meaning::CharToken {
+                        cat: Catcode::Parameter,
+                        ..
+                    }
+            ),
+            _ => false,
+        }
+    }
+
+    fn hash_parameter(
+        &mut self,
+        expand: bool,
+        at: SourceSpan,
+        params: u8,
+        original: Token,
+    ) -> Option<Token> {
         let next = if expand {
             self.next_part()
         } else {
@@ -9812,8 +10152,10 @@ impl Expander {
         // `get_x_token` puts a spliced list on the input stack, so what it
         // did not take is read again by the body loop.
         self.push_back_all(rest);
+        if self.is_definition_parameter_token(token.0) {
+            return Some(token.0);
+        }
         match token.0 {
-            Token::Char(c, Catcode::Parameter) => Some(Token::Char(c, Catcode::Parameter)),
             Token::Char(d, _) if ('1'..='9').contains(&d) && d as u8 - b'0' <= params => {
                 Some(Token::Param(d as u8 - b'0'))
             }
@@ -9831,7 +10173,7 @@ impl Expander {
                     },
                     at,
                 );
-                Some(Token::Char('#', Catcode::Parameter))
+                Some(original)
             }
         }
     }

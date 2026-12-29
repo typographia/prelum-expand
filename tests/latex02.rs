@@ -6,10 +6,10 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use prelum_expand::{DiagnosticKind, FileSink, FileSource, Interpreter, Stop};
-use prelum_input::{BytesSource, CatcodeTable};
+use prelum_input::{BytesSource, CatcodeTable, Personality};
 
 fn run(src: &str) -> Interpreter {
-    let mut it = Interpreter::plain(CatcodeTable::plain());
+    let mut it = Interpreter::plain_with_personality(Personality::LuaTeX, CatcodeTable::plain());
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     it.run();
     it
@@ -26,7 +26,7 @@ impl FileSink for Sink {
 
 fn run_to_files(src: &str) -> (Interpreter, HashMap<String, String>) {
     let files = Rc::new(RefCell::new(HashMap::new()));
-    let mut it = Interpreter::plain(CatcodeTable::plain());
+    let mut it = Interpreter::plain_with_personality(Personality::LuaTeX, CatcodeTable::plain());
     it.set_file_sink(Box::new(Sink(files.clone())));
     it.push_source(Box::new(BytesSource::new("test", src.as_bytes().to_vec())));
     it.run();
@@ -43,7 +43,7 @@ impl FileSource for Files {
 }
 
 fn run_with_file(src: &str, name: &str, body: &str) -> Interpreter {
-    let mut it = Interpreter::plain(CatcodeTable::plain());
+    let mut it = Interpreter::plain_with_personality(Personality::LuaTeX, CatcodeTable::plain());
     let mut map = HashMap::new();
     map.insert(name.to_string(), body.as_bytes().to_vec());
     it.set_file_source(Box::new(Files(map)));
@@ -333,7 +333,7 @@ fn suppressifcsnameerror_skips_to_endcsname_and_tests_false() {
 
 #[test]
 fn suppressprimitiveerror_hides_a_missing_primitive_name() {
-    let loud = run("\\pdfprimitive\\nosuchname \\message{after}");
+    let loud = run("\\primitive\\nosuchname \\message{after}");
     assert!(
         loud
             .diagnostics()
@@ -342,7 +342,7 @@ fn suppressprimitiveerror_hides_a_missing_primitive_name() {
         "{:?}",
         loud.diagnostics()
     );
-    let quiet = run("\\suppressprimitiveerror=1 \\pdfprimitive\\nosuchname \\message{after}");
+    let quiet = run("\\suppressprimitiveerror=1 \\primitive\\nosuchname \\message{after}");
     assert!(quiet.diagnostics().is_empty(), "{:?}", quiet.diagnostics());
     assert_eq!(quiet.transcript(), "after");
 }

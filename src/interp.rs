@@ -107,10 +107,9 @@ pub trait FileSink {
 /// they changed comes back in [`LuaHostChanges`] after the chunk.
 #[derive(Clone, Debug, Default)]
 pub struct LuaHostSnapshot {
-    /// Defined control-sequence names, in interner order.
-    pub hashtokens: Vec<String>,
-    /// Every interned name with its meaning at the snapshot.
-    pub tokens: Vec<(String, Meaning)>,
+    /// Every interned name with its meaning at the snapshot, sharing the
+    /// interner's name bytes so a snapshot is cheap to build.
+    pub tokens: Vec<(Rc<[u8]>, Meaning)>,
     /// Integer registers below the attribute base that are not zero.
     pub counts: Vec<(u16, i32)>,
     /// Attribute registers that are not unset.
@@ -156,6 +155,64 @@ pub struct LuaHostChanges {
     pub glue_pars: Vec<(String, Glue, bool)>,
     /// New or changed control-sequence meanings.
     pub tokens: Vec<(String, Meaning, bool)>,
+    /// Token batches pushed with `token.put_next`, in call order.  Each
+    /// batch is read in order; later calls are read before earlier ones.
+    pub pushed_tokens: Vec<Vec<LuaPushToken>>,
+}
+
+/// A token pushed back into the TeX input from Lua.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LuaPushToken {
+    Char { ch: char, cat: u8 },
+    Cs { name: String, active: bool },
+    Param(u8),
+    DontExpand,
+}
+
+/// A request from a Lua function to scan the TeX input.
+///
+/// `token.scan_*` and `token.get_next` run synchronously, so the engine
+/// answers while the chunk is suspended; the crates stay separate by
+/// carrying this engine-side spelling of the request and its result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LuaScanRequest {
+    /// `token.scan_keyword`: match `text` against the next letters.
+    Keyword { text: String, case_sensitive: bool },
+    /// `token.scan_int`: an integer.
+    Int,
+    /// `token.scan_string`: a braced group or a run of letters/others.
+    String,
+    /// `token.scan_argument`: one braced argument, expanded when asked.
+    Argument { expand: bool },
+    /// `token.get_next`: the next token without expansion.
+    Next,
+    /// `token.scan_token`: the next token after expansion.
+    Token,
+    /// `token.scan_word`: a run of letters/others.
+    Word,
+    /// `token.scan_csname`: the name of a control sequence.
+    CsName,
+    /// `token.put_next` tokens to insert into the input before scanning.
+    Insert(Vec<Vec<LuaPushToken>>),
+}
+
+/// What the TeX scanner answered for a [`LuaScanRequest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LuaScanValue {
+    Nil,
+    Bool(bool),
+    Int(i64),
+    String(Vec<u8>),
+    Token(LuaScannedToken),
+}
+
+/// A scanned token in engine terms; the host maps it to its token table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LuaScannedToken {
+    Char { ch: char, cat: u8 },
+    Cs { name: String, meaning: Meaning },
+    Param(u8),
+    DontExpand,
 }
 
 /// Where `\directlua` runs its chunk.
@@ -172,13 +229,13 @@ pub trait LuaSource {
     /// A read cannot be deferred -- `tex.toks[0]` is a value inside the
     /// chunk -- so the engine takes a snapshot before running, and the chunk
     /// writes through the report like everything else.
-    fn prime(&mut self, _input: &LuaInput) {}
+    fn prime(&self, _input: &LuaInput) {}
 
     /// Hand the interpreter the eqtb snapshot host libraries read from.
-    fn prime_host(&mut self, _snapshot: &LuaHostSnapshot) {}
+    fn prime_host(&self, _snapshot: LuaHostSnapshot) {}
 
     /// Take back what the host libraries changed during the chunk.
-    fn take_host_changes(&mut self) -> LuaHostChanges {
+    fn take_host_changes(&self) -> LuaHostChanges {
         LuaHostChanges::default()
     }
 
@@ -188,13 +245,35 @@ pub trait LuaSource {
     /// # Errors
     ///
     /// When the chunk raised, or when the host has no interpreter.
-    fn run(&mut self, code: &[u8]) -> Result<LuaOutput, String>;
+    fn run(&self, code: &[u8]) -> Result<LuaOutput, String>;
+
+    /// Run `code` with a scanner the interpreter may call for `token.scan_*`.
+    /// The default ignores the scanner and lowers to [`Self::run`].
+    fn run_with_scan(
+        &self,
+        code: &[u8],
+        scanner: &mut dyn FnMut(&LuaScanRequest) -> Result<LuaScanValue, String>,
+    ) -> Result<LuaOutput, String> {
+        let _ = scanner;
+        self.run(code)
+    }
+
+    /// Call a registered function with a scanner for `token.scan_*`.
+    fn run_function_with_scan(
+        &self,
+        id: i32,
+        bytecode: bool,
+        scanner: &mut dyn FnMut(&LuaScanRequest) -> Result<LuaScanValue, String>,
+    ) -> Result<LuaOutput, String> {
+        let _ = scanner;
+        self.run_function(id, bytecode)
+    }
 
     /// Call the Lua function registered in the LuaTeX function table at
     /// `id` (or the bytecode table when `bytecode` is true).  The default
     /// lowers to a chunk, so hosts that only implement [`Self::run`] get
     /// callbacks through the same path.
-    fn run_function(&mut self, id: i32, bytecode: bool) -> Result<LuaOutput, String> {
+    fn run_function(&self, id: i32, bytecode: bool) -> Result<LuaOutput, String> {
         let code = if bytecode {
             format!(
                 "local f = lua.bytecode[{id}]; if type(f) == 'string' then f = load(f) end; if type(f) == 'function' then f({id}) end"
@@ -288,6 +367,8 @@ pub struct LuaChunk {
     /// Whether they are other characters: `tex.write` writes them, and
     /// LuaTeX turns each into one, while `tex.print` writes a line of TeX.
     pub other: bool,
+    /// The catcode `tex.cprint` asked for each character, when it named one.
+    pub catcode: Option<u8>,
     /// Where the bytes go: the input or the transcript.
     pub destination: ChunkDestination,
 }
@@ -2054,6 +2135,18 @@ impl Interpreter {
             // else is performed by the expander.
             Meaning::Macro(id) => {
                 self.ex.call_macro(id);
+                true
+            }
+            // A Lua function bound by token.set_lua executes as a command;
+            // the expandable form is handled by the expander first.
+            Meaning::LuaCall { id, .. } => {
+                if id <= 0 {
+                    self.diag(DiagnosticKind::LuaError {
+                        message: "luacall: invalid number".to_string(),
+                    });
+                } else {
+                    self.ex.run_lua_function(id, false);
+                }
                 true
             }
             // An undefined name is TeX's "Undefined control sequence": a
@@ -8523,9 +8616,10 @@ impl Interpreter {
         let ch = self.ex.char_code(n);
         self.maybe_equals();
         let v = self.ex.scan_int();
-        // xetex widens the two case mappings to any scalar
+        // The Unicode engines widen the two case mappings to any scalar
         // (`xetex.web:27996`); the other tables keep TeX's bound.
-        let max = if self.personality() == Personality::XeTeX {
+        let unicode = self.personality().is_unicode();
+        let max = if unicode {
             kind.max_xetex()
         } else {
             kind.max()

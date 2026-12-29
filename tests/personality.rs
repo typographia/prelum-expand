@@ -104,12 +104,13 @@ fn the_run_stops_normally_under_either_personality() {
 }
 
 #[test]
-fn the_luatex_personality_keeps_pdf_names_and_adds_luatex_ones() {
-    // LuaTeX is pdfTeX plus the Lua surface: both groups of names exist, the
-    // lexer is UTF-8, and \outputmode is an assignable integer.
-    let src = r"\outputmode=1 \message{[\ifdefined\pdfoutput T\else F\fi][\ifdefined\luatexversion T\else F\fi][\the\outputmode]}";
+fn the_luatex_personality_drops_pdf_names_and_adds_luatex_ones() {
+    // LuaTeX has its own name surface: the old pdfTeX names do not exist,
+    // its native names do, the lexer is UTF-8, and \outputmode is an
+    // assignable integer.
+    let src = r"\outputmode=1 \message{[\ifdefined\pdfoutput T\else F\fi][\ifdefined\pdftexversion T\else F\fi][\ifdefined\luatexversion T\else F\fi][\the\outputmode]}";
     let it = run_for(Personality::LuaTeX, src);
-    assert_eq!(it.transcript(), "[T][T][1]");
+    assert_eq!(it.transcript(), "[F][F][T][1]");
     let utf8 = run_for(Personality::LuaTeX, "caf\u{e9}");
     assert_eq!(text(&utf8), "caf\u{e9}");
 }
